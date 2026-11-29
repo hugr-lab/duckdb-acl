@@ -41,6 +41,8 @@
   - `duckdb_live_query_metrics()` (every connection's I/O and memory counters, no text) → `meta`;
     `pg_catalog.map_type_id_to_pg_oid` → `base`; `parquet_page_index` → `readers`. `make schema` regenerates the seed
     and its v14 step, as #141 did. Nothing is added to an existing catalog (spec 072).
+    **Found by CI's schema-check**: `gen_schema.py` wrote the header, which embeds the migration steps from disk,
+    before it refreshed v14's seed region, so a seed change took two runs. It refreshes the step first now.
   - The rest were already in the categories: `fmod`, `murmur3_32`, `duckdb_format_sql`, `sql_tokenize`,
     `check_peg_parser`, `sql_auto_complete`.
 - **Behaviour the suite pinned, now duckdb's new answers**:
