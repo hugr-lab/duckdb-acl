@@ -85,6 +85,9 @@ bool FunctionNeverCallable(const string &name, const string &database) {
 	    // spec 092: a secrets service's switch that makes the node act for every acl session (tresor spec
 	    // 015) - the node's own bootstrap calls it, in whatever catalog the service is attached as
 	    "act_for_sessions",
+	    // spec 185: duckdb 2.0.1's function form of `SET active_grammar_extensions` - the grammar is the connection
+	    // owner's (spec 132), and a gateway's connection is shared by the next principal
+	    "add_grammar_extension", "remove_grammar_extension",
 	    // the engine's own: how it invokes, combines and
 	    // finalizes, and what a mask says with error()
 	    "error", "constant_or_null", "create_sort_key", "invoke", "combine", "finalize", "to_aggregate_state"};

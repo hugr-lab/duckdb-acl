@@ -810,9 +810,8 @@ private:
 		event.rewrite_us = -1;
 		// a failure's class, never its text (spec 069): a bind error names a column, an execution
 		// error a value
-		event.detail = failed                 ? Exception::ExceptionTypeToString(error->Type())
-		               : !measured && aborted ? "aborted"
-		                                      : string();
+		// an aborted statement keeps its tree since duckdb v2.0.1 (spec 185): it is labelled whether measured or not
+		event.detail = failed ? Exception::ExceptionTypeToString(error->Type()) : aborted ? "aborted" : string();
 		event.exec_us = NowMicros() - began_us;
 		if (measured) {
 			auto &query = profiler.GetQueryMetrics();

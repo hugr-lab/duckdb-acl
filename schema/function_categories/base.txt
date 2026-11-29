@@ -601,5 +601,6 @@ system.pg_catalog.current_schema
 system.pg_catalog.current_schemas
 system.pg_catalog.format_pg_type
 system.pg_catalog.map_to_pg_oid
+system.pg_catalog.map_type_id_to_pg_oid
 system.pg_catalog.pg_size_pretty
 system.pg_catalog.pg_typeof

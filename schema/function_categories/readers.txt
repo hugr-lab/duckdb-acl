@@ -15,6 +15,7 @@ parquet_file_metadata TABLE
 parquet_full_metadata TABLE
 parquet_kv_metadata TABLE
 parquet_metadata TABLE
+parquet_page_index TABLE
 parquet_scan TABLE
 parquet_schema TABLE
 postgres_scan TABLE

@@ -33,6 +33,27 @@
 - **No new statement or table reference type**, and no new expression-bearing field (spec 139's sweep).
   `SHOW [ALL] EXTERNAL RESOURCES` is now a SELECT from `duckdb_external_resources(…)`, so under a principal the
   function gate judges it.
+- **New functions** (the function list of a 2.0.0 build against a 2.0.1 one):
+  - `add_grammar_extension(name)` / `remove_grammar_extension(name)` are the function form of `SET
+    active_grammar_extensions` (LOCAL), which spec 132 refuses under every prefix: the grammar is the connection
+    owner's, and a gateway's connection is shared by the next principal. They join the **never set**, so no grant
+    re-opens them (`acl_prefix_grammar.test`; the `acl_allow_function` assertions fail without the fix).
+  - `duckdb_live_query_metrics()` (every connection's I/O and memory counters, no text) → `meta`;
+    `pg_catalog.map_type_id_to_pg_oid` → `base`; `parquet_page_index` → `readers`. `make schema` regenerates the seed
+    and its v14 step, as #141 did. Nothing is added to an existing catalog (spec 072).
+  - The rest were already in the categories: `fmod`, `murmur3_32`, `duckdb_format_sql`, `sql_tokenize`,
+    `check_peg_parser`, `sql_auto_complete`.
+- **Behaviour the suite pinned, now duckdb's new answers**:
+  - The profiler keeps a failed or aborted autocommit statement's tree (duckdb 68d8266, "emit the profile of queries
+    that fail or are interrupted"): v2.0.0 reset it at the rollback, before any hook (spec 074's note).
+    `acl_profile.test`. **Found by the Flight e2e** (`stream.sh`): a stream the door superseded was labelled
+    `aborted` only when nothing was measured, so with the tree kept its profile said `ok`. The label no longer
+    depends on the tree.
+  - The tokenizer keeps comments as tokens, so a client's comment before its statement stays in the statement's
+    text: `ACL ROLE r /* note */ SELECT current_query()` answers `/* note */ SELECT current_query();`
+    (`acl_prefix_grammar.test`). The same rule puts a failed script statement's start at the comment before it
+    (`acl_session_script_try.test`: line 2, column 1).
+  - A star's `SIMILAR TO` matches the whole name, no longer a match anywhere (`acl_listing_read_parity.test`).
 
 ## Testing
 

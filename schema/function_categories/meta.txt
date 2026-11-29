@@ -17,6 +17,7 @@ duckdb_external_resources TABLE
 duckdb_functions TABLE
 duckdb_indexes TABLE
 duckdb_log_contexts TABLE
+duckdb_live_query_metrics TABLE
 duckdb_logs TABLE
 duckdb_logs_parsed TABLE
 duckdb_memory TABLE

@@ -11,7 +11,7 @@ are built from [`website/docs/`](website/docs/): getting started, concepts, the 
 reference, serving clients, security, observability.
 
 > **Status: pre-release.** The first release follows duckdb 2.0; the extension tracks duckdb's
-> **2.0 release branch (`v2.0-cyanoptera`)** and will pin the `v2.0.0` tag when it is cut (it depends
+> **2.0 release branch (`v2.0-cyanoptera`)** and pins its latest release, `v2.0.1` (it depends
 > on parser/AST APIs — the `Identifier` type, multi-level `QualifiedName`, `MergeQueryNode`, unified
 > DML query nodes — that land with 2.0). One spec per feature lives
 > under [specs/](specs/); [specs/001](specs/001-parser-override-ast-rewrite/spec.md) is the core model.

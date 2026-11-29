@@ -237,6 +237,7 @@ DELETE FROM store.acl.platform_grants WHERE role = 'viewer';
 
 # a platform node locks its configuration after its boot: a trial changes no setting of its connection, and still says
 # where a script failed - a parse error at its own position, any other at the start of the statement that failed
+# (since duckdb v2.0.1 a statement starts at a comment written before it, spec 185)
 statement ok
 SET lock_configuration = true;
 
@@ -254,5 +255,5 @@ SELECT pos, level, ok, error_class, line, "column" FROM acl_try_session_script('
   SELECT * FROM no_such_table', 'fail', '', 'north');
 ----
 1	group	true	NULL	NULL	NULL
-2	role	false	Catalog	3	3
+2	role	false	Catalog	2	1
 NULL	session	false	NULL	NULL	NULL

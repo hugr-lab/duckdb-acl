@@ -201,11 +201,10 @@ ACL ROLE 'r_all' SELECT column_name FROM (DESCRIBE SELECT * ILIKE 'A%' FROM t);
 amount
 addr
 
-# (duckdb's own reading of a star's SIMILAR TO - a match anywhere in the name)
+# (duckdb's own reading of a star's SIMILAR TO - the whole name since v2.0.1, spec 185; a match anywhere before)
 query T
 ACL ROLE 'r_all' SELECT column_name FROM (DESCRIBE SELECT * SIMILAR TO 'n.*' FROM t);
 ----
-amount
 note
 
 # --- the reviews' cases ---------------------------------------------------------------------------------------------
