@@ -1,6 +1,6 @@
 # Spec 185: re-pin duckdb to v2.0.1 - the 2.0 line's latest release, as the community builds it
 
-- **Status**: in progress
+- **Status**: implemented
 - **Date**: 2026-11-29
 - **Author**: the owner (2026-11-29): the family moves to DuckDB v2.0.1 and from then on follows the 2.0 branch,
   building for its latest release as community-extensions does - tresor, duckdb-acl, acl-otel and hugr-node in one
@@ -61,3 +61,9 @@
 
 The whole gate at the new pin, with `ACL_INTEGRATION=1 ACL_QUACK=1`: `test/sql/*`, test-cpp, the harness,
 test-integration, test-flight, test-e2e; CI, then main's distribution run on every platform.
+
+Results (macOS, osx_arm64): the suite 144 files / 14347 assertions passed (13 skipped), test-cpp, the harness (the four
+announced refusals and nothing else), test-integration 19 files / 588 assertions (2 skipped), test-flight (ca_bundle on
+a free port, drain, stream - which found the aborted label, failing without its fix - and admin), test-e2e (the mssql
+legs skipped: no SQL Server here). PR CI green: lint, linux_amd64, the flight door, the secret scan. Main's
+distribution, Windows included, is watched after the merge.
