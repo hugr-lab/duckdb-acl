@@ -83,7 +83,7 @@ inline string KeywordOf(ParseResult &result) {
 //! A quoted value (`StringLiteral / Identifier` under a helper rule): its text and where its token starts
 inline string ValueOf(PEGTransformer &transformer, ParseResult &result, optional_idx &offset) {
 	auto &base = Strip(result);
-	offset = base.offset;
+	offset = base.GetOffset();
 	return transformer.Transform<string>(base);
 }
 

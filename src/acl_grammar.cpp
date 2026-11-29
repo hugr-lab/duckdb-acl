@@ -121,7 +121,7 @@ arena_ptr<TransformResultValue> FinalizePrefix(PEGTransformer &transformer, Pars
 	}
 	auto &tail = list.Child<OptionalParseResult>(4);
 	if (tail.HasResult()) {
-		data->tail_offset = tail.GetResult().offset;
+		data->tail_offset = tail.GetResult().GetOffset();
 		if (!data->tail_offset.IsValid()) {
 			// the rest is cut from here: without its position the head would be read as part of it
 			throw ParserException("acl_rewrite: the ACL prefix's rest has no position");
@@ -298,8 +298,9 @@ bool AclGrammarCache::ReadPrefix(const string &query, const ParserOptions &optio
 	inner.compiled_grammar = impl->For(context);
 	auto tokenize = [&](const string &text) {
 		auto owned = make_uniq<vector<MatcherToken>>();
-		ParserTokenizerBehavior behavior(text, *owned);
+		ParserTokenizerBehavior behavior(text);
 		inner.compiled_grammar->GetTokenizer().TokenizeInput(behavior);
+		*owned = std::move(behavior.tokens); // duckdb 2.0.1: the behavior owns its tokens
 		return owned;
 	};
 	unique_ptr<vector<MatcherToken>> owned;

@@ -108,9 +108,9 @@ true
 
 # --- a failure profiles too, with the error's class and never its text -------------------------------
 
-# at run time: the cast fails on a row (the concatenation keeps the optimizer from folding it). In
-# autocommit duckdb resets the profiler when it rolls the statement back, before any hook runs: the
-# event carries the outcome, the class and the wall time, not the tree
+# at run time: the cast fails on a row (the concatenation keeps the optimizer from folding it). Since
+# duckdb v2.0.1 (spec 185) the profiler keeps the failed execution's tree in autocommit too - v2.0.0 reset
+# it when it rolled the statement back, before any hook ran
 statement error
 ACL ROLE "analyst" SELECT CAST(tenant || CAST(id AS VARCHAR) AS INTEGER) FROM payroll;
 ----
@@ -142,7 +142,7 @@ query IIIII
 SELECT verdict, detail, decision_seq > 0, plan::VARCHAR <> '[]', exec_us >= 0
 FROM acl_audit_events() WHERE kind = 'profile' AND seq > (SELECT min(seq) FROM acl_audit_events() WHERE kind = 'profile') ORDER BY seq;
 ----
-error	Conversion	true	false	true
+error	Conversion	true	true	true
 error	Binder	true	false	true
 error	Conversion	true	true	true
 

@@ -145,7 +145,7 @@ string LevelWord(PEGTransformer &transformer, ParseResult &result, const char *w
 		return keyword;
 	}
 	QuotedValue entry;
-	entry.offset = base.offset;
+	entry.offset = base.GetOffset();
 	entry.what = what;
 	data.bare.push_back(entry);
 	return StringUtil::Lower(transformer.Transform<string>(base));
@@ -548,12 +548,12 @@ string NameValueOf(PEGTransformer &transformer, ParseResult &result, const char 
 void RepeatSpan(ParseResult &result, idx_t &start, idx_t &end, const char *what) {
 	vector<reference<ParseResult>> parts;
 	grammar::Collect(Strip(result), parts);
-	if (parts.empty() || !parts.front().get().offset.IsValid() || !parts.back().get().offset.IsValid() ||
-	    !parts.back().get().length.IsValid()) {
+	if (parts.empty() || !parts.front().get().GetOffset().IsValid() || !parts.back().get().GetOffset().IsValid() ||
+	    !parts.back().get().GetLength().IsValid()) {
 		throw ParserException("acl admin: %s has no position", what);
 	}
-	start = parts.front().get().offset.GetIndex();
-	end = parts.back().get().offset.GetIndex() + parts.back().get().length.GetIndex();
+	start = parts.front().get().GetOffset().GetIndex();
+	end = parts.back().get().GetOffset().GetIndex() + parts.back().get().GetLength().GetIndex();
 }
 
 //! A new argument of the call, its index
@@ -568,7 +568,7 @@ void ParensInto(ParseResult &result, optional_idx arg, MgmtParsed::TextKind kind
 	auto &list = Strip(result).Cast<ListParseResult>();
 	auto &open = list.GetChild(0);
 	auto &close = list.GetChild(list.GetChildren().size() - 1);
-	if (!open.offset.IsValid() || !close.offset.IsValid()) {
+	if (!open.GetOffset().IsValid() || !close.GetOffset().IsValid()) {
 		throw ParserException("acl admin: a list has no position");
 	}
 	if (!arg.IsValid()) {
@@ -578,8 +578,8 @@ void ParensInto(ParseResult &result, optional_idx arg, MgmtParsed::TextKind kind
 	span.arg = arg.GetIndex();
 	span.kind = kind;
 	span.sql = sql;
-	span.start = open.offset.GetIndex() + 1;
-	span.end = close.offset.GetIndex();
+	span.start = open.GetOffset().GetIndex() + 1;
+	span.end = close.GetOffset().GetIndex();
 	data.spans.push_back(std::move(span));
 }
 
@@ -3558,7 +3558,7 @@ namespace {
 //! inside a comment, a string or a quoted name is noted (the parser's behavior throws for those)
 class SplitTokenizerBehavior final : public TokenizerBehavior {
 public:
-	SplitTokenizerBehavior(const string &sql, vector<MatcherToken> &tokens) : TokenizerBehavior(sql, tokens) {
+	explicit SplitTokenizerBehavior(const string &sql) : TokenizerBehavior(sql) {
 	}
 
 	void PushToken(idx_t start, idx_t end, TokenType type, bool unterminated) override {
@@ -3587,8 +3587,9 @@ public:
 
 vector<vector<HeadToken>> ReadStatementHeads(const string &text, idx_t count, bool *open_out, idx_t tail) {
 	vector<MatcherToken> tokens;
-	SplitTokenizerBehavior behavior(text, tokens);
+	SplitTokenizerBehavior behavior(text);
 	CompiledGrammar::DefaultGrammar()->GetTokenizer().TokenizeInput(behavior);
+	tokens = std::move(behavior.tokens); // duckdb 2.0.1: the behavior owns its tokens
 	if (open_out) {
 		*open_out = !behavior.open.empty();
 		for (auto &token : tokens) {
@@ -3661,8 +3662,9 @@ vector<vector<HeadToken>> ReadStatementHeads(const string &text, idx_t count, bo
 
 vector<string> SplitMgmtStatements(shared_ptr<CompiledGrammar> compiled, const string &text) {
 	vector<MatcherToken> tokens;
-	SplitTokenizerBehavior behavior(text, tokens);
+	SplitTokenizerBehavior behavior(text);
 	compiled->GetTokenizer().TokenizeInput(behavior);
+	tokens = std::move(behavior.tokens); // duckdb 2.0.1: the behavior owns its tokens
 	auto open = behavior.open;
 	for (auto &token : tokens) {
 		if (open.empty() && token.unterminated) {
@@ -3697,8 +3699,9 @@ vector<string> SplitMgmtStatements(shared_ptr<CompiledGrammar> compiled, const s
 
 string JudgeListText(shared_ptr<CompiledGrammar> compiled, const string &text) {
 	vector<MatcherToken> owned;
-	SplitTokenizerBehavior behavior(text, owned);
+	SplitTokenizerBehavior behavior(text);
 	compiled->GetTokenizer().TokenizeInput(behavior);
+	owned = std::move(behavior.tokens); // duckdb 2.0.1: the behavior owns its tokens
 	TokenIterator tokens(owned);
 	for (auto &token : owned) {
 		if (token.type == TokenType::TERMINATOR) {
@@ -4014,8 +4017,9 @@ vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, cons
 	ParserOptions inner = options;
 	inner.compiled_grammar = compiled;
 	auto owned = make_uniq<vector<MatcherToken>>();
-	ParserTokenizerBehavior behavior(text, *owned);
+	ParserTokenizerBehavior behavior(text);
 	compiled->GetTokenizer().TokenizeInput(behavior);
+	*owned = std::move(behavior.tokens); // duckdb 2.0.1: the behavior owns its tokens
 	TokenIterator tokens(std::move(owned));
 	for (idx_t index = 0; index < tokens.Size(); index++) {
 		// the tokenizer keeps a dollar-quoted string nobody closed as one literal to the end of the text: it would

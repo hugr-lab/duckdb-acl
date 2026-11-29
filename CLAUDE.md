@@ -12,8 +12,9 @@ for the core model. Deeper research/thinking lives in a local `design/` folder (
 ## Technology
 
 - **Language**: C++17 (DuckDB extension standard).
-- **DuckDB**: pinned to the **`v2.0.0` tag** (d54cbbe, spec 141; the 2.0 release branch `v2.0-cyanoptera`,
-  which patch releases come from, until the tag; `main` until 2026-09-08). Depends on parser/AST APIs
+- **DuckDB**: pinned to the **`v2.0.1` tag** (8d78114, spec 185 - the 2.0 line's latest release, as the community
+  builds it; `v2.0.0` from spec 141; the 2.0 release branch `v2.0-cyanoptera`, which patch releases come from, until
+  that tag; `main` until 2026-09-08). Depends on parser/AST APIs
   (`Identifier`, multi-level `QualifiedName`, `MergeQueryNode`, unified DML query nodes, and since
   2026-09-14 `Literal`) that land with 2.0. **A constant is a `Literal`, not a `Value`**: the
   literal is the text as written and the binder turns it into a value, so build one with
@@ -42,11 +43,11 @@ for the core model. Deeper research/thinking lives in a local `design/` folder (
   `DONT_LINK` is gone (a FATAL_ERROR). We link acl, icu, ducklake and quack's json/autocomplete/httpfs;
   postgres/mysql/quack/mssql stay loadables by not being named.
   httpfs and mysql_scanner come from the submodule's own extension pins (`.github/config/extensions/`), patches
-  included (none at v2.0.0). ducklake, postgres_scanner and mssql are pins of ours (spec 131): since v2.0.0 ducklake
-  and postgres_scanner are the release's own (417a911, c0f5a3c), mssql its main re-pinned to the tag. quack is the
-  submodule's own pin (f96420e since v2.0.0, spec 141; e7a9be3 from spec 133), with whatever patches duckdb carries
-  for it applied to the loadable (`APPLY_PATCHES`) and, by `sync.py`, to the embedded server's copies alike - v2.0.0
-  carries none, and `sync.py` copies the pin as it is then.
+  included (none at v2.0.1). ducklake, postgres_scanner and mssql are pins of ours (spec 131): since v2.0.1 ducklake
+  and postgres_scanner are the release's own (08089b1 with duckdb's test patches, 8b9d0bb; spec 185), mssql its main
+  on v2.0.0. quack is the submodule's own pin (3bc63c0 since v2.0.1, spec 185; f96420e from spec 141), with whatever
+  patches duckdb carries for it applied to the loadable (`APPLY_PATCHES`) and, by `sync.py`, to the embedded server's
+  copies alike - v2.0.1 carries none, and `sync.py` copies the pin as it is then.
 - **Dependencies**: none (no vcpkg/OpenSSL). The **shared repository** `duckdb-ext-common` is a
   submodule (spec 076): the audit contract (`contracts/acl_audit.hpp` + `acl_principal.hpp`, the same
   header acl-otel compiles - moved as is, contract version unchanged) and the OIDC client core
@@ -1360,8 +1361,8 @@ executions of the prepared text (Flight carries it in the reservation), a statem
 has no profile, and an unprefixed parse ends what was kept. The profiler is switched per connection
 by whoever runs the statement (`ProfileConnectionFor`: the Flight door before each execution, quack's
 driver before it submits, `QueryBegin` on the gateway path) and never over a client's own setting.
-Contract `AuditHooks::CONTRACT_VERSION` = 2. duckdb resets the profiler at an autocommit rollback
-before any hook: a failed statement's profile has its outcome, class and wall time, not the tree; since the
+Contract `AuditHooks::CONTRACT_VERSION` = 2. Since duckdb v2.0.1 (spec 185) a failed statement's profile keeps its
+tree in autocommit too (v2.0.0 reset the profiler at the rollback, before any hook); since the
 664aafa pin (spec 123) a result closed before anything ended it (a superseded or cancelled stream) is ABORTED -
 rolled back in autocommit - and its profile is the same, `detail = 'aborted'`.
 

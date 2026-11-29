@@ -28,7 +28,7 @@ namespace {
 //! runs to the end of the text, as duckdb reads it); a `;` is a token of the item it stands in
 class ListTokenizerBehavior final : public TokenizerBehavior {
 public:
-	ListTokenizerBehavior(const string &sql, vector<MatcherToken> &tokens) : TokenizerBehavior(sql, tokens) {
+	explicit ListTokenizerBehavior(const string &sql) : TokenizerBehavior(sql) {
 	}
 	void PushToken(idx_t start, idx_t end, TokenType type, bool unterminated) override {
 		open = open || unterminated;
@@ -121,8 +121,9 @@ namespace {
 
 vector<MatcherToken> ListTokens(const string &text, bool *open, bool *comment) {
 	vector<MatcherToken> tokens;
-	ListTokenizerBehavior behavior(text, tokens);
+	ListTokenizerBehavior behavior(text);
 	CompiledGrammar::DefaultGrammar()->GetTokenizer().TokenizeInput(behavior);
+	tokens = std::move(behavior.tokens); // duckdb 2.0.1: the behavior owns its tokens
 	if (open) {
 		*open = behavior.open;
 		for (auto &token : tokens) {

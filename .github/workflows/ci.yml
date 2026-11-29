@@ -3,8 +3,8 @@
 # schemas with docker/docker-compose.yml via docker/init/*.sql), plus a representative macOS build
 # on merges to main and manual runs. Full platform coverage lives in release.yml.
 #
-# NOTE: the extension is pinned to duckdb's v2.0.0 tag (spec 141; the 2.0 branch `v2.0-cyanoptera`
-# until then); everything here builds the pinned submodule, so a red build means our code or the pin -
+# NOTE: the extension is pinned to duckdb's v2.0.1 tag (spec 185; v2.0.0 from spec 141; the 2.0 branch
+# `v2.0-cyanoptera` before that); everything here builds the pinned submodule, so a red build means our code or the pin -
 # never a floating upstream.
 name: CI
 

@@ -39,18 +39,20 @@ duckdb_extension_statically_link(icu)
 # from the duckdb submodule's own extension config, so they are the versions tested against the
 # exact duckdb commit we track.
 if(DEFINED ENV{ACL_INTEGRATION} AND NOT MINGW AND NOT ${WASM_ENABLED})
-    # postgres_scanner: duckdb-postgres's main (spec 131, ed73241 - the default application_name in a URI
+    # postgres_scanner: duckdb v2.0.1's own pin, 8b9d0bb (spec 185; c0f5a3c, v2.0.0's, from spec 141). Before that
+    # duckdb-postgres's main (spec 131, ed73241 - the default application_name in a URI
     # connection string), five commits past the 2.0 branch's pin 9671d2c on the same duckdb submodule; duckdb carries
     # no patch for it. Until 2026-09-08 this was a pin of ours plus a patch restoring postgres_execute (PR #78);
     # from then to spec 131 the submodule's own include. (A pin change trips FetchContent's git-update on a stale
     # _deps clone: wipe build/*/_deps/postgres_scanner_* and rebuild - CI is always fresh.)
     duckdb_extension_load(postgres_scanner
         GIT_URL https://github.com/duckdb/duckdb-postgres
-        GIT_TAG c0f5a3c0c4b68b02afbf669d36d7f0e503985c88
+        GIT_TAG 8b9d0bbe8de4c57fb90d9e2530f9ce39f8c4baf3
         SUBMODULES database-connector
     )
-    # ducklake: duckdb v2.0.0's own pin, 417a911 (spec 141; ducklake's main from spec 131, ca86db0 from spec 133, 49
-    # commits before it), with no patch, ours included: it calls
+    # ducklake: duckdb v2.0.1's own pin, 08089b1, with duckdb's own patches (spec 185: test files only, so
+    # APPLY_PATCHES keeps its LOAD_TESTS as duckdb runs them). 417a911 was v2.0.0's (spec 141; ducklake's main
+    # from spec 131, ca86db0 from spec 133, 49 commits before it). No patch of ours: it calls
     # `postgres_clear_cache` (spec 128's patches/ducklake/9001 is gone). From 2026-09-17 to spec 131 the submodule's
     # own pin and patches; before that a pin of ours with three patches. Only the test build carries ducklake -
     # nothing of it reaches acl's artifact. (A pin change trips FetchContent's git-update on a stale _deps clone:
@@ -62,7 +64,8 @@ if(DEFINED ENV{ACL_INTEGRATION} AND NOT MINGW AND NOT ${WASM_ENABLED})
     duckdb_extension_load(ducklake
         LOAD_TESTS
         GIT_URL https://github.com/duckdb/ducklake
-        GIT_TAG 417a9117f590e8141742ac0579d02f6a90162e37
+        GIT_TAG 08089b16dc8a18ce04abb6efd87e25cb4d64803a
+        APPLY_PATCHES
     )
     duckdb_extension_statically_link(ducklake)
     # mysql_scanner: the submodule's own pin and patches. It was disabled at the submodule's pin until
@@ -73,7 +76,7 @@ endif()
 
 # SQL Server scanner (hugr-lab/mssql-extension) for the integration scenarios. A separate opt-in;
 # its openssl/simdutf dependencies arrive through the merged vcpkg manifest. The pin is a commit on
-# that repo's main built on the same duckdb (v2.0.0 since spec 141) - re-pin when it moves and the
+# that repo's main built on the same duckdb (v2.0.0 since spec 141; v2.0.1 builds it as it is, spec 185) - re-pin when it moves and the
 # scenarios need something newer.
 if(DEFINED ENV{ACL_INTEGRATION_MSSQL} AND NOT MINGW AND NOT ${WASM_ENABLED})
     duckdb_extension_load(mssql
@@ -89,8 +92,9 @@ endif()
 # quack needs json + autocomplete (core) and httpfs, which it pins itself; we take duckdb's own pin
 # so everything builds against the commit we track.
 #
-# quack's pin is the duckdb submodule's own (`.github/config/extensions/quack.cmake`): f96420e since the v2.0.0 pin
-# (spec 141; e7a9be3 from spec 133, 974927a from spec 090). duckdb builds it without patches since v2.0.0 (its two
+# quack's pin is the duckdb submodule's own (`.github/config/extensions/quack.cmake`): 3bc63c0 since the v2.0.1 pin
+# (spec 185; f96420e from spec 141, e7a9be3 from spec 133, 974927a from spec 090). duckdb builds it without patches
+# since v2.0.0 (its two
 # went into quack itself), and so does the embedded server (third_party/quack, the same commit; sync.py copies it as
 # it is when duckdb's quack.cmake applies none). Spec 105's own client patch left with e7a9be3 (#305). The block is
 # ours rather than an include of duckdb's file for two reasons: quack is never named in
@@ -104,7 +108,7 @@ if(DEFINED ENV{ACL_QUACK} AND NOT MINGW AND NOT ${WASM_ENABLED})
     duckdb_extension_statically_link(json autocomplete httpfs)
     duckdb_extension_load(quack
         GIT_URL https://github.com/duckdb/duckdb-quack
-        GIT_TAG f96420ed46aee9c42064bdb99ddfd1230d6c0086
+        GIT_TAG 3bc63c01f80a13d57ca02a721dd13908c1d934c1
         SUBMODULES extension-ci-tools
     )
 endif()

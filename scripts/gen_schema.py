@@ -398,9 +398,11 @@ def refresh_migration_seed(statements):
 
 def main():
     statements = expand_seed(read_statements(SOURCE))
+    # the seed region of a step first: the header embeds the steps as they are on disk, so a seed change took a
+    # second `make schema` to reach it (spec 185, found by CI's schema-check)
+    refresh_migration_seed(statements)
     write_header(statements)
     write_appliable(statements)
-    refresh_migration_seed(statements)
     write_seed_header()
     print("gen_schema: %d statements -> acl_schema_sql.hpp + acl_schema.sql (+ acl_function_seed.hpp)" % len(statements))
 

@@ -229,11 +229,12 @@ ACL ROLE "analyst" SELECT 'unterminated;
 ----
 unterminated string literal
 
-# a statement's text is its own, never the prefix
+# a statement's text is its own, never the prefix - a comment the client wrote before it included (duckdb v2.0.1's
+# tokenizer keeps comments as tokens, so the rest starts at the comment, spec 185)
 query I
 ACL ROLE "analyst" /* a tool's note */ SELECT current_query();
 ----
-SELECT current_query();
+/* a tool's note */ SELECT current_query();
 
 # an error points into the statement, not into the prefix
 statement error
@@ -357,3 +358,19 @@ ACL ROLE "analyst" SELECT count(*) FROM sales;
 
 statement ok
 RESET active_grammar_extensions;
+
+# spec 185: duckdb 2.0.1's function form of the same setting is never a principal's, and no grant re-opens it
+statement error
+ACL ROLE "analyst" SELECT * FROM add_grammar_extension('acl');
+----
+<REGEX>:.*add_grammar_extension.*not allowed.*
+
+statement error
+SELECT acl_allow_function('add_grammar_extension');
+----
+<REGEX>:.*never callable.*
+
+statement error
+SELECT acl_allow_function('remove_grammar_extension');
+----
+<REGEX>:.*never callable.*
