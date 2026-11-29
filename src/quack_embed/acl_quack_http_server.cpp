@@ -462,7 +462,8 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 				// a message that does not parse is HandleMessage's to refuse
 			}
 		}
-		auto response = HandleMessage(stream);
+		// quack 3bc63c0 (#360): the request's log row carries the caller's address as the transport saw it
+		auto response = HandleMessage(stream, req.remote_addr);
 		if (response->Type() == MessageType::ERROR_RESPONSE) {
 			// spec 096 addendum: a CONNECT refused by placement names the groups that serve the principal
 			auto &extra = response->Cast<ErrorResponse>().Error().ExtraInfo();

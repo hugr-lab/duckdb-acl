@@ -8,8 +8,8 @@
 #
 #   - it builds against `duckdb_version`, checking the submodule out to that version rather than to our
 #     pin. That is what community-extensions does, and it is why our code has to compile against a
-#     duckdb we do not choose. It is the release now: the `v2.0.0` tag (spec 141), as the community
-#     builds for 2.0.0 - the 2.0 branch (`v2.0-cyanoptera`, tracked here until the tag) has moved on.
+#     duckdb we do not choose. It is the 2.0 line's latest release, as the community builds it: the
+#     `v2.0.1` tag (spec 185; `v2.0.0` from spec 141).
 #   - it covers the platforms they cover, with their triplets - including MinGW, which our own matrix
 #     never had.
 #
@@ -40,14 +40,15 @@ concurrency:
 jobs:
   build:
     name: Build extension binaries
-    # extension-ci-tools `main` again (spec 110): #432 made clang-cl opt-in, so windows_amd64 builds
-    # with MSVC as before #428 - neither #431's missing resource compiler nor #428's literal pooling
-    # applies. spec 106's /GF- stays, for clang-cl only (a no-op under MSVC).
-    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@main
+    # extension-ci-tools' 2.0 branch, as the community builds 2.0.x (spec 185; `main` from spec 110). It
+    # carries #432 (clang-cl opt-in), so windows_amd64 builds with MSVC as before #428 - neither #431's
+    # missing resource compiler nor #428's literal pooling applies. spec 106's /GF- stays, for clang-cl
+    # only (a no-op under MSVC).
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
     with:
       extension_name: acl
-      duckdb_version: v2.0.0
-      ci_tools_version: main
+      duckdb_version: v2.0.1
+      ci_tools_version: v2.0-cyanoptera
       # WASM is out (owner's decision 2026-09-14, superseding specs/045): the extension builds there,
       # but what it would enforce is nothing. The model needs a boundary the query's author cannot
       # cross - a gateway process, or a door - and a browser tab has none: the page composes the
