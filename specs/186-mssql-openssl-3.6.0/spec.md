@@ -1,6 +1,6 @@
 # Spec 186: mssql-extension at 1a47de8 - openssl 3.6.0, azure's
 
-- **Status**: in progress
+- **Status**: implemented
 - **Date**: 2026-11-30
 - **Author**: the agent, for the owner's move to DuckDB v2.0.1 (spec 185): hugr-node's release build stopped there.
 
