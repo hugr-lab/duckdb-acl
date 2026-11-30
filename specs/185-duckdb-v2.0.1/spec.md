@@ -20,7 +20,8 @@
   - httpfs (f71cfdb) and mysql_scanner (e04d8ee): the submodule's own includes, as before.
   - ducklake 417a911 → 08089b1 with duckdb's own patches (`APPLY_PATCHES`; they change ducklake's tests only).
   - duckdb-postgres c0f5a3c → 8b9d0bb.
-  - mssql-extension stays 6df11bc (its main on v2.0.0); the integration leg builds it against v2.0.1.
+  - mssql-extension stays 6df11bc (its main on v2.0.0); the integration leg builds it against v2.0.1. (Spec 186
+    moved it to 1a47de8: openssl 3.6.0, azure's - v2.0.1 refuses differing overrides.)
 - **What the 1168 commits change for us**: see Findings.
 
 ## Findings

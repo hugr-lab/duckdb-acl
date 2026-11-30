@@ -45,7 +45,7 @@ for the core model. Deeper research/thinking lives in a local `design/` folder (
   httpfs and mysql_scanner come from the submodule's own extension pins (`.github/config/extensions/`), patches
   included (none at v2.0.1). ducklake, postgres_scanner and mssql are pins of ours (spec 131): since v2.0.1 ducklake
   and postgres_scanner are the release's own (08089b1 with duckdb's test patches, 8b9d0bb; spec 185), mssql its main
-  on v2.0.0. quack is the submodule's own pin (3bc63c0 since v2.0.1, spec 185; f96420e from spec 141), with whatever
+  (1a47de8, spec 186: its openssl override is azure's 3.6.0 - v2.0.1 refuses two that differ). quack is the submodule's own pin (3bc63c0 since v2.0.1, spec 185; f96420e from spec 141), with whatever
   patches duckdb carries for it applied to the loadable (`APPLY_PATCHES`) and, by `sync.py`, to the embedded server's
   copies alike - v2.0.1 carries none, and `sync.py` copies the pin as it is then.
 - **Dependencies**: none (no vcpkg/OpenSSL). The **shared repository** `duckdb-ext-common` is a
