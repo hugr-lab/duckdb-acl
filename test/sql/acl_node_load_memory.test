@@ -207,3 +207,26 @@ DROP TABLE big;
 
 statement ok
 RESET memory_limit;
+
+# --- spec 188: the largest message a Flight door receives, a gRPC int -----------------------------------
+
+query I
+SELECT current_setting('acl_flight_max_message_bytes');
+----
+67108864
+
+statement error
+SET GLOBAL acl_flight_max_message_bytes = -1;
+----
+<REGEX>:.*between 0 \(no limit\) and 2147483647.*
+
+statement error
+SET GLOBAL acl_flight_max_message_bytes = 2147483648;
+----
+<REGEX>:.*between 0 \(no limit\) and 2147483647.*
+
+statement ok
+SET GLOBAL acl_flight_max_message_bytes = 0;
+
+statement ok
+RESET GLOBAL acl_flight_max_message_bytes;

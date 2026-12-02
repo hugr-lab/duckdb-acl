@@ -36,6 +36,7 @@
 #include <grpcpp/server_builder.h>
 #include <arrow/table.h> // arrow::Schema is complete here, not in the flight headers alone
 #include <arrow/array/builder_primitive.h>
+#include <arrow/util/byte_size.h>
 #include <arrow/util/config.h>
 
 #include "duckdb/common/arrow/arrow_converter.hpp"
@@ -1637,7 +1638,50 @@ public:
 		//! why the wait ended without a batch: the stream sat idle, or the session ended under it
 		bool idle = false;
 		bool session_ended = false;
+		//! spec 188: where a received batch's bytes are counted while duckdb holds it
+		weak_ptr<DatabaseInstance> db;
+		shared_ptr<PoolCount> pool_count;
 	};
+	//! spec 188: a received batch is the buffer pool's (tag EXTENSION) from the read until duckdb lets go of its
+	//! array - the scan keeps it while its rows are written, zero-copy columns included. Its bytes are known only once
+	//! it arrived, so nothing waits: the pool evicts for it, and a batch it has no room for is counted all the same
+	//! (`forced`). The array's own release is wrapped - the consumer reads the same buffers and children
+	struct IngestPooledArray {
+		ArrowArray inner;
+		weak_ptr<DatabaseInstance> db;
+		shared_ptr<PoolCount> count;
+		idx_t bytes = 0;
+	};
+	static void IngestPooledRelease(struct ArrowArray *array) {
+		unique_ptr<IngestPooledArray> pooled(static_cast<IngestPooledArray *>(array->private_data));
+		if (pooled->inner.release) {
+			pooled->inner.release(&pooled->inner);
+		}
+		if (auto instance = pooled->db.lock()) {
+			PoolFree(*instance, pooled->bytes);
+		}
+		pooled->count->held -= NumericCast<int64_t>(pooled->bytes);
+		array->release = nullptr;
+	}
+	static void IngestPool(IngestStreamState &ingest, const arrow::RecordBatch &batch, struct ArrowArray *out) {
+		auto instance = ingest.db.lock();
+		auto size = arrow::util::TotalBufferSize(batch);
+		if (!instance || !ingest.pool_count || size <= 0) {
+			return;
+		}
+		auto pooled = make_uniq<IngestPooledArray>();
+		pooled->inner = *out;
+		pooled->db = ingest.db;
+		pooled->count = ingest.pool_count;
+		pooled->bytes = NumericCast<idx_t>(size);
+		if (!PoolReserve(*instance, pooled->bytes)) {
+			PoolForce(*instance, pooled->bytes);
+			ingest.pool_count->forced++;
+		}
+		ingest.pool_count->held += size;
+		out->private_data = pooled.release();
+		out->release = IngestPooledRelease;
+	}
 	static constexpr const char *INGEST_ROW_COLUMN = "__acl_ingest_row";
 	static int IngestGetSchema(struct ArrowArrayStream *stream, struct ArrowSchema *out) {
 		auto &ingest = *reinterpret_cast<IngestStreamState *>(stream->private_data);
@@ -1782,6 +1826,7 @@ public:
 			ingest.error = status.ToString();
 			return EINVAL;
 		}
+		IngestPool(ingest, *batch, out);
 		return 0;
 	}
 	static const char *IngestLastError(struct ArrowArrayStream *stream) {
@@ -1991,6 +2036,8 @@ public:
 				sql = "INSERT INTO " + target + " (" + columns + ") SELECT " + columns + " FROM arrow_scan()";
 			}
 			auto conn = state->ConnFor(handle);
+			ingest.db = conn->con->context->db;
+			ingest.pool_count = state->store->ingest_pool;
 			// spec 112 §4: an ingest is a write like any other - its run has the call's lineage
 			// context (the headers, else the session's SET), checked as spec 109 checks a statement's
 			string lineage_parent, lineage_root, lineage_job;
@@ -4033,6 +4080,23 @@ void AclFlightServeFunc(DataChunk &args, ExpressionState &state, Vector &result)
 		} else if (has_tls) {
 			options.tls_certificates.push_back(flight::CertKeyPair {cert_pem, key_pem});
 		}
+		// spec 188: Arrow lifts gRPC's bound on a received message (SetMaxReceiveMessageSize(-1)) before it runs
+		// the hook, and a client's batch is held whole while it is read - so the door bounds it again
+		Value max_message_value;
+		int max_message = -1;
+		if (context.TryGetCurrentSetting("acl_flight_max_message_bytes", max_message_value) &&
+		    !max_message_value.IsNull() && max_message_value.GetValue<int64_t>() > 0) {
+			max_message = NumericCast<int>(max_message_value.GetValue<int64_t>());
+		}
+		auto bound_messages = [max_message](std::function<void(void *)> then) {
+			return [max_message, then](void *raw) {
+				static_cast<grpc::ServerBuilder *>(raw)->SetMaxReceiveMessageSize(max_message);
+				if (then) {
+					then(raw);
+				}
+			};
+		};
+		options.builder_hook = bound_messages(options.builder_hook);
 		// spec 050: the cookie identifies a client connection, which is what lets a session persist
 		std::shared_ptr<flight::ServerMiddlewareFactory> cookie_factory =
 		    std::make_shared<CookieMiddlewareFactory>(door.state->db, door.state->store);
@@ -4050,7 +4114,7 @@ void AclFlightServeFunc(DataChunk &args, ExpressionState &state, Vector &result)
 			// serve for being watched. A port in use fails this second Init too, and says so.
 			auto fallback = options;
 			fallback.location = public_location;
-			fallback.builder_hook = nullptr;
+			fallback.builder_hook = bound_messages(nullptr);
 			fallback.tls_certificates = {flight::CertKeyPair {cert_pem, key_pem}};
 			door.server = std::make_unique<AclFlightSqlServer>(door.state);
 			init = door.server->Init(fallback);

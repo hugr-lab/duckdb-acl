@@ -11,6 +11,8 @@ client that pulls a result the way a driver does, and stops the way a client sto
   stream_client.py <uri> ingest <table>    stream batches into <table> forever - stream.sh kills it
   stream_client.py <uri> stall <table>     spec 174: one batch into <table>, then silence; the session's next
                                            statement runs beside it (ACL_STALL_PROBE=0: only say "stalled")
+  stream_client.py <uri> bulk <table>      spec 188: ONE batch of $ACL_BULK_ROWS rows into <table>, the load
+                                           finished; prints the rows the door reports
 
 Every mode prints one dict on the last line; a refusal prints {"error": "..."}.
 """
@@ -207,6 +209,23 @@ def main():
             started = time.monotonic()
             probe = open_stream(f"SELECT count(*) AS n FROM {arg} WHERE id >= 6000000").read_all().to_pydict()
             print({"n": probe.get("n"), "waited_ms": int((time.monotonic() - started) * 1000)})
+        elif mode == "bulk":
+            # spec 188: one message as big as the rows make it - a batch past acl_flight_max_message_bytes is
+            # refused by gRPC before the door reads it
+            rows = int(os.environ.get("ACL_BULK_ROWS", "1000"))
+            base = int(os.environ.get("ACL_INGEST_BASE", "8000000"))
+            payload = field(1, varint((1 << 3) | 0) + varint(2) + varint((2 << 3) | 0) + varint(2)) + text(2, arg)
+            descriptor = flight.FlightDescriptor.for_command(command("CommandStatementIngest", payload))
+            schema = pa.schema([("id", pa.int64()), ("tenant", pa.string()), ("amount", pa.int64()),
+                                ("customer_id", pa.int64())])
+            writer, reader = client.do_put(descriptor, schema, options)
+            writer.write_table(pa.table({"id": list(range(base, base + rows)), "tenant": ["acme"] * rows,
+                                         "amount": [1] * rows, "customer_id": [0] * rows}, schema=schema),
+                               max_chunksize=rows)
+            writer.done_writing()
+            answer = reader.read()
+            writer.close()
+            print({"loaded": rows, "answered": answer is not None})
         else:
             raise SystemExit(f"unknown mode {mode}")
     except Exception as ex:  # noqa: BLE001 - the assertion is about the text

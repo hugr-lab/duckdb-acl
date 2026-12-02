@@ -12,6 +12,7 @@
 #include "acl_quack_embed.hpp"
 #include "acl_admin_functions.hpp"
 #include "acl_placement.hpp"
+#include "acl_pool_bytes.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer/buffer_pool.hpp"
@@ -402,16 +403,6 @@ idx_t AclNodeStreamBudget(DatabaseInstance &db) {
 
 namespace {
 
-//! The pool's reservation, tag EXTENSION: duckdb evicts what it can for it; false when it cannot
-bool PoolReserve(DatabaseInstance &db, idx_t bytes) {
-	try {
-		BufferManager::GetBufferManager(db).ReserveMemory(bytes);
-		return true;
-	} catch (std::exception &) {
-		return false;
-	}
-}
-
 //! A sealed batch's bytes, moved out of the producer's stream: the same buffer, and its bytes back to the pool
 //! when it is freed - from the stream buffer, the served map, a reconnect cache or a response, whichever is last
 class AclPooledPayload : public MemoryStream {
@@ -423,7 +414,7 @@ public:
 	}
 	~AclPooledPayload() override {
 		if (auto instance = db.lock()) {
-			BufferManager::GetBufferManager(*instance).FreeReservedMemory(bytes);
+			PoolFree(*instance, bytes);
 		}
 		pool->Freed(*stream, index, bytes);
 	}
@@ -485,7 +476,7 @@ bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing) {
 	if (!PoolReserve(db, bytes)) {
 		return false;
 	}
-	BufferManager::GetBufferManager(db).FreeReservedMemory(bytes);
+	PoolFree(db, bytes);
 	return true;
 }
 
@@ -506,11 +497,7 @@ bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStrea
 		}
 		auto answer = store->stream_pool->Decide(
 		    *ledger, dense_index, bytes, AclNodeStreamBudget(db), [&db](idx_t n) { return PoolReserve(db, n); },
-		    [&db](idx_t n) {
-			    BufferManager::GetBufferManager(db).GetBufferPool().UpdateUsedMemory(MemoryTag::EXTENSION,
-			                                                                         NumericCast<int64_t>(n));
-		    },
-		    interrupt);
+		    [&db](idx_t n) { PoolForce(db, n); }, interrupt);
 		if (answer == StreamPool::Admit::PARKED) {
 			if (growth) {
 				growth->Track(bytes);
@@ -556,14 +543,13 @@ void AclQuackPoolGrowth::Track(idx_t allocated) {
 	if (allocated > bytes) {
 		auto delta = allocated - bytes;
 		if (instance) {
-			BufferManager::GetBufferManager(*instance).GetBufferPool().UpdateUsedMemory(MemoryTag::EXTENSION,
-			                                                                            NumericCast<int64_t>(delta));
+			PoolForce(*instance, delta);
 		}
 		pool->Grow(delta);
 	} else {
 		auto delta = bytes - allocated;
 		if (instance) {
-			BufferManager::GetBufferManager(*instance).FreeReservedMemory(delta);
+			PoolFree(*instance, delta);
 		}
 		pool->Shrink(delta);
 	}

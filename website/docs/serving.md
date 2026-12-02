@@ -213,6 +213,16 @@ What the door serves, every RPC authenticated per call from the `authorization: 
   client reads `TIMED_OUT` / `UNAVAILABLE` when it next acts. Each batch is the session's activity, so a long
   load never idles its session out - and a silent one with no limit still ends with its session
   (`acl_session_idle_timeout`).
+  A batch is bounded and counted (spec 188):
+  - **Its size.** A message larger than `acl_flight_max_message_bytes` (default 64 MiB) is refused by gRPC
+    (`RESOURCE_EXHAUSTED`, `Received message larger than max`) before the door reads it. Arrow itself sets no
+    bound, so a client could make the node hold a 2 GB batch. A client loading a large table sends it in
+    smaller batches (pyarrow's `max_chunksize`, a record reader that yields chunks).
+  - **Its memory.** A received batch is the buffer pool's (tag `EXTENSION` in `duckdb_memory()`) until duckdb
+    lets go of it after writing its rows. The pool evicts its caches to make room. A batch it has no room for
+    is still counted, since it has already arrived, and nothing waits.
+  - **Visibility.** The gauges `acl.ingest.held_bytes` (what the loads hold now) and `acl.ingest.forced` (batches
+    counted over the pool).
 - **Sessions are cookie-identified connections** (spec 050). The first call of a connection is
   handed a session cookie (Arrow's `arrow_flight_session_id`, minted by our CSPRNG); a client that
   returns it has a durable session backed by a duckdb `Connection` the door holds for the session's
@@ -666,6 +676,7 @@ report success and change nothing):
 | `acl_max_sessions` | 1000 | sessions that may live at once; at the cap a new one is refused; `0` = unlimited |
 | `acl_max_ingest_rows` | 0 | rows one Flight ingest may stream; `0` = unlimited |
 | `acl_flight_ingest_idle` | 300 | seconds a Flight ingest may wait for its next batch before the load rolls back and the session is free; `0` = no limit (spec 174) |
+| `acl_flight_max_message_bytes` | 67108864 | the largest message (one batch) a Flight door receives; a bigger one is refused by gRPC; `0` = no limit; read when the door is served (spec 188) |
 | `acl_metadata_max_rows` | 1000000 | rows a metadata surface (information_schema, duckdb_*, SHOW, the Flight catalog RPCs, quack's catalog load) answers a principal; above it the statement is refused, never cut; `0` = unlimited; a session may lower it for itself, never raise it (spec 119) |
 | `acl_max_result_rows` | 0 | rows one Flight statement may hand out: exactly that many go out, then the stream ends in a refusal; `0` = unlimited (spec 070) |
 | `acl_door_certificate_refresh` | 60 | seconds between a door's re-reads of its certificate and key when they were given as local files; a renewed pair that checks serves the new connections; `0` = read once, at serve. GLOBAL (spec 140) |
