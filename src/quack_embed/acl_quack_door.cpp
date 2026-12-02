@@ -13,6 +13,10 @@
 #include "acl_admin_functions.hpp"
 #include "acl_placement.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/storage/buffer/buffer_pool.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "quack_fetch_collector.hpp"
 #include "quack_rebalancer_sink.hpp"
 #include "quack_settings.hpp"
@@ -377,40 +381,223 @@ shared_ptr<const ResourceLimits> AclQuackLimitsOf(ClientContext &context) {
 	return state->Get();
 }
 
-idx_t AclQuackStreamReserve(DatabaseInstance &db, const ResourceLimits *limits) {
-	auto fixed = SettingOr(db, "acl_quack_stream_reserve_bytes", 0);
-	if (fixed > 0) {
-		return fixed;
-	}
-	// what the server lets one stream hold: its producer buffer (as the server caps it: at most a
-	// quarter of the operator memory limit), and the batches in flight - the window's cap, or the
-	// client's whole read-ahead when the window grows without one
-	auto producer = SettingOr(db, "acl_quack_fetch_producer_buffer_bytes", QUACK_SERVER_STREAM_BUFFER_BYTES_DEFAULT);
-	auto memory_cap = BufferManager::GetBufferManager(db).GetOperatorMemoryLimit() / 4;
-	if (producer > 0 && memory_cap > 0) {
-		producer = MinValue<idx_t>(producer, memory_cap);
-	}
-	auto window = limits && limits->window_max.IsValid()
-	                  ? limits->window_max.GetIndex()
-	                  : SettingOr(db, "acl_quack_fetch_window_max", ACL_QUACK_FETCH_WINDOW_MAX_DEFAULT);
-	if (window == 0) {
-		window = SettingOr(db, "acl_quack_client_depth", ACL_QUACK_CLIENT_DEPTH_DEFAULT);
-	}
-	if (window == 0) {
-		window = ACL_QUACK_CLIENT_DEPTH_DEFAULT;
-	}
+idx_t AclQuackStreamAdmitBytes(DatabaseInstance &db, const ResourceLimits *limits) {
 	auto batch = limits && limits->batch_bytes.IsValid()
 	                 ? limits->batch_bytes.GetIndex()
 	                 : SettingOr(db, "acl_quack_target_batch_bytes", 8ULL * 1024ULL * 1024ULL);
-	return producer + window * batch;
+	// what a producing stream holds at least: a batch being built on each worker, and one sealed for the client
+	auto threads = MaxValue<idx_t>(TaskScheduler::GetScheduler(db).NumberOfThreads(), 1);
+	return batch * (threads + 1);
 }
 
 idx_t AclNodeStreamBudget(DatabaseInstance &db) {
+	auto limit = BufferManager::GetBufferManager(db).GetOperatorMemoryLimit();
 	auto budget = SettingOr(db, "acl_node_stream_budget", 0);
-	if (budget > 0) {
-		return budget;
+	if (budget == 0) {
+		return limit / 2;
 	}
-	return BufferManager::GetBufferManager(db).GetOperatorMemoryLimit() / 2;
+	// spec 187: the streams never take the whole pool - its last quarter is the queries' own
+	return limit > 0 ? MinValue<idx_t>(budget, limit / 4 * 3) : budget;
+}
+
+namespace {
+
+//! The pool's reservation, tag EXTENSION: duckdb evicts what it can for it; false when it cannot
+bool PoolReserve(DatabaseInstance &db, idx_t bytes) {
+	try {
+		BufferManager::GetBufferManager(db).ReserveMemory(bytes);
+		return true;
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
+//! A sealed batch's bytes, moved out of the producer's stream: the same buffer, and its bytes back to the pool
+//! when it is freed - from the stream buffer, the served map, a reconnect cache or a response, whichever is last
+class AclPooledPayload : public MemoryStream {
+public:
+	AclPooledPayload(MemoryStream &&from, shared_ptr<StreamPool> pool_p, shared_ptr<StreamPool::Stream> stream_p,
+	                 weak_ptr<DatabaseInstance> db_p, idx_t index_p, idx_t bytes_p)
+	    : MemoryStream(std::move(from)), pool(std::move(pool_p)), stream(std::move(stream_p)), db(std::move(db_p)),
+	      index(index_p), bytes(bytes_p) {
+	}
+	~AclPooledPayload() override {
+		if (auto instance = db.lock()) {
+			BufferManager::GetBufferManager(*instance).FreeReservedMemory(bytes);
+		}
+		pool->Freed(*stream, index, bytes);
+	}
+
+private:
+	shared_ptr<StreamPool> pool;
+	shared_ptr<StreamPool::Stream> stream;
+	weak_ptr<DatabaseInstance> db;
+	idx_t index;
+	idx_t bytes;
+};
+
+//! The pool's view of one server connection's streams, found by identity as the fetch windows are (a superseded
+//! stream's FETCH can still be in its handler); an entry goes with its stream
+class AclQuackStreamLedgers : public ClientContextState {
+public:
+	shared_ptr<StreamPool::Stream> For(const shared_ptr<QuackResultStream> &stream) {
+		lock_guard<mutex> guard(lock);
+		shared_ptr<StreamPool::Stream> found;
+		for (auto entry = ledgers.begin(); entry != ledgers.end();) {
+			auto held = entry->first.lock();
+			if (!held) {
+				entry = ledgers.erase(entry);
+				continue;
+			}
+			if (held.get() == stream.get()) {
+				found = entry->second;
+			}
+			++entry;
+		}
+		if (!found) {
+			found = make_shared_ptr<StreamPool::Stream>();
+			ledgers.emplace_back(weak_ptr<QuackResultStream>(stream), found);
+		}
+		return found;
+	}
+
+private:
+	mutex lock;
+	vector<std::pair<weak_ptr<QuackResultStream>, shared_ptr<StreamPool::Stream>>> ledgers;
+};
+
+shared_ptr<StreamPool::Stream> LedgerOf(ClientContext &context, const shared_ptr<QuackResultStream> &stream) {
+	return context.registered_state->GetOrCreate<AclQuackStreamLedgers>("acl_quack_stream_ledgers")->For(stream);
+}
+
+} // namespace
+
+bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing) {
+	auto store = PolicyStore::Of(db);
+	if (!store) {
+		return true;
+	}
+	// the streams producing will each grow to what they hold at least, whatever they hold now: each is promised it
+	auto budget = AclNodeStreamBudget(db);
+	if (budget > 0 && (producing + 1) * bytes > budget) {
+		return false;
+	}
+	if (!PoolReserve(db, bytes)) {
+		return false;
+	}
+	BufferManager::GetBufferManager(db).FreeReservedMemory(bytes);
+	return true;
+}
+
+bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStream> &stream, idx_t dense_index,
+                       unique_ptr<MemoryStream> &payload, optional_ptr<const InterruptState> interrupt,
+                       optional_ptr<AclQuackPoolGrowth> growth) {
+	try {
+		auto &db = *context.db;
+		auto store = PolicyStore::Of(db);
+		if (!store || !payload) {
+			return true;
+		}
+		auto ledger = LedgerOf(context, stream);
+		auto bytes = payload->GetCapacity();
+		if (growth) {
+			// the batch is judged by its own bytes once, not by them and by its build's account too
+			growth->Track(0);
+		}
+		auto answer = store->stream_pool->Decide(
+		    *ledger, dense_index, bytes, AclNodeStreamBudget(db), [&db](idx_t n) { return PoolReserve(db, n); },
+		    [&db](idx_t n) {
+			    BufferManager::GetBufferManager(db).GetBufferPool().UpdateUsedMemory(MemoryTag::EXTENSION,
+			                                                                         NumericCast<int64_t>(n));
+		    },
+		    interrupt);
+		if (answer == StreamPool::Admit::PARKED) {
+			if (growth) {
+				growth->Track(bytes);
+			}
+			return false;
+		}
+		if (answer == StreamPool::Admit::AGAIN) {
+			return true;
+		}
+		payload = make_uniq<AclPooledPayload>(std::move(*payload), store->stream_pool, std::move(ledger),
+		                                      db.shared_from_this(), dense_index, bytes);
+		return true;
+	} catch (std::exception &) {
+		// never fail the producer for the account's sake
+		return true;
+	}
+}
+
+void AclQuackPoolPopped(ClientContext &context, const shared_ptr<QuackResultStream> &stream, idx_t dense_index) {
+	try {
+		auto store = PolicyStore::Of(*context.db);
+		if (!store) {
+			return;
+		}
+		store->stream_pool->Popped(*LedgerOf(context, stream), dense_index);
+	} catch (std::exception &) {
+	}
+}
+
+AclQuackPoolGrowth::AclQuackPoolGrowth(shared_ptr<StreamPool> pool_p, weak_ptr<DatabaseInstance> db_p)
+    : pool(std::move(pool_p)), db(std::move(db_p)) {
+}
+
+AclQuackPoolGrowth::~AclQuackPoolGrowth() {
+	Track(0);
+}
+
+void AclQuackPoolGrowth::Track(idx_t allocated) {
+	if (allocated == bytes) {
+		return;
+	}
+	auto instance = db.lock();
+	if (allocated > bytes) {
+		auto delta = allocated - bytes;
+		if (instance) {
+			BufferManager::GetBufferManager(*instance).GetBufferPool().UpdateUsedMemory(MemoryTag::EXTENSION,
+			                                                                            NumericCast<int64_t>(delta));
+		}
+		pool->Grow(delta);
+	} else {
+		auto delta = bytes - allocated;
+		if (instance) {
+			BufferManager::GetBufferManager(*instance).FreeReservedMemory(delta);
+		}
+		pool->Shrink(delta);
+	}
+	bytes = allocated;
+}
+
+unique_ptr<AclQuackPoolGrowth> AclQuackPoolGrowthFor(ClientContext &context) {
+	try {
+		auto store = PolicyStore::Of(*context.db);
+		if (!store) {
+			return nullptr;
+		}
+		return make_uniq<AclQuackPoolGrowth>(store->stream_pool, context.db->shared_from_this());
+	} catch (std::exception &) {
+		return nullptr;
+	}
+}
+
+bool AclQuackPoolShort(ClientContext &context, const shared_ptr<QuackResultStream> &stream) {
+	try {
+		auto store = PolicyStore::Of(*context.db);
+		return store && store->stream_pool->ShortOfRoom(*LedgerOf(context, stream));
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
+bool AclQuackPoolPressed(ClientContext &context, const shared_ptr<QuackResultStream> &stream) {
+	try {
+		auto store = PolicyStore::Of(*context.db);
+		return store && store->stream_pool->Pressed(*LedgerOf(context, stream));
+	} catch (std::exception &) {
+		return false;
+	}
 }
 
 AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection) {
@@ -421,31 +608,34 @@ AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection) {
 	}
 	auto &context = *connection.context;
 	auto limits = AclQuackLimitsOf(context);
-	auto want = AclQuackStreamReserve(db, limits.get());
-	auto budget = AclNodeStreamBudget(db);
+	auto want = AclQuackStreamAdmitBytes(db, limits.get());
 	auto timeout = std::chrono::seconds(SettingOr(db, "acl_stream_queue_timeout", 25));
 	bool interrupted = false;
 	// spec 085: the session's group's priority orders the line (aging keeps a low one from starving)
 	auto priority = limits ? limits->queue_priority : 0;
-	if (!store->stream_budget.Acquire(
-	        want, budget, timeout, [&context]() { return context.IsInterrupted(); }, interrupted, priority)) {
+	if (!store->stream_budget.Acquire([&db, want](idx_t producing) { return AclQuackStreamRoom(db, want, producing); },
+	                                  timeout, [&context]() { return context.IsInterrupted(); }, interrupted,
+	                                  priority)) {
 		if (interrupted) {
 			throw InterruptException();
 		}
-		auto now = store->stream_budget.Now();
-		throw InvalidInputException("acl: node at capacity - the stream memory budget stayed full for %llu s (%s of %s "
-		                            "reserved by %llu producing statements, %s wanted); try again or another node",
-		                            NumericCast<idx_t>(timeout.count()),
-		                            StringUtil::BytesToHumanReadableString(now.reserved),
-		                            StringUtil::BytesToHumanReadableString(budget), now.producing,
-		                            StringUtil::BytesToHumanReadableString(want));
+		auto budget = AclNodeStreamBudget(db);
+		auto &buffers = BufferManager::GetBufferManager(db);
+		throw InvalidInputException(
+		    "acl: node at capacity - no room for another stream for %llu s (streams hold %s of their %s, the pool %s "
+		    "of "
+		    "%s, %llu producing statements); try again or another node",
+		    NumericCast<idx_t>(timeout.count()), StringUtil::BytesToHumanReadableString(store->stream_pool->Now().held),
+		    StringUtil::BytesToHumanReadableString(budget),
+		    StringUtil::BytesToHumanReadableString(buffers.GetUsedMemory()),
+		    StringUtil::BytesToHumanReadableString(buffers.GetMaxMemory()), store->stream_budget.Now().producing);
 	}
-	bytes = want;
+	admitted = true;
 }
 
 AclQuackStreamSlot::~AclQuackStreamSlot() {
-	if (store && bytes > 0) {
-		store->stream_budget.Release(bytes);
+	if (store && admitted) {
+		store->stream_budget.Release();
 	}
 }
 

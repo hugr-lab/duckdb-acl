@@ -344,6 +344,31 @@ int main() {
 			Check(plan.Width() == 8, "the window stops at its cap (" + std::to_string(plan.Width()) + ")");
 		});
 
+		Scenario("a stream short of room in the pool keeps one batch in flight, and grows again after (spec 187)", [] {
+			AclFetchWindowPlan plan(8, 0);
+			for (idx_t i = 1; i <= 40; i++) {
+				plan.Decide(i, i - 1, 0);
+				plan.Answered(i);
+			}
+			Check(plan.Width() > 8, "grown while the client reads (" + std::to_string(plan.Width()) + ")");
+			plan.Squeeze();
+			Check(plan.Width() == 1, "squeezed to one batch");
+			// the next index above an unacknowledged batch with rows is empty now
+			auto first = plan.Decide(41, 40, 0);
+			auto second = plan.Decide(42, 40, 0);
+			Check(first.kind == AclFetchWindowPlan::Kind::BATCH && second.kind == AclFetchWindowPlan::Kind::EMPTY,
+			      "one batch with rows above the ack, the next index empty");
+			plan.Answered(41);
+			for (idx_t i = 43; i <= 60; i++) {
+				plan.Decide(i, i - 1, 0);
+				plan.Answered(i);
+			}
+			Check(plan.Width() > 1, "the growth starts over once acknowledged (" + std::to_string(plan.Width()) + ")");
+			AclFetchWindowPlan none(0, 0);
+			none.Squeeze();
+			Check(none.Width() == 0, "a stream without a window is left alone");
+		});
+
 		Scenario("a slow producer and a parallel scan do not spin on empty answers", [] {
 			// sixteen scan threads, a batch produced every 200 steps (a round trip is two): while a batch
 			// with rows is being made, the threads holding empty indices would consume them and ask again,

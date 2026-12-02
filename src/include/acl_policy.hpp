@@ -15,6 +15,7 @@
 #include "acl_principal.hpp"
 #include "acl_session_hooks.hpp"
 #include "acl_stream_budget.hpp"
+#include "acl_stream_pool.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/optional_idx.hpp"
@@ -585,8 +586,11 @@ struct PolicyStore {
 	//! the instance's shared one, or a private one when the shared one was stamped with another
 	//! contract version (AuditHooks::Reach). Set at load before the doors register.
 	shared_ptr<AuditHooks> hooks;
-	//! spec 080: the memory the node's quack streams reserve while they produce
+	//! spec 080: the line producing quack statements wait in (spec 187: for room in the pool)
 	StreamBudget stream_budget;
+	//! spec 187: the bytes the node's quack streams hold in duckdb's pool; shared with every batch that
+	//! holds some, so a batch freed after the store still gives its bytes back to the pool's account
+	shared_ptr<StreamPool> stream_pool = make_shared_ptr<StreamPool>();
 	//! spec 079: quack clients between the seat check and their connection (AclQuackSeatClaim)
 	mutex quack_seat_lock;
 	idx_t quack_seats_claimed = 0;

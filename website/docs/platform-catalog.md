@@ -178,7 +178,7 @@ Node views (the `observe` bundle):
 | `sessions` | id, subject, roles VARCHAR[], door, idle_seconds BIGINT, expires_at TIMESTAMP, audit_level, audit_level_source, profile_level, profile_source, groups VARCHAR[], charged_group - never a handle |
 | `node_load` | draining BOOLEAN, observe, group, group_known BOOLEAN, group_default BOOLEAN, config_target, config_applied, sessions_live, sessions_max (BIGINT), sessions_by_door `MAP(VARCHAR, BIGINT)`, sessions_by_group `MAP(VARCHAR, STRUCT(live BIGINT, max BIGINT))`, sessions_idle_since TIMESTAMP, memory_used, memory_working, memory_limit, temp_used, temp_limit (BIGINT), memory_critical BOOLEAN (spec 175), admit_new_session, admit_new_quack_client, admit_new_stream (BOOLEAN) - one row |
 | `node_doors` | door, uri, seats, seated, seats_left (BIGINT) - one row per quack door |
-| `node_streams` | budget_bytes, reserve_bytes, reserved_bytes, producing, queued, refused (BIGINT) |
+| `node_streams` | budget_bytes, admit_bytes, held_bytes, producing, queued, refused, parked, forced (BIGINT) |
 | `drain` | draining BOOLEAN, sessions BIGINT |
 | `lineage_status` | status, sending BOOLEAN, level, namespace |
 | `audit_events` | ts TIMESTAMPTZ, seq BIGINT, kind, level, door, session, subject, issuer, roles VARCHAR[], statement, objects `STRUCT(name VARCHAR, capability VARCHAR)[]`, verdict, reason_code, reason, correlation_id, traceparent, rows, duration_us (BIGINT), detail - the node's recent events, its ring (spec 069); the history is the sinks' |

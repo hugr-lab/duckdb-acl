@@ -453,29 +453,39 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		hooks->Gauges().Register("acl.sessions.observer_failures", {}, "{call}",
 		                         "session observer calls that threw (the session opened or closed regardless)",
 		                         read(&acl::SessionNotifier::Failures));
-		// spec 080: the stream budget
-		auto budget = [weak_store](const char *which) {
+		// spec 080 / 187: the streams in duckdb's pool and the line before one starts
+		auto streams = [weak_store](const char *which) {
 			return [weak_store, which]() -> int64_t {
 				auto locked = weak_store.lock();
 				if (!locked) {
 					return 0;
 				}
-				auto now = locked->stream_budget.Now();
+				auto line = locked->stream_budget.Now();
+				auto pool = locked->stream_pool->Now();
 				string what(which);
-				return what == "reserved"    ? NumericCast<int64_t>(now.reserved)
-				       : what == "producing" ? NumericCast<int64_t>(now.producing)
-				       : what == "queued"    ? NumericCast<int64_t>(now.queued)
-				                             : now.refused;
+				return what == "held"        ? NumericCast<int64_t>(pool.held)
+				       : what == "producing" ? NumericCast<int64_t>(line.producing)
+				       : what == "queued"    ? NumericCast<int64_t>(line.queued)
+				       : what == "parked"    ? pool.parked
+				       : what == "forced"    ? pool.forced
+				                             : line.refused;
 			};
 		};
-		hooks->Gauges().Register("acl.streams.reserved_bytes", {}, "By",
-		                         "stream memory reserved by producing quack statements (spec 080)", budget("reserved"));
-		hooks->Gauges().Register("acl.streams.producing", {}, "{statement}",
-		                         "quack statements producing under the stream budget", budget("producing"));
+		hooks->Gauges().Register("acl.streams.held_bytes", {}, "By",
+		                         "bytes the quack streams' batches hold in the buffer pool (spec 187)",
+		                         streams("held"));
+		hooks->Gauges().Register("acl.streams.producing", {}, "{statement}", "quack statements producing",
+		                         streams("producing"));
 		hooks->Gauges().Register("acl.streams.queued", {}, "{statement}",
-		                         "quack statements waiting for room in the stream budget", budget("queued"));
+		                         "quack statements waiting for room for their stream", streams("queued"));
 		hooks->Gauges().Register("acl.streams.refused", {}, "{statement}",
-		                         "quack statements refused after waiting for the stream budget", budget("refused"));
+		                         "quack statements refused after waiting for room for their stream",
+		                         streams("refused"));
+		hooks->Gauges().Register("acl.streams.parked", {}, "{batch}",
+		                         "stream batches that waited for room in the pool (spec 187)", streams("parked"));
+		hooks->Gauges().Register("acl.streams.forced", {}, "{batch}",
+		                         "stream batches admitted over the pool as their stream's head (spec 187)",
+		                         streams("forced"));
 		hooks->Gauges().Register("acl.sessions.observer_slow", {}, "{call}",
 		                         "session observer calls slower than 100 ms (a client's connect waits on an open)",
 		                         read(&acl::SessionNotifier::Slow));

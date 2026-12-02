@@ -31,6 +31,9 @@
 // stop costs the start, while a long read reaches the client's own parallelism in a few windows
 // (its scan decodes one batch per thread, so batches in flight, not bytes, set its speed).
 //
+// A stream short of room in duckdb's buffer pool (spec 187) is squeezed to one batch: what its client
+// holds unacknowledged is the pool's too, and under pressure each stream keeps the least that moves it.
+//
 // The plan is decided in index order, whatever order the FETCHes arrive in: a FETCH for index k
 // decides every index up to k (all of them requested - the client asks densely), so the produced
 // batch an index gets never depends on arrival, and the result keeps its order. The total the
@@ -204,6 +207,17 @@ public:
 	//! The window now.
 	idx_t Width() const {
 		return width;
+	}
+
+	//! spec 187: the stream is short of room in the buffer pool - one batch with rows above the ack, and the
+	//! growth starts over from there once batches find room again. A stream without a window is left alone.
+	void Squeeze() {
+		if (width == 0 || width == 1) {
+			return;
+		}
+		width = 1;
+		// what is already above the ack is acknowledged without counting: the growth counts from the next batch
+		next_growth = acked_batches + open_real.size() + width;
 	}
 
 private:

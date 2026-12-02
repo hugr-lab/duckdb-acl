@@ -1,6 +1,7 @@
 # Spec 080: the node's stream budget
 
-- **Status**: implemented
+- **Status**: implemented; the static reservation superseded by spec 187 (the batches in the buffer pool; the line, its
+  priorities and its timeout stay)
 - **Date**: 2026-09-23
 - **Author**: hugr-lab
 - **Design**: 076 (local), phase P1, second half. The first half is spec 079 (seats and the load
