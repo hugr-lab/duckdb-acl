@@ -17,6 +17,7 @@
 #include "acl_stream_budget.hpp"
 #include "acl_stream_pool.hpp"
 #include "acl_pool_bytes.hpp"
+#include "acl_pool_cache.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/optional_idx.hpp"
@@ -247,6 +248,8 @@ struct TablePolicy {
 	string ReadFrom() const;
 	//! `* REPLACE (CAST(c AS t) AS c, ...)` - the select list that exposes `casts`
 	static string CastItems(const vector<std::pair<string, string>> &casts);
+	//! spec 189: what a cached copy holds, roughly - its weight in duckdb's object cache
+	idx_t EstimatedBytes() const;
 };
 
 //! Where a principal's DDL lands (spec 016): the virtual schema the written name belongs to, the
@@ -318,37 +321,29 @@ bool RenameOnlyColumns(const vector<std::pair<string, string>> &columns);
 //! spec 150 4a: `text` is one column reference of one part, as duckdb's parser reads it
 bool PlainColumnName(const string &text);
 
-//! A small bounded LRU of parsed template prototypes. On a hit it returns a fresh Copy() of the
-//! prototype (so the caller may bake markers into the copy); on a miss it parses via `parse`, caches the
-//! prototype, and copies. Keyed by the exact template text, so a re-registered policy is a new key.
+//! Parsed template prototypes. On a hit it returns a fresh Copy() of the prototype (so the caller may bake markers
+//! into the copy); on a miss it parses via `parse`, keeps the prototype, and copies. Keyed by the exact template
+//! text, so a re-registered policy is a new key. Spec 189: kept in the instance's object cache under `type`,
+//! weighed into the buffer pool (an AST is some times its text) and evicted by it; no instance = parsed each time.
 template <class T>
 struct TemplateCache {
-	static constexpr idx_t CAPACITY = 256;
-	mutex lock;
-	std::unordered_map<string, unique_ptr<T>> entries;
-	std::list<string> recency; // front = least recently used
-	std::unordered_map<string, std::list<string>::iterator> positions;
+	explicit TemplateCache(const char *type_p) : type(type_p) {
+	}
+	const char *type;
 
-	unique_ptr<T> GetCopy(const string &key, const std::function<unique_ptr<T>()> &parse) {
-		lock_guard<mutex> guard(lock);
-		auto entry = entries.find(key);
-		if (entry == entries.end()) {
-			auto prototype = parse(); // may throw on a malformed template; nothing is cached then
-			if (entries.size() >= CAPACITY && !recency.empty()) {
-				auto victim = recency.front();
-				entries.erase(victim);
-				positions.erase(victim);
-				recency.pop_front();
+	unique_ptr<T> GetCopy(DatabaseInstance *db, const string &key, const std::function<unique_ptr<T>()> &parse) {
+		if (db) {
+			if (auto kept = PoolCacheGet<T>(db->GetObjectCache(), type, key)) {
+				return kept->Copy();
 			}
-			recency.push_back(key);
-			positions[key] = std::prev(recency.end());
-			entry = entries.emplace(key, std::move(prototype)).first;
-		} else {
-			recency.erase(positions[key]);
-			recency.push_back(key);
-			positions[key] = std::prev(recency.end());
 		}
-		return entry->second->Copy();
+		auto prototype = parse(); // may throw on a malformed template; nothing is kept then
+		auto copy = prototype->Copy();
+		if (db) {
+			PoolCachePut<T>(db->GetObjectCache(), type, key, shared_ptr<const T>(std::move(prototype)),
+			                TextBytes(key) + key.size() * 16 + 512);
+		}
+		return copy;
 	}
 };
 
@@ -706,8 +701,8 @@ struct PolicyStore {
 	};
 	FunctionDecisionCache function_decisions; // guarded by `lock`
 	// parsed rewrite-template prototypes, so a template is parsed once and only copied per request
-	TemplateCache<QueryNode> select_cache;      // relation / table-function subquery templates
-	TemplateCache<ParsedExpression> expr_cache; // scalar macro templates
+	TemplateCache<QueryNode> select_cache {"acl_select_template"};    // relation / table-function subquery templates
+	TemplateCache<ParsedExpression> expr_cache {"acl_expr_template"}; // scalar macro templates
 	// catalog backend (spec 006); present after acl_use_db()
 	unique_ptr<acl_detail::CatalogBackend> catalog;
 
@@ -824,14 +819,11 @@ struct PolicyStore {
 	//! principal's listing gives a non-empty map, in one narrowed read - include_schema's schema metadata
 	std::map<std::tuple<string, string, string>, Value>
 	ObjectTags(const Principal &principal, const vector<std::tuple<string, string, string>> &objects);
-	//! spec 143: DescribeObject's answers, by role set and object
+	//! spec 143: DescribeObject's answers, by role set and object (spec 189: in the object cache, `acl_description`)
 	struct CachedDescription {
-		int64_t version = -1;
 		std::chrono::steady_clock::time_point read;
 		shared_ptr<const ObjectDescription> description;
 	};
-	std::mutex descriptions_lock;
-	std::unordered_map<string, CachedDescription> descriptions;
 	//! spec 098: the principal's own `duckdb_functions()` - the engine's functions the gate admits for
 	//! its roles (no definition, database or schema outside the system catalog) and the virtual
 	//! functions of its catalogs, in duckdb's shape. Works in every mode; the catalog adds (b).

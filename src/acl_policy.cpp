@@ -158,14 +158,16 @@ unique_ptr<SelectStatement> PolicyStore::InstantiateSelect(const string &sql, co
 		}
 		return std::move(parser.statements[0]->Cast<SelectStatement>().node);
 	};
-	auto node = cached ? select_cache.GetCopy(sql, parse) : parse();
+	auto db = instance.lock();
+	auto node = cached ? select_cache.GetCopy(db.get(), sql, parse) : parse();
 	auto statement = make_uniq<SelectStatement>();
 	statement->node = std::move(node);
 	return statement;
 }
 
 unique_ptr<ParsedExpression> PolicyStore::InstantiateExpr(const string &expr, const ParserOptions &options) {
-	return expr_cache.GetCopy(expr, [&]() -> unique_ptr<ParsedExpression> {
+	auto db = instance.lock();
+	return expr_cache.GetCopy(db.get(), expr, [&]() -> unique_ptr<ParsedExpression> {
 		auto expressions = Parser(options).ParseExpressionList(expr);
 		if (expressions.size() != 1) {
 			throw BinderException("acl_rewrite: scalar template must be a single expression");
@@ -238,6 +240,43 @@ string TablePolicy::CastItems(const vector<std::pair<string, string>> &casts) {
 		items.push_back("CAST(" + quoted(cast.first) + " AS " + cast.second + ") AS " + quoted(cast.first));
 	}
 	return "* REPLACE (" + StringUtil::Join(items, ", ") + ")";
+}
+
+idx_t TablePolicy::EstimatedBytes() const {
+	idx_t bytes = sizeof(TablePolicy);
+	auto texts = [&](const vector<string> &list) {
+		for (auto &text : list) {
+			bytes += TextBytes(text);
+		}
+	};
+	auto pairs = [&](const vector<std::pair<string, string>> &list) {
+		for (auto &pair : list) {
+			bytes += TextBytes(pair.first) + TextBytes(pair.second);
+		}
+	};
+	auto names = [&](const case_insensitive_set_t &set) {
+		for (auto &name : set) {
+			bytes += TextBytes(name) + 32; // a node of the set
+		}
+	};
+	for (auto *text : {&phys, &canonical, &rls, &query, &invoker_query, &invoker_shape, &versions, &wrap_sql,
+	                   &returning_refused, &distinct_guard}) {
+		bytes += text->capacity();
+	}
+	texts(projection);
+	texts(write_order);
+	texts(granted_columns.test.names);
+	pairs(granted_columns.masks);
+	pairs(renames);
+	pairs(injections);
+	pairs(on_insert);
+	pairs(on_update);
+	pairs(casts);
+	names(caps);
+	names(write_columns);
+	names(visible_columns);
+	names(excluded_columns);
+	return bytes;
 }
 
 string TablePolicy::ReadFrom() const {

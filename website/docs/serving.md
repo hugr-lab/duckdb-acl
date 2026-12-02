@@ -512,7 +512,9 @@ and whether a new session or quack client would be admitted. Since spec 175 it a
 
 - `memory`: `used` (the buffer manager's memory), `working` (that, less the cache duckdb drops whenever it needs
   room: a persistent table's blocks it has read, the object cache, the file cache of remote reads - a node that read a
-  lot sits at its limit with nothing running), `limit` (`memory_limit`; `null` with none), `temp_used` (what it
+  lot sits at its limit with nothing running), `limit` (`memory_limit`; `null` with none), `extension` (the pool's
+  `EXTENSION` tag: what the doors hold for their clients, specs 187 / 188), `object_cache` (the `OBJECT_CACHE` tag:
+  duckdb's object cache, acl's own caches in it - spec 189), `temp_used` (what it
   spilled to `temp_directory`) and `temp_limit` (`max_temp_directory_size`; `null` with none, or until duckdb has
   opened its temp directory),
   `critical`. Past `acl_node_admit_memory` (GLOBAL, default 0.95; 0 = never) of the working memory's limit or of

@@ -249,8 +249,7 @@ void CatalogBackend::EnsureFresh() {
 			on_policy("reloaded", string()); // a version this node had already adopted was replaced
 		}
 		version = current;
-		objects.clear();
-		functions.clear();
+		cache_epoch = NewCacheEpoch(); // spec 189: the object cache's entries of the old version are never read again
 		function_model.reset();
 		claims_cache.clear();
 		claims_loaded.clear();
@@ -258,10 +257,15 @@ void CatalogBackend::EnsureFresh() {
 		rights_cache.clear();
 		known_roles_cache.clear();
 		session_scripts_cache.clear();
-		callable_cache.clear();
 		fn_grants.clear();
 		fn_grants_loaded.clear();
 	}
+}
+
+string CatalogBackend::CacheKey(const string &key, uint64_t &epoch) {
+	lock_guard<mutex> guard(lock);
+	epoch = cache_epoch;
+	return std::to_string(epoch) + "\x1f" + key;
 }
 
 string CatalogBackend::RoleSig(const Principal &principal) {
@@ -607,15 +611,11 @@ bool CatalogBackend::ResolveTable(const Principal &principal, const string &vnam
 	auto key = RoleSig(principal) + "\x1f" + StringUtil::Lower(vname) + "\x1f" +
 	           (NodeStripsAliases(*instance) ? "b" : "k") + (NodeEnumsToVarchar(*instance) ? "v" : "k") + "\x1f" +
 	           capability;
-	int64_t read_at; // spec 147 review: what is computed across a version change is answered, not kept
-	{
-		lock_guard<mutex> guard(lock);
-		read_at = version;
-		auto entry = objects.find(key);
-		if (entry != objects.end()) {
-			out = entry->second.second;
-			return entry->second.first;
-		}
+	uint64_t read_at; // spec 147 review: what is computed across a version change is answered, not kept
+	auto cache_key = CacheKey(key, read_at);
+	if (auto kept = Kept<CachedPolicy>("acl_objects", cache_key)) {
+		out = kept->second;
+		return kept->first;
 	}
 	TablePolicy policy;
 	bool found = LookupRelation(principal, vname, policy, capability);
@@ -623,11 +623,8 @@ bool CatalogBackend::ResolveTable(const Principal &principal, const string &vnam
 		found = true;
 		policy.from_schema_alias = true;
 	}
-	lock_guard<mutex> guard(lock);
-	if (version == read_at) {
-		ClearIfOversized(objects);
-		objects[key] = {found, policy};
-	}
+	Keep("acl_objects", cache_key, read_at, make_shared_ptr<const CachedPolicy>(found, policy),
+	     TextBytes(cache_key) + policy.EstimatedBytes());
 	if (found) {
 		out = policy;
 	}
@@ -1486,15 +1483,11 @@ bool CatalogBackend::ResolveFunction(const Principal &principal, const string &v
 	EnsureFresh();
 	auto kind = table_kind ? "table" : "scalar";
 	auto key = RoleSig(principal) + "\x1f" + kind + "\x1f" + StringUtil::Lower(vname);
-	int64_t read_at; // spec 147 review: what is computed across a version change is answered, not kept
-	{
-		lock_guard<mutex> guard(lock);
-		read_at = version;
-		auto entry = functions.find(key);
-		if (entry != functions.end()) {
-			out = entry->second.second;
-			return entry->second.first;
-		}
+	uint64_t read_at; // spec 147 review: what is computed across a version change is answered, not kept
+	auto cache_key = CacheKey(key, read_at);
+	if (auto kept = Kept<CachedPolicy>("acl_functions", cache_key)) {
+		out = kept->second;
+		return kept->first;
 	}
 	string head, rest;
 	SplitName(vname, head, rest);
@@ -1538,11 +1531,8 @@ bool CatalogBackend::ResolveFunction(const Principal &principal, const string &v
 		}
 		FunctionPolicyFrom(result_rows, 0, end, vname, table_kind, policy);
 	}
-	lock_guard<mutex> guard(lock);
-	if (version == read_at) {
-		ClearIfOversized(functions);
-		functions[key] = {found, policy};
-	}
+	Keep("acl_functions", cache_key, read_at, make_shared_ptr<const CachedPolicy>(found, policy),
+	     TextBytes(cache_key) + policy.EstimatedBytes());
 	if (found) {
 		out = policy;
 	}
@@ -1616,16 +1606,16 @@ void CatalogBackend::ResolveFunctions(const Principal &principal, const vector<V
 	// what the cache answers already, then the rest a chunk at a time: one query for up to CHUNK functions (rows =
 	// functions x the principal's roles, so a chunk bounds what one read holds)
 	vector<idx_t> missing;
-	{
-		lock_guard<mutex> guard(lock);
-		for (idx_t i = 0; i < keys.size(); i++) {
-			auto entry = functions.find(cache_key(keys[i]));
-			if (entry != functions.end()) {
-				out[i].found = entry->second.first;
-				out[i].policy = entry->second.second;
-			} else {
-				missing.push_back(i);
-			}
+	uint64_t read_at;
+	auto prefix = CacheKey(string(), read_at); // spec 189: this version's keys, as ResolveFunction keeps them
+	auto instance = Db();
+	auto &object_cache = instance->GetObjectCache();
+	for (idx_t i = 0; i < keys.size(); i++) {
+		if (auto kept = PoolCacheGet<CachedPolicy>(object_cache, "acl_functions", prefix + cache_key(keys[i]))) {
+			out[i].found = kept->first;
+			out[i].policy = kept->second;
+		} else {
+			missing.push_back(i);
 		}
 	}
 	bool object_level = true, schema_level = true;

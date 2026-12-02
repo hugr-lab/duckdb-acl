@@ -507,11 +507,33 @@ struct CatalogBackend {
 	//! capability and the pairs, as an audit event the operator watches
 	std::function<void(const string &object, const string &capability, const vector<UnionWidening> &pairs)>
 	    on_union_widens;
-	// result caches, invalidated on a version bump; maps are size-capped by ClearIfOversized().
+	// result caches, invalidated on a version bump; the maps below are size-capped by ClearIfOversized().
 	// keys carry the principal's sorted role set: the effective policy depends on it.
 	static constexpr idx_t CACHE_CAPACITY = 4096;
-	std::unordered_map<string, std::pair<bool, TablePolicy>> objects;   // rolesig \x1f written name
-	std::unordered_map<string, std::pair<bool, TablePolicy>> functions; // rolesig \x1f kind \x1f name
+	//! spec 189: the epoch of this policy version (NewCacheEpoch at every version adopted) - the first part of every
+	//! key this backend keeps in duckdb's object cache, so an old version's entries are never read again. An
+	//! object's policy (`acl_objects`: rolesig \x1f written name \x1f node settings \x1f capability), a function's
+	//! (`acl_functions`: rolesig \x1f kind \x1f name) and a role set's callable functions (`acl_callable`) live there
+	uint64_t cache_epoch = NewCacheEpoch();
+	using CachedPolicy = std::pair<bool, TablePolicy>;
+	//! this version's object-cache key for `key`; `epoch` is what a later Keep compares
+	string CacheKey(const string &key, uint64_t &epoch);
+	//! keep `value` under the key CacheKey made, unless the version changed since (computed across it: answered,
+	//! not kept)
+	template <class T>
+	void Keep(const char *type, const string &cache_key, uint64_t epoch, shared_ptr<const T> value, idx_t bytes) {
+		{
+			lock_guard<mutex> guard(lock);
+			if (cache_epoch != epoch) {
+				return;
+			}
+		}
+		PoolCachePut<T>(Db()->GetObjectCache(), type, cache_key, std::move(value), bytes);
+	}
+	template <class T>
+	shared_ptr<const T> Kept(const char *type, const string &cache_key) {
+		return PoolCacheGet<T>(Db()->GetObjectCache(), type, cache_key);
+	}
 	//! spec 072: the function categories of this policy version, built from the three tables on first
 	//! use and dropped on a version bump; nullptr until then (and always in function mode, for now)
 	shared_ptr<const FunctionCategoryModel> function_model;
@@ -682,9 +704,8 @@ struct CatalogBackend {
 		vector<Column> columns;
 	};
 	vector<VisibleFunction> VisibleFunctions(const Principal &principal);
-	//! spec 147: role set -> the functions its listings show (CallableFunctions), whole - a listing of ten thousand
-	//! functions would cycle the per-name cache past its capacity on every call; cleared with the other caches
-	std::unordered_map<string, shared_ptr<const vector<VisibleFunction>>> callable_cache;
+	//! spec 147: a role set's callable functions (CallableFunctions) are kept whole, apart from the per-name policies -
+	//! spec 189: in the object cache, `acl_callable`
 
 	//! The grant chain's policy columns (spec 011): the catalog grant's and the object grant's own RLS
 	//! and column list. The function-driver's slots do not carry them, so it composes to no narrowing.

@@ -100,7 +100,7 @@ SET GLOBAL acl_node_admit_memory = -0.1;
 query I
 SELECT json_keys(json_extract(acl_node_load(), '$.memory'));
 ----
-[used, working, limit, temp_used, temp_limit, critical]
+[used, working, limit, extension, object_cache, temp_used, temp_limit, critical]
 
 # a persistent table's blocks, once read, stay in the buffer pool as cache duckdb drops when it needs room (and so do
 # the object cache's entries and remote reads' file cache): used, not
