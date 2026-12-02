@@ -12,12 +12,14 @@
 // ATTACH carries no inline TOKEN — zero quack changes.
 //
 // Re-minting: every CREATE (OR REPLACE) SECRET yields a FRESH access token —
-// the cache (spec 060) is consulted for a REFRESH token only, so a device-flow
+// the cache (spec 060; the instance's own since spec 191) is consulted for a REFRESH token only, so a device-flow
 // re-mint is silent while an access token cached past its validity can never be
 // served (the review's obligation #2: expires_in is optional in RFC 6749, so an
 // access token must not be trusted from the cache at all). The cache key
 // includes issuer|client_id|flow|username (obligation #1), and raw credentials
 // (password, client_secret) are consumed by the flow and never stored.
+// Only the device flow keeps a chain (spec 191): a password or a client secret is written in the statement, so its
+// grant runs every time and the IdP judges it - a chain would mint for a wrong password.
 //===----------------------------------------------------------------------===//
 
 #include "acl_oidc_secret.hpp"
@@ -28,6 +30,8 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/storage/object_cache.hpp"
 
 #include <chrono>
 #include <iostream>
@@ -67,6 +71,36 @@ string CaBundleOf(ClientContext &context) {
 		return string();
 	}
 	return value.ToString();
+}
+
+//! spec 191: a flow's refresh chain, kept in the instance's object cache - never the process's (it was the OIDC core's
+//! process-wide TokenCache): two instances in one process share no credential. Not weighed, so the pool never evicts
+//! it (a lost chain would ask a device flow's user again); it goes with its instance.
+class RefreshChain : public ObjectCacheEntry {
+public:
+	explicit RefreshChain(string refresh_token_p) : refresh_token(std::move(refresh_token_p)) {
+	}
+	static string ObjectType() {
+		return "acl_oidc_refresh_chain";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx(); // never evicted
+	}
+	const string refresh_token;
+};
+
+//! spec 191: only the device flow keeps a chain - nothing is written in its statement for the IdP to judge, and a lost
+//! chain asks its user again. A password or a client secret is in hand: its grant runs every time, so the IdP judges
+//! it.
+bool KeepsChain(const string &flow) {
+	return flow == "device";
+}
+
+string ChainKey(const string &key) {
+	return RefreshChain::ObjectType() + "\x1d" + key;
 }
 
 //! Run the configured flow and return the token set; every refusal is the
@@ -135,21 +169,22 @@ oidc::TokenSet Acquire(ClientContext &context, const CreateSecretInput &input, c
 	// everything that shapes the credential, so a collision can at worst serve the same one
 	auto cache_key = issuer + "|" + Param(input, "client_id") + "|" + flow + "|" + Param(input, "username") + "|" +
 	                 Param(input, "oauth_scope");
-	auto cached = oidc::TokenCache::Instance().Get(nullptr, cache_key, /*margin*/ 0);
-	if (!cached.refresh_token.empty()) {
-		auto renewed = oidc::RefreshGrant(endpoints, client_id, client_secret, cached.refresh_token);
+	auto &chains = context.db->GetObjectCache();
+	auto cached = KeepsChain(flow) ? chains.Get<RefreshChain>(ChainKey(cache_key)) : nullptr;
+	if (cached && !cached->refresh_token.empty()) {
+		auto renewed = oidc::RefreshGrant(endpoints, client_id, client_secret, cached->refresh_token);
 		if (renewed.Ok()) {
 			if (renewed.refresh_token.empty()) {
 				// RFC 6749 §6: a refresh response MAY omit the refresh token, and the old one then
 				// stays valid - carry it forward or the chain dies after one replace (the review)
-				renewed.refresh_token = cached.refresh_token;
+				renewed.refresh_token = cached->refresh_token;
 			}
 			return renewed;
 		}
 		if (renewed.error_code == "invalid_grant") {
 			// the token itself is spent/revoked - only then is the chain dead. A transport failure
 			// or an invalid_client (the CALLER's wrong secret) must not evict a good chain.
-			oidc::TokenCache::Instance().Invalidate(nullptr, cache_key);
+			chains.Delete(ChainKey(cache_key));
 		}
 	}
 	if (flow == "client_credentials") {
@@ -192,16 +227,14 @@ unique_ptr<BaseSecret> CreateQuackOidcSecret(ClientContext &context, CreateSecre
 	if (!minted.Ok()) {
 		throw InvalidInputException("acl oidc secret: the %s flow was refused: %s", flow, minted.error);
 	}
-	if (flow != "token" && !minted.refresh_token.empty()) {
+	if (KeepsChain(flow) && !minted.refresh_token.empty()) {
 		// keep the refresh CHAIN and nothing else: the access token is blanked (it is never served
 		// from here) and the entry carries no expiry - the access token's lifetime must not kill a
 		// refresh token that outlives it by hours (the review); a genuinely dead chain is
 		// invalidated where the refresh fails with invalid_grant.
-		oidc::TokenSet chain;
-		chain.refresh_token = minted.refresh_token;
 		auto chain_key = resolved_issuer + "|" + Param(input, "client_id") + "|" + flow + "|" +
 		                 Param(input, "username") + "|" + Param(input, "oauth_scope");
-		oidc::TokenCache::Instance().Set(nullptr, chain_key, std::move(chain));
+		context.db->GetObjectCache().Put(ChainKey(chain_key), make_shared_ptr<RefreshChain>(minted.refresh_token));
 	}
 	auto scope = input.scope;
 	if (scope.empty()) {

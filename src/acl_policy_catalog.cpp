@@ -635,7 +635,7 @@ namespace {
 
 //! spec 148: a stored policy text that is not one expression (written before the rule, or past it by the operator's
 //! own SQL into the policy tables) refuses the read - it is never pasted into the statement
-void RequireStoredExpressions(const string &object, const string &own_rls,
+void RequireStoredExpressions(DatabaseInstance &db, const string &object, const string &own_rls,
                               const vector<std::pair<string, string>> &own_columns,
                               const vector<std::pair<string, GrantPolicy>> &united) {
 	vector<string> texts = {own_rls};
@@ -644,7 +644,7 @@ void RequireStoredExpressions(const string &object, const string &own_rls,
 			texts.push_back(column.second);
 		}
 	}
-	if (HoldsStar(own_columns) && !StoredListOk(own_columns)) {
+	if (HoldsStar(own_columns) && !StoredListOk(db, own_columns)) {
 		texts.push_back(";"); // spec 158 stage 2: a stored star that does not read back as one star refuses as well
 	}
 	for (auto &role : united) {
@@ -655,7 +655,7 @@ void RequireStoredExpressions(const string &object, const string &own_rls,
 			texts.push_back(mask.second);
 		}
 	}
-	if (!StoredExpressionsOk(texts)) {
+	if (!StoredExpressionsOk(db, texts)) {
 		NoteDenyReason(Reason::POLICY_ERROR);
 		throw BinderException("acl: the policy of \"%s\" holds a stored expression that is not one expression (spec "
 		                      "148) - acl_check_catalog names it",
@@ -827,7 +827,7 @@ bool CatalogBackend::LookupRelation(const Principal &principal, const string &vn
 			out.capability_rows_read = out.capability_rows_read && caps.count("select");
 		}
 	}
-	RequireStoredExpressions(vname, out.rls, object_columns, united);
+	RequireStoredExpressions(*Db(), vname, out.rls, object_columns, united);
 	// spec 146: the object's columns where it declares them (type facts are only the columns exposed differently)
 	vector<string> known;
 	for (auto &column : object_columns) {
@@ -1428,7 +1428,7 @@ bool CatalogBackend::LookupSchemaAlias(const Principal &principal, const string 
 		}
 	}
 	vector<std::pair<string, string>> no_columns;
-	RequireStoredExpressions(vname, string(), no_columns, united);
+	RequireStoredExpressions(*Db(), vname, string(), no_columns, united);
 	ApplyGrantPolicy(vname, grants, no_columns, out);
 	// the alias is the object: a tail is the client's text, and the alias's policy is one for every tail
 	NoteUnionWidens(NamePath::JoinKeys(vcat, alias_path), capability, united, {});
@@ -1586,7 +1586,7 @@ void CatalogBackend::FunctionPolicyFrom(ResultRows &rows, idx_t begin, idx_t end
 			united.emplace_back(rows.GetValue(13, row).ToString(), std::move(row_policy));
 		}
 	}
-	RequireStoredExpressions(vname, string(), {}, united);
+	RequireStoredExpressions(*Db(), vname, string(), {}, united);
 	ApplyFunctionGrantPolicy(vname, table_kind, grants, policy);
 	NoteUnionWidens(NamePath::JoinKeys(vcat, fvname), "select", united, {});
 }

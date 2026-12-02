@@ -654,7 +654,7 @@ vector<string> RelationStatements(CatalogBackend &catalog, const string &vcat, c
 		// readable but typeless, and metadata cannot describe it (spec 010 part 3).
 		// spec 148: a stored list (re-read by an ALTER of another field) is pasted only when each is one expression
 		auto source = NamePath::KeyToSql(phys);
-		derived = acl_detail::StoredListOk(columns) &&
+		derived = acl_detail::StoredListOk(*catalog.Db(), columns) &&
 		          catalog.ProbeSchema(acl_detail::ObjectListSelect(columns, " FROM " + source), false, {}, schema);
 		if (!derived) {
 			schema.clear();
@@ -791,7 +791,7 @@ vector<std::pair<string, LogicalType>> ExposedTypes(CatalogBackend &catalog, con
                                                     const string &vname, const string &source) {
 	auto declared = acl_detail::DeclaredListFrom(*read(DeclaredListSql(catalog, vcat, vname)));
 	vector<std::pair<string, LogicalType>> types;
-	if (!acl_detail::StoredListOk(declared)) {
+	if (!acl_detail::StoredListOk(*catalog.Db(), declared)) {
 		return types; // spec 148: not pasted - unknown here, the read refuses it
 	}
 	catalog.ProbeTypes(acl_detail::ObjectListSelect(declared, " FROM " + source), types);
@@ -1536,7 +1536,8 @@ bool PolicyStore::RelationDefinitionWalk(const string &vcat, const string &vname
 	}
 	string sql;
 	stored_expressions.push_back(rls);
-	if (!StoredExpressionsOk(stored_expressions) || !acl_detail::StoredListOk(declared)) {
+	if (!StoredExpressionsOk(*catalog->Db(), stored_expressions) ||
+	    !acl_detail::StoredListOk(*catalog->Db(), declared)) {
 		// spec 148: a stored text that is not one expression is never planned - the dataset without its edges
 	} else if (form == "view") {
 		sql = view_sql;
@@ -3245,7 +3246,7 @@ idx_t PolicyStore::CatalogRefreshSchema(const string &vcat, const string &vname)
 				continue; // spec 158 stage 2: every read refuses it - the snapshot stays; the check's column_duplicate
 			}
 			vector<std::pair<string, string>> schema;
-			bool derived = acl_detail::StoredListOk(list) && // spec 148
+			bool derived = acl_detail::StoredListOk(*catalog->Db(), list) && // spec 148
 			               catalog->ProbeSchema(acl_detail::ObjectListSelect(list, " FROM " + NamePath::KeyToSql(phys)),
 			                                    false, {}, schema);
 			rederive(object, "relation", derived ? schema : names_only, derived, marks);

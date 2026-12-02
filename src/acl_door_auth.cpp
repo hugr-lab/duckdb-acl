@@ -16,13 +16,19 @@ namespace acl {
 
 namespace {
 
-// process-wide on purpose: a discovery document is the issuer's public metadata, the same for every
-// database instance in the process, and fetching it once per instance would only multiply the round
-// trips - nothing per-principal or per-instance lives here. Keyed by the issuer AND the CA bundle it was
-// read under (spec 130): an endpoint learned under one trust is never served under another
-std::mutex discovery_cache_lock; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
-std::unordered_map<string, std::pair<oidc::Endpoints, std::chrono::steady_clock::time_point>>
-    discovery_cache; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+//! An issuer's discovery document as this instance read it, and when (spec 191: kept in the instance's object cache,
+//! never the process's - two instances in one process share no cache). Keyed by the issuer AND the CA bundle it was
+//! read under (spec 130): an endpoint learned under one trust is never served under another
+struct KeptEndpoints {
+	oidc::Endpoints endpoints;
+	std::chrono::steady_clock::time_point read;
+};
+
+idx_t EndpointsBytes(const oidc::Endpoints &ep) {
+	return sizeof(KeptEndpoints) + ep.issuer.size() + ep.token_endpoint.size() +
+	       ep.device_authorization_endpoint.size() + ep.authorization_endpoint.size() + ep.revocation_endpoint.size() +
+	       ep.error.size();
+}
 
 } // namespace
 
@@ -43,21 +49,21 @@ oidc::Endpoints DiscoverEndpointsCached(PolicyStore &store, const string &issuer
 	auto bundle = store.CaBundle();
 	auto key = issuer + '\n' + bundle;
 	auto now = std::chrono::steady_clock::now();
-	{
-		std::lock_guard<std::mutex> guard(discovery_cache_lock);
-		auto entry = discovery_cache.find(key);
-		if (entry != discovery_cache.end()) {
-			auto ttl = std::chrono::seconds(entry->second.first.Ok() ? 300 : 30);
-			if (now - entry->second.second < ttl) {
-				return entry->second.first;
-			}
+	auto instance = store.instance.lock();
+	if (instance) {
+		auto kept = PoolCacheGet<KeptEndpoints>(instance->GetObjectCache(), "acl_door_discovery", key);
+		if (kept && now - kept->read < std::chrono::seconds(kept->endpoints.Ok() ? 300 : 30)) {
+			return kept->endpoints;
 		}
 	}
 	// spec 130: the OIDC core's own client trusts ca_cert_file beside the system's roots, for this call only
 	oidc::CaBundleScope trust(bundle);
 	auto ep = oidc::Discover(issuer);
-	std::lock_guard<std::mutex> guard(discovery_cache_lock);
-	discovery_cache[key] = {ep, now};
+	if (instance) {
+		PoolCachePut<KeptEndpoints>(instance->GetObjectCache(), "acl_door_discovery", key,
+		                            make_shared_ptr<const KeptEndpoints>(KeptEndpoints {ep, now}),
+		                            TextBytes(key) + EndpointsBytes(ep));
+	}
 	return ep;
 }
 

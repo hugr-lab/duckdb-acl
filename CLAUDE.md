@@ -423,6 +423,14 @@ too, `PrincipalText::Bytes`) and `write_guards` (counted, forced; gauge `acl.reg
 sizes only so a ring's copy weighs the same; `acl_audit_queue_bytes` / `acl_audit_buffer_bytes` 64 MiB,
 `acl_lineage_buffer_bytes` 16 MiB; reserved in `Emit` - no room = dropped `where=pool`; gauge `acl.audit.held_bytes`);
 the lineage worker's queue (a run = its statement text x 16 + 1 KiB, 64 MiB, reserved at `Push`).
+**Spec 191 - no cache is the process's**: two duckdb instances in one process share no cache of acl's - a stored
+expression's verdict (`StoredExpressionsOk(db, …)` / `StoredListOk(db, …)`, `acl_expression_verdict`), the doors'
+discovery documents (`DiscoverEndpointsCached`, `acl_door_discovery`, 300 s / 30 s) and the quack provider secret's
+refresh chain (`RefreshChain`, never weighed, so never evicted - it was ext-common's process-wide `TokenCache`; the
+device flow's alone, `KeepsChain`: a password / client secret is granted every time, so the IdP judges it) are
+entries of the instance's `ObjectCache`. What stays process-wide is code and ports: the registrations of linked modules
+(platform views / functions, management rules, never-callable prefixes, admin scopes), the doors' registry by URI, the
+epoch counter (ids only).
 **Spec 084**: the doors' registry (`Servers()`) is never destroyed - a door's connections hold its
 instance, and a static map tore the instance down among the static destructors (an attached quack
 client's curl destructor on a dead mutex, abort); at exit an `atexit` stops accepting, nothing more,
