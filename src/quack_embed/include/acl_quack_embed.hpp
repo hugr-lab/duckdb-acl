@@ -26,6 +26,10 @@ class Connection;
 class DatabaseInstance;
 class QueryResult;
 class PhysicalOperator;
+class MemoryStream;
+class ClientContext;
+class InterruptState;
+struct QuackResultStream;
 
 namespace acl {
 
@@ -74,11 +78,12 @@ bool AclQuackAdmit(DatabaseInstance &db, idx_t seated, string &refusal);
 //! AND the ones between the check and their connection's creation, so a burst of connects cannot all
 //! pass the check at once. Held for the connect handler's scope - released when the connection is
 //! created or refused, an exception included.
-//! spec 080: a statement's place in the node's stream budget, for as long as it produces - taken in
-//! the server's statement driver before Query() (waiting in arrival order up to
-//! `acl_stream_queue_timeout`), released when production ends. Throws the refusal when the wait
-//! runs out, and an interrupt when the client went away meanwhile; the driver turns either into the
-//! stream's error, which the client's PREPARE answers.
+//! spec 080: a statement's place in the line of producing quack statements, for as long as it produces -
+//! taken in the server's statement driver before Query() (waiting by priority then arrival up to
+//! `acl_stream_queue_timeout`), released when production ends. Since spec 187 it is admitted when nothing
+//! else produces, or when its first batch fits in the streams' budget and in the pool (AclQuackStreamRoom).
+//! Throws the refusal when the wait runs out, and an interrupt when the client went away meanwhile; the
+//! driver turns either into the stream's error, which the client's PREPARE answers.
 class AclQuackStreamSlot {
 public:
 	explicit AclQuackStreamSlot(Connection &connection);
@@ -88,7 +93,7 @@ public:
 
 private:
 	shared_ptr<PolicyStore> store;
-	idx_t bytes = 0;
+	bool admitted = false;
 };
 
 //! spec 085: the resource limits of the session a door connection's statement runs under - put on the
@@ -116,10 +121,53 @@ private:
 //! The limits on `context`'s connection now, or null
 shared_ptr<const ResourceLimits> AclQuackLimitsOf(ClientContext &context);
 
-//! spec 080: what one quack stream reserves, and the node's budget, as the settings say now; spec 085:
-//! a session's group may name the window cap and the batch the reservation is priced by
-idx_t AclQuackStreamReserve(DatabaseInstance &db, const ResourceLimits *limits = nullptr);
+//! spec 187: what a statement needs to start producing - a batch (`acl_quack_target_batch_bytes`, or the session's
+//! group's) being built on each worker and one sealed for the client - and the bytes the node's streams may hold
+//! together in the pool (spec 080's budget: `acl_node_stream_budget`, 0 = half the memory limit), as the settings say
+//! now
+idx_t AclQuackStreamAdmitBytes(DatabaseInstance &db, const ResourceLimits *limits = nullptr);
 idx_t AclNodeStreamBudget(DatabaseInstance &db);
+//! spec 187: whether one more stream fits beside `producing` ones - each promised `bytes` (what it holds at least)
+//! within the budget, and the pool gives them now (evicting what it can; given straight back). Never throws.
+bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing);
+class AclQuackPoolGrowth;
+//! spec 187: batch `dense_index` of `stream`, sealed into `payload`, takes its bytes (its capacity) from duckdb's
+//! pool before the fetch emitter publishes it (a sync.py patch). True = admitted: `payload` is replaced by a
+//! stream of the same bytes that gives them back when it is freed. False = parked: no room, and an earlier batch
+//! of the stream is still in its buffer - `interrupt` fires at the next pop or free. The head batch is always
+//! admitted. `growth`, the batch's account while it was built, steps aside for the decision and comes back while the
+//! batch waits. Without acl state everything is admitted untouched. Never throws.
+bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStream> &stream, idx_t dense_index,
+                       unique_ptr<MemoryStream> &payload, optional_ptr<const InterruptState> interrupt,
+                       optional_ptr<AclQuackPoolGrowth> growth);
+//! spec 187: the server took batch `dense_index` off `stream`'s buffer (a FETCH, PREPARE's inline drain), or the
+//! buffer dropped it: it blocks no later batch any more. Never throws.
+void AclQuackPoolPopped(ClientContext &context, const shared_ptr<QuackResultStream> &stream, idx_t dense_index);
+//! spec 187: the last batch of `stream` found no room in the pool - the FETCH handler keeps its window at one
+//! batch (AclFetchWindowPlan::Squeeze) until a batch finds room again. Never throws.
+bool AclQuackPoolShort(ClientContext &context, const shared_ptr<QuackResultStream> &stream);
+//! spec 187: the bytes of a batch while it is built and until it is admitted (the fetch collector's builder and its
+//! prepared batch, a sync.py patch): accounted in the pool without asking - eviction for them happens at the pool's
+//! next allocation - and given back when this goes, as the admitted batch takes its own reservation
+class AclQuackPoolGrowth {
+public:
+	AclQuackPoolGrowth(shared_ptr<StreamPool> pool, weak_ptr<DatabaseInstance> db);
+	~AclQuackPoolGrowth();
+	AclQuackPoolGrowth(const AclQuackPoolGrowth &) = delete;
+	AclQuackPoolGrowth &operator=(const AclQuackPoolGrowth &) = delete;
+	//! The batch's memory now (its writer's allocation). Never throws.
+	void Track(idx_t allocated);
+
+private:
+	shared_ptr<StreamPool> pool;
+	weak_ptr<DatabaseInstance> db;
+	idx_t bytes = 0;
+};
+//! The account for a batch `context`'s producer starts building, or null without acl state. Never throws.
+unique_ptr<AclQuackPoolGrowth> AclQuackPoolGrowthFor(ClientContext &context);
+//! spec 187: a batch of `stream` ever found no room in the pool - a reconnect cache keeping every payload of it lets
+//! them go (the owner, 2026-12-02: not kept, rather than the node's memory). Never throws.
+bool AclQuackPoolPressed(ClientContext &context, const shared_ptr<QuackResultStream> &stream);
 
 class AclQuackSeatClaim {
 public:

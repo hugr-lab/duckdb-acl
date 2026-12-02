@@ -1,12 +1,13 @@
 //===----------------------------------------------------------------------===//
-// acl_stream_budget.hpp — the node's budget for the memory its streams hold (spec 080)
+// acl_stream_budget.hpp — the line producing quack statements wait in (spec 080, spec 187)
 //
-// A quack statement's stream buffers what it produces until the client fetches it - the producer
-// buffer, the batches in flight, the producer threads' fragments - in memory duckdb's buffer manager
-// does not govern. Nothing bounded the sum: a node full of clients could run out of memory for all
-// of them at once. The budget reserves a stream's worst case while its producer runs, admits by
-// priority then arrival (spec 085), and makes a statement that finds it full WAIT - a sticky session's next statement
-// waits on its node for capacity - up to a timeout, then fail with the reason.
+// A quack statement's stream holds what it produces until the client fetches it. Since spec 187 those
+// batches live in duckdb's buffer pool (acl_stream_pool.hpp) and the share the streams may hold together
+// is `acl_node_stream_budget`; this is the line a statement waits in before it starts producing: it is
+// admitted when nothing else produces, or when the caller's `room` says one more stream fits (its first
+// batch, in the budget and in the pool). The line is ordered by priority then arrival (spec 085); a
+// statement that finds no room WAITS - a sticky session's next statement waits on its node for
+// capacity - up to a timeout, then fails with the reason.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -23,18 +24,19 @@ namespace acl {
 
 class StreamBudget {
 public:
-	//! Wait until `bytes` fit under `budget` (0 = no budget) or `timeout` passes. The line is ordered by
-	//! priority, then arrival (spec 085: a resource group's `queue_priority`); a waiting statement gains
-	//! one level per `age_step` it has waited, so no priority starves another past the timeout. A
-	//! stream that alone exceeds the budget is admitted once nothing else is reserved - it must run
-	//! eventually. `interrupted` is polled while waiting (the client went away). True when reserved;
-	//! false on the timeout (counted as refused). Throws nothing of its own.
-	bool Acquire(idx_t bytes, idx_t budget, std::chrono::milliseconds timeout, const std::function<bool()> &interrupted,
-	             bool &was_interrupted, int64_t priority = 0);
-	void Release(idx_t bytes);
+	//! Wait until this statement heads the line and `room(producing)` says it fits beside the statements producing - or
+	//! nothing else produces: a statement must run eventually - or `timeout` passes. The line is ordered by priority,
+	//! then arrival (spec 085: a resource group's `queue_priority`); a waiting statement gains one level per `age_step`
+	//! it has waited, so no priority starves another past the timeout. `room` is asked under the line's
+	//! lock (polled while waiting: the memory it reads frees elsewhere); `interrupted` is polled too (the
+	//! client went away). True when admitted (one more producing); false on the timeout (counted as
+	//! refused). Throws nothing of its own.
+	bool Acquire(const std::function<bool(idx_t producing)> &room, std::chrono::milliseconds timeout,
+	             const std::function<bool()> &interrupted, bool &was_interrupted, int64_t priority = 0);
+	//! A producing statement ended
+	void Release();
 
 	struct Snapshot {
-		idx_t reserved = 0;
 		idx_t producing = 0;
 		idx_t queued = 0;
 		int64_t refused = 0;
@@ -52,7 +54,6 @@ private:
 	};
 	mutable mutex lock;
 	std::condition_variable cv;
-	idx_t reserved = 0;
 	idx_t producing = 0;
 	int64_t refused = 0;
 	uint64_t next_ticket = 0;
@@ -89,7 +90,7 @@ inline void StreamBudget::LeaveLocked(uint64_t ticket) {
 	}
 }
 
-inline bool StreamBudget::Acquire(idx_t bytes, idx_t budget, std::chrono::milliseconds timeout,
+inline bool StreamBudget::Acquire(const std::function<bool(idx_t producing)> &room, std::chrono::milliseconds timeout,
                                   const std::function<bool()> &interrupted, bool &was_interrupted, int64_t priority) {
 	was_interrupted = false;
 	std::unique_lock<std::mutex> guard(lock);
@@ -98,8 +99,7 @@ inline bool StreamBudget::Acquire(idx_t bytes, idx_t budget, std::chrono::millis
 	waiting.push_back(Waiter {ticket, priority, arrived});
 	auto deadline = arrived + timeout;
 	auto fits = [&]() {
-		return HeadLocked(std::chrono::steady_clock::now()) == ticket &&
-		       (budget == 0 || reserved == 0 || reserved + bytes <= budget);
+		return HeadLocked(std::chrono::steady_clock::now()) == ticket && (producing == 0 || !room || room(producing));
 	};
 	while (!fits()) {
 		if (interrupted && interrupted()) {
@@ -121,16 +121,14 @@ inline bool StreamBudget::Acquire(idx_t bytes, idx_t budget, std::chrono::millis
 		return false;
 	}
 	LeaveLocked(ticket);
-	reserved += bytes;
 	producing++;
 	cv.notify_all();
 	return true;
 }
 
-inline void StreamBudget::Release(idx_t bytes) {
+inline void StreamBudget::Release() {
 	{
 		lock_guard<mutex> guard(lock);
-		reserved = reserved >= bytes ? reserved - bytes : 0;
 		if (producing > 0) {
 			producing--;
 		}
@@ -141,7 +139,6 @@ inline void StreamBudget::Release(idx_t bytes) {
 inline StreamBudget::Snapshot StreamBudget::Now() const {
 	lock_guard<mutex> guard(lock);
 	Snapshot now;
-	now.reserved = reserved;
 	now.producing = producing;
 	now.queued = waiting.size();
 	now.refused = refused;

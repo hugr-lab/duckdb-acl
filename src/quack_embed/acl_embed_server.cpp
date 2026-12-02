@@ -115,7 +115,9 @@ static void SyncResultCache(QuackConnection &connection, QuackResultStream &stre
 	cache->last_served_at = Timestamp::GetCurrentTimestamp();
 	cache->retained_rows = stream.RetainedRows();
 	auto max_cache_rows = CacheMaxRows(db);
-	if (max_cache_rows != 0 && cache->retained_rows > max_cache_rows) {
+	// acl (spec 187): or the pool had no room for its stream
+	if ((max_cache_rows != 0 && cache->retained_rows > max_cache_rows) ||
+	    acl::AclQuackPoolPressed(*connection.duckdb_connection->context, cache->stream)) {
 		// the acks release the payloads again
 		stream.DropRetention();
 		connection.ClearResultCache();
@@ -822,6 +824,8 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 			auto status = stream->buffer.TryPopClaimed(consumed + 1, entry);
 			if (status == QuackClaimPopStatus::BATCH) {
 				consumed++;
+				// acl (spec 187): the batch no longer keeps a later one out of the pool
+				acl::AclQuackPoolPopped(*connection.duckdb_connection->context, stream, consumed);
 				inline_rows += entry.rows;
 				// Batches are stored as header-less chunk blobs. Only this drain decodes them.
 				MemoryStream payload_stream(entry.payload->GetData(), entry.payload_size);
@@ -939,6 +943,10 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 					served_batch = retained->second.payload;
 					served_start = retained->second.body_start;
 				} else {
+					// acl (spec 187): a stream short of room in the pool keeps one batch in flight
+					if (acl::AclQuackPoolShort(*connection.duckdb_connection->context, stream)) {
+						window->plan.Squeeze();
+					}
 					auto answer = window->plan.Decide(dense_index, dense_ack, stream->prepare_batches);
 					if (answer.kind == acl::AclFetchWindowPlan::Kind::GONE ||
 					    answer.kind == acl::AclFetchWindowPlan::Kind::TOO_FAR) {
@@ -958,6 +966,10 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 					} else {
 						source_index = answer.source;
 						status = stream->buffer.TryPopClaimed(source_index, entry);
+						if (status == QuackClaimPopStatus::BATCH) {
+							// acl (spec 187): the batch no longer keeps a later one out of the pool
+							acl::AclQuackPoolPopped(*connection.duckdb_connection->context, stream, source_index);
+						}
 						if (status == QuackClaimPopStatus::BATCH || status == QuackClaimPopStatus::FINISHED) {
 							window->plan.Answered(dense_index);
 						}

@@ -457,9 +457,8 @@ The embedded server's settings (registered with the door; UBIGINT unless noted):
 | `acl_quack_fetch_window` | 8 | GLOBAL | batches with rows a client may have in flight when its result starts (0 = no window) |
 | `acl_quack_fetch_window_max` | 0 | GLOBAL | the most the window grows to while the client keeps reading (0 = no cap) |
 | `acl_node_admit_memory` | 0.95 | GLOBAL | the share of `memory_limit` (working memory) or of `max_temp_directory_size` past which the load report admits no new session or stream; `0` = never, outside 0..1 refused (spec 175) |
-| `acl_node_stream_budget` | 0 | GLOBAL | bytes the node's producing quack streams reserve together (0 = half the memory limit) |
-| `acl_quack_stream_reserve_bytes` | 0 | GLOBAL | what one producing stream reserves (0 = producer buffer + window cap, or client depth, × batch) |
-| `acl_stream_queue_timeout` | 25 | GLOBAL | seconds a statement waits for room in the stream budget, then is refused (0 = at once) |
+| `acl_node_stream_budget` | 0 | GLOBAL | bytes the node's quack streams may hold together in the buffer pool (0 = half the memory limit) |
+| `acl_stream_queue_timeout` | 25 | GLOBAL | seconds a statement waits for room for its stream, then is refused (0 = at once) |
 | `acl_quack_client_depth` | 64 | GLOBAL | workers one quack client reserves (its read-ahead); the door seats `acl_quack_server_max_connections` / this many clients and refuses the next at connect (0 = no seat accounting) |
 | `acl_quack_enable_reconnects` (BOOLEAN) | false | any | keep the last result until acknowledged |
 | `acl_quack_debug_emit_delay_ms` | 0 | any | debug: random delay before a batch is published |
@@ -550,12 +549,28 @@ scrape_configs:
       - targets: ["node-1:8815"]
 ```
 
-**The stream budget** (spec 080). A producing quack statement reserves the memory its stream can
-hold, its producer buffer plus its batches in flight, against `acl_node_stream_budget`. That budget
-defaults to half the memory limit. A statement that finds the budget full waits on the node, in
-arrival order, for up to `acl_stream_queue_timeout`. It then fails with the reason: `acl: node at
-capacity - the stream memory budget stayed full ...`. The load report's `streams` section and
-`admit.new_stream` show the budget, and so do the `acl.streams.*` gauges.
+**The streams in the buffer pool** (spec 080, spec 187). A quack stream's batches live in duckdb's buffer
+pool, so `memory_limit` bounds them with everything else.
+
+- **Admission.** Each sealed batch takes its bytes from the pool before the client can fetch it. The pool evicts
+  its caches to make room. The bytes go back when the batch's memory is freed.
+- **The streams' share.** `acl_node_stream_budget` is the share of the pool the streams may hold together.
+  It defaults to half the memory limit, and is held to three quarters at most: the rest is the queries' own.
+- **No room.** A batch with no room waits: the statement slows down, nothing fails. The batch a client waits
+  for next is always admitted, so every stream makes progress, and the stream keeps one batch in flight to its
+  client until there is room again.
+- **Starting.** Each producing stream is promised what it holds at least: a batch being built on each worker, and
+  one for the client. A new statement starts when its promise fits beside the others', or when nothing else
+  produces. It waits on the node,
+  by priority then arrival, for up to `acl_stream_queue_timeout`. It then fails with the reason: `acl: node at
+  capacity - no room for another stream ...`.
+- **Visibility.** The load report's `streams` section and `admit.new_stream` show this, and so do the
+  `acl.streams.*` gauges:
+  - `held_bytes`: what the streams hold;
+  - `parked`: batches that waited for room;
+  - `forced`: batches admitted over the room as their stream's next one.
+- **Reconnects.** With `acl_quack_enable_reconnects`, a result whose stream ran out of room is not kept for a
+  reconnect.
 
 **Resource groups** (spec 085). A group is a set of named limits, bound to roles
 ([management-sql.md](management-sql.md#resource-groups)).
@@ -563,8 +578,8 @@ capacity - the stream memory budget stayed full ...`. The load report's `streams
 - **When it applies.** A session takes its groups' limits when it opens and keeps them until it ends.
   A grant or a drop applies to the sessions opened after it.
 - **quack.** A group's `window_start` / `window_max` shape the fetch window, and `batch_bytes` is the
-  batch target on the door's connection. A statement's stream-budget reservation is priced by those
-  limits, and it waits in the budget's line by `queue_priority`. A waiting statement gains one level
+  batch target on the door's connection. A statement's promise is priced by that batch, and it
+  waits in the line by `queue_priority`. A waiting statement gains one level
   per 5 s, so nothing waits past the timeout because of priority alone.
 - **Flight.** `max_result_rows` caps the session's streams.
 - **Everywhere.** `max_sessions` refuses a new session of the group at open, with `at_capacity`.

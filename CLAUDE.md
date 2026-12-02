@@ -396,6 +396,13 @@ tickets; a lone oversized stream is admitted; an abandoned ticket is skipped) up
 `acl_stream_queue_timeout` (25 s - under the quack client's 30 s http_timeout), then fail with the
 reason as the stream's error, which PREPARE answers; the load report's `streams` + `admit.new_stream`,
 gauges `acl.streams.*`. Flight holds one chunk per stream and does not reserve.
+**Spec 187 - the streams in duckdb's pool** (design/083's first step): a quack batch's bytes are the buffer pool's
+(tag `EXTENSION`) - accounted while built (`AclQuackPoolGrowth`), reserved before it is published
+(`AclQuackPoolAdmit`, `StreamPool` in `acl_stream_pool.hpp`: `ReserveMemory`, or forced for its stream's head),
+given back when its memory goes (`AclPooledPayload`); no room parks the producing task and squeezes the stream's
+fetch window to one batch; `acl_node_stream_budget` is the streams' share (½, held to ¾ of the limit); spec 080's line
+admits a statement when (producing + 1) × its promise ((threads + 1) × batch) fits; `acl_quack_stream_reserve_bytes`
+gone; `streams` reports `admit_bytes`, `held_bytes`, `parked`, `forced`.
 **Spec 084**: the doors' registry (`Servers()`) is never destroyed - a door's connections hold its
 instance, and a static map tore the instance down among the static destructors (an attached quack
 client's curl destructor on a dead mutex, abort); at exit an `atexit` stops accepting, nothing more,

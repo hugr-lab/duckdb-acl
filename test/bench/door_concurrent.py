@@ -17,8 +17,11 @@ server's peak resident set above its baseline. The server's worker pool is one t
 `acl_quack_server_max_connections` and a quack client opens one connection per FETCH in flight, so a
 small pool (`--set acl_quack_server_max_connections=64`) makes the clients queue for workers.
 
+With --pool the server's buffer pool is sampled too (duckdb_memory(): the total and the EXTENSION tag, where the
+streams' batches live since spec 187), so the resident peak can be read against what the pool accounted.
+
 Usage:  test/bench/door_concurrent.py [--clients 8] [--mix full,first,slow,sort] [--rows 50000000]
-                                      [--slow-rows 5000000] [--set NAME=VALUE ...] [--timeout 180]
+                                      [--slow-rows 5000000] [--set NAME=VALUE ...] [--timeout 180] [--pool]
 """
 
 import argparse
@@ -27,6 +30,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -75,6 +79,8 @@ def main() -> int:
     ap.add_argument("--artifacts", default=str(ROOT / "build" / "release"))
     ap.add_argument("--label", default="run")
     ap.add_argument("--port", type=int, default=31910)
+    ap.add_argument("--pool", action="store_true",
+                    help="also sample the server's buffer pool (duckdb_memory(): total and the EXTENSION tag, spec 187)")
     args = ap.parse_args()
 
     duckdb, loads = artifacts(pathlib.Path(args.artifacts))
@@ -88,6 +94,22 @@ def main() -> int:
         wait_ready(duckdb, loads, args.port, server)
         time.sleep(1.0)
         baseline = rss_kib(server.pid)
+        pool_file = pathlib.Path(tempfile.mkdtemp(prefix="door-pool-")) / "pool.csv"
+        pool_running = [args.pool]
+        if args.pool:
+            # the server's own CLI answers the samples, into a file (its stdout pipe is read only at the end)
+            server.stdin.write(f".mode csv\n.headers off\n.output {pool_file}\n")
+            server.stdin.flush()
+
+            def sample_pool():
+                while pool_running[0]:
+                    server.stdin.write("SELECT sum(memory_usage_bytes)::BIGINT, coalesce(max(CASE WHEN tag = "
+                                       "'EXTENSION' THEN memory_usage_bytes END), 0)::BIGINT FROM duckdb_memory();\n")
+                    server.stdin.flush()
+                    time.sleep(0.1)
+
+            pool_thread = threading.Thread(target=sample_pool, daemon=True)
+            pool_thread.start()
         with Sampler(server.pid) as sampler:
             started = time.time()
             procs = []
@@ -129,6 +151,10 @@ def main() -> int:
                                              or out.strip().splitlines()[-3:] or ["(no output)"]),
                 })
             wall = time.time() - started
+        pool_running[0] = False
+        if args.pool:
+            pool_thread.join()
+            time.sleep(0.3)
     finally:
         server.kill()
         server.communicate(timeout=10)
@@ -146,6 +172,12 @@ def main() -> int:
             print(f"      client {r['client']} {r['outcome']} after {r['seconds']} s: {(r['error'] or ' | '.join(r['detail']))[:200]}")
     print(f"  wall {wall:.2f} s, server peak +{(sampler.peak - baseline) / 1024:.0f} MiB over "
           f"{baseline / 1024:.0f} MiB")
+    if args.pool:
+        rows = [ln.split(",") for ln in pool_file.read_text().splitlines() if ln.count(",") == 1] \
+            if pool_file.exists() else []
+        rows = [(int(a), int(b)) for a, b in rows if a.isdigit() and b.isdigit()]
+        print(f"  pool peak {max((a for a, _ in rows), default=0) / 2**20:.0f} MiB, of it the streams (EXTENSION) "
+              f"{max((b for _, b in rows), default=0) / 2**20:.0f} MiB, {len(rows)} samples")
     return 1 if failures else 0
 
 

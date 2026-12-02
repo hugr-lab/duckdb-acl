@@ -456,12 +456,14 @@ vector<PlatformView> BuildViews() {
 	    {"node_streams",
 	     PV::NODE,
 	     {{"budget_bytes", I},
-	      {"reserve_bytes", I},
-	      {"reserved_bytes", I},
+	      {"admit_bytes", I},
+	      {"held_bytes", I},
 	      {"producing", I},
 	      {"queued", I},
-	      {"refused", I}},
-	     "the stream budget of the quack doors (spec 080)"},
+	      {"refused", I},
+	      {"parked", I},
+	      {"forced", I}},
+	     "the quack doors' streams in the buffer pool (spec 080, 187)"},
 	    {"drain", PV::NODE, {{"draining", B}, {"sessions", I}}, "whether the node drains (spec 066)"},
 	    {"lineage_status",
 	     PV::NODE,
@@ -3280,9 +3282,10 @@ vector<vector<Value>> NodeRows(ClientContext &context, PolicyStore &store, const
 	// node_streams
 	auto streams = Field(root, "streams");
 	if (streams && duckdb_yyjson::yyjson_is_obj(streams)) {
-		rows.push_back({JsonBigint(Field(streams, "budget_bytes")), JsonBigint(Field(streams, "reserve_bytes")),
-		                JsonBigint(Field(streams, "reserved_bytes")), JsonBigint(Field(streams, "producing")),
-		                JsonBigint(Field(streams, "queued")), JsonBigint(Field(streams, "refused"))});
+		rows.push_back({JsonBigint(Field(streams, "budget_bytes")), JsonBigint(Field(streams, "admit_bytes")),
+		                JsonBigint(Field(streams, "held_bytes")), JsonBigint(Field(streams, "producing")),
+		                JsonBigint(Field(streams, "queued")), JsonBigint(Field(streams, "refused")),
+		                JsonBigint(Field(streams, "parked")), JsonBigint(Field(streams, "forced"))});
 	}
 	return rows;
 }

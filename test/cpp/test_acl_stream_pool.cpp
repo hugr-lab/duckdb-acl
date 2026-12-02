@@ -1,0 +1,246 @@
+// A quack stream's batches inside duckdb's buffer pool (spec 187): a sealed batch takes its bytes from the
+// pool before it is published, gives them back when its memory is freed, and a batch the pool refuses parks
+// its producer - except the batch its stream's client waits for next, which always gets in. The decision
+// (header-only) first, then the door: several clients read big results through a small budget and all of
+// them finish, with every byte back in the pool afterwards.
+// Build + run via `GEN=ninja make test-cpp`.
+
+#include "acl_test_util.hpp"
+
+#include "acl_stream_pool.hpp"
+
+#include <atomic>
+#include <fstream>
+#include <thread>
+#include <vector>
+
+using namespace duckdb;
+using namespace duckdb::acl;
+using namespace acl_test;
+
+namespace {
+
+const char *const TOKEN =
+    "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9zIiwiYXVkIjoiYXBp"
+    "Oi8vYWNsLXRlc3QiLCJleHAiOjQxMDI0NDQ4MDAsInN1YiI6InUiLCJyb2xlcyI6WyJhbmFseXN0Il0sInRpZCI6ImFjbWUifQ.C"
+    "2rTehH2D3jptrk0TWAepMNA5XjhgHBCEYVr1NzJm7xa7ygxGtgCV9NpejZV3FFT2ex7QaC5xaoFHy59n5VbOw8I9t5_5qUvGkbDu"
+    "SvyEYCLBlzdSczLOn7Su7k9rSIsMVvmbamtp_IhgyF1_ct0e1hm03Q2Vrm509omfcDvs9W8AyV9aPHUWui8bC-7hzw__gyiiZsRH"
+    "8PEqZr3JqSPL5FdHp54d7YdGkgMZAR-TkB68NhjvcEmIaNG4Dr2ncL78Brj21nwtTIo3HbeNmhKzUbEp0uwH_-XkV2kxkKQXc2Ty"
+    "sjble9-G50jiFYfciBfmh6rGkct3o-XcVwdC3YV1A";
+
+//! A pool stand-in: `room` bytes it gives, what it was asked to force
+struct FakePool {
+	idx_t room = 0;
+	idx_t forced = 0;
+	std::function<bool(idx_t)> Reserve() {
+		return [this](idx_t n) {
+			if (n > room) {
+				return false;
+			}
+			room -= n;
+			return true;
+		};
+	}
+	std::function<void(idx_t)> Force() {
+		return [this](idx_t n) {
+			forced += n;
+		};
+	}
+};
+
+bool FileExists(const std::string &path) {
+	std::ifstream file(path);
+	return file.good();
+}
+
+} // namespace
+
+int main(int argc, char *argv[]) {
+	std::string extension = argc > 1 ? argv[1] : "build/release/extension/acl/acl.duckdb_extension";
+	return RunMain("a quack stream's batches in the buffer pool (spec 187)", [&] {
+		using Admit = StreamPool::Admit;
+
+		Scenario("a batch the pool has room for is reserved and counted; a retry is not counted twice", [] {
+			StreamPool pool;
+			StreamPool::Stream stream;
+			FakePool fake;
+			fake.room = 100;
+			Check(pool.Decide(stream, 1, 40, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::RESERVED, "reserved");
+			Check(pool.Decide(stream, 1, 40, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::AGAIN,
+			      "the same batch again (the stream buffer said full) is admitted before");
+			Check(pool.Now().held == 40 && fake.room == 60, "counted once: " + std::to_string(pool.Now().held));
+			Check(!pool.Pressed(stream), "room: not pressed");
+			pool.Freed(stream, 1, 40);
+			Check(pool.Now().held == 0 && stream.pending.empty(), "dropped from the buffer unpopped: nothing held");
+		});
+
+		Scenario("no room: a batch behind a pending one parks; the one the client waits for gets in", [] {
+			StreamPool pool;
+			StreamPool::Stream stream;
+			FakePool fake;
+			fake.room = 50;
+			Check(pool.Decide(stream, 2, 40, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::RESERVED,
+			      "batch 2 (produced first, in parallel) reserved");
+			Check(pool.Decide(stream, 3, 40, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::PARKED,
+			      "batch 3: no room, and batch 2 waits for its client before it - parked");
+			Check(pool.Decide(stream, 1, 40, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::FORCED,
+			      "batch 1: no room, but the client waits for it and nothing was sent - it gets in");
+			Check(fake.forced == 40 && pool.Now().forced == 1 && pool.Now().parked == 1,
+			      "forced into the account, parked counted");
+			Check(pool.Pressed(stream), "the stream is marked: a cache keeping its payloads lets them go");
+		});
+
+		Scenario("a stream short of room is told so until a batch of it finds room again", [] {
+			StreamPool pool;
+			StreamPool::Stream stream;
+			FakePool fake;
+			Check(pool.Decide(stream, 1, 40, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::FORCED, "1 in");
+			Check(pool.ShortOfRoom(stream), "short of room: its window keeps one batch");
+			pool.Popped(stream, 1);
+			Check(pool.Decide(stream, 2, 40, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::FORCED,
+			      "1 sent: 2 is the head now, whatever was sent - the window bounds what the client holds");
+			fake.room = 100;
+			pool.Popped(stream, 2);
+			Check(pool.Decide(stream, 3, 40, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::RESERVED &&
+			          !pool.ShortOfRoom(stream) && pool.Pressed(stream),
+			      "room again: no longer short; still marked pressed for a cache");
+			pool.Freed(stream, 1, 40);
+			pool.Freed(stream, 2, 40);
+			pool.Freed(stream, 3, 40);
+			Check(pool.Now().held == 0, "all freed");
+		});
+
+		Scenario("the budget bounds what the streams hold together, whatever room the pool has", [] {
+			StreamPool pool;
+			StreamPool::Stream a;
+			StreamPool::Stream b;
+			FakePool fake;
+			fake.room = 1000;
+			Check(pool.Decide(a, 1, 60, 100, fake.Reserve(), fake.Force(), nullptr) == Admit::RESERVED, "a: in budget");
+			Check(pool.Decide(a, 2, 60, 100, fake.Reserve(), fake.Force(), nullptr) == Admit::PARKED,
+			      "a's next is past the budget and 1 waits before it: parked");
+			Check(pool.Decide(b, 1, 60, 100, fake.Reserve(), fake.Force(), nullptr) == Admit::FORCED,
+			      "b holds nothing: its first gets in past the budget - every stream makes progress");
+			Check(pool.Now().held == 120, "held 120 of a budget of 100: one batch past it per stream at most");
+		});
+
+		Scenario("a parked producer is woken by a pop and by a free", [] {
+			StreamPool pool;
+			StreamPool::Stream stream;
+			FakePool fake;
+			auto signal = make_shared_ptr<InterruptDoneSignalState>();
+			InterruptState interrupt {weak_ptr<InterruptDoneSignalState>(signal)};
+			Check(pool.Decide(stream, 1, 10, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::FORCED, "head in");
+			Check(pool.Decide(stream, 2, 10, 0, fake.Reserve(), fake.Force(), interrupt) == Admit::PARKED,
+			      "parked with its interrupt");
+			std::atomic<bool> woken {false};
+			std::thread waiter([&] {
+				signal->Await();
+				woken = true;
+			});
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			Check(!woken, "nothing wakes it before the pop");
+			pool.Popped(stream, 1);
+			waiter.join();
+			Check(woken, "the pop of the batch before it woke the parked producer");
+			Check(pool.Decide(stream, 2, 10, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::FORCED,
+			      "after the pop, the retry gets in as the head");
+			auto again = make_shared_ptr<InterruptDoneSignalState>();
+			InterruptState second {weak_ptr<InterruptDoneSignalState>(again)};
+			Check(pool.Decide(stream, 3, 10, 0, fake.Reserve(), fake.Force(), second) == Admit::PARKED,
+			      "3 waits behind 2");
+			std::thread freed([&] { again->Await(); });
+			pool.Freed(stream, 1, 10);
+			freed.join(); // returns only once the free woke it
+			// a state that cannot be called back is skipped, never thrown out of a free (a destructor)
+			StreamPool::Stream other;
+			pool.Decide(other, 1, 10, 0, fake.Reserve(), fake.Force(), nullptr);
+			InterruptState none;
+			Check(pool.Decide(other, 2, 10, 0, fake.Reserve(), fake.Force(), none) == Admit::PARKED, "parked again");
+			pool.Freed(other, 1, 10);
+			pool.Freed(stream, 2, 10);
+			Check(pool.Now().held == 0 && stream.pending.empty(), "all freed");
+		});
+
+		// --- the door ------------------------------------------------------------------------------
+		auto quack_ext = std::string("build/release/extension/quack/quack.duckdb_extension");
+		auto httpfs_ext = std::string("build/release/extension/httpfs/httpfs.duckdb_extension");
+		if (!FileExists(quack_ext) || !FileExists(httpfs_ext)) {
+			std::cout << "  note: no quack build, the door leg is skipped\n";
+			return;
+		}
+		DBConfig config;
+		config.SetOptionByName("allow_unsigned_extensions", Value::BOOLEAN(true));
+		DuckDB db(nullptr, &config);
+		Connection con(db);
+		Exec(con, "LOAD '" + extension + "'");
+		Exec(con, "LOAD '" + httpfs_ext + "'");
+		Exec(con, "LOAD '" + quack_ext + "'");
+		Exec(con, "ATTACH ':memory:' AS store");
+		Exec(con, "SELECT acl_use_db('store','acl',true)");
+		Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
+		Exec(con, "SET GLOBAL acl_jwks_locations = 'test/idp/'");
+		Exec(con, "SELECT acl_define_issuer('test/idp/s', '{\"url\": \"test/idp/s\", \"client\": {\"audiences\": "
+		          "[\"api://acl-test\"], \"roles_from\": [\"roles\"], \"attributes\": {\"tid\": \"tenant\"}}}')");
+		Exec(con, "ACL ADMIN CREATE VIRTUAL CATALOG c");
+		Exec(con, "ACL ADMIN CREATE VIRTUAL VIEW c.big AS SELECT i, md5(i::VARCHAR) AS h FROM range(2000000) t(i)");
+		Exec(con, "ACL ADMIN CREATE ROLE analyst");
+		Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN");
+		Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+		// small batches, and room in the budget for a few of them: the streams outrun it and park
+		Exec(con, "SET GLOBAL acl_quack_target_batch_bytes = 262144");
+		Exec(con, "SET GLOBAL acl_node_stream_budget = 1048576");
+		Exec(con, "SELECT acl_quack_serve('quack:localhost:31599', 'pool-server-token')");
+
+		Scenario("the door: clients reading past the budget all finish, and every byte goes back", [&] {
+			const int clients = 4;
+			std::vector<std::thread> threads;
+			std::atomic<int> right {0};
+			std::vector<std::string> errors(clients);
+			for (int c = 0; c < clients; c++) {
+				threads.emplace_back([&, c] {
+					Connection reader(db);
+					auto result = reader.Query("SELECT count(*), sum(i) FROM quack_query('quack:localhost:31599', "
+					                           "'SELECT * FROM big', token := '" +
+					                           std::string(TOKEN) + "')");
+					if (result->HasError()) {
+						errors[c] = result->GetError();
+						return;
+					}
+					auto count = result->Collection().GetValue(0, 0).GetValue<int64_t>();
+					auto sum = result->Collection().GetValue(1, 0).ToString();
+					if (count == 2000000 && sum == "1999999000000") {
+						right++;
+					} else {
+						errors[c] = "count " + std::to_string(count) + ", sum " + sum;
+					}
+				});
+			}
+			for (auto &thread : threads) {
+				thread.join();
+			}
+			std::string seen;
+			for (auto &error : errors) {
+				seen += error.empty() ? "" : error + "; ";
+			}
+			Check(right == clients, "every client read the whole result: " + seen);
+			auto load = con.Query("SELECT acl_node_load()::VARCHAR");
+			if (CheckOk(*load, "acl_node_load answers")) {
+				auto json = load->Collection().GetValue(0, 0).ToString();
+				Check(json.find("\"held_bytes\":0,") != std::string::npos,
+				      "no stream holds anything once they ended: " + json);
+				Check(json.find("\"parked\":0,") == std::string::npos,
+				      "and some batch waited for room on the way (the budget was a fraction of a result): " + json);
+			}
+			auto extension_bytes = con.Query("SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'");
+			if (CheckOk(*extension_bytes, "duckdb_memory answers")) {
+				Check(extension_bytes->RowCount() == 1 &&
+				          extension_bytes->Collection().GetValue(0, 0).GetValue<int64_t>() == 0,
+				      "the pool's EXTENSION account is back to 0: " +
+				          (extension_bytes->RowCount() ? extension_bytes->Collection().GetValue(0, 0).ToString()
+				                                       : std::string("no row")));
+			}
+		});
+		Exec(con, "SELECT acl_quack_stop('quack:localhost:31599')");
+	});
+}

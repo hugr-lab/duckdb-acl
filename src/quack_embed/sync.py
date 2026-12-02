@@ -138,6 +138,10 @@ PATCHES = {
             "\t\t\t\t} else {\n"
             "\t\t\t\t\tstatus = stream->buffer.TryPopClaimed(dense_index, entry);\n",
             "\t\t\t\t} else {\n"
+            "\t\t\t\t\t// acl (spec 187): a stream short of room in the pool keeps one batch in flight\n"
+            "\t\t\t\t\tif (acl::AclQuackPoolShort(*connection.duckdb_connection->context, stream)) {\n"
+            "\t\t\t\t\t\twindow->plan.Squeeze();\n"
+            "\t\t\t\t\t}\n"
             "\t\t\t\t\tauto answer = window->plan.Decide(dense_index, dense_ack, stream->prepare_batches);\n"
             "\t\t\t\t\tif (answer.kind == acl::AclFetchWindowPlan::Kind::GONE ||\n"
             "\t\t\t\t\t    answer.kind == acl::AclFetchWindowPlan::Kind::TOO_FAR) {\n"
@@ -157,6 +161,10 @@ PATCHES = {
             "\t\t\t\t\t} else {\n"
             "\t\t\t\t\t\tsource_index = answer.source;\n"
             "\t\t\t\t\t\tstatus = stream->buffer.TryPopClaimed(source_index, entry);\n"
+            "\t\t\t\t\t\tif (status == QuackClaimPopStatus::BATCH) {\n"
+            "\t\t\t\t\t\t\t// acl (spec 187): the batch no longer keeps a later one out of the pool\n"
+            "\t\t\t\t\t\t\tacl::AclQuackPoolPopped(*connection.duckdb_connection->context, stream, source_index);\n"
+            "\t\t\t\t\t\t}\n"
             "\t\t\t\t\t\tif (status == QuackClaimPopStatus::BATCH || status == QuackClaimPopStatus::FINISHED) {\n"
             "\t\t\t\t\t\t\twindow->plan.Answered(dense_index);\n"
             "\t\t\t\t\t\t}\n"
@@ -190,6 +198,23 @@ PATCHES = {
         (
             "\t\t\tstream->buffer.WaitForBatch(dense_index);\n",
             "\t\t\tstream->buffer.WaitForBatch(source_index);\n",
+        ),
+        # spec 187, the streams in duckdb's pool: PREPARE's inline drain pops batches too (the fetch emitter's
+        # patch below admits them), and a reconnect cache that keeps every payload lets them go once a batch
+        # of its stream got in only as its head - the owner, 2026-12-02: not kept, rather than the node's memory
+        (
+            "\t\t\t\tconsumed++;\n"
+            "\t\t\t\tinline_rows += entry.rows;\n",
+            "\t\t\t\tconsumed++;\n"
+            "\t\t\t\t// acl (spec 187): the batch no longer keeps a later one out of the pool\n"
+            "\t\t\t\tacl::AclQuackPoolPopped(*connection.duckdb_connection->context, stream, consumed);\n"
+            "\t\t\t\tinline_rows += entry.rows;\n",
+        ),
+        (
+            "\tif (max_cache_rows != 0 && cache->retained_rows > max_cache_rows) {\n",
+            "\t// acl (spec 187): or the pool had no room for its stream\n"
+            "\tif ((max_cache_rows != 0 && cache->retained_rows > max_cache_rows) ||\n"
+            "\t    acl::AclQuackPoolPressed(*connection.duckdb_connection->context, cache->stream)) {\n",
         ),
         # spec 079, the node's seats: a quack client reserves its read-ahead of the door's workers
         # (a thread per keep-alive connection), so past acl_quack_server_max_connections /
@@ -387,6 +412,70 @@ PATCHES = {
             "\tif (data.properties.return_type != StatementReturnType::QUERY_RESULT || stream->Bound()) {\n",
             "\tif (data.properties.return_type != StatementReturnType::QUERY_RESULT || stream->Bound() ||\n"
             "\t    acl::AclQuackRecordStatement(data.statement_type, data.physical_plan->Root())) {\n",
+        ),
+        # spec 187: a batch is in the pool's account while it is built and until it is admitted (no refusal: a builder
+        # cannot wait) - the producers see it against the budget and park sooner
+        (
+            "struct QuackPreparedFetchBatch : public QuackPreparedBatch {\n"
+            "\tQuackFetchPayload entry;\n",
+            "struct QuackPreparedFetchBatch : public QuackPreparedBatch {\n"
+            "\tQuackFetchPayload entry;\n"
+            "\t// acl (spec 187): the batch's bytes in the pool until it is admitted\n"
+            "\tunique_ptr<acl::AclQuackPoolGrowth> acl_growth;\n",
+        ),
+        (
+            "\t\tstager.Append(chunk, [&](DataChunk &full) { writer->AppendChunk(full); });\n"
+            "\t}\n",
+            "\t\tstager.Append(chunk, [&](DataChunk &full) { writer->AppendChunk(full); });\n"
+            "\t\t// acl (spec 187): the batch's bytes in the pool while it is built\n"
+            "\t\tif (!acl_growth) {\n"
+            "\t\t\tacl_growth = acl::AclQuackPoolGrowthFor(context);\n"
+            "\t\t}\n"
+            "\t\tif (acl_growth) {\n"
+            "\t\t\tacl_growth->Track(writer->AllocatedBytes());\n"
+            "\t\t}\n"
+            "\t}\n",
+        ),
+        (
+            "\t\tprepared->entry.rows = rows;\n",
+            "\t\tprepared->entry.rows = rows;\n"
+            "\t\tprepared->acl_growth = std::move(acl_growth);\n"
+            "\t\tif (prepared->acl_growth) {\n"
+            "\t\t\tprepared->acl_growth->Track(prepared->entry.payload->GetCapacity());\n"
+            "\t\t}\n",
+        ),
+        (
+            "\tQuackChunkStager stager;\n"
+            "\tidx_t rows = 0;\n"
+            "};\n",
+            "\tQuackChunkStager stager;\n"
+            "\tidx_t rows = 0;\n"
+            "\tunique_ptr<acl::AclQuackPoolGrowth> acl_growth;\n"
+            "};\n",
+        ),
+        # spec 187: a sealed batch takes its bytes from duckdb's pool before it is published - no room parks the
+        # producing task as a full stream buffer does (the batch the client waits for next always gets in), and the
+        # payload gives the bytes back when it is freed; a batch the buffer drops no longer counts as pending
+        (
+            "\t\tauto bytes = entry.payload_size;\n"
+            "\t\tif (stream->buffer.TryPushBatch(dense_index, entry, bytes, interrupt) == QuackPushStatus::NO_CAPACITY) {\n"
+            "\t\t\treturn false;\n"
+            "\t\t}\n",
+            "\t\t// acl (spec 187): the batch's bytes come from duckdb's pool first\n"
+            "\t\tauto &acl_growth = static_cast<QuackPreparedFetchBatch &>(*batch).acl_growth;\n"
+            "\t\tif (!acl::AclQuackPoolAdmit(context, stream, dense_index, entry.payload, interrupt, acl_growth.get())) {\n"
+            "\t\t\treturn false;\n"
+            "\t\t}\n"
+            "\t\t// the admitted batch carries its own reservation now\n"
+            "\t\tacl_growth.reset();\n"
+            "\t\tauto bytes = entry.payload_size;\n"
+            "\t\tauto pushed = stream->buffer.TryPushBatch(dense_index, entry, bytes, interrupt);\n"
+            "\t\tif (pushed == QuackPushStatus::NO_CAPACITY) {\n"
+            "\t\t\treturn false;\n"
+            "\t\t}\n"
+            "\t\tif (pushed == QuackPushStatus::DROPPED) {\n"
+            "\t\t\tacl::AclQuackPoolPopped(context, stream, dense_index);\n"
+            "\t\t}\n",
         ),
     ],
 }

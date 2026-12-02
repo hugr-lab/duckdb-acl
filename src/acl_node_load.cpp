@@ -284,15 +284,18 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 		}
 		quack = "{\"slots\":" + std::to_string(slots) + ",\"per_client\":" + std::to_string(per_client) +
 		        ",\"seats\":" + std::to_string(seats) + ",\"doors\":[" + doors + "]}";
-		// spec 080: the stream budget - what producing quack statements reserve, and who waits for room
+		// spec 080 / 187: the streams in duckdb's pool - what they hold, the line before a stream starts, and the
+		// batches that waited for room or got in only as their stream's head
 		auto budget = AclNodeStreamBudget(db);
-		auto reserve = AclQuackStreamReserve(db);
-		auto now = store.stream_budget.Now();
-		stream_room = stream_room && now.queued == 0 && (now.reserved == 0 || now.reserved + reserve <= budget);
-		streams = "{\"budget_bytes\":" + std::to_string(budget) + ",\"reserve_bytes\":" + std::to_string(reserve) +
-		          ",\"reserved_bytes\":" + std::to_string(now.reserved) +
-		          ",\"producing\":" + std::to_string(now.producing) + ",\"queued\":" + std::to_string(now.queued) +
-		          ",\"refused\":" + std::to_string(now.refused) + "}";
+		auto admit = AclQuackStreamAdmitBytes(db);
+		auto line = store.stream_budget.Now();
+		auto pool = store.stream_pool->Now();
+		stream_room =
+		    stream_room && line.queued == 0 && (line.producing == 0 || (line.producing + 1) * admit <= budget);
+		streams = "{\"budget_bytes\":" + std::to_string(budget) + ",\"admit_bytes\":" + std::to_string(admit) +
+		          ",\"held_bytes\":" + std::to_string(pool.held) + ",\"producing\":" + std::to_string(line.producing) +
+		          ",\"queued\":" + std::to_string(line.queued) + ",\"refused\":" + std::to_string(line.refused) +
+		          ",\"parked\":" + std::to_string(pool.parked) + ",\"forced\":" + std::to_string(pool.forced) + "}";
 	}
 #endif
 	// spec 140: the served doors' certificates - when each expires, when its pair was taken, and the class

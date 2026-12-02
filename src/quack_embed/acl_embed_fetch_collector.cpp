@@ -27,6 +27,8 @@ namespace duckdb {
 //! A fragment serialized into a FETCH_RESPONSE payload. It has no dense index yet.
 struct QuackPreparedFetchBatch : public QuackPreparedBatch {
 	QuackFetchPayload entry;
+	// acl (spec 187): the batch's bytes in the pool until it is admitted
+	unique_ptr<acl::AclQuackPoolGrowth> acl_growth;
 };
 
 //! The accumulation buffer IS the wire body: the FETCH handler writes the header and replies.
@@ -38,6 +40,13 @@ public:
 	void Append(ClientContext &context, DataChunk &chunk) override {
 		rows += chunk.size();
 		stager.Append(chunk, [&](DataChunk &full) { writer->AppendChunk(full); });
+		// acl (spec 187): the batch's bytes in the pool while it is built
+		if (!acl_growth) {
+			acl_growth = acl::AclQuackPoolGrowthFor(context);
+		}
+		if (acl_growth) {
+			acl_growth->Track(writer->AllocatedBytes());
+		}
 	}
 
 	idx_t SizeBytes() const override {
@@ -56,6 +65,10 @@ public:
 		prepared->entry.payload_size = sealed.payload_size;
 		prepared->entry.chunk_count = sealed.chunk_count;
 		prepared->entry.rows = rows;
+		prepared->acl_growth = std::move(acl_growth);
+		if (prepared->acl_growth) {
+			prepared->acl_growth->Track(prepared->entry.payload->GetCapacity());
+		}
 		return std::move(prepared);
 	}
 
@@ -63,6 +76,7 @@ private:
 	unique_ptr<QuackChunkPayloadWriter> writer;
 	QuackChunkStager stager;
 	idx_t rows = 0;
+	unique_ptr<acl::AclQuackPoolGrowth> acl_growth;
 };
 
 // Publishes sealed payloads under their dense index. A full buffer parks the producing task, not
@@ -87,9 +101,20 @@ public:
 			ThreadUtil::SleepMs(random.NextRandomInteger(0, NumericCast<uint32_t>(debug_delay_ms)));
 		}
 		auto &entry = static_cast<QuackPreparedFetchBatch &>(*batch).entry;
-		auto bytes = entry.payload_size;
-		if (stream->buffer.TryPushBatch(dense_index, entry, bytes, interrupt) == QuackPushStatus::NO_CAPACITY) {
+		// acl (spec 187): the batch's bytes come from duckdb's pool first
+		auto &acl_growth = static_cast<QuackPreparedFetchBatch &>(*batch).acl_growth;
+		if (!acl::AclQuackPoolAdmit(context, stream, dense_index, entry.payload, interrupt, acl_growth.get())) {
 			return false;
+		}
+		// the admitted batch carries its own reservation now
+		acl_growth.reset();
+		auto bytes = entry.payload_size;
+		auto pushed = stream->buffer.TryPushBatch(dense_index, entry, bytes, interrupt);
+		if (pushed == QuackPushStatus::NO_CAPACITY) {
+			return false;
+		}
+		if (pushed == QuackPushStatus::DROPPED) {
+			acl::AclQuackPoolPopped(context, stream, dense_index);
 		}
 		batch.reset();
 		return true;
