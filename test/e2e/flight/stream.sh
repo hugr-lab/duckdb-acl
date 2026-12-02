@@ -38,6 +38,8 @@ trap cleanup EXIT INT TERM
 
 {
 	echo "LOAD '$ACL_EXT';"
+	# spec 188: the largest message the door receives - read when the door is served, so set before the bootstrap
+	echo "SET GLOBAL acl_flight_max_message_bytes = 4194304;"
 	sed "s|\${ACL_E2E_URI}|$URI|g" "$HERE/bootstrap.sql"
 	# the result the tests pull from: 200M rows nobody stores, each with a cast to make the scan cost
 	# something - a full materialization would take seconds and gigabytes, a stream answers at once
@@ -287,6 +289,11 @@ for _ in $(seq 1 80); do
 	sleep 0.1
 done
 grep -q "^stalled" "$TMP/stall.out" || { cat "$TMP/stall.out" >&2; fail "the stalled load never started"; }
+# spec 188: the batch the scan holds while it waits for the next one is the pool's
+held="$(server_says "SELECT value FROM acl_metrics() WHERE name = 'acl.ingest.held_bytes'")"
+[ "${held:-0}" -gt 0 ] || fail "the stalled load's batch is not counted in the pool: $held"
+pooled="$(server_says "SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'")"
+[ "${pooled:-0}" -ge "$held" ] || fail "duckdb_memory() does not show the ingest's $held bytes: $pooled"
 killed="$(server_says "SELECT count(*) FROM (SELECT acl_session_kill(id) AS k FROM (SELECT unnest(regexp_extract_all(acl_sessions(), '\"id\":\s*\"([^\"]+)\"', 1)) AS id)) WHERE k")"
 [ "${killed:-0}" -ge 1 ] || fail "no session was killed: $killed"
 for _ in $(seq 1 40); do
@@ -321,5 +328,27 @@ stored="$(server_says "SELECT count(*) FROM memory.main.orders WHERE id >= 70000
 [ "$stored" = "0" ] || fail "the load killed while sending left $stored rows"
 echo "SET GLOBAL acl_flight_ingest_idle = 300;" >&3
 echo "  pass a killed session ends the load it was waiting on, and one that keeps sending"
+
+# --- spec 188: a received batch is bounded, and its bytes are the pool's while duckdb holds it --------
+# 4 columns x 8 bytes a row (the strings' offsets and data as much): 100k rows ~3.2 MB, under the door's 4 MiB
+got="$(ACL_BULK_ROWS=100000 client bulk orders)"
+echo "$got" | grep -q "'loaded': 100000" || fail "a batch under acl_flight_max_message_bytes was not loaded: $got"
+stored="$(server_says "SELECT count(*) FROM memory.main.orders WHERE id >= 8000000")"
+[ "$stored" = "100000" ] || fail "the batch under the bound stored $stored rows"
+# ...and one past it never reaches the door: gRPC refuses the message
+got="$(ACL_BULK_ROWS=200000 ACL_INGEST_BASE=9000000 client bulk orders)"
+echo "$got" | grep -qi "larger than max" || fail "a batch past acl_flight_max_message_bytes was not refused: $got"
+stored="$(server_says "SELECT count(*) FROM memory.main.orders WHERE id >= 9000000")"
+[ "$stored" = "0" ] || fail "the refused batch stored $stored rows"
+# every load is over: no byte stays counted
+for _ in $(seq 1 20); do
+	held="$(server_says "SELECT value FROM acl_metrics() WHERE name = 'acl.ingest.held_bytes'")"
+	[ "$held" = "0" ] && break
+	sleep 0.25
+done
+[ "$held" = "0" ] || fail "the ingests left $held bytes counted in the pool"
+pooled="$(server_says "SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'")"
+[ "$pooled" = "0" ] || fail "duckdb_memory() still counts $pooled EXTENSION bytes after every load"
+echo "  pass a batch past acl_flight_max_message_bytes is refused; a load's batches are the pool's until freed"
 
 echo "PASS: the door streams, and hears a client that stops"

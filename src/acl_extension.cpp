@@ -145,6 +145,20 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "acl: seconds a Flight bulk ingest may wait for its next batch before the load rolls "
 	                          "back and the session is free (0 = no limit: it waits for the client)",
 	                          LogicalType::BIGINT, Value::BIGINT(300), nullptr, SetScope::GLOBAL);
+	// spec 188: Arrow lifts gRPC's bound on a received message; a client's batch is held whole while it is read, so
+	// the door bounds it again (read when a door is served)
+	config.AddExtensionOption(
+	    "acl_flight_max_message_bytes",
+	    "acl: the largest message a Flight door receives, in bytes - a bigger batch is refused by gRPC (0 = no "
+	    "limit; read when the door is served)",
+	    LogicalType::BIGINT, Value::BIGINT(64LL * 1024 * 1024),
+	    [](ClientContext &, SetScope, Value &value) {
+		    auto bytes = value.IsNull() ? -1 : value.GetValue<int64_t>();
+		    if (bytes < 0 || bytes > NumericLimits<int32_t>::Maximum()) {
+			    throw InvalidInputException("acl_flight_max_message_bytes is between 0 (no limit) and 2147483647");
+		    }
+	    },
+	    SetScope::GLOBAL);
 	// spec 175: the critical memory level - past this share of memory_limit or of max_temp_directory_size the load
 	// report admits no new session or stream (the front seats a new client on another node)
 	config.AddExtensionOption(
@@ -486,6 +500,22 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		hooks->Gauges().Register("acl.streams.forced", {}, "{batch}",
 		                         "stream batches admitted over the pool as their stream's head (spec 187)",
 		                         streams("forced"));
+		// spec 188: the Flight ingests' received batches in the pool
+		auto ingest = [weak_store](bool forced) {
+			return [weak_store, forced]() -> int64_t {
+				auto locked = weak_store.lock();
+				if (!locked) {
+					return 0;
+				}
+				return forced ? locked->ingest_pool->forced.load() : locked->ingest_pool->held.load();
+			};
+		};
+		hooks->Gauges().Register("acl.ingest.held_bytes", {}, "By",
+		                         "bytes the Flight ingests' received batches hold in the buffer pool (spec 188)",
+		                         ingest(false));
+		hooks->Gauges().Register("acl.ingest.forced", {}, "{batch}",
+		                         "Flight ingest batches counted over the pool: it had no room when they arrived",
+		                         ingest(true));
 		hooks->Gauges().Register("acl.sessions.observer_slow", {}, "{call}",
 		                         "session observer calls slower than 100 ms (a client's connect waits on an open)",
 		                         read(&acl::SessionNotifier::Slow));

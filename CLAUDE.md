@@ -403,6 +403,11 @@ given back when its memory goes (`AclPooledPayload`); no room parks the producin
 fetch window to one batch; `acl_node_stream_budget` is the streams' share (½, held to ¾ of the limit); spec 080's line
 admits a statement when (producing + 1) × its promise ((threads + 1) × batch) fits; `acl_quack_stream_reserve_bytes`
 gone; `streams` reports `admit_bytes`, `held_bytes`, `parked`, `forced`.
+**Spec 188 - a Flight ingest's batches**: `acl_flight_max_message_bytes` (GLOBAL, 64 MiB, 0 = none; read at serve)
+is set on the gRPC builder by `builder_hook` (Arrow lifts it to -1 before the hook) - a bigger message is gRPC's
+`RESOURCE_EXHAUSTED`; each exported batch is counted in the pool (`IngestPool`: `ReserveMemory`, else forced - it
+has arrived, nothing waits: the arrow scan's lock freezes the load's own batches) until duckdb releases its array (the
+release wrapped, `IngestPooledArray`); gauges `acl.ingest.held_bytes` / `.forced`; helpers `acl_pool_bytes.hpp`.
 **Spec 084**: the doors' registry (`Servers()`) is never destroyed - a door's connections hold its
 instance, and a static map tore the instance down among the static destructors (an attached quack
 client's curl destructor on a dead mutex, abort); at exit an `atexit` stops accepting, nothing more,
