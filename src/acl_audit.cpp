@@ -68,6 +68,9 @@ AuditPipeline::AuditPipeline(shared_ptr<AuditHooks> hooks_p) : hooks(std::move(h
 		std::lock_guard<std::mutex> guard(ring_lock);
 		return int64_t(ring.size());
 	});
+	hooks->Gauges().Register("acl.audit.held_bytes", {}, "By",
+	                         "bytes the audit's queue and rings hold in the buffer pool (spec 190)",
+	                         [this]() { return pool.Held(); });
 }
 
 AuditPipeline::~AuditPipeline() {
@@ -75,12 +78,14 @@ AuditPipeline::~AuditPipeline() {
 	// (a shared_ptr<AuditHooks> of its own) must not be handed freed memory by a later snapshot
 	hooks->Gauges().Remove("acl.audit.queue_fill");
 	hooks->Gauges().Remove("acl.audit.ring_fill");
+	hooks->Gauges().Remove("acl.audit.held_bytes");
 	Stop();
 }
 
 void AuditPipeline::Attach(DatabaseInstance &db_p) {
 	db = db_p.shared_from_this();
-	node = HostPid(); // the fallback; acl_node_id is read per event, so a SET after load takes effect
+	pool.Attach(db_p); // spec 190
+	node = HostPid();  // the fallback; acl_node_id is read per event, so a SET after load takes effect
 }
 
 string AuditPipeline::Setting(const char *name, const string &fallback) {
@@ -165,8 +170,11 @@ int64_t AuditPipeline::Emit(AuditEvent event) {
 	auto configured = Setting("acl_node_id", "");
 	event.node = configured.empty() ? node : configured;
 	auto cap = SettingInt("acl_audit_queue", 10000);
+	auto bytes_cap = SettingInt("acl_audit_queue_bytes", 64 * 1024 * 1024);
 	ring_cap = SettingInt("acl_audit_buffer", 10000);
+	ring_bytes_cap = SettingInt("acl_audit_buffer_bytes", 64 * 1024 * 1024);
 	lineage_cap = SettingInt("acl_lineage_buffer", 1000);
+	lineage_bytes_cap = SettingInt("acl_lineage_buffer_bytes", 16 * 1024 * 1024);
 	OpenFileIfNeeded(Setting("acl_audit_sink", ""));
 	// what a caller could have made long is bounded here, once, for every sink: a refusal's text
 	// and the trace ids (the reason's content was already decided by its code, AuditReasonText)
@@ -178,12 +186,32 @@ int64_t AuditPipeline::Emit(AuditEvent event) {
 		dropped++;
 		hooks->Counters().Add("acl.audit.dropped", {{"where", "rate_limit"}});
 	}
+	// spec 190: the event's weight is the pool's while the queue or a ring keeps it. Reserved here, on the emitting
+	// thread (inside the instance): the pool evicts its caches for it, and with no room the event is dropped and
+	// counted like a full queue's - the audit never takes the memory a query needs. Off the instance (its teardown
+	// emits the last session closes) it is counted without a refusal.
+	auto bytes = AuditEventBytes(event);
+	{
+		auto instance = db.lock();
+		if (!instance) {
+			pool.Add(bytes);
+		} else if (!pool.Reserve(*instance, bytes)) {
+			dropped++;
+			hooks->Counters().Add("acl.audit.dropped", {{"where", "pool"}});
+			if (event.kind == "lineage") {
+				hooks->Counters().Add("acl.lineage.dropped", {});
+			}
+			return 0;
+		}
+	}
 	{
 		std::lock_guard<std::mutex> guard(queue_lock);
 		if (stopping) {
+			pool.Release(bytes);
 			return 0;
 		}
-		if (cap > 0 && int64_t(queue.size()) >= cap) {
+		if ((cap > 0 && int64_t(queue.size()) >= cap) || (bytes_cap > 0 && int64_t(queue_bytes + bytes) > bytes_cap)) {
+			pool.Release(bytes);
 			dropped++;
 			hooks->Counters().Add("acl.audit.dropped", {{"where", "queue"}});
 			if (event.kind == "lineage") {
@@ -196,6 +224,7 @@ int64_t AuditPipeline::Emit(AuditEvent event) {
 		event.seq = ++seq;
 		assigned = event.seq;
 		queue.push_back(std::move(event));
+		queue_bytes += bytes;
 		enqueued++;
 		if (!worker.joinable()) {
 			// started on the first event; a thread the platform refuses costs this event, never the
@@ -204,6 +233,8 @@ int64_t AuditPipeline::Emit(AuditEvent event) {
 				worker = std::thread([this]() { Run(); });
 			} catch (std::exception &) {
 				queue.pop_back();
+				queue_bytes -= bytes;
+				pool.Release(bytes);
 				enqueued--;
 				dropped++;
 				hooks->Counters().Add("acl.audit.dropped", {{"where", "queue"}});
@@ -254,6 +285,7 @@ bool AuditPipeline::AdmitDenial(const AuditEvent &event, int64_t per_second) {
 void AuditPipeline::Run() {
 	while (true) {
 		AuditEvent event;
+		idx_t bytes;
 		{
 			std::unique_lock<std::mutex> guard(queue_lock);
 			queue_cv.wait(guard, [this]() { return !queue.empty() || stopping; });
@@ -262,6 +294,8 @@ void AuditPipeline::Run() {
 				dropped += int64_t(queue.size());
 				hooks->Counters().Add("acl.audit.dropped", {{"where", "queue"}}, int64_t(queue.size()));
 				queue.clear();
+				pool.Release(queue_bytes);
+				queue_bytes = 0;
 			}
 			if (queue.empty()) {
 				drained_cv.notify_all();
@@ -269,8 +303,10 @@ void AuditPipeline::Run() {
 			}
 			event = std::move(queue.front());
 			queue.pop_front();
+			bytes = AuditEventBytes(event); // as Emit weighed it: sizes, never capacities
+			queue_bytes -= bytes;
 		}
-		Handle(event);
+		Handle(event, bytes);
 		{
 			std::lock_guard<std::mutex> guard(queue_lock);
 			handled++;
@@ -364,12 +400,13 @@ void AuditPipeline::Count(const AuditEvent &event) {
 	}
 }
 
-void AuditPipeline::Handle(const AuditEvent &event) {
+void AuditPipeline::Handle(const AuditEvent &event, idx_t bytes) {
 	// counted whatever the level: metrics are a state of the node, audit is a record of it
 	Count(event);
 	// the level decided what is recorded where the event was emitted (the session's own level is
 	// known there); an unrecorded event stops here - no sink, no ring, no file
 	if (!event.recorded) {
+		pool.Release(bytes);
 		return;
 	}
 	if (event.kind == "lineage") {
@@ -385,12 +422,20 @@ void AuditPipeline::Handle(const AuditEvent &event) {
 			}
 		}
 		auto lineage_limit = lineage_cap.load();
+		auto lineage_bytes = lineage_bytes_cap.load();
 		if (lineage_limit > 0) {
 			std::lock_guard<std::mutex> guard(ring_lock);
 			lineage_ring.push_back(event);
-			while (int64_t(lineage_ring.size()) > lineage_limit) {
+			lineage_ring_bytes += bytes;
+			while (!lineage_ring.empty() && (int64_t(lineage_ring.size()) > lineage_limit ||
+			                                 (lineage_bytes > 0 && int64_t(lineage_ring_bytes) > lineage_bytes))) {
+				auto oldest = AuditEventBytes(lineage_ring.front());
+				lineage_ring_bytes -= oldest;
+				pool.Release(oldest);
 				lineage_ring.pop_front();
 			}
+		} else {
+			pool.Release(bytes);
 		}
 		return;
 	}
@@ -402,14 +447,21 @@ void AuditPipeline::Handle(const AuditEvent &event) {
 		}
 	}
 	auto cap = ring_cap.load();
+	auto bytes_cap = ring_bytes_cap.load();
 	if (cap > 0) {
 		std::lock_guard<std::mutex> guard(ring_lock);
 		ring.push_back(event);
-		while (int64_t(ring.size()) > cap) {
+		ring_bytes += bytes;
+		while (!ring.empty() && (int64_t(ring.size()) > cap || (bytes_cap > 0 && int64_t(ring_bytes) > bytes_cap))) {
+			auto oldest = AuditEventBytes(ring.front());
+			ring_bytes -= oldest;
+			pool.Release(oldest);
 			ring.pop_front();
 			dropped++;
 			hooks->Counters().Add("acl.audit.dropped", {{"where", "ring"}});
 		}
+	} else {
+		pool.Release(bytes);
 	}
 	WriteFile(event);
 }
@@ -615,6 +667,78 @@ string AuditPlanJson(const vector<AuditPlanNode> &plan) {
 		       ",\"dynamic_filters\":" + (n.dynamic_filters ? "true" : "false") + "}";
 	}
 	return out + "]";
+}
+
+namespace {
+
+idx_t FieldBytes(const AuditLineageField &field) {
+	idx_t bytes = sizeof(AuditLineageField) + field.name.size() + field.type.size();
+	for (auto &child : field.fields) {
+		bytes += FieldBytes(child);
+	}
+	return bytes;
+}
+
+idx_t LineageBytes(const AuditLineage &lineage) {
+	idx_t bytes = sizeof(AuditLineage) + lineage.event_type.size() + lineage.run_id.size() + lineage.job_ns.size() +
+	              lineage.job_name.size() + lineage.sql.size() + lineage.dialect.size() + lineage.client.size() +
+	              lineage.issuer.size() + lineage.subject.size() + lineage.node_group.size();
+	for (auto *ref : {&lineage.parent, &lineage.root_parent}) {
+		bytes += ref->ns.size() + ref->job.size() + ref->run_id.size();
+	}
+	for (auto &role : lineage.roles) {
+		bytes += sizeof(string) + role.size();
+	}
+	bytes += (lineage.inputs.size() + lineage.outputs.size()) * sizeof(int32_t);
+	for (auto &dataset : lineage.datasets) {
+		bytes += sizeof(AuditLineageDataset) + dataset.ns.size() + dataset.name.size() + dataset.dataset_type.size() +
+		         dataset.lifecycle.size();
+		for (auto &field : dataset.schema) {
+			bytes += FieldBytes(field);
+		}
+		for (auto &symlink : dataset.symlinks) {
+			bytes += sizeof(AuditLineageSymlink) + symlink.ns.size() + symlink.name.size() + symlink.type.size();
+		}
+		for (auto &tag : dataset.tags) {
+			bytes += sizeof(AuditLineageTag) + tag.key.size() + tag.value.size() + tag.field.size();
+		}
+	}
+	for (auto &edge : lineage.edges) {
+		bytes += sizeof(AuditLineageEdge) + edge.target_field.size() + edge.source_field.size() + edge.type.size() +
+		         edge.subtype.size();
+	}
+	return bytes;
+}
+
+} // namespace
+
+idx_t AuditEventBytes(const AuditEvent &event) {
+	// sizes, never capacities: a ring's copy weighs what the queued event weighed
+	idx_t bytes = sizeof(AuditEvent) + event.node.size() + event.door.size() + event.session.size() +
+	              event.kind.size() + event.statement.size() + event.reason_code.size() + event.reason.size() +
+	              event.correlation_id.size() + event.traceparent.size() + event.detail.size();
+	auto &principal = event.principal;
+	bytes +=
+	    principal.subject.size() + principal.issuer.size() + principal.ingest_stream.size() + principal.session.size();
+	for (auto &role : principal.roles) {
+		bytes += sizeof(string) + role.size();
+	}
+	for (auto &claim : principal.claims) {
+		bytes += 2 * sizeof(string) + claim.first.size() + claim.second.size() + 32; // a node of the map
+	}
+	for (auto &object : event.objects) {
+		bytes += sizeof(AuditObject) + object.name.size() + object.capability.size();
+	}
+	for (auto &source : event.sources) {
+		bytes += sizeof(AuditSource) + source.source.size() + source.kind.size();
+	}
+	for (auto &node : event.plan) {
+		bytes += sizeof(AuditPlanNode) + node.type.size() + node.kind.size() + node.source.size();
+	}
+	if (event.lineage) {
+		bytes += LineageBytes(*event.lineage);
+	}
+	return bytes;
 }
 
 string AuditEventJson(const AuditEvent &event) {

@@ -347,8 +347,9 @@ for _ in $(seq 1 20); do
 	sleep 0.25
 done
 [ "$held" = "0" ] || fail "the ingests left $held bytes counted in the pool"
-pooled="$(server_says "SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'")"
-[ "$pooled" = "0" ] || fail "duckdb_memory() still counts $pooled EXTENSION bytes after every load"
+# spec 190: the tag also counts what the registries and the audit keep - no ingest's byte is the rest
+pooled="$(server_says "SELECT ((SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION') - (SELECT sum(value) FROM acl_metrics() WHERE name IN ('acl.audit.held_bytes', 'acl.registries.held_bytes')))::BIGINT")"
+[ "$pooled" = "0" ] || fail "duckdb_memory() still counts $pooled EXTENSION bytes of the loads after every load"
 echo "  pass a batch past acl_flight_max_message_bytes is refused; a load's batches are the pool's until freed"
 
 echo "PASS: the door streams, and hears a client that stops"

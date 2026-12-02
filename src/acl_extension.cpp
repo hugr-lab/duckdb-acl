@@ -125,6 +125,15 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("acl_audit_queue",
 	                          "acl: events waiting for the audit thread before new ones are dropped and counted",
 	                          LogicalType::BIGINT, Value::BIGINT(10000), nullptr, SetScope::GLOBAL);
+	// spec 190: beside each count, a bound in bytes - what the queue and the ring keep is counted in the buffer pool
+	config.AddExtensionOption("acl_audit_buffer_bytes",
+	                          "acl: bytes the audit ring may hold, counted in the buffer pool; the oldest events go "
+	                          "past it (0 = the count alone)",
+	                          LogicalType::BIGINT, Value::BIGINT(64 * 1024 * 1024), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("acl_audit_queue_bytes",
+	                          "acl: bytes of events waiting for the audit thread, counted in the buffer pool; past "
+	                          "it new events are dropped and counted (0 = the count alone)",
+	                          LogicalType::BIGINT, Value::BIGINT(64 * 1024 * 1024), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("acl_audit_sink",
 	                          "acl: a path or URI the audit appends one JSON line per event to ('' = none); read "
 	                          "through duckdb's filesystem, so an object store rides httpfs",
@@ -387,6 +396,9 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 
 	// one policy store per database instance, shared by the parser override and the admin functions
 	auto store = make_shared_ptr<acl::PolicyStore>();
+	// spec 190: the registries count what they keep in this instance's pool, from their first entry
+	store->principal_texts.pool.Attach(db);
+	store->write_guards.pool.Attach(db);
 	acl::RegisterQuackOidcProvider(loader);   // spec 061: CREATE SECRET (TYPE quack, PROVIDER oidc, ...)
 	acl::RegisterIdentitySecretTypes(loader); // spec 095: the oidc_issuer / oidc_client secret types
 	acl::RegisterAclParser(config, store);
@@ -516,6 +528,15 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		hooks->Gauges().Register("acl.ingest.forced", {}, "{batch}",
 		                         "Flight ingest batches counted over the pool: it had no room when they arrived",
 		                         ingest(true));
+		// spec 190: what the store's registries keep in the pool (the audit's queue and rings: acl.audit.held_bytes)
+		hooks->Gauges().Register("acl.registries.held_bytes", {}, "By",
+		                         "bytes the principal texts and the write guards hold in the buffer pool (spec 190)",
+		                         [weak_store]() -> int64_t {
+			                         auto locked = weak_store.lock();
+			                         return locked
+			                                    ? locked->principal_texts.pool.Held() + locked->write_guards.pool.Held()
+			                                    : 0;
+		                         });
 		hooks->Gauges().Register("acl.sessions.observer_slow", {}, "{call}",
 		                         "session observer calls slower than 100 ms (a client's connect waits on an open)",
 		                         read(&acl::SessionNotifier::Slow));

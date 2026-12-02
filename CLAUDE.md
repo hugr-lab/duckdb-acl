@@ -416,6 +416,13 @@ templates (`acl_select_template` / `acl_expr_template`) are `ObjectCache` entrie
 `NewCacheEpoch` at every version adopted - the old entries are never read again; `CacheKey` / `Kept` / `Keep`, which
 keeps nothing computed across a change); the count bounds of those caches gone, the small ones keep theirs. The load
 report's `memory` adds `extension` / `object_cache` (`platform.node_load` `memory_extension` / `memory_object_cache`).
+**Spec 190 - what the registries and the events keep, in the pool**: `PoolHeld` (`acl_pool_bytes.hpp`: holds DBConfig's
+`shared_ptr<BufferPool>`, never the instance; `Add` counts without a refusal, `Reserve` through the instance, `Release`
+from any thread, the rest given back when it goes) counts under `EXTENSION`, never evicted: `principal_texts` (now 64 MiB
+too, `PrincipalText::Bytes`) and `write_guards` (counted, forced; gauge `acl.registries.held_bytes`); the audit's queue and both rings (`AuditEventBytes`,
+sizes only so a ring's copy weighs the same; `acl_audit_queue_bytes` / `acl_audit_buffer_bytes` 64 MiB,
+`acl_lineage_buffer_bytes` 16 MiB; reserved in `Emit` - no room = dropped `where=pool`; gauge `acl.audit.held_bytes`);
+the lineage worker's queue (a run = its statement text x 16 + 1 KiB, 64 MiB, reserved at `Push`).
 **Spec 084**: the doors' registry (`Servers()`) is never destroyed - a door's connections hold its
 instance, and a static map tore the instance down among the static destructors (an attached quack
 client's curl destructor on a dead mutex, abort); at exit an `atexit` stops accepting, nothing more,

@@ -513,7 +513,8 @@ and whether a new session or quack client would be admitted. Since spec 175 it a
 - `memory`: `used` (the buffer manager's memory), `working` (that, less the cache duckdb drops whenever it needs
   room: a persistent table's blocks it has read, the object cache, the file cache of remote reads - a node that read a
   lot sits at its limit with nothing running), `limit` (`memory_limit`; `null` with none), `extension` (the pool's
-  `EXTENSION` tag: what the doors hold for their clients, specs 187 / 188), `object_cache` (the `OBJECT_CACHE` tag:
+  `EXTENSION` tag: what the doors hold for their clients, specs 187 / 188, and what the node's registries and the audit's
+  queue and rings keep, spec 190), `object_cache` (the `OBJECT_CACHE` tag:
   duckdb's object cache, acl's own caches in it - spec 189), `temp_used` (what it
   spilled to `temp_directory`) and `temp_limit` (`max_temp_directory_size`; `null` with none, or until duckdb has
   opened its temp directory),
@@ -858,6 +859,12 @@ script refused the session, or failed under `CONTINUE` - spec 181), `source_erro
   is off the decision path: a bounded queue (`acl_audit_queue`) and one audit thread; when a sink is
   slow the queue drops and **counts** (`acl_audit_dropped()`, `acl.audit.dropped`) - a statement is
   never slowed by its own audit.
+- **Its memory** (spec 190) - what the queue and the ring keep is counted in duckdb's buffer pool (the `EXTENSION`
+  tag of `duckdb_memory()`, gauge `acl.audit.held_bytes`), so `memory_limit` sees it, and bounded in bytes beside
+  the counts: `acl_audit_queue_bytes` and `acl_audit_buffer_bytes` (GLOBAL, 64 MiB each; 0 = the count alone) - past
+  the queue's bytes an event is dropped, past the ring's the oldest go. An event is reserved in the pool where it is
+  emitted: when the pool has no room for it (nothing left to evict), it is dropped and counted
+  (`acl.audit.dropped{where=pool}`) - the audit never takes the memory a query needs.
 - **Metrics** - `acl_metrics()` answers every counter and gauge with its attributes as JSON:
   `acl.decisions{verdict,kind,door,statement}`, `acl.denials{reason_code,door}`,
   `acl.sessions.opened/refused/closed`, `acl.sessions.moved/move_refused` (spec 135), `acl.sessions.live`,
@@ -868,7 +875,8 @@ script refused the session, or failed under `CONTINUE` - spec 181), `source_erro
   `acl.ingest.statements`, `acl.admin.statements{scope}`,
   `acl.policy.version/staleness/reloads/writes/source_errors`, `acl.listing.sources_unreadable{class}` (a
   source schema a listing could not read, by the exception's class - spec 136), `acl.jwks.refreshes/age`,
-  `acl.audit.events/dropped/sink_errors/queue_fill/ring_fill`, `acl.node.draining/uptime/info`.
+  `acl.audit.events/dropped/sink_errors/queue_fill/ring_fill/held_bytes`, `acl.registries.held_bytes` (what the
+  node's principal texts and write guards keep in the buffer pool, spec 190), `acl.node.draining/uptime/info`.
   Attribute values come from bounded sets only - never a role, a subject or an object name.
   `acl.door.observe{door,surface,result}` (reads of the load report and the metrics, spec 097).
   `acl.lineage.events{event_type}`, `acl.lineage.approximate`, `acl.lineage.dropped`,

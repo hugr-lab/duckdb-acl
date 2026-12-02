@@ -247,6 +247,30 @@ true
 statement ok
 SET GLOBAL acl_audit_buffer=10000;
 
+# --- spec 190: and bounded in bytes, what it keeps counted in the buffer pool -------------------
+
+statement ok
+SET GLOBAL acl_audit_buffer_bytes=1;
+
+statement ok
+SELECT acl_session_open('not-a-jwt');
+
+statement ok
+SELECT acl_audit_flush();
+
+query II
+SELECT count(*), (SELECT value FROM acl_metrics() WHERE name = 'acl.audit.held_bytes') FROM acl_audit_events();
+----
+0	0
+
+statement ok
+SET GLOBAL acl_audit_buffer_bytes=67108864;
+
+statement error
+SET acl_lineage_buffer_bytes=1;
+----
+use SET GLOBAL
+
 # --- the JSON-lines sink: every field a column, no claim values ---------------------------------
 
 statement ok
