@@ -178,7 +178,13 @@ that version and the principal's sorted role set, and re-reads the version at mo
 `acl_version_check_interval` milliseconds (GLOBAL, default `1000`; `0` = check on every batch). A
 changed version clears every cache at once; the node that wrote forces a re-read on its own next
 resolve. So a policy change is visible on the writing node immediately and on every other node within
-the interval - nothing needs restarting. A `policy_version` source that answers other than one row is
+the interval - nothing needs restarting.
+
+The larger caches - resolved objects and functions, a role set's callable functions, an object's description and
+the parsed templates - are entries of duckdb's object cache (spec 189). Each weighs its estimated bytes into the
+buffer pool (`duckdb_memory()`'s `OBJECT_CACHE` row), and the pool evicts the least recently used when it needs
+room, so `memory_limit` bounds them: an evicted entry is computed again on its next use. A changed version leaves the
+old entries unread; they go first. A `policy_version` source that answers other than one row is
 refused (*"acl catalog: the policy_version source returned N rows, expected 1"*).
 
 Rights are resolved per statement against the store; only identity is cached in a session handle

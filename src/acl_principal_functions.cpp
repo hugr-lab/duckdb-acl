@@ -211,20 +211,12 @@ CallableFunctions(PolicyStore &store, acl_detail::CatalogBackend *catalog, const
 		return out;
 	}
 	// spec 147: kept whole per role set and policy version (a listing computes it twice, a tool lists again)
+	using Callable = vector<acl_detail::CatalogBackend::VisibleFunction>;
 	catalog->EnsureFresh();
-	auto cache_key = catalog->RoleSig(principal);
-	shared_ptr<const vector<acl_detail::CatalogBackend::VisibleFunction>> cached;
-	int64_t read_at;
-	{
-		lock_guard<mutex> guard(catalog->lock);
-		read_at = catalog->version;
-		auto entry = catalog->callable_cache.find(cache_key);
-		if (entry != catalog->callable_cache.end()) {
-			cached = entry->second;
-		}
-	}
-	if (cached) {
-		return *cached; // copied outside the lock every resolution takes
+	uint64_t read_at;
+	auto cache_key = catalog->CacheKey(catalog->RoleSig(principal), read_at);
+	if (auto kept = catalog->Kept<Callable>("acl_callable", cache_key)) {
+		return *kept;
 	}
 	auto db = store.instance.lock();
 	auto visible = catalog->VisibleFunctions(principal);
@@ -246,15 +238,16 @@ CallableFunctions(PolicyStore &store, acl_detail::CatalogBackend *catalog, const
 		function.columns = NarrowedColumns(db.get(), resolved[i].policy, function.columns, mask_types);
 		out.push_back(std::move(function));
 	}
-	lock_guard<mutex> guard(catalog->lock);
-	if (catalog->version != read_at) {
-		return out; // computed across a policy change: answered, not kept
+	// spec 189: weighed into the pool, which evicts it when it needs room (a listing of a big catalog is large)
+	idx_t bytes = TextBytes(cache_key);
+	for (auto &function : out) {
+		bytes += sizeof(function) + TextBytes(function.vcat) + TextBytes(function.vname) + TextBytes(function.params) +
+		         ValueBytes(function.comment) + ValueBytes(function.returns);
+		for (auto &column : function.columns) {
+			bytes += sizeof(column) + TextBytes(column.name) + TextBytes(column.type) + ValueBytes(column.comment);
+		}
 	}
-	if (catalog->callable_cache.size() >= 16) {
-		catalog->callable_cache.clear(); // bounded: a few role sets' listings (each can be large)
-	}
-	catalog->callable_cache[cache_key] =
-	    make_shared_ptr<const vector<acl_detail::CatalogBackend::VisibleFunction>>(out);
+	catalog->Keep("acl_callable", cache_key, read_at, make_shared_ptr<const Callable>(out), bytes);
 	return out;
 }
 

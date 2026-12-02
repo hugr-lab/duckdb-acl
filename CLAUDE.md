@@ -408,6 +408,14 @@ is set on the gRPC builder by `builder_hook` (Arrow lifts it to -1 before the ho
 `RESOURCE_EXHAUSTED`; each exported batch is counted in the pool (`IngestPool`: `ReserveMemory`, else forced - it
 has arrived, nothing waits: the arrow scan's lock freezes the load's own batches) until duckdb releases its array (the
 release wrapped, `IngestPooledArray`); gauges `acl.ingest.held_bytes` / `.forced`; helpers `acl_pool_bytes.hpp`.
+**Spec 189 - acl's caches in duckdb's object cache**: the resolved object / function policies (`acl_objects`,
+`acl_functions`), a role set's callable functions (`acl_callable`), descriptions (`acl_description`) and parsed
+templates (`acl_select_template` / `acl_expr_template`) are `ObjectCache` entries (`acl_pool_cache.hpp`:
+`PoolCacheEntry` / `PoolCacheGet` / `PoolCachePut`, weights `TablePolicy::EstimatedBytes`, `TextBytes`, `ValueBytes`)
+- weighed into the pool (`OBJECT_CACHE`), evicted by it; a key starts with the backend's `cache_epoch` (a new
+`NewCacheEpoch` at every version adopted - the old entries are never read again; `CacheKey` / `Kept` / `Keep`, which
+keeps nothing computed across a change); the count bounds of those caches gone, the small ones keep theirs. The load
+report's `memory` adds `extension` / `object_cache` (`platform.node_load` `memory_extension` / `memory_object_cache`).
 **Spec 084**: the doors' registry (`Servers()`) is never destroyed - a door's connections hold its
 instance, and a static map tore the instance down among the static destructors (an attached quack
 client's curl destructor on a dead mutex, abort); at exit an `atexit` stops accepting, nothing more,

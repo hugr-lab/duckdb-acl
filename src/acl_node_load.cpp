@@ -223,11 +223,19 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	// a persistent table's blocks it read, the file cache of remote reads. A node that read a lot sits at its limit
 	// with nothing running; only the rest is pressure (an in-memory table's blocks evict to the spill, counted there)
 	idx_t cache = 0;
+	// spec 189: two of the tags on their own - EXTENSION (what the doors hold for their clients, specs 187 / 188) and
+	// OBJECT_CACHE (acl's caches among duckdb's own, evicted first)
+	idx_t extension = 0, object_cache = 0;
 	for (auto &tag : buffers.GetMemoryUsageInfo()) {
 		if (tag.tag == MemoryTag::BASE_TABLE || tag.tag == MemoryTag::EXTERNAL_FILE_CACHE ||
 		    tag.tag ==
 		        MemoryTag::OBJECT_CACHE) { // the object cache: parquet metadata, a lake's snapshots - evicted first
 			cache += tag.size;
+		}
+		if (tag.tag == MemoryTag::EXTENSION) {
+			extension = tag.size;
+		} else if (tag.tag == MemoryTag::OBJECT_CACHE) {
+			object_cache = tag.size;
 		}
 	}
 	auto memory_working = memory_used > cache ? memory_used - cache : 0;
@@ -320,6 +328,7 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	       ",\"idle_since\":" + idle_since + ",\"by_door\":{" + by_door + "},\"by_group\":{" + groups + "}}" +
 	       ",\"memory\":{\"used\":" + std::to_string(memory_used) + ",\"working\":" + std::to_string(memory_working) +
 	       ",\"limit\":" + (memory_limited ? std::to_string(memory_limit) : string("null")) +
+	       ",\"extension\":" + std::to_string(extension) + ",\"object_cache\":" + std::to_string(object_cache) +
 	       ",\"temp_used\":" + std::to_string(temp_used) +
 	       ",\"temp_limit\":" + (temp_limited ? std::to_string(temp_max.GetIndex()) : string("null")) +
 	       ",\"critical\":" + (memory_critical ? "true" : "false") + "},\"quack\":" + quack +

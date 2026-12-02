@@ -1400,17 +1400,14 @@ shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(con
 	if (!catalog) {
 		return nullptr; // the memory store lists nothing
 	}
-	string key = RoleSetKey(principal) + "\x1e" + StringUtil::Lower(catalog_name) + "\x1e" + StringUtil::Lower(schema) +
-	             "\x1e" + StringUtil::Lower(table);
-	auto version = PolicyVersion();
+	uint64_t read_at; // spec 189: the key carries the policy version's epoch
+	auto key = catalog->CacheKey(RoleSetKey(principal) + "\x1e" + StringUtil::Lower(catalog_name) + "\x1e" +
+	                                 StringUtil::Lower(schema) + "\x1e" + StringUtil::Lower(table),
+	                             read_at);
 	auto now = std::chrono::steady_clock::now();
-	{
-		std::lock_guard<std::mutex> guard(descriptions_lock);
-		auto found = descriptions.find(key);
-		if (found != descriptions.end() && found->second.version == version &&
-		    now - found->second.read < std::chrono::minutes(10)) {
-			return found->second.description;
-		}
+	auto kept = catalog->Kept<CachedDescription>("acl_description", key);
+	if (kept && now - kept->read < std::chrono::minutes(10)) {
+		return kept->description;
 	}
 	// information_schema's two surfaces with their tags kept - the listing's cheap bodies (duckdb_tables'
 	// shape costs a planner pass over its per-table subqueries), narrowed to the object
@@ -1447,12 +1444,17 @@ shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(con
 		}
 	}
 	// kept whatever it says - none (an object the listings do not show) included, so a statement over one does not
-	// pay for the listing again
-	std::lock_guard<std::mutex> guard(descriptions_lock);
-	if (descriptions.size() >= 4096) {
-		descriptions.clear(); // a cache, not a record: past its bound it starts over
+	// pay for the listing again; weighed into the pool, which evicts it when it needs room (spec 189)
+	idx_t bytes = TextBytes(key) + sizeof(CachedDescription);
+	if (description) {
+		bytes += sizeof(ObjectDescription) + TextBytes(description->catalog) + TextBytes(description->schema) +
+		         TextBytes(description->table) + ValueBytes(description->comment) + ValueBytes(description->tags);
+		for (auto &column : description->columns) {
+			bytes += TextBytes(column.first) + ValueBytes(column.second.first) + ValueBytes(column.second.second) + 32;
+		}
 	}
-	descriptions[key] = CachedDescription {version, now, description};
+	catalog->Keep("acl_description", key, read_at,
+	              make_shared_ptr<const CachedDescription>(CachedDescription {now, description}), bytes);
 	return description;
 }
 
