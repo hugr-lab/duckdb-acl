@@ -166,6 +166,26 @@ void AclQuackServeFunc(DataChunk &args, ExpressionState &state, Vector &result) 
 		cfg.wellknown = [shared_store] {
 			return DoorAuthJson(*shared_store, "quack");
 		};
+		// spec 192: the door's token endpoint signs a native user in - the ticket as an OAuth answer; every refusal is
+		// invalid_grant (the audit says why), a storage that did not answer 503
+		cfg.sign_in = [shared_store](const string &username, const string &password) -> AclQuackObserveAnswer {
+			AclQuackObserveAnswer answer;
+			auto signed_in = shared_store->NativeSignIn(username, password, "quack");
+			if (signed_in.ticket.empty()) {
+				answer.status = signed_in.outcome == "source_error" ? 503 : 400;
+				auto said = signed_in.outcome == "throttled" || signed_in.outcome == "at_capacity"
+				                ? signed_in.refusal
+				                : string("acl: the login or the password is wrong");
+				answer.body = "{\"error\":\"invalid_grant\",\"error_description\":" + JsonQuote(said) + "}";
+				return answer;
+			}
+			answer.status = 200;
+			answer.body =
+			    "{\"access_token\":" + JsonQuote(signed_in.ticket) +
+			    ",\"token_type\":\"Bearer\",\"expires_in\":" + std::to_string(shared_store->NativeTicketLifetime()) +
+			    "}";
+			return answer;
+		};
 		// spec 066: while draining, the discovery route answers 503 - the LB's take-me-out signal
 		cfg.draining = [shared_store] {
 			return shared_store->Draining();

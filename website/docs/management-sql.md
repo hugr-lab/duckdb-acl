@@ -482,6 +482,49 @@ ACL ADMIN DROP ROLE IF EXISTS nobody;
 Functions: `acl_define_role(role, claims_csv[, mode])`, `acl_alter_role(role, claims_csv)`,
 `acl_drop_role(role[, mode])`.
 
+## Native users (spec 192)
+
+```
+CREATE USER <login> PASSWORD '<password>' | VERIFIER '<verifier>' [ROLES (<role>, …)] [CLAIMS (<name> = '<value>', …)]
+                    [COMMENT '<text>'] [IN <service>]
+ALTER USER <login> SET ROLES (<role>, …) | SET CLAIMS (<name> = '<value>', …) | SET COMMENT '<text>'
+ALTER USER <login> SET PASSWORD '<password>' | SET VERIFIER '<verifier>'
+DROP USER [IF EXISTS] <login>
+```
+
+A user the node checks itself: a secret of type `acl_user` holding the login, an argon2id verifier (never the
+password), a random key, and the roles and claims a token would carry. A user signs in with the password at a door,
+or a gateway calls `acl_user_sign_in(login, password)`, and gets a ticket, the node's own token. See
+[Authentication: native users](authentication.md#native-users-spec-192).
+
+- **The login** is a name or a quoted string (`"dave@corp"`). It is compared case-insensitively.
+- **The roles** are role names, read as `CREATE ROLE` reads one. Each must exist.
+- **The claims** are written as a role's are. They are what `acl_claim('<name>')` answers for the user.
+- **`VERIFIER`** takes a verifier computed elsewhere, so the password never reaches the node. It is an argon2id PHC
+  string, `$argon2id$v=19$m=<KiB>,t=<passes>,p=<lanes>$<salt>$<hash>`; a node reads m 8192..262144, t 1..16,
+  p 1..4.
+- **`IN <service>`** names the secrets service when several are attached. Without a service a standalone node
+  keeps the user in its own persistent secret storage, and a cluster node refuses.
+- **`SET ROLES / CLAIMS / COMMENT`** keep the user's tickets: a change counts from the next sign-in.
+- **`SET PASSWORD / VERIFIER`** gives the user a new key: every ticket of the user stops verifying, and this node
+  ends the user's sessions at once. `DROP USER` does the same.
+
+Who writes a user: the `policy` bundle alone (no point grant reaches these four). A user whose roles hold
+administration is passthrough's: creating one, giving one such a role, setting its password, dropping it. A
+principal's `CREATE SECRET (TYPE acl_user …)` or `DROP SECRET` of one is refused; `ACL NATIVE` keeps them.
+
+```sql
+ACL ADMIN CREATE USER alice PASSWORD 'wonder' ROLES (analyst) CLAIMS (tenant = 'acme');
+ACL ADMIN ALTER USER alice SET CLAIMS (tenant = 'globex');
+ACL ADMIN ALTER USER alice SET PASSWORD 'another';
+ACL ADMIN DROP USER IF EXISTS alice;
+```
+
+Functions: `acl_create_user(login, spec_json)` (`password` or `verifier`, `roles`, `claims`, `comment`, `service`),
+`acl_alter_user(login, spec_json)` (`roles`, `claims`, `comment`), `acl_reset_user_password(login, password[,
+is_verifier])`, `acl_drop_user(login[, mode])`; `acl_users()` and `platform.users` list them, never a verifier or a
+key.
+
 ## Issuers and clients
 
 ```

@@ -1156,6 +1156,21 @@ public:
 					}
 				}
 			}
+			// spec 192: a native user of that login is the node's to judge - the password never leaves it, a wrong one
+			// never goes on to an IdP. An unknown login goes on to the IdP's password client when there is one
+			auto native = state->store->NativeSignIn(user, password, "flight", !candidates.empty());
+			if (!native.ticket.empty()) {
+				*middleware = std::make_shared<PasswordHandshakeMiddleware>(native.ticket);
+				state->store->AuditDoor("flight", "handshake", true, string(), string(), string(), &native.principal);
+				return arrow::Status::OK();
+			}
+			if (native.outcome != "unknown") {
+				// the sign-in's refusal is audited as a session's; the client hears one sentence for every cause
+				return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated,
+				                               native.outcome == "throttled" || native.outcome == "at_capacity"
+				                                   ? native.refusal
+				                                   : "acl: authentication failed");
+			}
 			string refusal;
 			if (candidates.empty()) {
 				refusal = "acl: no client here runs the password flow (FLOWS (password)), so the door cannot run the "

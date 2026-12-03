@@ -18,6 +18,7 @@
 #include "acl_stream_pool.hpp"
 #include "acl_pool_bytes.hpp"
 #include "acl_pool_cache.hpp"
+#include "acl_users.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/optional_idx.hpp"
@@ -1445,6 +1446,45 @@ struct PolicyStore {
 	//! so the service sees the node as the caller - never a principal's session.
 	bool ReadIdentitySecret(const string &service, const string &name, const string &type,
 	                        case_insensitive_map_t<string> &fields);
+	// spec 192: native users - a secret of type acl_user each, read on the store's own connection as the node
+	//! Where users live: the secrets service attached (`named`, or the one), else - a standalone node - the node's
+	//! persistent `local_file` storage; a cluster node without a service refuses
+	string NativeUserStorage(const string &named);
+	//! Where users are read: every secrets service attached, else - a standalone node keeping persistent secrets - its
+	//! `local_file`; none on a cluster node without a service. No storage is no user, never a refusal of every sign-in
+	vector<string> NativeUserStorages();
+	vector<string> SecretServicesAttached();
+	//! The user of `login` from where users live; false when there is none. Throws when the storage cannot answer.
+	bool ReadNativeUser(const string &login, NativeUser &out);
+	//! The same, kept 60 s in the instance's object cache (a ticket is verified on every Flight call), a miss too
+	bool CachedNativeUser(const string &login, NativeUser &out);
+	void ForgetNativeUser(const string &login);
+	//! Writes the user's secret into `user.storage` (a replace keeps nothing of the old one but what `user` carries)
+	void WriteNativeUser(const NativeUser &user, bool replace);
+	bool DropNativeUser(const string &login, const string &storage);
+	//! Every user where users live, without verifiers or keys
+	vector<NativeUser> NativeUsers();
+	//! `acl_user_ticket_lifetime` (GLOBAL, seconds)
+	int64_t NativeTicketLifetime();
+	//! A ticket's principal (issuer `local`, the login, the ticket's roles and claims): the user's key, the mac, the
+	//! expiry unless `ignore_exp` (a session's 'connect' binding). Throws `token rejected` as a JWT's check does.
+	void VerifyTicketPrincipal(const string &ticket, Principal &out, bool ignore_exp, int64_t *expires_at = nullptr);
+	//! A sign-in: the ticket and its principal, or the refusal; `outcome` is the counter's. With
+	//! `unknown_falls_through` (a door whose IdP takes the password of a login the node does not know) an unknown login
+	//! answers `unknown` - nothing counted, nothing audited - and the door goes on to its IdP.
+	struct SignInResult {
+		string ticket;
+		int64_t expires_at = 0;
+		Principal principal;
+		string outcome;
+		string refusal;
+	};
+	SignInResult NativeSignIn(const string &login, const string &password, const string &door,
+	                          bool unknown_falls_through = false);
+	void AuditSignInRefused(const string &door, const string &login, const char *reason_code, const string &reason);
+	//! Ends this node's sessions of one principal (a native user whose password changed or who was dropped)
+	idx_t SessionKillPrincipal(const string &issuer, const string &subject);
+	SignInLimits sign_in_limits;
 	//! The sweep proper; the caller holds the lock and has read the settings before taking it.
 	idx_t SweepLocked(int64_t now, int64_t skew, int64_t idle, bool exp_binds);
 	//! The node's sessions at one look: the live total (not expired, not idle), and every record per door and per
@@ -1635,6 +1675,8 @@ struct PolicyStore {
 	//! spec 095 / 117: the role holds any administration (a bundle, a catalog's manage, a point grant on
 	//! platform) - reached only through a client's own mapping, mapped only by passthrough
 	bool RolePrivileged(const string &role);
+	//! Whether a role exists (UNMAPPED AS ROLE, a native user's roles); RolePrivileged says whether it administers
+	bool RoleKnown(const string &role);
 	//! Whether an anonymous `ACL ADMIN` (no principal) is still permitted: always in the in-memory
 	//! dev mode, and with a policy source only when acl_allow_anonymous_admin is on (spec 009).
 	bool AnonymousAdminAllowed();
@@ -1715,8 +1757,6 @@ private:
 	bool ReadDocumentText(const string &uri, string &out, string &error);
 	//! A `connection_changed` policy event when an object's resolved connection differs from the last
 	void NoteConnection(const string &kind, const string &name, const string &connection);
-	//! Whether a role exists (UNMAPPED AS ROLE); RolePrivileged above says whether it administers
-	bool RoleKnown(const string &role);
 	//! acl_jwt_clock_skew setting (seconds); the memory mode uses the 60s default (no db handle)
 	int64_t JwtClockSkew();
 	int64_t JwksRefreshInterval();

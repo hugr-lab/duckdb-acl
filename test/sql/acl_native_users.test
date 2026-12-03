@@ -1,0 +1,294 @@
+# name: test/sql/acl_native_users.test
+# description: spec 192 - native users: CREATE / ALTER / DROP USER and their functions, the acl_user secret (a
+#   verifier, never a password; the verifier and the key redacted), a verifier made elsewhere, the listing, who may
+#   write a user (the policy bundle alone; one holding administration passthrough), a principal's CREATE / DROP SECRET
+#   of one refused, the sign-in (acl_user_sign_in) and its ticket opening a session, a new password and DROP USER
+#   ending the old tickets, the failures' limit. A ticket's RLS and the doors are test/cpp/test_acl_native_users.cpp's
+#   and the Flight e2e's (a ticket cannot be spliced into a prefix here). Gated on ACL_FLIGHT_TESTS: native users need
+#   the crypto of a build with the doors (OpenSSL), and the flight CI job sets the variable and refuses the skip.
+# group: [sql]
+
+require acl
+
+require-env ACL_FLIGHT_TESTS
+
+statement ok
+SET secret_directory='{TEST_DIR}/acl_native_users';
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+SET GLOBAL acl_audit_denials_per_second=0;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE ROLE "Mixed Case";
+
+statement ok
+ACL ADMIN CREATE ROLE pol;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE pol;
+
+statement ok
+ACL ADMIN CREATE ROLE root;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE root;
+
+statement ok
+ACL ADMIN CREATE ROLE cat;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE cat WITH (select, manage, secrets) MAIN;
+
+# --- the forms ------------------------------------------------------------------------------------------------------
+
+statement ok
+ACL ADMIN CREATE USER bob PASSWORD 'pw-1' ROLES (analyst, "Mixed Case") CLAIMS (tenant = 'acme') COMMENT 'a user';
+
+query TTTTT
+SELECT login, roles, claims, comment, storage FROM acl_users();
+----
+bob	[analyst, Mixed Case]	{tenant=acme}	a user	local_file
+
+# the secret holds a verifier and a key, both redacted - the password is nowhere
+query TTT
+SELECT name, type, secret_string LIKE '%verifier=redacted%ticket_key=redacted%' OR
+       secret_string LIKE '%ticket_key=redacted%verifier=redacted%' FROM duckdb_secrets();
+----
+acl_user_bob	acl_user	true
+
+query I
+SELECT count(*) FROM duckdb_secrets() WHERE secret_string LIKE '%pw-1%';
+----
+0
+
+statement ok
+ACL ADMIN ALTER USER bob SET ROLES (analyst);
+
+statement ok
+ACL ADMIN ALTER USER bob SET CLAIMS (tenant = 'globex', region = 'eu');
+
+statement ok
+ACL ADMIN ALTER USER bob SET COMMENT 'changed';
+
+query TTT
+SELECT roles, claims, comment FROM acl_users();
+----
+[analyst]	{region=eu, tenant=globex}	changed
+
+statement error
+ACL ADMIN CREATE USER bob PASSWORD 'x';
+----
+user "bob" exists
+
+statement error
+ACL ADMIN CREATE USER erin PASSWORD 'x' ROLES (nosuch);
+----
+role "nosuch" does not exist
+
+# a role is a name, read as CREATE ROLE reads one - not a string
+statement error
+ACL ADMIN CREATE USER erin PASSWORD 'x' ROLES ('analyst');
+----
+write CREATE USER <login> PASSWORD
+
+statement error
+ACL ADMIN CREATE USER erin;
+----
+write CREATE USER <login> PASSWORD
+
+statement error
+ACL ADMIN ALTER USER nobody SET COMMENT 'x';
+----
+user "nobody" does not exist
+
+statement error
+ACL ADMIN CREATE USER erin VERIFIER 'not-a-verifier';
+----
+a verifier is an argon2id PHC string
+
+# a verifier made elsewhere (argon2-cffi, the same parameters): the password never reaches the node
+statement ok
+ACL ADMIN CREATE USER erin VERIFIER '$argon2id$v=19$m=19456,t=2,p=1$m/oj0wXbwFVmeaC5j2ZArw$IZVSJ2ne6CiTamUklBiR9H0XAs5WSBjifYcMB01Yf6k';
+
+query I
+SELECT acl_user_sign_in('erin', 's3cret') LIKE 'acl1.%';
+----
+true
+
+query I
+SELECT acl_user_sign_in('erin', 'S3cret') IS NULL;
+----
+true
+
+# --- the sign-in and its ticket -------------------------------------------------------------------------------------
+
+query I
+SELECT acl_user_sign_in('bob', 'wrong') IS NULL;
+----
+true
+
+statement ok
+CREATE TEMP TABLE tickets AS SELECT acl_user_sign_in('bob', 'pw-1') AS ticket;
+
+query I
+SELECT acl_session_open(ticket) IS NOT NULL FROM tickets;
+----
+true
+
+# the session is the user's: issuer local, the login, the ticket's roles
+query I
+SELECT acl_sessions() LIKE '%"subject":"bob","roles":["analyst"]%';
+----
+true
+
+# a ticket forged by its payload: the mac no longer matches
+query I
+SELECT acl_session_open(replace(ticket, 'acl1.e', 'acl1.f')) IS NULL FROM tickets;
+----
+true
+
+# --- a new password ends the old tickets; ALTER of roles keeps them --------------------------------------------------
+
+statement ok
+ACL ADMIN ALTER USER bob SET ROLES (analyst, "Mixed Case");
+
+query I
+SELECT acl_session_open(ticket) IS NOT NULL FROM tickets;
+----
+true
+
+statement ok
+ACL ADMIN ALTER USER bob SET PASSWORD 'pw-2';
+
+query I
+SELECT acl_session_open(ticket) IS NULL FROM tickets;
+----
+true
+
+# and this node's sessions of the user ended with it
+query I
+SELECT acl_sessions() LIKE '%"subject":"bob"%';
+----
+false
+
+query I
+SELECT acl_user_sign_in('bob', 'pw-1') IS NULL AND acl_user_sign_in('bob', 'pw-2') IS NOT NULL;
+----
+true
+
+statement ok
+DELETE FROM tickets;
+
+statement ok
+INSERT INTO tickets SELECT acl_user_sign_in('bob', 'pw-2');
+
+statement ok
+ACL ADMIN DROP USER bob;
+
+query I
+SELECT acl_session_open(ticket) IS NULL FROM tickets;
+----
+true
+
+statement error
+ACL ADMIN DROP USER bob;
+----
+user "bob" does not exist
+
+statement ok
+ACL ADMIN DROP USER IF EXISTS bob;
+
+# --- the failures' limit: five within the window refuse the login, the right password too -------------------------
+
+statement ok
+ACL ADMIN CREATE USER frank PASSWORD 'right';
+
+statement ok
+SELECT acl_user_sign_in('frank', 'w' || i) FROM range(5) t(i);
+
+query I
+SELECT acl_user_sign_in('frank', 'right') IS NULL;
+----
+true
+
+# --- who writes a user ----------------------------------------------------------------------------------------------
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=false;
+
+# the policy bundle makes, changes and drops a user who administers nothing
+statement ok
+ACL ROLE "pol" CREATE USER gina PASSWORD 'pw' ROLES (analyst);
+
+statement ok
+ACL ROLE "pol" ALTER USER gina SET PASSWORD 'pw2';
+
+query TT
+ACL ROLE "pol" SELECT login, roles FROM platform.users WHERE login = 'gina';
+----
+gina	[analyst]
+
+# a catalog's manage writes no user
+statement error
+ACL ROLE "cat" CREATE USER hank PASSWORD 'pw' ROLES (analyst);
+----
+acl admin
+
+# a user who administers is passthrough's: made, given a password, dropped
+statement error
+ACL ROLE "pol" CREATE USER ivy PASSWORD 'pw' ROLES (pol);
+----
+a user who administers is made, changed and dropped by a passthrough scope
+
+statement error
+ACL ROLE "pol" ALTER USER gina SET ROLES (root);
+----
+a user who administers is made, changed and dropped by a passthrough scope
+
+statement ok
+ACL ROLE "root" CREATE USER ivy PASSWORD 'pw' ROLES (pol);
+
+statement error
+ACL ROLE "pol" ALTER USER ivy SET PASSWORD 'mine';
+----
+a user who administers is made, changed and dropped by a passthrough scope
+
+statement error
+ACL ROLE "pol" DROP USER ivy;
+----
+a user who administers is made, changed and dropped by a passthrough scope
+
+statement ok
+ACL ROLE "root" DROP USER ivy;
+
+# a principal's CREATE / DROP SECRET never makes or drops a user: the authorizer above would be skipped
+statement error
+ACL ROLE "cat" CREATE SECRET acl_user_jack (TYPE acl_user, LOGIN 'jack', PASSWORD 'pw', ROLES ['pol']);
+----
+a native user's secret is made and dropped by CREATE USER / DROP USER
+
+statement error
+ACL ROLE "cat" DROP SECRET acl_user_gina;
+----
+a native user's secret is made and dropped by CREATE USER / DROP USER
+
+# an issuer may not take the native users' name
+statement error
+ACL ROLE "root" CREATE ISSUER loc URL 'local';
+----
+names the node's own users

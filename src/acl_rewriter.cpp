@@ -1358,8 +1358,24 @@ private:
 		Deny(Reason::STATEMENT_TYPE, "a secret's parameters are constants - literals, or lists of them");
 	}
 
+	//! spec 192: a native user's secret is made by CREATE USER, whose authorizer judges its roles - never by a
+	//! principal's CREATE / DROP SECRET (ACL NATIVE, the break-glass, is not rewritten)
+	void RefuseNativeUserSecret(const string &type, const string &name) {
+		if (StringUtil::CIEquals(type, NATIVE_USER_SECRET_TYPE) ||
+		    StringUtil::StartsWith(StringUtil::Lower(name), NativeUserSecretName(string()))) {
+			Deny(Reason::STATEMENT_TYPE, "a native user's secret is made and dropped by CREATE USER / DROP USER");
+		}
+	}
+
 	void RewriteCreateSecret(CreateSecretInfo &info) {
 		RequireSecrets("creating");
+		string type;
+		if (info.type && info.type->GetExpressionClass() == ExpressionClass::CONSTANT) {
+			type = info.type->Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+		} else if (info.type && info.type->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			type = info.type->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+		}
+		RefuseNativeUserSecret(type, info.GetSecretName().GetIdentifierName());
 		bool local = LocalSecrets(info.storage_type.GetIdentifierName());
 		if (!local && (info.persist_type == SecretPersistType::TEMPORARY ||
 		               info.persist_type == SecretPersistType::TRANSACTION)) {
@@ -1385,6 +1401,7 @@ private:
 
 	void RewriteDropSecret(DropInfo &info) {
 		RequireSecrets("dropping");
+		RefuseNativeUserSecret(string(), info.GetQualifiedName().Name().GetIdentifierName());
 		string named;
 		auto persist = SecretPersistType::DEFAULT;
 		if (info.extra_drop_info) {

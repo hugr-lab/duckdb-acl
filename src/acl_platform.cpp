@@ -405,6 +405,10 @@ vector<PlatformView> BuildViews() {
 	     PV::POLICY,
 	     {{"role", V}, {"group", V}, {"session_script", V}, {"session_on_error", V}},
 	     "which role is in which resource group"},
+	    {"users",
+	     PV::POLICY,
+	     {{"login", V}, {"roles", LV}, {"claims", MAPV}, {"comment", V}, {"storage", V}},
+	     "the native users (spec 192) - never a verifier or a key"},
 	    {"catalog_schema",
 	     PV::POLICY,
 	     {{"build", I}, {"build_min_reader", I}, {"catalog", I}, {"min_reader", I}, {"mode", V}},
@@ -1084,6 +1088,43 @@ vector<PlatformFunction> BuildFunctions() {
 	     B,
 	     "set the SQL a session runs as the node when it opens - a resource group's (role ''), a role's (group_name "
 	     "''), or a role's grant of the group (both) (spec 181)"},
+	    // spec 192: native users - the policy bundle's alone (a password set is a sign-in handed out)
+	    {"create_user",
+	     "acl_create_user",
+	     {A("login"), A("spec")},
+	     {2},
+	     -1,
+	     PR::POLICY,
+	     false,
+	     B,
+	     "create a native user (spec 192): {password | verifier, roles, claims, comment, service}"},
+	    {"alter_user",
+	     "acl_alter_user",
+	     {A("login"), A("spec")},
+	     {2},
+	     -1,
+	     PR::POLICY,
+	     false,
+	     B,
+	     "change a native user's roles, claims or comment - their tickets keep working (spec 192)"},
+	    {"reset_user_password",
+	     "acl_reset_user_password",
+	     {A("login"), P("password"), P("is_verifier", "BOOLEAN", "false")},
+	     {2, 3},
+	     -1,
+	     PR::POLICY,
+	     false,
+	     B,
+	     "set a native user's password - a new key, so every ticket of the user stops (spec 192)"},
+	    {"drop_user",
+	     "acl_drop_user",
+	     {A("login"), P("mode")},
+	     {1, 2},
+	     -1,
+	     PR::POLICY,
+	     false,
+	     B,
+	     "drop a native user (spec 192)"},
 	    {"drop_session_script",
 	     "acl_drop_session_script",
 	     {A("group_name"), role},
@@ -1284,8 +1325,9 @@ optional_ptr<const PlatformFunction> PlatformFunctionByTarget(const string &targ
 }
 
 bool PolicyBundleOnly(const string &target) {
-	static const char *ONLY[] = {"acl_session_view_as", "acl_set_session_script", "acl_drop_session_script",
-	                             "acl_session_scripts", "acl_try_session_script"};
+	static const char *ONLY[] = {"acl_session_view_as", "acl_set_session_script",  "acl_drop_session_script",
+	                             "acl_session_scripts", "acl_try_session_script",  "acl_create_user",
+	                             "acl_alter_user",      "acl_reset_user_password", "acl_drop_user"};
 	for (auto name : ONLY) {
 		if (StringUtil::CIEquals(target, name)) {
 			return true;
@@ -2190,6 +2232,28 @@ void AuthorizeRoleTargets(vector<unique_ptr<SQLStatement>> &statements, const Po
 				                      target.manage_role);
 			}
 		}
+		// spec 192: a native user holding administration is passthrough's to make, change, give a password or drop -
+		// else a policy administrator would set an administrator's password and sign in as them
+		if (target.function == "acl_create_user" || target.function == "acl_alter_user" ||
+		    target.function == "acl_reset_user_password" || target.function == "acl_drop_user") {
+			auto login = ConstantArgument(call, 0, "user");
+			vector<string> roles;
+			if (target.function == "acl_create_user" || target.function == "acl_alter_user") {
+				roles = RolesOfUserSpec(ConstantArgument(call, 1, "user"));
+			}
+			NativeUser existing;
+			if (target.function != "acl_create_user" && store.ReadNativeUser(login, existing)) {
+				roles.insert(roles.end(), existing.roles.begin(), existing.roles.end());
+			}
+			for (auto &role : roles) {
+				if (store.RolePrivileged(role)) {
+					throw BinderException(
+					    "acl admin: user \"%s\" holds \"%s\", which holds administration - a user who "
+					    "administers is made, changed and dropped by a passthrough scope",
+					    login, role);
+				}
+			}
+		}
 		if (target.function != "acl_map_role") {
 			continue;
 		}
@@ -2785,6 +2849,9 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 string FunctionBody(const string &view) {
 	if (view == "jwks_cache") {
 		return "SELECT * FROM acl_jwks_cache()";
+	}
+	if (view == "users") {
+		return "SELECT * FROM acl_users()";
 	}
 	if (view == "function_categories" || view == "function_category_members" || view == "function_grants") {
 		return "SELECT * FROM acl_" + view + "()";

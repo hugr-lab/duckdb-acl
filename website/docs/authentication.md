@@ -1,9 +1,10 @@
 # Authentication: how a principal is verified
 
 The one invariant everything else hangs off: **a node never runs an OAuth flow for itself, never
-stores a password, never mints a token.** It verifies an IdP-issued JWT offline - signature, issuer,
-audience, `exp`/`nbf` - and routes it to the one client of its issuer that accepts it, which makes
-roles and attributes of it (specs 007, 023, 095).
+stores a password, never mints a token for an IdP's user.** It verifies an IdP-issued JWT offline - signature,
+issuer, audience, `exp`/`nbf` - and routes it to the one client of its issuer that accepts it, which makes
+roles and attributes of it (specs 007, 023, 095). Its own users are the one exception (spec 192, below): for them
+the node keeps a verifier, never the password, and mints a ticket.
 Acquisition is the client side's job (specs 060/061/064); the one place the node touches an IdP on a
 client's behalf is the Flight door's password handshake, and even there the IdP's answer is verified
 like any other bearer before it is trusted.
@@ -385,6 +386,8 @@ The Handshake RPC answers two pre-auth questions unauthenticated:
   process-wide (300 s, a failure 30 s) - an unreachable IdP leaves its issuer named and
   endpoint-less, and an issuer whose URL is in a secret that cannot be read now is left out.
 
+- **A native user first** (spec 192): a login the node knows itself is signed in by the node, and the handshake
+  answers its ticket; a wrong password goes nowhere else. Only a login the node does not know reaches the grant below.
 - **Password handshake**: `authorization: Basic <user:password>` on the Handshake becomes the OAuth
   password grant, run by the node as **the one** client of the node with the `password` flow - its
   `CLIENT_SECRET`, when it has one, read from the secrets service for this call only. A user's
@@ -406,6 +409,47 @@ The Handshake RPC answers two pre-auth questions unauthenticated:
 
 A payload-less, header-less handshake still succeeds and gates nothing (spec 058): the per-call
 Bearer header remains the real gate.
+
+## Native users (spec 192)
+
+A node may know users itself, beside its IdPs, or instead of them: a node without an IdP serves people with a
+password. A user is a secret of type `acl_user` in the node's secrets service (on a standalone node without one, in
+its persistent secret storage): the login, an argon2id verifier, a random key, and the roles and claims a token would
+carry. The policy does not change; [CREATE USER](management-sql.md#native-users-spec-192) makes one.
+
+**Signing in.** A user signs in with the password and gets a **ticket**, the node's own token:
+`acl1.<payload>.<mac>`. The payload holds the login, the roles, the claims and the times; the mac is HMAC-SHA256
+under the user's key. A ticket goes wherever a token goes: a Flight call's bearer, quack's CONNECT, `ACL TOKEN`,
+`acl_session_open`. Its principal is the issuer `local` and the login (`local|<login>` in the audit).
+
+- **Flight.** `authorization: Basic <login:password>` on the Handshake, over TLS. A login the node knows is decided by
+  the node and answered with the ticket as the bearer; a wrong password never goes on to an IdP. A login the node
+  does not know takes spec 064's path, the IdP's password grant.
+- **quack.** A TLS quack door is the token endpoint of its users: `GET /.well-known/openid-configuration` names
+  `POST <door>/acl/token`, the OAuth password grant and nothing else. So the provider secret signs in unchanged:
+
+  ```sql
+  CREATE SECRET (TYPE quack, PROVIDER oidc, SCOPE 'quack:node:9494', FLOW 'password',
+                 ISSUER 'https://node:9494', CLIENT_ID 'acl', USERNAME 'alice', PASSWORD '…');
+  ATTACH 'quack:node:9494' AS n (TYPE quack);
+  ```
+
+- **A gateway** calls `acl_user_sign_in(login, password)`: the ticket, or NULL.
+
+**Its life.** A ticket lives `acl_user_ticket_lifetime` seconds (12 h). Its roles and claims are the ones of the
+sign-in: a change to the user counts from the next one. A new password or `DROP USER` replaces the user's key, so
+every ticket of the user stops verifying. The node that ran it ends the user's sessions at once; another node of the
+cluster refuses its Flight calls within a minute (it keeps a user's key for 60 s). A session open under the
+`connect` binding is judged as a JWT's is (spec 059).
+
+**A move to another node** (spec 135) works as with a JWT: the other node reads the user's key from the cluster's
+secrets service and verifies the ticket.
+
+**The limits.** Five failed sign-ins of one login within five minutes refuse that login for the rest of the window (a
+front or a NAT gives every client one address, so nothing is counted per address). At most four argon2id checks run at once per node; the next waits up to 10 s.
+An unknown login and a wrong password get one answer. A refusal is a `session` event (refused, `principal` /
+`at_capacity` / `source_error`) naming the login; the counter is `acl.users.sign_in{door, outcome}`. Nothing logs a
+password, a verifier, a key or a ticket.
 
 ## An IdP behind a private CA (spec 130)
 
@@ -431,6 +475,7 @@ settings too (spec 095); the session settings need a policy catalog.
 | setting | default | meaning |
 | --- | --- | --- |
 | `acl_jwt_clock_skew` | 60 | seconds of skew allowed on `exp`/`nbf` |
+| `acl_user_ticket_lifetime` | 43200 | seconds a native user's ticket lives (spec 192) |
 | `acl_jwks_refresh_interval` | 300 | seconds a read document (discovery, JWKS) is used before it is read again |
 | `acl_jwks_max_stale` | 3600 | seconds a document that can no longer be read may still be used; `0` = a failed read is fatal |
 | `acl_jwks_locations` | `https://` | comma-separated prefixes every location the node reads keys from may start with (discovery, JWKS, a secret's `KEYS_FROM`); `''` admits none (specs 071, 095) |
