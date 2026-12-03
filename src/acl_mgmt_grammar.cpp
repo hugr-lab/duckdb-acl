@@ -2414,12 +2414,13 @@ arena_ptr<TransformResultValue> FinalizeDropIdentity(PEGTransformer &transformer
 
 //! `AclFunctionSpec <- AclFunctionPath AclGrantFunctionKind?` as the spec the admin functions parse
 //! (ParseFunctionSpec): each part of the path double-quoted (`""` a quote) - the reader takes a quoted part as written
-//! and a kind only outside quotes - then the kind written; `key` the path's key
-string FunctionSpecOf(ParseResult &result, string &key, bool &kind_written) {
+//! and a kind only outside quotes - then the kind written; `key` the path's key. `member`: a category's member, where
+//! a function named category is that function
+string FunctionSpecOf(ParseResult &result, string &key, bool &kind_written, bool member = false) {
 	auto &spec = Strip(result).Cast<ListParseResult>();
 	key = PathOf(spec.GetChild(0));
 	auto parts = NamePath::FromKey(key).Parts();
-	if (parts.size() == 1 && StringUtil::CIEquals(parts[0], "category")) {
+	if (!member && parts.size() == 1 && StringUtil::CIEquals(parts[0], "category")) {
 		throw BinderException("acl admin: FUNCTION CATEGORY names a category - write FUNCTION CATEGORY <name>, or a "
 		                      "function named category as system.main.category");
 	}
@@ -2522,16 +2523,32 @@ arena_ptr<TransformResultValue> FinalizeAlterFunctionCategory(PEGTransformer &tr
 		data->args = {Value(category), Value(Quoted(transformer, ClauseList(change.GetChild(1)), 1, "comment", *data))};
 		return MgmtResult(transformer, std::move(data));
 	}
-	// AclCategoryMembers <- AclCategoryVerb AclParenList (AclCategoryVerb <- 'ADD' / 'DROP')
+	// AclCategoryMembers <- AclCategoryVerb AclCategoryMemberList (AclCategoryVerb <- 'ADD' / 'DROP');
+	// AclCategoryMemberList <- '(' AclCategoryMemberItems? ')', AclCategoryMemberItems <- AclFunctionSpec
+	// AclCategoryMemberMore*, AclCategoryMemberMore <- ',' AclFunctionSpec - each member the rule's (spec 194), the
+	// list a LIST of specs, never a csv the function splits
 	bool add = KeywordOf(change.GetChild(0)) == "add";
 	auto &members = Strip(change.GetChild(1)).Cast<ListParseResult>();
-	if (!members.Child<OptionalParseResult>(1).HasResult()) {
+	auto &items = members.Child<OptionalParseResult>(1);
+	if (!items.HasResult()) {
 		throw BinderException("acl admin: ALTER FUNCTION CATEGORY %s the members in parentheses",
 		                      add ? "ADD takes" : "DROP takes");
 	}
+	auto &item_list = Strip(items.GetResult()).Cast<ListParseResult>();
+	vector<Value> specs;
+	auto member = [&](ParseResult &result) {
+		string key;
+		bool kind_written = false;
+		specs.emplace_back(FunctionSpecOf(result, key, kind_written, true));
+	};
+	member(item_list.GetChild(0));
+	vector<reference<ParseResult>> more;
+	grammar::Collect(item_list.GetChild(1), more);
+	for (auto &next : more) {
+		member(next.get().Cast<ListParseResult>().GetChild(1));
+	}
 	auto data = Call(add ? "acl_function_category_add" : "acl_function_category_remove");
-	data->args = {Value(category), Value(string())};
-	ParensInto(members, 1, MgmtParsed::TextKind::TEXT, false, *data);
+	data->args = {Value(category), Value::LIST(LogicalType::VARCHAR, std::move(specs))};
 	return MgmtResult(transformer, std::move(data));
 }
 
@@ -3354,7 +3371,10 @@ public:
 		    Start<FinalizeCreateFunctionCategory>));
 		changes.push_back(GrammarChange::AddRule("AclCategoryComment <- 'SET' AclComment"));
 		changes.push_back(GrammarChange::AddRule("AclCategoryVerb <- 'ADD' / 'DROP'"));
-		changes.push_back(GrammarChange::AddRule("AclCategoryMembers <- AclCategoryVerb AclParenList"));
+		changes.push_back(GrammarChange::AddRule("AclCategoryMemberMore <- ',' AclFunctionSpec"));
+		changes.push_back(GrammarChange::AddRule("AclCategoryMemberItems <- AclFunctionSpec AclCategoryMemberMore*"));
+		changes.push_back(GrammarChange::AddRule("AclCategoryMemberList <- '(' AclCategoryMemberItems? ')'"));
+		changes.push_back(GrammarChange::AddRule("AclCategoryMembers <- AclCategoryVerb AclCategoryMemberList"));
 		changes.push_back(GrammarChange::AddRule("AclCategoryChange <- AclCategoryComment / AclCategoryMembers"));
 		changes.push_back(GrammarChange::AddRule(
 		    "AclAlterFunctionCategory <- 'ALTER' 'FUNCTION' 'CATEGORY' AclName AclCategoryChange",

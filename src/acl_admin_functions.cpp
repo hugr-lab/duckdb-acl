@@ -63,31 +63,6 @@ vector<std::pair<string, string>> ParseColumns(const string &csv, case_insensiti
 	return columns;
 }
 
-//! The RETURNS declaration with nullability suffixes stripped into marks: `id INTEGER NOT NULL`
-//! must never reach the type parser whole (it would refuse), and the mark belongs beside the
-//! column either way.
-string StripDeclarationNullability(const string &declaration, case_insensitive_map_t<int8_t> &marks) {
-	vector<string> cleaned;
-	for (auto &item : SplitCsv(declaration)) {
-		auto words = StringUtil::Split(item, ' ');
-		if (words.size() >= 4 && StringUtil::CIEquals(words[words.size() - 2], "not") &&
-		    StringUtil::CIEquals(words.back(), "null")) {
-			marks[words[0]] = 0;
-			words.pop_back();
-			words.pop_back();
-			cleaned.push_back(StringUtil::Join(words, " "));
-		} else if (words.size() >= 3 && StringUtil::CIEquals(words.back(), "null") &&
-		           !StringUtil::CIEquals(words[words.size() - 2], "not")) {
-			marks[words[0]] = 1;
-			words.pop_back();
-			cleaned.push_back(StringUtil::Join(words, " "));
-		} else {
-			cleaned.push_back(item);
-		}
-	}
-	return StringUtil::Join(cleaned, ", ");
-}
-
 //! The old grant functions carry caps as a csv list; the catalog stores a JSON object - each name once, as JSON
 string CapsCsvToJson(const vector<string> &caps) {
 	vector<string> items;
@@ -290,9 +265,8 @@ void AclAddViewFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 		if (!AllowWrite(store, vcat, vname, "relation", OptionalArg(args, 5, row, ""))) {
 			continue;
 		}
-		case_insensitive_map_t<int8_t> marks;
-		auto returns = StripDeclarationNullability(OptionalArg(args, 3, row, ""), marks);
-		store.CatalogAddRelation(vcat, vname, "view", "", sql, "", {}, returns, OptionalArg(args, 6, row, ""), marks);
+		store.CatalogAddRelation(vcat, vname, "view", "", sql, "", {}, OptionalArg(args, 3, row, ""),
+		                         OptionalArg(args, 6, row, ""), {});
 		SetInlineComment(store, vcat, vname, "relation", OptionalArg(args, 4, row, ""));
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
@@ -716,10 +690,9 @@ void AddFunction(DataChunk &args, ExpressionState &state, Vector &result, const 
 		if (!AllowWrite(store, vcat, vname, kind, OptionalArg(args, 6, row, ""))) {
 			continue;
 		}
-		case_insensitive_map_t<int8_t> marks;
-		auto returns = StripDeclarationNullability(OptionalArg(args, 4, row, ""), marks);
 		store.CatalogAddFunction(vcat, vname, kind, form, is_alias ? definition : "", is_alias ? "" : definition,
-		                         OptionalArg(args, 3, row, ""), returns, OptionalArg(args, 7, row, ""), marks);
+		                         OptionalArg(args, 3, row, ""), OptionalArg(args, 4, row, ""),
+		                         OptionalArg(args, 7, row, ""), {});
 		SetInlineComment(store, vcat, vname, kind, OptionalArg(args, 5, row, ""));
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
@@ -853,16 +826,21 @@ void AclGrantTableFunc(DataChunk &args, ExpressionState &state, Vector &result) 
 		// spec 148: the memory store pastes this text at read too - each name as duckdb writes an identifier (the
 		// reader, duckdb's parser, gives the name itself, spec 158)
 		acl_detail::RequireOneExpression("the grant's RLS", rls);
+		vector<string> names;
 		for (idx_t i = 0; i < columns.size(); i++) {
 			auto &column = columns[i];
+			names.push_back(column.first);
 			column.first = KeywordHelper::WriteOptionallyQuoted(column.first, '"', true);
 			acl_detail::RequireColumnName("the grant's column list", column.first);
 			acl_detail::RequireOneExpression("the grant's column list", column.second);
 		}
 		TablePolicy policy;
 		policy.phys = phys;
-		for (auto &column : columns) {
-			policy.projection.push_back(column.second.empty() ? column.first : column.second + " AS " + column.first);
+		for (idx_t i = 0; i < columns.size(); i++) {
+			auto &column = columns[i];
+			policy.projection.push_back({names[i],
+			                             column.second.empty() ? column.first : column.second + " AS " + column.first,
+			                             column.second.empty()});
 		}
 		policy.rls = rls;
 		// no projection and no RLS: expose the physical table as-is via RENAME (writable); otherwise a

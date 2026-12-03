@@ -479,31 +479,22 @@ bool CatalogBackend::ColumnBinds(const string &source, const string &column) {
 	return !con.Query("SELECT " + quoted + " FROM " + source + " WHERE false")->HasError();
 }
 
-vector<std::pair<string, string>> CatalogBackend::ParseDeclaration(const string &declaration) {
+vector<std::pair<string, string>> CatalogBackend::DeclaredResult(const string &declaration,
+                                                                 case_insensitive_map_t<int8_t> *marks) {
 	vector<std::pair<string, string>> parts;
-	for (auto &item : StringUtil::Split(declaration, ',')) {
-		auto trimmed = item;
-		StringUtil::Trim(trimmed);
-		if (trimmed.empty()) {
-			continue;
+	for (auto &column : ReadDeclaredResult(declaration, "the declared result")) {
+		if (marks && column.not_null) {
+			(*marks)[column.name] = 0;
 		}
-		auto space = trimmed.find(' ');
-		if (space == string::npos) {
-			parts.emplace_back(string(), trimmed);
-			continue;
-		}
-		auto name = trimmed.substr(0, space);
-		auto type = trimmed.substr(space + 1);
-		StringUtil::Trim(type);
-		parts.emplace_back(name, type);
+		parts.emplace_back(column.name, column.type);
 	}
 	return parts;
 }
 
-vector<string> CatalogBackend::DeclaredTypes(const string &declaration) {
+vector<string> CatalogBackend::DeclaredTypes(const string &params) {
 	vector<string> types;
-	for (auto &part : ParseDeclaration(declaration)) {
-		types.push_back(part.second);
+	for (auto &parameter : StoredParameters(params)) {
+		types.push_back(parameter.type);
 	}
 	return types;
 }

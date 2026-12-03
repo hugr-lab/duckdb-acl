@@ -1,8 +1,7 @@
 //===----------------------------------------------------------------------===//
-// acl_scan_util.hpp — the text-scanning helpers (a word, whitespace, a quoted literal with the doubled-quote
-// escape) of the readers that stay: the override's one-word ACL gate, the quack drain's stream id, the
-// policy-store name check (TextNamesPolicyStore). Nothing here parses SQL; a management statement's lists are
-// rules (spec 150 stage 4).
+// acl_scan_util.hpp — the text-scanning helpers (a word, whitespace) of the prefilters that stay: the override's
+// one-word ACL gate, the policy-store name check (TextNamesPolicyStore). Nothing here parses SQL; a management
+// statement's lists are rules (spec 150 stage 4), a quack drain's stream id is read on the AST (spec 194).
 //===----------------------------------------------------------------------===//
 #pragma once
 
@@ -28,25 +27,6 @@ inline void SkipWhitespace(const string &query, idx_t &pos) {
 	while (pos < query.size() && StringUtil::CharacterIsSpace(query[pos])) {
 		pos++;
 	}
-}
-
-//! Read a single-quoted or double-quoted literal, honoring the doubled-quote escape
-inline string ReadQuoted(const string &query, idx_t &pos) {
-	char quote = query[pos++];
-	string value;
-	while (pos < query.size()) {
-		if (query[pos] == quote) {
-			if (pos + 1 < query.size() && query[pos + 1] == quote) {
-				value += quote;
-				pos += 2;
-				continue;
-			}
-			pos++;
-			return value;
-		}
-		value += query[pos++];
-	}
-	throw ParserException("acl_rewrite: unterminated quoted value");
 }
 
 } // namespace acl

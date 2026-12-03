@@ -138,6 +138,61 @@ string TakeDenyReason() {
 
 namespace {
 
+//! The id the drain call carries when it is this INSERT's whole source - a bare `SELECT *` over it, no WHERE, no CTE
+//! (spec 042: anything else takes the ordinary insert path); '' otherwise
+string DrainSourceId(const InsertQueryNode &node) {
+	if (!node.cte_map.map.empty() || !node.select_statement || !node.select_statement->node ||
+	    node.select_statement->node->type != QueryNodeType::SELECT_NODE) {
+		return string();
+	}
+	auto &select = node.select_statement->node->Cast<SelectNode>();
+	if (select.select_list.size() != 1 || select.where_clause || !select.cte_map.map.empty() || !select.from_table ||
+	    select.from_table->type != TableReferenceType::TABLE_FUNCTION) {
+		return string();
+	}
+	auto &item = *select.select_list[0];
+	if (item.GetExpressionClass() != ExpressionClass::STAR) {
+		return string();
+	}
+	auto &star = item.Cast<StarExpression>();
+	if (!star.ReplaceList().empty() || !star.ExcludeList().empty()) {
+		return string();
+	}
+	auto &tf = select.from_table->Cast<TableFunctionRef>();
+	if (!tf.function || tf.function->GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return string();
+	}
+	auto &function = tf.function->Cast<FunctionExpression>();
+	auto name = function.FunctionName().GetIdentifierName();
+	if (!StringUtil::CIEquals(name, "acl_quack_scan_data") &&
+	    !StringUtil::CIEquals(name, "scan_data_from_quack_client")) {
+		return string();
+	}
+	if (function.GetArguments().empty()) {
+		return string();
+	}
+	auto &arg = function.GetArguments()[0].GetExpression();
+	if (arg.GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+		return string();
+	}
+	auto value = arg.Cast<ConstantExpression>().GetLiteral().ToValue();
+	if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
+		return string();
+	}
+	return value.GetValue<string>();
+}
+
+} // namespace
+
+string DrainedStreamId(const vector<unique_ptr<SQLStatement>> &statements) {
+	if (statements.size() != 1 || statements[0]->type != StatementType::INSERT_STATEMENT) {
+		return string();
+	}
+	return DrainSourceId(*statements[0]->Cast<InsertStatement>().node);
+}
+
+namespace {
+
 //! A key in a message, quoted once (spec 116): a key that quotes a part of its own is printed as it is
 string Shown(const string &key) {
 	return key.find('"') == string::npos ? "\"" + key + "\"" : key;
@@ -3597,7 +3652,7 @@ private:
 		}
 		string sql = policy.wrap_sql;
 		if (sql.empty()) {
-			string items = policy.projection.empty() ? "*" : StringUtil::Join(policy.projection, ", ");
+			string items = policy.projection.empty() ? "*" : policy.ProjectionSql();
 			sql = "SELECT " + items + " FROM \"__acl_inner\"" + (policy.rls.empty() ? "" : " WHERE " + policy.rls);
 		}
 		auto select_stmt = store.InstantiateSelect(sql, template_options);
@@ -3667,7 +3722,7 @@ private:
 			// renamed by name if the object renames any
 			string items = "*";
 			if (!policy.projection.empty()) {
-				items = StringUtil::Join(policy.projection, ", ");
+				items = policy.ProjectionSql();
 			} else if (!policy.renames.empty()) {
 				items = "* RENAME (" + StringUtil::Join(RenameItems(policy), ", ") + ")";
 			}
@@ -4695,43 +4750,7 @@ private:
 	//! (the 2026-09-08 review). Anything else - a projection, a WHERE, another source - takes the
 	//! ordinary insert path, where a client writing by hand names its columns.
 	bool SourceIsOwnDrain(const InsertQueryNode &node) {
-		if (principal.ingest_stream.empty() || !node.select_statement || !node.select_statement->node ||
-		    node.select_statement->node->type != QueryNodeType::SELECT_NODE) {
-			return false;
-		}
-		auto &select = node.select_statement->node->Cast<SelectNode>();
-		if (select.select_list.size() != 1 || select.where_clause || !select.from_table ||
-		    select.from_table->type != TableReferenceType::TABLE_FUNCTION) {
-			return false;
-		}
-		auto &item = *select.select_list[0];
-		if (item.GetExpressionClass() != ExpressionClass::STAR) {
-			return false;
-		}
-		auto &star = item.Cast<StarExpression>();
-		if (!star.ReplaceList().empty() || !star.ExcludeList().empty()) {
-			return false;
-		}
-		auto &tf = select.from_table->Cast<TableFunctionRef>();
-		if (!tf.function || tf.function->GetExpressionClass() != ExpressionClass::FUNCTION) {
-			return false;
-		}
-		auto &function = tf.function->Cast<FunctionExpression>();
-		auto name = function.FunctionName().GetIdentifierName();
-		if (!StringUtil::CIEquals(name, "acl_quack_scan_data") &&
-		    !StringUtil::CIEquals(name, "scan_data_from_quack_client")) {
-			return false;
-		}
-		if (function.GetArguments().empty()) {
-			return false;
-		}
-		auto &arg = function.GetArguments()[0].GetExpression();
-		if (arg.GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
-			return false;
-		}
-		auto value = arg.Cast<ConstantExpression>().GetLiteral().ToValue();
-		return !value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR &&
-		       value.GetValue<string>() == principal.ingest_stream;
+		return !principal.ingest_stream.empty() && DrainSourceId(node) == principal.ingest_stream;
 	}
 
 	//! Apply the grant's write policy to an INSERT: the written columns must be granted, and every

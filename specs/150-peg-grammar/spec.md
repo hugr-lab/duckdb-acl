@@ -630,16 +630,16 @@ an inventory of `src/`, each with its verdict; the REPLACE ones are the next wor
 
 | Reader | Text | Verdict |
 |---|---|---|
-| `KeyStatements` (acl_catalog_admin.cpp) | `PRIMARY KEY (…)`, split on `,` | replace: a rule (a quoted key column holding a comma is split) |
-| SET TYPES (acl_catalog_admin.cpp) | `aliases = …, enums = …` | replace: a rule |
-| `ParseDeclaration` / `DeclaredTypes`, `StripDeclarationNullability` | RETURNS TABLE, parameter types | replace: duckdb's `ParseColumnList` (a `,` split breaks `DECIMAL(10, 2)`, `STRUCT(…)`) |
-| `SplitParams` (acl_principal_functions.cpp) | a stored macro's parameters | replace: read once at write (a `CREATE MACRO` probe) |
-| REFERENCE arguments / `ON` pairs (`SplitPair`) | `param => col`, `a = b` | replace: rules |
-| category members (`SplitTopLevel`), the function spec's kind word | `[db.schema.]name [TABLE]` | replace in the statement form (a rule); the function form keeps `QualifiedName::ParseComponents` |
-| `SplitIdentifierPath` (acl_rewriter.cpp) | a USE value | replace: `QualifiedName::ParseComponents` |
-| `ExtractStreamIdFor` (acl_parser_override.cpp) | a drain's raw INSERT | replace: the constant from the AST parsed right after |
-| `GetTableNames` output cut at ` as ` (acl_catalog_admin.cpp) | a body's table names | replace: `BodyTables` (the AST walk) |
-| `SplitProjectionItem` (lineage) | our own `expr AS "name"` | replace: carry the pairs |
+| `KeyStatements` (acl_catalog_admin.cpp) | `PRIMARY KEY (…)`, split on `,` | done, spec 194: duckdb's parser (`ReadNameList`) |
+| SET TYPES (acl_catalog_admin.cpp) | `aliases = …, enums = …` | done, spec 194: a SET list (`ReadWordSettings`) |
+| `ParseDeclaration` / `DeclaredTypes`, `StripDeclarationNullability` | RETURNS TABLE, parameter types | done, spec 194: a CREATE TABLE's columns, a macro's parameters (`ReadDeclaredResult` / `ReadDeclaredParameters`) |
+| `SplitParams` (acl_principal_functions.cpp) | a stored macro's parameters | done, spec 194: read as a macro's at write and at use (`StoredParameters`) |
+| REFERENCE arguments / `ON` pairs (`SplitPair`) | `param => col`, `a = b` | done, spec 194: a call's named arguments, equalities (duckdb's parser) |
+| category members (`SplitTopLevel`), the function spec's kind word | `[db.schema.]name [TABLE]` | done in the statement form, spec 194 (`AclFunctionSpec` per member); the function form keeps `QualifiedName::ParseComponents` |
+| `SplitIdentifierPath` (acl_rewriter.cpp) | a USE value | done, spec 193: `QualifiedName::ParseComponents` |
+| `ExtractStreamIdFor` (acl_parser_override.cpp) | a drain's raw INSERT | done, spec 194: the constant on the AST (`DrainedStreamId`) |
+| `GetTableNames` output cut at ` as ` (acl_catalog_admin.cpp) | a body's table names | done, spec 194: read back by duckdb's parser (`PrintedTableParts`) |
+| `SplitProjectionItem` (lineage) | our own `expr AS "name"` | done, spec 194: `ProjectionItem` carries the name |
 | `TextNamesPolicyStore`, `SqlNamesSource` | view / macro bodies | keep: they over-read on purpose, string literals too (`query_table('acl.admins')`) |
 | `ParseFieldPath` | `a.b`, `items[].x` | keep (duckdb has no `[]` path) for stored rows; since 4e a statement's path is the rule `AclFieldPath`, each part duckdb's identifier |
 | `SplitListItemsAsStored` (`SplitTopLevel`) | a stored list holding a comment, a `$…$` / `E'…'` string or a backtick name | keep: the reading the rows of builds before 4e were written for (no writer stores a comment since) |

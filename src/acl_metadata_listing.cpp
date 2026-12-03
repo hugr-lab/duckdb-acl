@@ -4,6 +4,7 @@
 
 #include "acl_result_rows.hpp"
 #include "acl_policy_catalog.hpp"
+#include "acl_list_items.hpp"
 #include "acl_platform.hpp"
 #include "acl_types.hpp"
 
@@ -67,6 +68,9 @@ vector<CatalogBackend::VisibleFunction> CatalogBackend::VisibleFunctions(const P
 		function.kind = rows.GetValue(2, row).ToString();
 		auto params = rows.GetValue(3, row);
 		function.params = params.IsNull() ? string() : params.ToString();
+		for (auto &parameter : StoredParameters(function.params)) {
+			function.parameters.emplace_back(parameter.name, parameter.type);
+		}
 		function.comment = rows.GetValue(4, row);
 		function.returns = function.kind == "scalar" ? rows.GetValue(5, row) : Value();
 		auto bare = rows.GetValue(6, row);

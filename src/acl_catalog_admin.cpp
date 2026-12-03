@@ -18,6 +18,9 @@
 #include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -36,16 +39,8 @@ vector<string> CatalogBackend::KeyStatements(const string &vcat, const string &v
 	                     " AND \"vname\" = " + Lit(vname) + " AND \"kind\" = " + Lit(kind));
 	vector<string> inserts;
 	idx_t pos = 0;
-	for (auto &item : StringUtil::Split(pk, ',')) {
-		auto column = item;
-		StringUtil::Trim(column);
-		if (column.size() >= 2 && column.front() == '"' && column.back() == '"') {
-			// a quoted identifier stores and compares as its name, exactly as a column does
-			column = StringUtil::Replace(column.substr(1, column.size() - 2), "\"\"", "\"");
-		}
-		if (column.empty()) {
-			continue;
-		}
+	// spec 194: the key's columns read by duckdb's parser - a quoted name is its name, as a column's is
+	for (auto &column : ReadNameList(pk, "the primary key")) {
 		if (!known.empty() && std::find(known.begin(), known.end(), StringUtil::Lower(column)) == known.end()) {
 			if (carried) {
 				return statements;
@@ -543,12 +538,13 @@ vector<string> RelationStatements(CatalogBackend &catalog, const string &vcat, c
                                   const string &phys, const string &view_sql, const string &rls,
                                   const vector<std::pair<string, string>> &columns, const string &comment,
                                   const string &returns, const string &origin = string(), const string &pk = string(),
-                                  const case_insensitive_map_t<int8_t> &nullable_marks = {}, bool pk_carried = false,
+                                  const case_insensitive_map_t<int8_t> &nullable_marks_p = {}, bool pk_carried = false,
                                   const string &alias_types = string(), const string &enum_types = string(),
                                   optional_ptr<const string> query = nullptr,
                                   optional_ptr<const string> on_insert = nullptr,
                                   optional_ptr<const string> on_update = nullptr) {
 	vector<string> statements;
+	auto nullable_marks = nullable_marks_p; // spec 194: a declared result's NOT NULL columns join them below
 	// spec 172: what a write sets by itself, as written (given) or as stored (kept) - judged against this definition
 	for (auto verb : {"insert", "update"}) {
 		auto given = string(verb) == "insert" ? on_insert : on_update;
@@ -628,6 +624,11 @@ vector<string> RelationStatements(CatalogBackend &catalog, const string &vcat, c
 	for (auto &statement : catalog.TypeFactStatements(vcat, vname, form, phys, view_sql)) {
 		statements.push_back(statement);
 	}
+	// spec 194: a declared result, read before its NOT NULL marks are used - refused here when it does not read
+	vector<std::pair<string, string>> declared;
+	if (!returns.empty()) {
+		declared = CatalogBackend::DeclaredResult(returns, &nullable_marks);
+	}
 	idx_t pos = 0;
 	for (auto &column : columns) {
 		auto mark = nullable_marks.find(column.first);
@@ -644,7 +645,7 @@ vector<string> RelationStatements(CatalogBackend &catalog, const string &vcat, c
 	vector<std::pair<string, string>> schema;
 	bool derived = false;
 	if (!returns.empty()) {
-		schema = CatalogBackend::ParseDeclaration(returns); // declared: never probed
+		schema = std::move(declared); // declared: never probed
 	} else if (form == "view") {
 		derived = catalog.ProbeSchema(view_sql, false, {}, schema);
 	} else if ((form == "subquery" || form == "alias") && !phys.empty() && !columns.empty()) {
@@ -1174,6 +1175,33 @@ bool TextNamesPolicyStore(const CatalogBackend &catalog, const string &text, con
 	return false;
 }
 
+//! spec 194: a table reference as duckdb prints it (`"a"."b" AS x`, what GetTableNames answers) read back by duckdb's
+//! parser - its name's parts; none when it is not one table reference
+vector<string> PrintedTableParts(const string &printed) {
+	vector<string> parts;
+	Parser parser(ParserOptions::Builtin());
+	try {
+		parser.ParseQuery("SELECT * FROM " + printed);
+	} catch (std::exception &) {
+		return parts;
+	}
+	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+		return parts;
+	}
+	auto &node = parser.statements[0]->Cast<SelectStatement>().node;
+	if (!node || node->type != QueryNodeType::SELECT_NODE) {
+		return parts;
+	}
+	auto &from = node->Cast<SelectNode>().from_table;
+	if (!from || from->type != TableReferenceType::BASE_TABLE) {
+		return parts;
+	}
+	for (auto &part : from->Cast<BaseTableRef>().GetQualifiedName().Path()) {
+		parts.push_back(part.GetIdentifierName());
+	}
+	return parts;
+}
+
 [[noreturn]] void RefusePolicyStore(const char *what) {
 	throw BinderException("acl admin: %s reads the policy store itself - a definition never names the policy "
 	                      "catalog's own tables (its administration would be anyone's who reads or writes the "
@@ -1208,13 +1236,9 @@ void RequireNotPolicyStore(CatalogBackend &catalog, const char *what, const stri
 		auto instance = catalog.Db();
 		Connection con(*instance);
 		for (auto &written : con.GetTableNames(probe, true)) {
-			// the binder answers a reference with its alias (`store.acl.admins AS a`): the name is before it
-			auto alias_at = StringUtil::Lower(written).find(" as ");
-			auto name = alias_at == string::npos ? written : written.substr(0, alias_at);
-			NamePath path;
-			string error;
-			auto parts = NamePath::TryFromKey(name, path, error) ? path.Parts() : StringUtil::Split(name, '.');
-			if (NamesPolicyStore(catalog, parts, false)) {
+			// the binder answers a reference as duckdb prints it (`store.acl.admins AS a`): read back by its parser
+			// (spec 194), so a quoted part holding ` as ` or a dot is the part it is
+			if (NamesPolicyStore(catalog, PrintedTableParts(written), false)) {
 				RefusePolicyStore(what);
 			}
 		}
@@ -1301,7 +1325,7 @@ void PolicyStore::CatalogAddRelation(const string &vcat, const string &vname, co
 			for (idx_t row = 0; row < keyed->RowCount(); row++) {
 				parts.push_back(keyed_rows.GetValue(0, row).ToString());
 			}
-			kept_pk = StringUtil::Join(parts, ", ");
+			kept_pk = NameListText(parts);
 			pk_carried = !kept_pk.empty();
 		}
 		RequireStarListReads(*catalog, vname, phys, columns);
@@ -1313,27 +1337,6 @@ void PolicyStore::CatalogAddRelation(const string &vcat, const string &vname, co
 }
 
 namespace {
-
-//! "expr AS name" -> (expr, name); a bare item is (name, name). The name unquoted.
-std::pair<string, string> SplitProjectionItem(const string &item) {
-	auto as = StringUtil::Lower(item).rfind(" as ");
-	if (as == string::npos) {
-		auto name = item;
-		StringUtil::Trim(name);
-		if (name.size() > 1 && name.front() == '"' && name.back() == '"') {
-			name = StringUtil::Replace(name.substr(1, name.size() - 2), "\"\"", "\"");
-		}
-		return {name, name};
-	}
-	auto expr = item.substr(0, as);
-	auto name = item.substr(as + 4);
-	StringUtil::Trim(expr);
-	StringUtil::Trim(name);
-	if (name.size() > 1 && name.front() == '"' && name.back() == '"') {
-		name = StringUtil::Replace(name.substr(1, name.size() - 2), "\"\"", "\"");
-	}
-	return {expr, name};
-}
 
 //! spec 107 §4: what each role holding `vcat` sees of `vcat.vname`, as OpenLineage tags - the
 //! capabilities on the dataset, `visible` / `masked` per field path, `.rls` when a predicate applies.
@@ -1399,12 +1402,8 @@ vector<AuditLineageTag> RoleTags(PolicyStore &store, CatalogBackend &catalog, co
 				field_tags(field, injected.count(field) > 0);
 			}
 		} else {
-			for (auto &item : policy.projection) {
-				auto split = SplitProjectionItem(item);
-				bool masked = !StringUtil::CIEquals(split.first, split.second) &&
-				              !StringUtil::CIEquals(split.first, acl_detail::Ident(split.second)) &&
-				              source_columns.count(split.second);
-				field_tags(split.second, masked);
+			for (auto &item : policy.projection) { // spec 194: the item's name and whether it is the column itself
+				field_tags(item.name, !item.bare && source_columns.count(item.name));
 			}
 		}
 	}
@@ -1696,43 +1695,6 @@ void PolicyStore::EmitGrantLineageNow(const string &vcat, const string &vname) {
 	}
 }
 
-namespace {
-
-//! "a=b" -> the two halves, trimmed; refuses anything else so a typo is not stored as a column name
-std::pair<string, string> SplitPair(const string &text, const string &name) {
-	// spec 116: a column written as a quoted identifier (`"Order Id" = id`) means the name it quotes
-	auto eq = string::npos;
-	bool quoted = false;
-	for (idx_t i = 0; i < text.size() && eq == string::npos; i++) {
-		if (text[i] == '"') {
-			quoted = !quoted;
-		} else if (text[i] == '=' && !quoted) {
-			eq = i;
-		}
-	}
-	auto unquote = [](string side) {
-		if (side.size() >= 2 && side.front() == '"' && side.back() == '"') {
-			side = StringUtil::Replace(side.substr(1, side.size() - 2), "\"\"", "\"");
-		}
-		return side;
-	};
-	if (eq == string::npos) {
-		throw InvalidInputException("acl: reference \"%s\": \"%s\" is not a column pair (expected from=to)", name,
-		                            text);
-	}
-	auto left = text.substr(0, eq);
-	auto right = text.substr(eq + 1);
-	StringUtil::Trim(left);
-	StringUtil::Trim(right);
-	if (left.empty() || right.empty()) {
-		throw InvalidInputException("acl: reference \"%s\": \"%s\" is not a column pair (expected from=to)", name,
-		                            text);
-	}
-	return {unquote(left), unquote(right)};
-}
-
-} // namespace
-
 void PolicyStore::CatalogAddReference(const string &vcat, const string &name, const string &from_vname,
                                       const string &to_vname, const string &to_kind, const string &args,
                                       const string &pairs, const string &expr, const string &cardinality, bool optional,
@@ -1791,11 +1753,8 @@ void PolicyStore::CatalogAddReference(const string &vcat, const string &name, co
 				                            to_vname, vcat);
 			}
 			if (!found->Collection().GetValue(0, 0).IsNull()) {
-				for (auto &parameter :
-				     CatalogBackend::ParseDeclaration(found->Collection().GetValue(0, 0).ToString())) {
-					if (!parameter.first.empty()) {
-						parameters.push_back(parameter.first);
-					}
+				for (auto &parameter : StoredParameters(found->Collection().GetValue(0, 0).ToString())) {
+					parameters.push_back(parameter.name);
 				}
 			}
 		} else {
@@ -1806,38 +1765,13 @@ void PolicyStore::CatalogAddReference(const string &vcat, const string &name, co
 		idx_t pos = 0;
 		// An argument substitution names a column of the source row, so it is a `from` column for
 		// every purpose - existence, visibility - and carries the parameter it feeds alongside.
-		for (auto &item : SplitTopLevel(args, ',')) {
-			auto trimmed = item;
-			StringUtil::Trim(trimmed);
-			if (trimmed.empty()) {
-				continue;
-			}
-			auto arrow = trimmed.find("=>");
-			if (arrow == string::npos) {
-				throw InvalidInputException("acl: reference \"%s\": \"%s\" is not an argument (expected "
-				                            "parameter => column)",
-				                            name, trimmed);
-			}
-			auto parameter = trimmed.substr(0, arrow);
-			auto column = trimmed.substr(arrow + 2);
-			StringUtil::Trim(parameter);
-			StringUtil::Trim(column);
-			if (parameter.empty() || column.empty()) {
-				throw InvalidInputException("acl: reference \"%s\": \"%s\" is not an argument (expected "
-				                            "parameter => column)",
-				                            name, trimmed);
-			}
-			columns.emplace_back(pos++, "from", column, parameter);
+		// spec 194: read by duckdb's parser as a call's named arguments
+		for (auto &argument : ReadNamedArguments(args, "the reference's arguments")) {
+			columns.emplace_back(pos++, "from", argument.second, argument.first);
 		}
 		// the join condition: column pairs read from -> to, or a qualified expression
 		if (!pairs.empty()) {
-			for (auto &item : SplitTopLevel(pairs, ',')) {
-				auto trimmed = item;
-				StringUtil::Trim(trimmed);
-				if (trimmed.empty()) {
-					continue;
-				}
-				auto pair = SplitPair(trimmed, name);
+			for (auto &pair : ReadColumnPairs(pairs, "the reference's column pairs")) { // spec 194: duckdb's parser
 				columns.emplace_back(pos, "from", pair.first, string());
 				columns.emplace_back(pos, "to", pair.second, string());
 				pos++;
@@ -2564,7 +2498,7 @@ string PolicyStore::ExistingKeyCsv(const string &vcat, const string &vname, cons
 	for (idx_t row = 0; row < rows->RowCount(); row++) {
 		columns.push_back(rows_rows.GetValue(0, row).ToString());
 	}
-	return StringUtil::Join(columns, ", ");
+	return NameListText(columns); // spec 194: read back by ReadNameList
 }
 
 void PolicyStore::CatalogSetKey(const string &vcat, const string &vname, const string &kind, const string &pk) {
@@ -2652,9 +2586,13 @@ void PolicyStore::CatalogSetKey(const string &vcat, const string &vname, const s
 void PolicyStore::CatalogAddFunction(const string &vcat, const string &vname, const string &kind, const string &form,
                                      const string &target, const string &template_sql, const string &params,
                                      const string &returns, const string &pk,
-                                     const case_insensitive_map_t<int8_t> &nullable_marks, bool pk_carried) {
+                                     const case_insensitive_map_t<int8_t> &nullable_marks_p, bool pk_carried) {
 	RequireCatalog(catalog, "acl_add_function");
 	RequireNotReserved(vname);
+	// spec 194: the declaration is read by duckdb's parser where it is written - a parameter list as a macro's, a
+	// table's result as a CREATE TABLE's columns (its NOT NULL ones marked), a scalar's as one type
+	ReadDeclaredParameters(params, "the parameter list");
+	auto nullable_marks = nullable_marks_p;
 	if (form == "macro") {
 		if (kind == "scalar") {
 			RequireOneExpression("the scalar function's template", template_sql); // spec 148
@@ -2677,9 +2615,10 @@ void PolicyStore::CatalogAddFunction(const string &vcat, const string &vname, co
 	vector<std::pair<string, string>> schema;
 	bool derived = false;
 	if (!returns.empty()) {
-		schema = CatalogBackend::ParseDeclaration(returns);
-		if (kind == "scalar" && schema.size() == 1 && schema[0].first.empty()) {
-			schema[0].first = "value"; // a scalar declares only its type
+		if (kind == "scalar") {
+			schema.emplace_back("value", ReadDeclaredType(returns, "the declared return type")); // its type only
+		} else {
+			schema = CatalogBackend::DeclaredResult(returns, &nullable_marks);
 		}
 	} else if (form == "macro") {
 		derived = catalog->ProbeSchema(template_sql, kind == "scalar", CatalogBackend::DeclaredTypes(params), schema);
@@ -3862,20 +3801,18 @@ void PolicyStore::CatalogAlterRelation(const string &vcat, const string &vname, 
 			// spec 099: SET TYPES (aliases = base|keep|default, enums = varchar|keep|default) - a key not
 			// written keeps its value, `default` hands it back to the node's setting. The rewrite below
 			// probes the source again, so this is also how the type facts are refreshed.
-			for (auto &item : StringUtil::Split(value, ',')) {
-				auto eq = item.find('=');
-				auto key = StringUtil::Lower(item.substr(0, eq == string::npos ? item.size() : eq));
-				auto setting = eq == string::npos ? string() : StringUtil::Lower(item.substr(eq + 1));
-				StringUtil::Trim(key);
-				StringUtil::Trim(setting);
+			// spec 194: read by duckdb's parser as a SET list
+			for (auto &item : ReadWordSettings(value, "SET TYPES")) {
+				auto &key = item.first;
+				auto &setting = item.second;
 				if (key == "aliases" && (setting == "base" || setting == "keep" || setting == "default")) {
 					alias_types = setting == "default" ? string() : setting;
 				} else if (key == "enums" && (setting == "varchar" || setting == "keep" || setting == "default")) {
 					enum_types = setting == "default" ? string() : setting;
 				} else {
 					throw BinderException("acl admin: SET TYPES takes aliases = base|keep|default and enums = "
-					                      "varchar|keep|default, got \"%s\"",
-					                      item);
+					                      "varchar|keep|default, got \"%s = %s\"",
+					                      key, setting);
 				}
 			}
 		}
@@ -3890,7 +3827,7 @@ void PolicyStore::CatalogAlterRelation(const string &vcat, const string &vname, 
 			for (idx_t key_row = 0; key_row < key_rows->RowCount(); key_row++) {
 				parts.push_back(key_rows_rows.GetValue(0, key_row).ToString());
 			}
-			kept_pk = StringUtil::Join(parts, ", ");
+			kept_pk = NameListText(parts);
 		}
 		if (field == "columns" || field == "phys") {
 			RequireStarListReads(*catalog, vname, new_phys,

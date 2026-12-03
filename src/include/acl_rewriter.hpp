@@ -101,6 +101,11 @@ void RewriteStatements(vector<unique_ptr<SQLStatement>> &statements, const Princ
 string BakeTemplateForProbe(const string &sql, const ParserOptions &options, bool expression,
                             const vector<string> &param_types);
 
+//! spec 042 / 194: the stream a statement drains - the id the drain call (`acl_quack_scan_data` /
+//! `scan_data_from_quack_client`) carries as its first argument when that call is the direct source of ONE INSERT
+//! (`INSERT INTO t SELECT * FROM <drain>('<id>', …)`, no WHERE, no CTE), read on duckdb's AST; '' otherwise
+string DrainedStreamId(const vector<unique_ptr<SQLStatement>> &statements);
+
 //! The (qualifier, column) pairs an expression names. Every reference must be qualified: without a
 //! side we cannot tell whose column it is, and a reference is only visible when its columns are.
 vector<std::pair<string, string>> QualifiedColumnRefs(const string &expression, const ParserOptions &options);

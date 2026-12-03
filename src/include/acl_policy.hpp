@@ -123,6 +123,14 @@ inline bool LegacyPrincipalView(const string &view_sql) {
 	return StringUtil::Contains(lower, "__acl_read_") || StringUtil::Contains(lower, "__acl_probe_");
 }
 
+//! spec 194: one item of a narrowed read - the column's name, the item as the read writes it (`"c"` or `<expr> AS
+//! "c"`), and whether it reads the column of its own name (`c`, `c AS c`: no mask, no computation)
+struct ProjectionItem {
+	string name;
+	string sql;
+	bool bare = true;
+};
+
 //! Policy for one virtual relation (table or view) under one role. The resolver picks the replacement
 //! form: RENAME (subquery_form=false) swaps the name in place for a physical object - it stays a real
 //! table, so it is writable; SUBQUERY (subquery_form=true) wraps a SELECT - projection with computed
@@ -132,8 +140,11 @@ struct TablePolicy {
 	bool subquery_form = true; // true: wrap a SELECT (read-only); false: rename in place (writable)
 	string phys;               // physical relation reference, e.g. "phys.main.orders_physical"
 	string canonical;          // spec 107: the virtual object the name resolved to, `vcat.vname` (catalog store)
-	vector<string> projection; // SQL select items (SUBQUERY), e.g. {"id", "NULL AS ssn", "amount*2 AS total"}
-	string rls;                // predicate template (SUBQUERY); may contain acl_claim('<name>'); empty = none
+	//! the select items (SUBQUERY), e.g. `"id"`, `NULL AS "ssn"`, `amount*2 AS "total"` - each with its name
+	vector<ProjectionItem> projection;
+	//! the items as a SELECT list
+	string ProjectionSql() const;
+	string rls; // predicate template (SUBQUERY); may contain acl_claim('<name>'); empty = none
 	//! spec 156: the grants narrowed the object's declared columns to none - an empty `projection` alone means "every
 	//! column" (a row-only grant), so the read refuses on this, never on an empty list beside an RLS
 	bool exposes_nothing = false;

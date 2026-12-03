@@ -2105,7 +2105,8 @@ SELECT acl_deny_function('lower()');
 ----
 holds no apostrophe, parenthesis
 
-# a category's members are read by the same reader: a quoted part is its name, a trailing dot or an empty part refused
+# a category's members are read by the same rule (spec 194: AclFunctionSpec, as GRANT FUNCTION reads one): a quoted
+# part is its name, a trailing dot or an empty part is no function's path - the statement is refused in its form
 statement ok
 ACL ADMIN CREATE FUNCTION CATEGORY quoted; ALTER FUNCTION CATEGORY quoted ADD (lower, "main"."upper", system.main."||");
 
@@ -2125,12 +2126,12 @@ SELECT count(*) FROM aclcat.acl.function_category_members WHERE category = 'quot
 statement error
 ACL ADMIN ALTER FUNCTION CATEGORY quoted ADD (lower.);
 ----
-is no function name
+write ALTER FUNCTION CATEGORY <category> ADD | DROP (<function> [TABLE | SCALAR], ...)
 
 statement error
 ACL ADMIN ALTER FUNCTION CATEGORY quoted ADD (system..lower);
 ----
-never empty
+write ALTER FUNCTION CATEGORY <category> ADD | DROP (<function> [TABLE | SCALAR], ...)
 
 statement ok
 ACL ADMIN ALTER FUNCTION CATEGORY quoted ADD (read_csv

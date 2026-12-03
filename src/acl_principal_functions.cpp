@@ -53,88 +53,6 @@ string ListLiteral(const vector<string> &items) {
 	return "[" + StringUtil::Join(quoted, ", ") + "]::VARCHAR[]";
 }
 
-//! `threshold INTEGER, amount DECIMAL(10, 2)` -> names and types: split at the commas outside
-//! parentheses, brackets and quotes; the first word of each part is the name, the rest its type
-void SplitParams(const string &text, vector<string> &names, vector<string> &types) {
-	vector<string> parts;
-	string current;
-	int depth = 0;
-	char quote = 0;
-	for (auto c : text) {
-		if (quote) {
-			// a doubled quote inside a quoted part is the quote itself: it closes and reopens at once,
-			// which leaves the scan inside the quotes
-			if (c == quote) {
-				quote = 0;
-			}
-			current += c;
-			continue;
-		}
-		if (!current.empty() && c == current.back() && (c == '"' || c == '\'') && current.size() >= 2) {
-			// `"x""y"`: the second of a doubled quote reopens the quoted part
-			quote = c;
-			current += c;
-			continue;
-		}
-		if (c == '"' || c == '\'') {
-			quote = c;
-		} else if (c == '(' || c == '[') {
-			depth++;
-		} else if ((c == ')' || c == ']') && depth > 0) {
-			depth--;
-		} else if (c == ',' && depth == 0) {
-			parts.push_back(current);
-			current.clear();
-			continue;
-		}
-		current += c;
-	}
-	parts.push_back(current);
-	for (auto &part : parts) {
-		auto item = part;
-		StringUtil::Trim(item);
-		if (item.empty()) {
-			continue;
-		}
-		string name;
-		string type;
-		if (item[0] == '"') {
-			// a quoted name ends at a quote that is not doubled; `""` inside it is one quote
-			idx_t end = 1;
-			while (end < item.size()) {
-				if (item[end] == '"') {
-					if (end + 1 < item.size() && item[end + 1] == '"') {
-						name += '"';
-						end += 2;
-						continue;
-					}
-					break;
-				}
-				name += item[end++];
-			}
-			type = end < item.size() ? item.substr(end + 1) : string();
-		} else {
-			auto space = item.find_first_of(" \t");
-			name = space == string::npos ? item : item.substr(0, space);
-			type = space == string::npos ? string() : item.substr(space + 1);
-		}
-		// a default (`x INTEGER := 5`, `x INTEGER DEFAULT 5`) is not part of the type
-		auto lowered = StringUtil::Lower(type);
-		auto assign = type.find(":=");
-		auto keyword = lowered.find(" default ");
-		if (StringUtil::StartsWith(lowered, "default ")) {
-			keyword = 0;
-		}
-		auto cut = MinValue(assign, keyword);
-		if (cut != string::npos) {
-			type = type.substr(0, cut);
-		}
-		StringUtil::Trim(type);
-		names.push_back(name);
-		types.push_back(type);
-	}
-}
-
 //! The oid a virtual object gets on every surface (spec 035 addendum): stable, derived from the
 //! virtual name, unrelated to any physical catalog - quack reads oids as int64 and cannot take NULL
 string OidOf(const string &kind, const string &name) {
@@ -243,6 +161,9 @@ CallableFunctions(PolicyStore &store, acl_detail::CatalogBackend *catalog, const
 	for (auto &function : out) {
 		bytes += sizeof(function) + TextBytes(function.vcat) + TextBytes(function.vname) + TextBytes(function.params) +
 		         ValueBytes(function.comment) + ValueBytes(function.returns);
+		for (auto &parameter : function.parameters) {
+			bytes += sizeof(parameter) + TextBytes(parameter.first) + TextBytes(parameter.second);
+		}
 		for (auto &column : function.columns) {
 			bytes += sizeof(column) + TextBytes(column.name) + TextBytes(column.type) + ValueBytes(column.comment);
 		}
@@ -299,7 +220,10 @@ vector<vector<Value>> FunctionRows(PolicyStore &store, acl_detail::CatalogBacken
 		auto schema = parent.empty() ? string("main") : NamePath::Display(parent);
 		vector<string> names;
 		vector<string> types;
-		SplitParams(function.params, names, types);
+		for (auto &parameter : function.parameters) { // spec 194: read as duckdb reads a macro's, once
+			names.push_back(parameter.first);
+			types.push_back(parameter.second);
+		}
 		// spec 115: a table function's declared result columns are its result type
 		Value returns = function.returns;
 		if (function.kind == "table" && !function.columns.empty()) {
@@ -383,7 +307,10 @@ vector<vector<Value>> FunctionColumnRows(PolicyStore &store, acl_detail::Catalog
 		};
 		vector<string> names;
 		vector<string> types;
-		SplitParams(function.params, names, types);
+		for (auto &parameter : function.parameters) { // spec 194: read as duckdb reads a macro's, once
+			names.push_back(parameter.first);
+			types.push_back(parameter.second);
+		}
 		for (idx_t i = 0; i < names.size(); i++) {
 			row("param", int32_t(i + 1), Value(names[i]), types[i].empty() ? null_text : Value(types[i]), null_bool,
 			    null_text);
