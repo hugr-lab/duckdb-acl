@@ -425,22 +425,39 @@ struct PrincipalText {
 	vector<string> lazy_sources;  // spec 177: the lazy sources it reads - attached again before it runs
 	vector<string> object_parts;  // folded: every part of the objects it resolved
 	vector<string> target_leaves; // folded: the name a CREATE / DROP / temp offers - said back as a table's only
+	//! spec 190: what the registry keeps for it, roughly - its texts, and the entry's own nodes
+	idx_t Bytes() const {
+		idx_t bytes = sizeof(PrincipalText) + 96;
+		for (auto &pair : renamed) {
+			bytes += 2 * sizeof(string) + pair.first.size() + pair.second.size();
+		}
+		for (auto *list : {&lazy_sources, &object_parts, &target_leaves}) {
+			for (auto &text : *list) {
+				bytes += sizeof(string) + text.size();
+			}
+		}
+		return bytes;
+	}
 };
 
+//! Spec 190: both registries below are counted in the buffer pool (`pool`, tag EXTENSION) and bounded in bytes by
+//! their own rule - the pool never evicts them: a guard forgotten refuses its statement, a text forgotten leaves an
+//! error unscrubbed
 class PrincipalTextRegistry {
 public:
 	void Note(uint64_t hash, PrincipalText text) {
+		auto weight = text.Bytes();
 		lock_guard<mutex> guard(lock);
 		auto found = texts.find(hash);
 		if (found != texts.end()) {
-			order.erase(found->second.second);
-			texts.erase(found);
+			Forget(found);
 		}
 		order.push_back(hash);
-		texts.emplace(hash, std::make_pair(std::move(text), std::prev(order.end())));
-		while (order.size() > CAPACITY) {
-			texts.erase(order.front());
-			order.pop_front();
+		texts.emplace(hash, Entry {std::move(text), weight, std::prev(order.end())});
+		bytes += weight;
+		pool.Add(weight);
+		while (order.size() > CAPACITY || (bytes > MAX_BYTES && order.size() > 1)) {
+			Forget(texts.find(order.front()));
 		}
 	}
 	bool Find(uint64_t hash, PrincipalText &out) {
@@ -449,16 +466,30 @@ public:
 		if (found == texts.end()) {
 			return false;
 		}
-		order.splice(order.end(), order, found->second.second); // used: the last to be forgotten
-		out = found->second.first;
+		order.splice(order.end(), order, found->second.position); // used: the last to be forgotten
+		out = found->second.text;
 		return true;
 	}
+	PoolHeld pool;
 
 private:
+	struct Entry {
+		PrincipalText text;
+		idx_t bytes;
+		std::list<uint64_t>::iterator position;
+	};
+	void Forget(std::unordered_map<uint64_t, Entry>::iterator entry) {
+		bytes -= entry->second.bytes;
+		pool.Release(entry->second.bytes);
+		order.erase(entry->second.position);
+		texts.erase(entry);
+	}
 	static constexpr idx_t CAPACITY = 65536;
+	static constexpr idx_t MAX_BYTES = 64 * 1024 * 1024; // spec 190: a text's parts are a statement's names
 	mutex lock;
+	idx_t bytes = 0;
 	std::list<uint64_t> order;
-	std::unordered_map<uint64_t, std::pair<PrincipalText, std::list<uint64_t>::iterator>> texts;
+	std::unordered_map<uint64_t, Entry> texts;
 };
 
 //! spec 157 / 159: the policy reads a principal's statements bind alone first, each by the hash of its text
@@ -475,10 +506,14 @@ public:
 		}
 		order.push_back(key);
 		entries.emplace(key, std::make_pair(read, std::prev(order.end())));
-		bytes += read.size();
+		auto weight = Weight(key, read);
+		bytes += weight;
+		pool.Add(weight);
 		while (order.size() > CAPACITY || (bytes > MAX_BYTES && order.size() > 1)) {
 			auto oldest = entries.find(order.front());
-			bytes -= oldest->second.first.size();
+			weight = Weight(oldest->first, oldest->second.first);
+			bytes -= weight;
+			pool.Release(weight);
 			entries.erase(oldest);
 			order.pop_front();
 		}
@@ -493,8 +528,13 @@ public:
 		out = found->second.first;
 		return true;
 	}
+	PoolHeld pool;
 
 private:
+	//! spec 190: the read's text and its key, twice (the map's and the order's), and the nodes
+	static idx_t Weight(const string &key, const string &read) {
+		return 3 * sizeof(string) + 2 * key.size() + read.size() + 96;
+	}
 	static constexpr idx_t CAPACITY = 65536;
 	static constexpr idx_t MAX_BYTES = 64 * 1024 * 1024; // a read's text carries a call's constants
 	mutex lock;

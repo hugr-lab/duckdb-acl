@@ -58,6 +58,10 @@ public:
 	//! the audit ring or file.
 	vector<AuditEvent> LineageRing();
 	int64_t Dropped() const;
+	//! spec 190: the bytes the queue and the two rings keep, counted in the buffer pool (tag EXTENSION)
+	int64_t HeldBytes() const {
+		return pool.Held();
+	}
 	//! Wait until every event enqueued so far has been handled (tests; shutdown), then flush the sinks
 	//! and sync the file. Bounded: false when the thread did not drain in time (a sink is stuck).
 	bool Flush(int64_t timeout_ms = 30000);
@@ -68,7 +72,8 @@ public:
 
 private:
 	void Run();
-	void Handle(const AuditEvent &event);
+	//! `bytes`: the event's weight, counted in the pool since Emit - kept by a ring or given back here
+	void Handle(const AuditEvent &event, idx_t bytes);
 	void Count(const AuditEvent &event);
 	void WriteFile(const AuditEvent &event);
 	//! On the emitting thread: (re)open the file sink when the path changed or a write failed. The
@@ -88,6 +93,7 @@ private:
 	std::condition_variable queue_cv;
 	std::condition_variable drained_cv;
 	std::deque<AuditEvent> queue;
+	idx_t queue_bytes = 0; // spec 190: the queued events' weights
 	int64_t handled = 0;
 	int64_t enqueued = 0;
 	bool stopping = false;
@@ -104,10 +110,18 @@ private:
 
 	// the settings the worker uses, read on the emitting thread (inside the instance) per event
 	std::atomic<int64_t> ring_cap {10000};
+	std::atomic<int64_t> ring_bytes_cap {64 * 1024 * 1024};
 	std::mutex ring_lock;
 	std::deque<AuditEvent> ring;
+	idx_t ring_bytes = 0; // spec 190, under ring_lock
 	std::atomic<int64_t> lineage_cap {1000};
+	std::atomic<int64_t> lineage_bytes_cap {16 * 1024 * 1024};
 	std::deque<AuditEvent> lineage_ring; // under ring_lock
+	idx_t lineage_ring_bytes = 0;        // under ring_lock
+
+	//! spec 190: every queued or ringed event's weight in the buffer pool - reserved where it is emitted (the
+	//! instance's thread: a pool with no room drops it), given back from the worker without the instance
+	PoolHeld pool;
 
 	// the file sink: opened by path on the emitting thread, written by the worker
 	std::mutex file_lock;
@@ -115,6 +129,9 @@ private:
 	unique_ptr<FileHandle> file;
 	std::chrono::steady_clock::time_point last_open_attempt;
 };
+
+//! spec 190: what an event holds, roughly - its own size, its texts, its lists (the plan, the lineage facts)
+idx_t AuditEventBytes(const AuditEvent &event);
 
 //! JSON-lines rendering of one event, the base file sink's line: every field, no claim values.
 string AuditEventJson(const AuditEvent &event);

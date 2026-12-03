@@ -78,6 +78,9 @@ class LineageWorker : public std::enable_shared_from_this<LineageWorker> {
 public:
 	LineageWorker(weak_ptr<PolicyStore> store_p, shared_ptr<AuditPipeline> pipeline_p, weak_ptr<DatabaseInstance> db_p)
 	    : store(std::move(store_p)), pipeline(std::move(pipeline_p)), db(std::move(db_p)) {
+		if (auto instance = db.lock()) {
+			pool.Attach(*instance); // spec 190
+		}
 	}
 
 	//! One unit of work: a statement's run (job + outcome) or a static event's task.
@@ -85,6 +88,7 @@ public:
 		shared_ptr<LineageJob> job;
 		LineageOutcome outcome = LineageOutcome::COMPLETE;
 		std::function<void(PolicyStore &)> task;
+		idx_t bytes = 0; // spec 190: its weight in the pool while queued
 	};
 
 	void Enqueue(shared_ptr<LineageJob> job, LineageOutcome outcome) {
@@ -101,16 +105,32 @@ public:
 	}
 
 	bool Push(Item item) {
+		// spec 190: a run's weight is its statement's AST (some times its text), a task's a closure over names;
+		// reserved in the pool on the pushing thread (inside the instance) - no room drops it, counted
+		item.bytes = item.job && item.job->statement ? item.job->statement->query.size() * 16 + 1024 : 1024;
 		{
-			std::lock_guard<std::mutex> guard(lock);
-			if (stopping) {
-				return false;
-			}
-			if (queue.size() >= 1000) {
+			auto instance = db.lock();
+			if (!instance) {
+				pool.Add(item.bytes);
+			} else if (!pool.Reserve(*instance, item.bytes)) {
 				pipeline->Hooks().Counters().Add("acl.lineage.dropped", {});
 				return false;
 			}
+		}
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			if (stopping) {
+				pool.Release(item.bytes);
+				return false;
+			}
+			if (queue.size() >= QUEUE_CAPACITY || queue_bytes + item.bytes > QUEUE_BYTES) {
+				pool.Release(item.bytes);
+				pipeline->Hooks().Counters().Add("acl.lineage.dropped", {});
+				return false;
+			}
+			auto bytes = item.bytes;
 			queue.push_back(std::move(item));
+			queue_bytes += bytes;
 			enqueued++;
 			if (!thread.joinable()) {
 				auto self = shared_from_this();
@@ -118,6 +138,8 @@ public:
 					thread = std::thread([self]() { self->Run(); });
 				} catch (std::exception &) {
 					queue.pop_back();
+					queue_bytes -= bytes;
+					pool.Release(bytes);
 					enqueued--;
 					return false;
 				}
@@ -132,6 +154,8 @@ public:
 			std::lock_guard<std::mutex> guard(lock);
 			stopping = true;
 			queue.clear();
+			pool.Release(queue_bytes);
+			queue_bytes = 0;
 		}
 		cv.notify_all();
 		drained.notify_all();
@@ -163,6 +187,7 @@ private:
 				}
 				next = std::move(queue.front());
 				queue.pop_front();
+				queue_bytes -= next.bytes;
 			}
 			try {
 				if (next.task) {
@@ -173,6 +198,7 @@ private:
 			} catch (...) {
 				pipeline->Hooks().Counters().Add("acl.lineage.errors", {});
 			}
+			pool.Release(next.bytes); // handled: the pool's again (the job itself may live on in its note)
 			{
 				std::lock_guard<std::mutex> guard(lock);
 				handled++;
@@ -199,6 +225,11 @@ private:
 	std::condition_variable cv;
 	std::condition_variable drained;
 	std::deque<Item> queue;
+	//! spec 190: bounded by count and by the queued items' weights, which the pool counts (`pool`)
+	static constexpr idx_t QUEUE_CAPACITY = 1000;
+	static constexpr idx_t QUEUE_BYTES = 64 * 1024 * 1024;
+	idx_t queue_bytes = 0;
+	PoolHeld pool;
 	int64_t enqueued = 0;
 	int64_t handled = 0;
 	bool stopping = false;

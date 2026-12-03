@@ -232,11 +232,16 @@ int main(int argc, char *argv[]) {
 				Check(json.find("\"parked\":0,") == std::string::npos,
 				      "and some batch waited for room on the way (the budget was a fraction of a result): " + json);
 			}
-			auto extension_bytes = con.Query("SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'");
+			// spec 190: the tag also counts what the registries and the audit keep - the streams' share is the rest
+			Exec(con, "SELECT acl_audit_flush()");
+			auto extension_bytes =
+			    con.Query("SELECT (SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION') - "
+			              "(SELECT sum(value) FROM acl_metrics() WHERE name IN ('acl.audit.held_bytes', "
+			              "'acl.registries.held_bytes'))::BIGINT");
 			if (CheckOk(*extension_bytes, "duckdb_memory answers")) {
 				Check(extension_bytes->RowCount() == 1 &&
 				          extension_bytes->Collection().GetValue(0, 0).GetValue<int64_t>() == 0,
-				      "the pool's EXTENSION account is back to 0: " +
+				      "the pool's EXTENSION account holds no stream's bytes: " +
 				          (extension_bytes->RowCount() ? extension_bytes->Collection().GetValue(0, 0).ToString()
 				                                       : std::string("no row")));
 			}

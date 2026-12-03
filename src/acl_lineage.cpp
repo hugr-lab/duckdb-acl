@@ -75,6 +75,9 @@ void CheckSql(ClientContext &, SetScope scope, Value &value) {
 void CheckBuffer(ClientContext &, SetScope scope, Value &) {
 	RequireGlobal("acl_lineage_buffer", scope);
 }
+void CheckBufferBytes(ClientContext &, SetScope scope, Value &) {
+	RequireGlobal("acl_lineage_buffer_bytes", scope);
+}
 void CheckNamespace(ClientContext &, SetScope scope, Value &) {
 	RequireGlobal("acl_lineage_namespace", scope);
 }
@@ -142,6 +145,10 @@ void AddLineageOptions(DBConfig &config) {
 	config.AddExtensionOption("acl_lineage_buffer",
 	                          "acl: how many of the newest lineage events acl_lineage_events() holds",
 	                          LogicalType::BIGINT, Value::BIGINT(1000), CheckBuffer, SetScope::GLOBAL);
+	config.AddExtensionOption("acl_lineage_buffer_bytes",
+	                          "acl: bytes acl_lineage_events() may hold, counted in the buffer pool; the oldest "
+	                          "events go past it (0 = the count alone)",
+	                          LogicalType::BIGINT, Value::BIGINT(16 * 1024 * 1024), CheckBufferBytes, SetScope::GLOBAL);
 	config.AddExtensionOption(
 	    "acl_lineage_namespace",
 	    "acl: the cluster's OpenLineage namespace, e.g. acl://prod (no default: '' = no lineage is sent)",

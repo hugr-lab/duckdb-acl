@@ -234,6 +234,7 @@ without a parent.
 | `acl_lineage_physical` | `true` | `false` drops physical datasets and their edges |
 | `acl_lineage_max_edges` | `4096` | edges per event before it is `truncated` |
 | `acl_lineage_buffer` | `1000` | events `acl_lineage_events()` holds |
+| `acl_lineage_buffer_bytes` | `16777216` | bytes those events may hold, counted in the buffer pool; the oldest go past it (0 = the count alone) |
 
 All are GLOBAL and can be cluster-profile items (restart class): `acl_lineage_namespace`, `_level`,
 `_max_edges` and `_buffer` are on the `cluster` bundle's list; `_identity`, `_sql` and `_physical`
@@ -259,7 +260,8 @@ A client's own context is three session settings, set only on a session of the c
 - `acl_lineage_resend([vcat])` - sends every object's `DATASET` event again (tables, views, table
   functions), for a transport that starts on an empty catalog.
 - The counters `acl.lineage.events{event_type}`, `acl.lineage.approximate`, `acl.lineage.dropped`
-  (the worker's queue holds 1000 items; past that an item is dropped and counted),
+  (the worker's queue holds 1000 items and 64 MiB - a run weighs its statement, counted in the buffer pool; past
+  either, or when the pool has no room, an item is dropped and counted - spec 190),
   `acl.lineage.errors` (a worker job that failed) and `acl.lineage.parent_invalid{door}`.
 
 None of these is a principal's - but the one below.
