@@ -4,10 +4,13 @@
 #   write a user (the policy bundle alone; one holding administration passthrough), a principal's CREATE / DROP SECRET
 #   of one refused, the sign-in (acl_user_sign_in) and its ticket opening a session, a new password and DROP USER
 #   ending the old tickets, the failures' limit. A ticket's RLS and the doors are test/cpp/test_acl_native_users.cpp's
-#   and the Flight e2e's (a ticket cannot be spliced into a prefix here).
+#   and the Flight e2e's (a ticket cannot be spliced into a prefix here). Gated on ACL_FLIGHT_TESTS: native users need
+#   the crypto of a build with the doors (OpenSSL), and the flight CI job sets the variable and refuses the skip.
 # group: [sql]
 
 require acl
+
+require-env ACL_FLIGHT_TESTS
 
 statement ok
 SET secret_directory='{TEST_DIR}/acl_native_users';

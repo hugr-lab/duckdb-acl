@@ -83,7 +83,7 @@ bool TicketSigned(const NativeTicket &ticket, const string &key);
 //! The roles a spec JSON of acl_create_user / acl_alter_user names (none when it names none)
 vector<string> RolesOfUserSpec(const string &spec_json);
 
-class PolicyStore;
+struct PolicyStore;
 //! spec 192: the secret type, acl_create_user / acl_alter_user / acl_reset_user_password / acl_drop_user,
 //! acl_user_sign_in and acl_users()
 void RegisterAclNativeUsers(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store);

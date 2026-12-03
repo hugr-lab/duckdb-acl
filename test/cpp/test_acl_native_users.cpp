@@ -79,6 +79,14 @@ int main(int argc, char *argv[]) {
 		DuckDB db(nullptr, &config);
 		Connection con(db);
 		Exec(con, "LOAD '" + extension + "'");
+		if (Scalar(con, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'acl_flight_serve'") == "0") {
+			// native users need the crypto of a build with the doors (OpenSSL); a build without them refuses by name
+			auto refused = con.Query("SELECT acl_create_user('x', '{\"password\": \"p\"}')");
+			Check(refused->HasError() && refused->GetError().find("build with the doors") != std::string::npos,
+			      "a build without the doors refuses native users by name");
+			std::cout << "  skip: the rest needs a build with the doors\n";
+			return;
+		}
 		Policy(con, secrets);
 		Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
 		Exec(con, "ACL ADMIN CREATE USER alice PASSWORD 'wonder' ROLES (analyst) CLAIMS (tenant = 'acme')");
