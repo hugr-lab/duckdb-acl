@@ -149,14 +149,7 @@ public:
 		// value itself is no keyword to offer
 		changes.push_back(GrammarChange::AddRule("AclQuotedValue <- StringLiteral / Identifier", nullptr,
 		                                         /*suppress_suggestions=*/true));
-		changes.push_back(GrammarChange::AddRule("AclMarker <- AclLineageMarker / AclTraceMarker"));
-		changes.push_back(GrammarChange::AddRule("AclTraceMarker <- AclTraceWord AclQuotedValue"));
-		changes.push_back(GrammarChange::AddRule("AclTraceWord <- 'TRACE' / 'PARENT'"));
-		changes.push_back(GrammarChange::AddRule("AclLineageMarker <- 'LINEAGE' AclLineagePart+"));
-		changes.push_back(GrammarChange::AddRule("AclLineagePart <- AclLineageWord AclQuotedValue"));
-		changes.push_back(GrammarChange::AddRule("AclLineageWord <- 'PARENT' / 'ROOT' / 'JOB'"));
-		changes.push_back(GrammarChange::AddRule("AclMode <- 'ACL' AclNative?"));
-		changes.push_back(GrammarChange::AddRule("AclNative <- 'NATIVE'"));
+		AddPrefixMarkerRules(changes);
 		if (passthrough_tail) {
 			// any token up to the statement's end, the way duckdb's own passthrough dialect matches one
 			changes.push_back(GrammarChange::AddRule("AclTailToken <- Identifier"));
@@ -174,6 +167,21 @@ public:
 private:
 	bool passthrough_tail;
 };
+
+} // namespace
+
+void AddPrefixMarkerRules(vector<GrammarChange> &changes) {
+	changes.push_back(GrammarChange::AddRule("AclMarker <- AclLineageMarker / AclTraceMarker"));
+	changes.push_back(GrammarChange::AddRule("AclTraceMarker <- AclTraceWord AclQuotedValue"));
+	changes.push_back(GrammarChange::AddRule("AclTraceWord <- 'TRACE' / 'PARENT'"));
+	changes.push_back(GrammarChange::AddRule("AclLineageMarker <- 'LINEAGE' AclLineagePart+"));
+	changes.push_back(GrammarChange::AddRule("AclLineagePart <- AclLineageWord AclQuotedValue"));
+	changes.push_back(GrammarChange::AddRule("AclLineageWord <- 'PARENT' / 'ROOT' / 'JOB'"));
+	changes.push_back(GrammarChange::AddRule("AclMode <- 'ACL' AclNative?"));
+	changes.push_back(GrammarChange::AddRule("AclNative <- 'NATIVE'"));
+}
+
+namespace {
 
 //! The kinds, as the rule's `AclPrincipalWord` and `'ADMIN'` spell them
 bool TryKindOf(const string &word, GrammarPrefix::Kind &kind) {
@@ -227,6 +235,12 @@ struct AclGrammarCache::Impl {
 	//! ours for the statements, compiled once
 	shared_ptr<GrammarExtension> management = MakeMgmtGrammar();
 	shared_ptr<CompiledGrammar> management_compiled;
+	//! spec 193: the routing rules - which statements are whose - compiled once
+	shared_ptr<GrammarExtension> routing = MakeRouteGrammar(false);
+	shared_ptr<CompiledGrammar> routing_compiled;
+	//! the forms a statement no rule reads is refused in - compiled when one first is
+	shared_ptr<GrammarExtension> forms = MakeRouteGrammar(true);
+	shared_ptr<CompiledGrammar> forms_compiled;
 	std::mutex lock;
 	//! the caller's grammar extensions, in order -> the grammar compiled with ours behind them
 	vector<pair<vector<string>, shared_ptr<CompiledGrammar>>> compiled;
@@ -289,6 +303,32 @@ vector<MgmtParsed> AclGrammarCache::ReadManagement(const string &text, const Par
 
 vector<string> AclGrammarCache::SplitManagement(const string &text) {
 	return SplitMgmtStatements(ManagementGrammar(), text);
+}
+
+shared_ptr<CompiledGrammar> AclGrammarCache::RoutingGrammar() {
+	std::lock_guard<std::mutex> guard(impl->lock);
+	if (!impl->routing_compiled) {
+		vector<reference<GrammarExtension>> extensions {*impl->routing};
+		impl->routing_compiled = CompiledGrammar::Create(extensions);
+	}
+	return impl->routing_compiled;
+}
+
+vector<StatementRoute> AclGrammarCache::RouteStatements(const string &text, idx_t tokens, bool *open) {
+	return RouteMgmtStatements(RoutingGrammar(), text, tokens, open);
+}
+
+shared_ptr<CompiledGrammar> AclGrammarCache::FormsGrammar() {
+	std::lock_guard<std::mutex> guard(impl->lock);
+	if (!impl->forms_compiled) {
+		vector<reference<GrammarExtension>> extensions {*impl->forms};
+		impl->forms_compiled = CompiledGrammar::Create(extensions);
+	}
+	return impl->forms_compiled;
+}
+
+StatementForm AclGrammarCache::FormOf(const string &text) {
+	return ReadStatementForm(FormsGrammar(), text);
 }
 
 bool AclGrammarCache::ReadPrefix(const string &query, const ParserOptions &options, GrammarPrefix &out) {

@@ -768,8 +768,8 @@ ParserOverrideResult Prefixed(PolicyStore &store, const AclPrefix &prefix, Parse
 	bool anonymous = prefix.kind == AclPrefix::Kind::ADMIN;
 	bool principal_prefix = prefix.kind == AclPrefix::Kind::ROLE || prefix.kind == AclPrefix::Kind::TOKEN ||
 	                        prefix.kind == AclPrefix::Kind::SESSION;
-	// the batch's heads on duckdb's tokens, read once (spec 150 3g-1 / 3g-2b): whose statements it holds
-	auto heads = ReadStatementHeads(prefix.rest, 6);
+	// the batch's statements by their heads on the routing rules, read once (spec 193): whose statements it holds
+	auto heads = grammar.RouteStatements(prefix.rest);
 	if ((anonymous || principal_prefix) && !prefix.marked && StartsWithMgmt(heads)) {
 		// the trusted gateway may write management statements unmarked, and (spec 117) so may a principal:
 		// under its prefix the leading phrase is ours whatever duckdb's grammar grows - a principal holds no
@@ -920,8 +920,8 @@ ParserOverrideResult Prefixed(PolicyStore &store, const AclPrefix &prefix, Parse
 		AclParseGuard guard;
 		Parser parser(inner);
 		// spec 114: `USE SCHEMA s` - a form duckdb's grammar lacks - is the session's default schema
-		bool one_use = heads.size() == 1 && !heads[0].empty() && heads[0][0].IsWord("use");
-		auto rest = mode == AclPrefix::Mode::QUERY && one_use ? UseSchemaAsSet(prefix.rest) : prefix.rest;
+		bool one_use = heads.size() == 1 && heads[0].Use();
+		auto rest = mode == AclPrefix::Mode::QUERY && one_use ? UseSchemaAsSet(grammar, prefix.rest) : prefix.rest;
 		ParseOfRest(&rest, ErrorsAsJson(options), [&]() { parser.ParseQuery(rest); });
 		statements = std::move(parser.statements);
 	}
@@ -1145,103 +1145,19 @@ ParserOverrideResult AclParserOverride(ParserExtensionInfo *info, const string &
 //! spec 114: `USE SCHEMA <name>[;]` as the one statement of the text -> `SET acl_use_schema = '<name>'`,
 //! which the rewriter reads as USE of that schema in the session's catalog; `<name>` may be a nested schema's
 //! path (`raw.eu`, spec 116: each part an identifier). `USE <catalog>.<schema path>` of three parts or more - beyond
-//! duckdb's grammar - becomes `SET schema = '...'`, read the same way. Any other text unchanged. Read on duckdb's
-//! tokens (spec 150 3g-2b): comments are gone, a part is a word (a digit-led one too: the tokenizer's number then
-//! word, written together) or a double-quoted name as written, `.` between them with any space around it
-string UseSchemaAsSet(const string &text) {
+//! duckdb's grammar - becomes `SET schema = '...'`, read the same way. Any other text unchanged. Read by the routing
+//! rules (spec 193: `AclRouteUseSchema` / `AclRouteUseLong`, the path's parts by their matcher - a word, a digit-led
+//! one written together, or a double-quoted name)
+string UseSchemaAsSet(AclGrammarCache &grammar, const string &text) {
 	bool open = false;
-	auto heads = ReadStatementHeads(text, 256, &open);
-	if (open || heads.size() != 1 || heads[0].size() >= 256) {
-		// one statement only (a `;` after it opens no other), never a text ending inside a comment, a string or a
-		// name (duckdb refuses it); a USE of 256 tokens is no path duckdb reads either
+	auto routes = grammar.RouteStatements(text, 256, &open);
+	// one statement only (a `;` after it opens no other), never a text ending inside a comment, a string or a name
+	// (duckdb refuses it); a USE of 256 tokens is no path duckdb reads either
+	if (open || routes.size() != 1 || routes[0].truncated || !routes[0].Use() || routes[0].use_path.empty()) {
 		return text;
 	}
-	// duckdb's tokenizer reads a `.` next to digits into a number (`raw.2024` is `raw`, `.2024`; `2024_01.`, `1.e5`,
-	// `1.` one token each): such a token is split at its dots, so a part after a dot may be digit-led as the first may
-	vector<HeadToken> tokens;
-	for (auto &token : heads[0]) {
-		// digits, `_` separators and an exponent's `e` - never a sign (`1e-5` is no part)
-		bool numeric = !token.text.empty() && StringUtil::Contains(token.text, ".") &&
-		               token.text.find_first_not_of("0123456789._eE") == string::npos;
-		if (!numeric) {
-			tokens.push_back(token);
-			continue;
-		}
-		idx_t start = 0;
-		for (idx_t i = 0; i <= token.text.size(); i++) {
-			if (i < token.text.size() && token.text[i] != '.') {
-				continue;
-			}
-			if (i > start) {
-				HeadToken piece;
-				piece.kind = HeadToken::Kind::NUMBER;
-				piece.text = token.text.substr(start, i - start);
-				piece.offset = token.offset + start;
-				tokens.push_back(std::move(piece));
-			}
-			if (i < token.text.size()) {
-				HeadToken dot;
-				dot.text = ".";
-				dot.offset = token.offset + i;
-				tokens.push_back(std::move(dot));
-			}
-			start = i + 1;
-		}
-	}
-	if (!tokens[0].IsWord("use")) {
-		return text;
-	}
-	idx_t at = 1;
-	// `USE SCHEMA <path>` - `USE schema.x` is duckdb's USE of the catalog `schema`
-	bool schema_form =
-	    at < tokens.size() && tokens[at].IsWord("schema") && !(at + 1 < tokens.size() && tokens[at + 1].text == ".");
-	if (schema_form) {
-		at++;
-	}
-	// a word, or digits (`1e5` too - never a signed `1e-5`)
-	auto plain = [](const HeadToken &token) {
-		return token.kind == HeadToken::Kind::WORD ||
-		       (token.kind == HeadToken::Kind::NUMBER &&
-		        token.text.find_first_not_of("0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") ==
-		            string::npos);
-	};
-	string name;
-	idx_t parts = 0;
-	while (at < tokens.size()) {
-		auto &first = tokens[at];
-		string part;
-		if (first.kind == HeadToken::Kind::QUOTED_NAME && first.text[0] == '"') { // a backtick name is duckdb's
-			part = first.text;
-			at++;
-		} else if (plain(first)) {
-			// a word, or the tokens a digit-led word is read as - written together, no space between
-			part = first.text;
-			for (at++; at < tokens.size() && plain(tokens[at]) &&
-			           tokens[at].offset == tokens[at - 1].offset + tokens[at - 1].text.size();
-			     at++) {
-				part += tokens[at].text;
-			}
-		} else {
-			return text;
-		}
-		name += (name.empty() ? "" : ".") + part;
-		parts++;
-		if (at < tokens.size() && tokens[at].text == ".") {
-			at++;
-			if (at == tokens.size()) {
-				return text; // a trailing dot
-			}
-			continue;
-		}
-		break;
-	}
-	if (name.empty() || at != tokens.size()) {
-		return text;
-	}
-	if (!schema_form) {
-		return parts >= 3 ? "SET schema = '" + StringUtil::Replace(name, "'", "''") + "'" : text;
-	}
-	return "SET acl_use_schema = '" + StringUtil::Replace(name, "'", "''") + "'";
+	auto value = "'" + StringUtil::Replace(routes[0].use_path, "'", "''") + "'";
+	return routes[0].use_schema ? "SET acl_use_schema = " + value : "SET schema = " + value;
 }
 
 void RegisterAclParser(DBConfig &config, shared_ptr<PolicyStore> store) {
@@ -1249,6 +1165,7 @@ void RegisterAclParser(DBConfig &config, shared_ptr<PolicyStore> store) {
 	extension.parser_override = AclParserOverride;
 	auto parser_info = make_shared_ptr<AclParserInfo>(std::move(store));
 	parser_info->grammar = make_shared_ptr<AclGrammarCache>();
+	parser_info->store->grammar = parser_info->grammar; // spec 193: the doors route a client's text on the same rules
 	config.GetCallbackManager().Register(parser_info->grammar->Extension());
 	extension.parser_info = std::move(parser_info);
 	ParserExtension::Register(config, extension);

@@ -1237,31 +1237,21 @@ private:
 	}
 
 	//! `a.b` / `"a.b".c` (what duckdb's USE transform renders) into its identifiers
+	//! spec 114 / 193: a USE value's parts, read by duckdb's own reader of a dotted name
+	//! (`QualifiedName::ParseComponents`: a part a word or a double-quoted name, `""` inside one). A text it refuses,
+	//! and a last dot (which it drops), read as an empty part - what USE refuses
 	static vector<string> SplitIdentifierPath(const string &text) {
 		vector<string> parts;
-		string current;
-		bool quoted = false;
-		for (idx_t i = 0; i < text.size(); i++) {
-			auto c = text[i];
-			if (quoted) {
-				if (c == '"' && i + 1 < text.size() && text[i + 1] == '"') {
-					current += '"';
-					i++;
-				} else if (c == '"') {
-					quoted = false;
-				} else {
-					current += c;
-				}
-			} else if (c == '"') {
-				quoted = true;
-			} else if (c == '.') {
-				parts.push_back(current);
-				current.clear();
-			} else {
-				current += c;
+		try {
+			for (auto &part : QualifiedName::ParseComponents(text)) {
+				parts.push_back(part.GetIdentifierName());
 			}
+		} catch (ParserException &) {
+			return {string()};
 		}
-		parts.push_back(current);
+		if (!text.empty() && text.back() == '.') {
+			parts.emplace_back();
+		}
 		return parts;
 	}
 

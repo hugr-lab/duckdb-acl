@@ -7,6 +7,7 @@
 #include "acl_test_util.hpp"
 
 #include "acl_admin_sql.hpp"
+#include "acl_grammar.hpp"
 #include "acl_mgmt_rules.hpp"
 #include "duckdb/parser/peg/matcher.hpp"
 
@@ -391,8 +392,9 @@ int main(int argc, char *argv[]) {
 
 	Scenario("the door and the batch tell its statement from a query", [&] {
 		std::string rest;
-		Check(acl::ClientTextIsMgmt("TOYKILL '0'", rest), "the Flight door runs it as a command");
-		Check(!acl::ClientTextIsMgmt("SELECT 'TOYKILL'", rest), "a query that holds the word is no command");
+		acl::AclGrammarCache grammar; // spec 193: the routing rules carry a module's keyword as a head
+		Check(acl::ClientTextIsMgmt(grammar, "TOYKILL '0'", rest), "the Flight door runs it as a command");
+		Check(!acl::ClientTextIsMgmt(grammar, "SELECT 'TOYKILL'", rest), "a query that holds the word is no command");
 		auto query = con.Query("ACL ROLE \"nobody\" SELECT 'TOYKILL' AS word");
 		Check(!query->HasError() && query->Collection().GetValue(0, 0).ToString() == "TOYKILL",
 		      "under a principal, a query with the word runs as a query: " + ErrorOf(*query));

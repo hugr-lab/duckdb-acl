@@ -1419,7 +1419,7 @@ public:
 			auto conn = state->ConnFor(handle);
 			string traceparent;
 			ARROW_ASSIGN_OR_RAISE(auto prefixed, Composed(context, handle, *conn, command.query, traceparent));
-			if (acl::ClientTextIsDdl(command.query)) {
+			if (acl::ClientTextIsDdl(*state->store->grammar, command.query)) {
 				return DdlTicketInfo(handle, owner, conn, command.query, prefixed, traceparent, command.transaction_id,
 				                     descriptor);
 			}
@@ -1559,7 +1559,7 @@ public:
 			ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*conn, command.query));
 			ARROW_RETURN_NOT_OK(ValidateTxnLocked(*conn, command.transaction_id));
 			// spec 153: a DDL runs as text; a DDL with a catalog record answers 0 (its answer is the record's)
-			if (acl::ClientTextIsDdl(command.query)) {
+			if (acl::ClientTextIsDdl(*state->store->grammar, command.query)) {
 				ARROW_ASSIGN_OR_RAISE(auto answered, RunDdlText(handle, *conn, prefixed, traceparent));
 				return CountOf(*answered);
 			}
@@ -2203,7 +2203,7 @@ public:
 			    auto reservation = make_shared_ptr<FlightDoorState::Reservation>();
 			    reservation->conn = conn;
 			    reservation->query = request.query; // spec 111
-			    if (acl::ClientTextIsDdl(request.query)) {
+			    if (acl::ClientTextIsDdl(*state->store->grammar, request.query)) {
 				    // spec 153: a DDL keeps its text - decided at each execution, announced as an update (an
 				    // empty dataset schema, no parameters)
 				    {
@@ -2722,16 +2722,16 @@ public:
 	//! query
 	enum class ClientStatementKind { QUERY, COMMAND, MANAGEMENT };
 
-	static ClientStatementKind KindOfClientStatement(const string &query) {
+	ClientStatementKind KindOfClientStatement(const string &query) {
 		// spec 117: a management statement - the grammar, bare or after the `ACL` marker - is a change, not
 		// a query, whatever call it compiles to: run where Flight SQL says a statement runs
 		string rest; // the client's statement past the markers it wrote itself (TRACE '…', LINEAGE …, ACL NATIVE)
-		if (acl::ClientTextIsMgmt(query, rest)) {
+		if (acl::ClientTextIsMgmt(*state->store->grammar, query, rest)) {
 			return ClientStatementKind::MANAGEMENT; // (GRANT / REVOKE SECRET open with a management phrase too)
 		}
 		try {
 			Parser parser(ParserOptions::Builtin());
-			parser.ParseQuery(UseSchemaAsSet(rest)); // `USE SCHEMA s` is the SET it compiles to
+			parser.ParseQuery(UseSchemaAsSet(*state->store->grammar, rest)); // `USE SCHEMA s` is the SET it compiles to
 			if (parser.statements.size() != 1) {
 				return ClientStatementKind::QUERY;
 			}
@@ -2779,7 +2779,7 @@ public:
 		return ExpandsIntoSeveral(stmt);
 	}
 
-	static bool AnswersOnlyCount(const FlightDoorState::Reservation &reservation) {
+	bool AnswersOnlyCount(const FlightDoorState::Reservation &reservation) {
 		return AnswersOnlyCount(reservation, KindOfClientStatement(reservation.query));
 	}
 

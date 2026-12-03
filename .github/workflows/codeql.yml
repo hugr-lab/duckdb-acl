@@ -37,6 +37,9 @@ jobs:
     env:
       GEN: ninja
       ACL_NO_FLIGHT: 1
+      # the traced build's compilers and the extractor beside each fill the runner's memory at ninja's default
+      # parallelism: from spec 192's merge on the runner was lost at the 49th minute (memory starved), twice
+      CMAKE_BUILD_PARALLEL_LEVEL: 3
     steps:
       - uses: actions/checkout@v7
         with:

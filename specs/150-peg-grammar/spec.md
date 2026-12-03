@@ -644,6 +644,7 @@ an inventory of `src/`, each with its verdict; the REPLACE ones are the next wor
 | `ParseFieldPath` | `a.b`, `items[].x` | keep (duckdb has no `[]` path) for stored rows; since 4e a statement's path is the rule `AclFieldPath`, each part duckdb's identifier |
 | `SplitListItemsAsStored` (`SplitTopLevel`) | a stored list holding a comment, a `$…$` / `E'…'` string or a backtick name | keep: the reading the rows of builds before 4e were written for (no writer stores a comment since) |
 | the first-word ACL check, `MayCarryAttachLineage`, `CallsFunctionNamed` | every query | keep: prefilters before the real read on tokens |
+| the batch's routing (`IsMgmtHead`), the refusals' forms (`HeadWords`), USE's path | a statement's head | done, spec 193: rules (`AclRoute`, `AclForm`, `AclRouteUse*`); `ATTACH … LINEAGE` keeps the tokens (no `!` in duckdb's PEG) |
 | keys (`NamePath`), JWT, base64, URLs, `\x1f` serializations, JSON | not SQL | keep |
 
 **Decided**

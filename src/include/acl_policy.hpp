@@ -48,10 +48,11 @@ class ExtensionLoader;
 
 namespace acl {
 
-class AuditPipeline; // the audit's own side (spec 069), acl_audit_pipeline.hpp
-class LineageWorker; // spec 107, acl_lineage.hpp
-struct LineageWalk;  // spec 107, acl_lineage_walker.hpp
-class AuditHooks;    // its registry, acl_audit.hpp
+class AuditPipeline;   // the audit's own side (spec 069), acl_audit_pipeline.hpp
+class LineageWorker;   // spec 107, acl_lineage.hpp
+class AclGrammarCache; // spec 150 / 193, acl_grammar.hpp
+struct LineageWalk;    // spec 107, acl_lineage_walker.hpp
+class AuditHooks;      // its registry, acl_audit.hpp
 
 // `Principal` is the audit contract's (duckdb-ext-common/contracts/acl_principal.hpp, spec 076): a
 // member of AuditEvent by value, so a field added to it is a CONTRACT_VERSION bump in acl_audit.hpp
@@ -1485,6 +1486,8 @@ struct PolicyStore {
 	//! Ends this node's sessions of one principal (a native user whose password changed or who was dropped)
 	idx_t SessionKillPrincipal(const string &issuer, const string &subject);
 	SignInLimits sign_in_limits;
+	//! spec 193: the override's grammars (its AclParserInfo's) - a door routes a client's text on the same rules
+	shared_ptr<AclGrammarCache> grammar;
 	//! The sweep proper; the caller holds the lock and has read the settings before taking it.
 	idx_t SweepLocked(int64_t now, int64_t skew, int64_t idle, bool exp_binds);
 	//! The node's sessions at one look: the live total (not expired, not idle), and every record per door and per
@@ -1776,8 +1779,6 @@ private:
 //! spec 095: the `oidc_issuer` and `oidc_client` secret types an issuer's and a client's connection
 //! is kept in (acl_identity_store.cpp)
 void RegisterIdentitySecretTypes(ExtensionLoader &loader);
-
-class AclGrammarCache;
 
 //! Carried on the parser extension (parser_info); the override reads the store from it.
 struct AclParserInfo : ParserExtensionInfo {

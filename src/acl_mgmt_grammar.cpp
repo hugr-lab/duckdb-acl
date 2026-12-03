@@ -4015,6 +4015,15 @@ void RegisterMgmtRules(const string &keyword_p, vector<MgmtStatementForm> forms,
 	MgmtRulesRegistry().push_back(std::move(entry));
 }
 
+vector<string> MgmtRulesKeywords() {
+	lock_guard<mutex> guard(MgmtRulesLock());
+	vector<string> keywords;
+	for (auto &entry : MgmtRulesRegistry()) {
+		keywords.push_back(entry.keyword);
+	}
+	return keywords;
+}
+
 bool MgmtRulesKeyword(const string &word, string *usage, const string &verb) {
 	lock_guard<mutex> guard(MgmtRulesLock());
 	for (auto &entry : MgmtRulesRegistry()) {
@@ -4144,8 +4153,685 @@ arena_ptr<TransformResultValue> MgmtCall::Result() {
 	return MgmtResult(impl->transformer, std::move(impl->data));
 }
 
+// --- spec 193: the batch's routing, on rules -----------------------------------------------------------------------
+
+//! What the routing rule read of one statement
+struct RouteParseData : ParserExtensionParseData {
+	StatementRoute route;
+
+	unique_ptr<ParserExtensionParseData> Copy() const override {
+		return make_uniq<RouteParseData>(*this);
+	}
+	string ToString() const override {
+		return "route";
+	}
+};
+
+ParserExtensionPlanResult RefuseRoutePlan(ParserExtensionInfo *, ClientContext &,
+                                          unique_ptr<ParserExtensionParseData>) {
+	throw InternalException("acl: a routing rule's statement is never planned");
+}
+
+//! Where a part's first token is, through the rules it is made of
+optional_idx FirstOffset(ParseResult &result) {
+	reference<ParseResult> node = result;
+	while (true) {
+		auto &current = node.get();
+		if (current.type == ParseResultType::CHOICE) {
+			node = current.Cast<ChoiceParseResult>().GetResult();
+		} else if (current.type == ParseResultType::OPTIONAL) {
+			auto &optional = current.Cast<OptionalParseResult>();
+			if (!optional.HasResult()) {
+				return optional_idx();
+			}
+			node = optional.GetResult();
+		} else if (current.type == ParseResultType::LIST && !current.Cast<ListParseResult>().GetChildren().empty()) {
+			node = current.Cast<ListParseResult>().GetChild(0);
+		} else if (current.type == ParseResultType::REPEAT) {
+			vector<reference<ParseResult>> items;
+			grammar::Collect(current, items);
+			if (items.empty()) {
+				return optional_idx();
+			}
+			node = items[0];
+		} else {
+			return current.GetOffset();
+		}
+	}
+}
+
+string NounOf(ParseResult &form);
+
+// Statement <- AclRoute; AclRoute <- AclMarker* AclMode? AclRouteKind? AclTailToken* - a client's markers, its mode
+// marker, then the statement's kind by its head (AclRouteKind <- AclRouteSecrets / AclRouteMgmt / AclRouteOther)
+arena_ptr<TransformResultValue> FinalizeRoute(PEGTransformer &transformer, ParseResult &parse_result) {
+	reference<ParseResult> node = parse_result;
+	while (node.get().Name() != "AclRoute") {
+		auto &current = node.get();
+		if (current.type == ParseResultType::CHOICE) {
+			node = current.Cast<ChoiceParseResult>().GetResult();
+		} else if (current.type == ParseResultType::LIST && current.Cast<ListParseResult>().GetChildren().size() == 1) {
+			node = current.Cast<ListParseResult>().GetChild(0);
+		} else {
+			throw InternalException("acl: the routing rule did not read a statement");
+		}
+	}
+	auto &route = node.get().Cast<ListParseResult>();
+	auto data = make_uniq<RouteParseData>();
+	auto &out = data->route;
+	vector<reference<ParseResult>> markers;
+	grammar::Collect(route.GetChild(0), markers);
+	out.marked = !markers.empty();
+	auto &mode = route.Child<OptionalParseResult>(1);
+	if (mode.HasResult()) {
+		// AclMode <- 'ACL' AclNative?
+		out.mode = true;
+		out.native = Strip(mode.GetResult()).Cast<ListParseResult>().Child<OptionalParseResult>(1).HasResult();
+	}
+	auto &kind = route.Child<OptionalParseResult>(2);
+	out.kind = StatementRoute::Kind::NONE;
+	if (kind.HasResult()) {
+		// through AclRouteKind's rule and its choice to the alternative taken
+		reference<ParseResult> taken = kind.GetResult();
+		while (!StringUtil::StartsWith(taken.get().Name(), "AclRoute") || taken.get().Name() == "AclRouteKind") {
+			auto &current = taken.get();
+			if (current.type == ParseResultType::CHOICE) {
+				taken = current.Cast<ChoiceParseResult>().GetResult();
+			} else if (current.type == ParseResultType::LIST &&
+			           current.Cast<ListParseResult>().GetChildren().size() == 1) {
+				taken = current.Cast<ListParseResult>().GetChild(0);
+			} else {
+				break;
+			}
+		}
+		auto name = taken.get().Name();
+		if (name == "AclRouteSecretsGrant") {
+			out.kind = StatementRoute::Kind::SECRETS_GRANT;
+		} else if (name == "AclRouteSecretsRevoke") {
+			out.kind = StatementRoute::Kind::SECRETS_REVOKE;
+		} else if (name == "AclRouteMgmt") {
+			out.kind = StatementRoute::Kind::MGMT;
+		} else if (name == "AclRouteUse" || name == "AclRouteUseSchema" || name == "AclRouteUseLong") {
+			out.kind = StatementRoute::Kind::USE;
+			if (name != "AclRouteUse") {
+				// `USE [SCHEMA] <path>`: the path the matcher read, its last part
+				out.use_schema = name == "AclRouteUseSchema";
+				out.use_path = NounOf(taken.get());
+			}
+		} else {
+			out.kind = StatementRoute::Kind::OTHER;
+		}
+		out.rest = FirstOffset(kind.GetResult());
+	}
+	if (!out.rest.IsValid()) {
+		out.rest = FirstOffset(route.GetChild(3));
+	}
+	unique_ptr<SQLStatement> result = make_uniq<ExtensionStatement>(
+	    [] {
+		    ParserExtension extension;
+		    extension.plan_function = RefuseRoutePlan;
+		    return extension;
+	    }(),
+	    std::move(data));
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(result));
+}
+
+//! spec 193: one token the routing rules take by what it is - a terminal, since duckdb's PEG reads `!` as no predicate
+//! at all (`!X` is `X`), so an exclusion cannot be a rule
+class AclRouteTokenMatcher final : public AtomicMatcher {
+public:
+	AclRouteTokenMatcher(std::function<bool(const MatcherToken &)> accepts_p, string name_p)
+	    : AtomicMatcher(MatcherType::CUSTOM), accepts(std::move(accepts_p)), name(std::move(name_p)) {
+	}
+
+	MatcherResult MatchAtomic(MatchState &state) const override {
+		auto current = state.token_iterator.Current();
+		if (!current || current->type == TokenType::TERMINATOR || current->type == TokenType::END_OF_INPUT ||
+		    current->type == TokenType::END_OF_INPUT_AUTOCOMPLETE || current->text.empty() || !accepts(*current)) {
+			return MatcherResult::Failure();
+		}
+		auto text = current->text;
+		auto offset = current->offset;
+		auto length = current->length;
+		state.token_iterator.Advance();
+		state.UpdateMaxTokenIndex();
+		return state.AllocateParseResult<TokenParseResult>(std::move(text), offset, length);
+	}
+
+	SuggestionType AddSuggestionInternal(MatchState &state) const override {
+		return SuggestionType::MANDATORY;
+	}
+
+	string ToString() const override {
+		return name;
+	}
+
+private:
+	std::function<bool(const MatcherToken &)> accepts;
+	string name;
+};
+
+//! A name after `DROP FUNCTION CATEGORY`: a word, a quoted name or a number - never duckdb's CASCADE / RESTRICT (`DROP
+//! FUNCTION category CASCADE` drops duckdb's macro named category)
+bool RouteDropName(const MatcherToken &token) {
+	auto first = token.text[0];
+	return token.type != TokenType::STRING_LITERAL && !StringUtil::CIEquals(token.text, "cascade") &&
+	       !StringUtil::CIEquals(token.text, "restrict") &&
+	       (first == '"' || first == '`' || first == '_' || StringUtil::CharacterIsAlpha(first) ||
+	        StringUtil::CharacterIsDigit(first));
+}
+
+//! A marker's value, as a client's marker is read: a quoted name ('…' is StringLiteral beside it) - never a bare word
+bool RouteQuotedName(const MatcherToken &token) {
+	return token.type != TokenType::STRING_LITERAL && (token.text[0] == '"' || token.text[0] == '`');
+}
+
+//! What the forms' rule read of one statement
+struct FormParseData : ParserExtensionParseData {
+	StatementForm form;
+
+	unique_ptr<ParserExtensionParseData> Copy() const override {
+		return make_uniq<FormParseData>(*this);
+	}
+	string ToString() const override {
+		return "form";
+	}
+};
+
+//! The word after a form's verb (`<verb> AclFormNoun?`): its last part when that is a token, lower-cased ('' when the
+//! form has none) - a terminal's result carries no rule name to look it up by
+string NounOf(ParseResult &form) {
+	reference<ParseResult> node = form;
+	while (node.get().type == ParseResultType::CHOICE) {
+		node = node.get().Cast<ChoiceParseResult>().GetResult();
+	}
+	if (node.get().type != ParseResultType::LIST) {
+		return string();
+	}
+	auto children = node.get().Cast<ListParseResult>().GetChildren();
+	if (children.size() < 2) {
+		return string();
+	}
+	reference<ParseResult> last = children[children.size() - 1].get();
+	if (last.get().type == ParseResultType::OPTIONAL) {
+		auto &optional = last.get().Cast<OptionalParseResult>();
+		if (!optional.HasResult()) {
+			return string();
+		}
+		last = optional.GetResult();
+	}
+	return last.get().type == ParseResultType::TOKEN ? StringUtil::Lower(last.get().Cast<TokenParseResult>().text)
+	                                                 : string();
+}
+
+// Statement <- AclFormStatement; AclFormStatement <- AclForm AclTailToken* - the form a statement is written in: the
+// alternative of AclForm taken, and the word after a verb (AclFormNoun)
+arena_ptr<TransformResultValue> FinalizeForm(PEGTransformer &transformer, ParseResult &parse_result) {
+	reference<ParseResult> node = parse_result;
+	while (!StringUtil::StartsWith(node.get().Name(), "AclForm") || node.get().Name() == "AclFormStatement" ||
+	       node.get().Name() == "AclForm") {
+		auto &current = node.get();
+		if (current.type == ParseResultType::CHOICE) {
+			node = current.Cast<ChoiceParseResult>().GetResult();
+		} else if (current.type == ParseResultType::LIST && !current.Cast<ListParseResult>().GetChildren().empty()) {
+			node = current.Cast<ListParseResult>().GetChild(0);
+		} else {
+			throw InternalException("acl: the forms' rule did not read a statement");
+		}
+	}
+	auto data = make_uniq<FormParseData>();
+	data->form.form = node.get().Name();
+	data->form.noun = NounOf(node.get());
+	unique_ptr<SQLStatement> result = make_uniq<ExtensionStatement>(
+	    [] {
+		    ParserExtension extension;
+		    extension.plan_function = RefuseRoutePlan;
+		    return extension;
+	    }(),
+	    std::move(data));
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(result));
+}
+
+//! spec 114 / 193: a USE's path - every token to the statement's end, as parts joined by dots: a double-quoted name as
+//! written, or a word, or the tokens a digit-led word is read as written together (duckdb's tokenizer reads `2024_01`
+//! as a number then a word, and a `.` beside digits into the number: `raw.2024` is `raw`, `.2024` - such a token is
+//! split at its dots). `min_parts`: a path of fewer is no match (`USE a.b` stays duckdb's). The text: the path as
+//! written, parts joined by dots
+class AclUsePathMatcher final : public AtomicMatcher {
+public:
+	explicit AclUsePathMatcher(idx_t min_parts_p) : AtomicMatcher(MatcherType::CUSTOM), min_parts(min_parts_p) {
+	}
+
+	MatcherResult MatchAtomic(MatchState &state) const override {
+		auto &tokens = state.token_iterator;
+		auto first = tokens.Position();
+		// the statement's tokens to its end, a number holding a dot split at it
+		struct Piece {
+			string text;
+			idx_t offset;
+			bool quoted;
+			bool plain; // a word, or digits (`1e5` too - never a signed `1e-5`)
+			bool dot;
+		};
+		vector<Piece> pieces;
+		idx_t index = first;
+		for (; index < tokens.Size(); index++) {
+			auto &token = tokens.GetToken(index);
+			if (token.type == TokenType::TERMINATOR || token.type == TokenType::END_OF_INPUT ||
+			    token.type == TokenType::END_OF_INPUT_AUTOCOMPLETE) {
+				break;
+			}
+			auto &text = token.text;
+			bool number = token.type == TokenType::NUMBER_LITERAL;
+			if (number && StringUtil::Contains(text, ".") && text.find_first_not_of("0123456789._eE") == string::npos) {
+				idx_t start = 0;
+				for (idx_t i = 0; i <= text.size(); i++) {
+					if (i < text.size() && text[i] != '.') {
+						continue;
+					}
+					if (i > start) {
+						pieces.push_back({text.substr(start, i - start), token.offset + start, false, true, false});
+					}
+					if (i < text.size()) {
+						pieces.push_back({".", token.offset + i, false, false, true});
+					}
+					start = i + 1;
+				}
+				continue;
+			}
+			bool quoted = !text.empty() && text[0] == '"';
+			// a backtick name is duckdb's to read: no part of ours
+			bool word = (token.type == TokenType::KEYWORD || token.type == TokenType::IDENTIFIER) && !text.empty() &&
+			            text[0] != '`' && text[0] != '"';
+			bool digits = number && !text.empty() && StringUtil::CharacterIsDigit(text[0]) &&
+			              text.find_first_not_of("0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") ==
+			                  string::npos;
+			pieces.push_back({text, token.offset, quoted, !quoted && (word || digits), text == "."});
+		}
+		string name;
+		idx_t parts = 0;
+		idx_t at = 0;
+		while (at < pieces.size()) {
+			string part;
+			if (pieces[at].quoted) {
+				part = pieces[at].text;
+				at++;
+			} else if (pieces[at].plain) {
+				part = pieces[at].text;
+				for (at++; at < pieces.size() && pieces[at].plain &&
+				           pieces[at].offset == pieces[at - 1].offset + pieces[at - 1].text.size();
+				     at++) {
+					part += pieces[at].text;
+				}
+			} else {
+				return MatcherResult::Failure();
+			}
+			name += (name.empty() ? "" : ".") + part;
+			parts++;
+			if (at < pieces.size() && pieces[at].dot) {
+				at++;
+				if (at == pieces.size()) {
+					return MatcherResult::Failure(); // a trailing dot
+				}
+				continue;
+			}
+			break;
+		}
+		if (name.empty() || at != pieces.size() || parts < min_parts) {
+			return MatcherResult::Failure();
+		}
+		auto &head = tokens.GetToken(first);
+		auto &last = tokens.GetToken(index - 1);
+		tokens.Advance(index - first);
+		state.UpdateMaxTokenIndex();
+		return state.AllocateParseResult<TokenParseResult>(std::move(name), head.offset,
+		                                                   last.offset + last.length - head.offset);
+	}
+
+	SuggestionType AddSuggestionInternal(MatchState &state) const override {
+		return SuggestionType::MANDATORY;
+	}
+
+	string ToString() const override {
+		return "AclUsePath";
+	}
+
+private:
+	idx_t min_parts;
+};
+
+//! The routing rules: which statements are the management grammar's, by their heads (spec 150 3g-1's table of words,
+//! as rules). duckdb has no statement for most of the words; its own verbs are ours only with the marker or the noun
+//! that is ours alone - a VIRTUAL target, a ROLE / ISSUER / CLIENT / RESOURCE GROUP / USER, a FUNCTION CATEGORY and its
+//! name (never duckdb's macro named category: `CREATE FUNCTION category(x)`, `DROP FUNCTION category CASCADE`)
+class AclRouteGrammar final : public GrammarExtension {
+public:
+	//! `forms`: the statement read as the form it is written in (`Statement <- AclFormStatement`) - what a statement no
+	//! rule reads is refused in; else the routing (`Statement <- AclRoute`)
+	explicit AclRouteGrammar(bool forms_p)
+	    : GrammarExtension(forms_p ? "acl_forms" : "acl_route", "acl: which statements are acl's (spec 193)"),
+	      forms(forms_p) {
+	}
+
+	vector<GrammarChange> GetChanges() const override {
+		vector<GrammarChange> changes;
+		// a marker's value: a string or a quoted name (the prefix's reader judges it one plain literal; here a bare
+		// word is no value, so `TRACE x …` is no marker - as the head table read it)
+		changes.push_back(GrammarChange::AddRule("AclRouteQuotedName <- Identifier"));
+		changes.push_back(GrammarChange::AddTerminalRuleOverride(
+		    "AclRouteQuotedName", [](const PEGKeywordHelper &) -> unique_ptr<Matcher> {
+			    return make_uniq<AclRouteTokenMatcher>(RouteQuotedName, "AclRouteQuotedName");
+		    }));
+		changes.push_back(GrammarChange::AddRule("AclQuotedValue <- StringLiteral / AclRouteQuotedName"));
+		AddPrefixMarkerRules(changes);
+		changes.push_back(GrammarChange::AddRule("AclTailToken <- Identifier"));
+		changes.push_back(
+		    GrammarChange::AddTerminalRuleOverride("AclTailToken", [](const PEGKeywordHelper &) -> unique_ptr<Matcher> {
+			    return make_uniq<PassthroughTokenMatcher>();
+		    }));
+		// a name after the words: a word, a quoted name or a number - never a parenthesis or an operator
+		changes.push_back(GrammarChange::AddRule("AclRouteNamedToken <- Identifier"));
+		changes.push_back(GrammarChange::AddTerminalRuleOverride(
+		    "AclRouteNamedToken", [](const PEGKeywordHelper &) -> unique_ptr<Matcher> {
+			    return make_uniq<AclTokenMatcher>(AclTokenMatcher::Kind::WORD_OR_QUOTED);
+		    }));
+		changes.push_back(GrammarChange::AddRule("AclRouteNameToken <- Identifier"));
+		changes.push_back(GrammarChange::AddTerminalRuleOverride(
+		    "AclRouteNameToken", [](const PEGKeywordHelper &keywords) -> unique_ptr<Matcher> {
+			    return make_uniq<AclTokenMatcher>(AclTokenMatcher::Kind::NAME, &keywords);
+		    }));
+		changes.push_back(GrammarChange::AddRule("AclRouteNamed <- AclRouteNamedToken / AclRouteNameToken / "
+		                                         "NumberLiteral"));
+		changes.push_back(GrammarChange::AddRule("AclRouteCategory <- 'FUNCTION' 'CATEGORY' AclRouteNamed"));
+		changes.push_back(GrammarChange::AddRule("AclRouteDropName <- Identifier"));
+		changes.push_back(GrammarChange::AddTerminalRuleOverride(
+		    "AclRouteDropName", [](const PEGKeywordHelper &) -> unique_ptr<Matcher> {
+			    return make_uniq<AclRouteTokenMatcher>(RouteDropName, "AclRouteDropName");
+		    }));
+		changes.push_back(GrammarChange::AddRule("AclRouteDropCategory <- 'FUNCTION' 'CATEGORY' AclRouteDropName"));
+		changes.push_back(
+		    GrammarChange::AddRule("AclRouteNoun <- 'VIRTUAL' / 'ROLE' / 'ISSUER' / 'CLIENT' / 'RESOURCE' / 'USER'"));
+		changes.push_back(GrammarChange::AddRule("AclRouteOrReplace <- 'OR' 'REPLACE'?"));
+		changes.push_back(
+		    GrammarChange::AddRule("AclRouteCreate <- 'CREATE' AclRouteOrReplace? (AclRouteNoun / AclRouteCategory)"));
+		changes.push_back(
+		    GrammarChange::AddRule("AclRouteAlter <- 'ALTER' (AclRouteNoun / 'GRANT' / AclRouteCategory)"));
+		changes.push_back(GrammarChange::AddRule(
+		    "AclRouteDrop <- 'DROP' (AclRouteNoun / 'RELATION' / 'MAP' / 'REFERENCE' / AclRouteDropCategory)"));
+		// SET SESSION '<id>' AUDIT LEVEL (spec 118: duckdb's SET SESSION names a setting, never a string), SET / RESET
+		// SESSION VIEW AS (spec 120.3); ANALYZE VIRTUAL <name> (duckdb's ANALYZE of a table named virtual has none);
+		// COMMENT [ON] VIRTUAL (duckdb owns COMMENT ON <object>)
+		changes.push_back(GrammarChange::AddRule(
+		    "AclRouteWords <- 'ADD' / 'GRANT' / 'REVOKE' / 'MAP' / 'DENY' ('FUNCTION' / 'VIEW') / ('CHECK' / "
+		    "'REPAIR') 'VIRTUAL' / ('PROFILE' / 'KILL') 'SESSION' / ('DRAIN' / 'RESUME') 'NODE' / 'MIGRATE' 'POLICY' "
+		    "/ 'SET' 'SESSION' (StringLiteral / 'VIEW' 'AS') / 'RESET' 'SESSION' 'VIEW' 'AS' / 'ANALYZE' 'VIRTUAL' "
+		    "AclRouteNamed / 'COMMENT' 'ON'? 'VIRTUAL'"));
+		// a linked module's statements are headed by its keyword (hugr-node's CLUSTER - duckdb has no such statement)
+		string modules;
+		for (auto &keyword : MgmtRulesKeywords()) {
+			modules += (modules.empty() ? "" : " / ") + string("'") + StringUtil::Upper(keyword) + "'";
+		}
+		if (!modules.empty()) {
+			changes.push_back(GrammarChange::AddRule("AclRouteModule <- " + modules));
+		}
+		changes.push_back(GrammarChange::AddRule("AclRouteMgmt <- AclRouteWords / AclRouteCreate / AclRouteAlter / "
+		                                         "AclRouteDrop" +
+		                                         string(modules.empty() ? "" : " / AclRouteModule")));
+		changes.push_back(GrammarChange::AddRule("AclRouteSecretsGrant <- 'GRANT' 'SECRET'"));
+		changes.push_back(GrammarChange::AddRule("AclRouteSecretsRevoke <- 'REVOKE' 'SECRET'"));
+		// spec 114: `USE SCHEMA <path>` and `USE <path of three parts or more>` - forms duckdb's grammar lacks, read
+		// here to the statement's end; any other USE is duckdb's
+		changes.push_back(GrammarChange::AddRule("AclUsePathAny <- Identifier"));
+		changes.push_back(GrammarChange::AddTerminalRuleOverride(
+		    "AclUsePathAny",
+		    [](const PEGKeywordHelper &) -> unique_ptr<Matcher> { return make_uniq<AclUsePathMatcher>(1); }));
+		changes.push_back(GrammarChange::AddRule("AclUsePathLong <- Identifier"));
+		changes.push_back(GrammarChange::AddTerminalRuleOverride(
+		    "AclUsePathLong",
+		    [](const PEGKeywordHelper &) -> unique_ptr<Matcher> { return make_uniq<AclUsePathMatcher>(3); }));
+		changes.push_back(GrammarChange::AddRule("AclRouteUseSchema <- 'USE' 'SCHEMA' AclUsePathAny"));
+		changes.push_back(GrammarChange::AddRule("AclRouteUseLong <- 'USE' AclUsePathLong"));
+		changes.push_back(GrammarChange::AddRule("AclRouteUse <- 'USE'"));
+		changes.push_back(GrammarChange::AddRule("AclRouteOther <- AclTailToken"));
+		changes.push_back(GrammarChange::AddRule("AclRouteKind <- AclRouteSecretsGrant / AclRouteSecretsRevoke / "
+		                                         "AclRouteMgmt / AclRouteUseSchema / AclRouteUseLong / AclRouteUse / "
+		                                         "AclRouteOther"));
+		changes.push_back(GrammarChange::AddRule("AclRoute <- AclMarker* AclMode? AclRouteKind? AclTailToken*"));
+		if (!forms) {
+			changes.push_back(GrammarChange::ReplaceRule("Statement <- AclRoute", Start<FinalizeRoute>));
+			return changes;
+		}
+		// the forms a statement no rule reads is refused in (spec 150 3g-3c's head table, as rules): the most specific
+		// first - a PEG choice takes the first that reads; a word after a verb that is none of ours is that verb's
+		// `Other`, and anything else is unknown
+		changes.push_back(GrammarChange::AddRule("AclFormNoun <- Identifier"));
+		changes.push_back(
+		    GrammarChange::AddTerminalRuleOverride("AclFormNoun", [](const PEGKeywordHelper &) -> unique_ptr<Matcher> {
+			    return make_uniq<AclTokenMatcher>(AclTokenMatcher::Kind::WORD);
+		    }));
+		changes.push_back(GrammarChange::AddRule("AclFormCreate <- 'CREATE' AclRouteOrReplace?"));
+		changes.push_back(GrammarChange::AddRule("AclFormProfile <- 'PROFILE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormKill <- 'KILL'"));
+		changes.push_back(GrammarChange::AddRule("AclFormSet <- 'SET'"));
+		changes.push_back(GrammarChange::AddRule("AclFormReset <- 'RESET'"));
+		changes.push_back(GrammarChange::AddRule("AclFormNode <- 'DRAIN' / 'RESUME'"));
+		changes.push_back(GrammarChange::AddRule("AclFormMigrate <- 'MIGRATE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormDeny <- 'DENY'"));
+		changes.push_back(GrammarChange::AddRule("AclFormCreateVirtualCatalog <- AclFormCreate 'VIRTUAL' 'CATALOG'"));
+		changes.push_back(
+		    GrammarChange::AddRule("AclFormCreateVirtualReference <- AclFormCreate 'VIRTUAL' 'REFERENCE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormCreateVirtualSchema <- AclFormCreate 'VIRTUAL' 'SCHEMA'"));
+		changes.push_back(GrammarChange::AddRule("AclFormCreateVirtualView <- AclFormCreate 'VIRTUAL' 'VIEW'"));
+		changes.push_back(GrammarChange::AddRule(
+		    "AclFormCreateVirtualFunction <- AclFormCreate 'VIRTUAL' ('SCALAR' / 'TABLE' 'FUNCTION')"));
+		changes.push_back(GrammarChange::AddRule("AclFormCreateVirtualTable <- AclFormCreate 'VIRTUAL' 'TABLE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormCreateVirtual <- AclFormCreate 'VIRTUAL'"));
+		changes.push_back(GrammarChange::AddRule("AclFormCreateRole <- AclFormCreate 'ROLE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormCreateUser <- AclFormCreate 'USER'"));
+		changes.push_back(GrammarChange::AddRule("AclFormCreateResource <- AclFormCreate 'RESOURCE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormCreateCategory <- AclFormCreate 'FUNCTION' 'CATEGORY'"));
+		changes.push_back(GrammarChange::AddRule("AclFormCreateClient <- AclFormCreate 'CLIENT'"));
+		changes.push_back(GrammarChange::AddRule("AclFormCreateIssuer <- AclFormCreate 'ISSUER'"));
+		changes.push_back(GrammarChange::AddRule("AclFormCreateOther <- AclFormCreate AclFormNoun?"));
+		changes.push_back(GrammarChange::AddRule("AclFormAddView <- 'ADD' 'VIEW'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAddSchema <- 'ADD' 'SCHEMA'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAddFunction <- 'ADD' ('SCALAR' / 'TABLE' 'FUNCTION')"));
+		changes.push_back(GrammarChange::AddRule("AclFormAddTable <- 'ADD' 'TABLE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAdd <- 'ADD'"));
+		changes.push_back(GrammarChange::AddRule("AclFormGrantSecret <- 'GRANT' 'SECRET'"));
+		changes.push_back(GrammarChange::AddRule("AclFormGrantSource <- 'GRANT' 'SOURCE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormGrantResource <- 'GRANT' 'RESOURCE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormGrantAdmin <- 'GRANT' 'ADMIN'"));
+		changes.push_back(GrammarChange::AddRule("AclFormGrantFunction <- 'GRANT' 'FUNCTION'"));
+		changes.push_back(GrammarChange::AddRule("AclFormGrantCatalog <- 'GRANT' 'CATALOG'"));
+		changes.push_back(GrammarChange::AddRule("AclFormGrantSchema <- 'GRANT' 'SCHEMA'"));
+		changes.push_back(GrammarChange::AddRule("AclFormGrantObject <- 'GRANT' ('TABLE' / 'VIEW' / 'OBJECT')"));
+		changes.push_back(GrammarChange::AddRule("AclFormGrant <- 'GRANT'"));
+		changes.push_back(GrammarChange::AddRule("AclFormRevokeSecret <- 'REVOKE' 'SECRET'"));
+		changes.push_back(GrammarChange::AddRule("AclFormRevokeSource <- 'REVOKE' 'SOURCE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormRevokeAdmin <- 'REVOKE' 'ADMIN'"));
+		changes.push_back(GrammarChange::AddRule("AclFormRevokeResource <- 'REVOKE' 'RESOURCE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormRevokeFunction <- 'REVOKE' 'FUNCTION'"));
+		changes.push_back(GrammarChange::AddRule("AclFormRevokeCatalog <- 'REVOKE' 'CATALOG'"));
+		changes.push_back(GrammarChange::AddRule("AclFormRevokeSchema <- 'REVOKE' 'SCHEMA'"));
+		changes.push_back(GrammarChange::AddRule("AclFormRevokeObject <- 'REVOKE' ('TABLE' / 'VIEW' / 'OBJECT')"));
+		changes.push_back(GrammarChange::AddRule("AclFormRevoke <- 'REVOKE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormMap <- 'MAP'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterCategory <- 'ALTER' 'FUNCTION' 'CATEGORY'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterResource <- 'ALTER' 'RESOURCE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterRole <- 'ALTER' 'ROLE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterUser <- 'ALTER' 'USER'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterIssuer <- 'ALTER' 'ISSUER'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterClient <- 'ALTER' 'CLIENT'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterGrant <- 'ALTER' 'GRANT'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterVirtualReference <- 'ALTER' 'VIRTUAL' 'REFERENCE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterVirtualCatalog <- 'ALTER' 'VIRTUAL' 'CATALOG'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterVirtualView <- 'ALTER' 'VIRTUAL' 'VIEW'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterVirtualSchema <- 'ALTER' 'VIRTUAL' 'SCHEMA'"));
+		changes.push_back(
+		    GrammarChange::AddRule("AclFormAlterVirtualFunction <- 'ALTER' 'VIRTUAL' ('SCALAR' / 'TABLE' 'FUNCTION')"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterVirtualTable <- 'ALTER' 'VIRTUAL' 'TABLE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterVirtual <- 'ALTER' 'VIRTUAL'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterOther <- 'ALTER' AclFormNoun?"));
+		changes.push_back(GrammarChange::AddRule("AclFormComment <- 'COMMENT'"));
+		changes.push_back(GrammarChange::AddRule("AclFormCheck <- 'CHECK'"));
+		changes.push_back(GrammarChange::AddRule("AclFormRepair <- 'REPAIR'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAnalyze <- 'ANALYZE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormDropRelation <- 'DROP' 'RELATION'"));
+		changes.push_back(GrammarChange::AddRule("AclFormDropResource <- 'DROP' 'RESOURCE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormDropCategory <- 'DROP' 'FUNCTION' 'CATEGORY'"));
+		changes.push_back(GrammarChange::AddRule("AclFormDropReference <- 'DROP' 'REFERENCE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormDropRole <- 'DROP' 'ROLE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormDropUser <- 'DROP' 'USER'"));
+		changes.push_back(GrammarChange::AddRule("AclFormDropIdentity <- 'DROP' ('ISSUER' / 'CLIENT')"));
+		changes.push_back(GrammarChange::AddRule("AclFormDropMap <- 'DROP' 'MAP'"));
+		changes.push_back(GrammarChange::AddRule("AclFormDropVirtualCatalog <- 'DROP' 'VIRTUAL' 'CATALOG'"));
+		changes.push_back(GrammarChange::AddRule("AclFormDropVirtualSchema <- 'DROP' 'VIRTUAL' 'SCHEMA'"));
+		changes.push_back(GrammarChange::AddRule("AclFormDropVirtual <- 'DROP' 'VIRTUAL'"));
+		changes.push_back(GrammarChange::AddRule("AclFormDropOther <- 'DROP' AclFormNoun?"));
+		if (!modules.empty()) {
+			changes.push_back(GrammarChange::AddRule("AclFormModule <- AclRouteModule AclFormNoun?"));
+		}
+		changes.push_back(GrammarChange::AddRule("AclFormUnknown <- AclFormNoun / AclTailToken"));
+		changes.push_back(GrammarChange::AddRule(
+		    "AclForm <- AclFormProfile / AclFormKill / AclFormSet / AclFormReset / AclFormNode / AclFormMigrate / "
+		    "AclFormDeny / AclFormCreateVirtualCatalog / AclFormCreateVirtualReference / AclFormCreateVirtualSchema / "
+		    "AclFormCreateVirtualView / AclFormCreateVirtualFunction / AclFormCreateVirtualTable / "
+		    "AclFormCreateVirtual / AclFormCreateRole / AclFormCreateUser / AclFormCreateResource / "
+		    "AclFormCreateCategory / AclFormCreateClient / AclFormCreateIssuer / AclFormCreateOther / AclFormAddView / "
+		    "AclFormAddSchema / AclFormAddFunction / AclFormAddTable / AclFormAdd / AclFormGrantSecret / "
+		    "AclFormGrantSource / AclFormGrantResource / AclFormGrantAdmin / AclFormGrantFunction / "
+		    "AclFormGrantCatalog / AclFormGrantSchema / AclFormGrantObject / AclFormGrant / AclFormRevokeSecret / "
+		    "AclFormRevokeSource / AclFormRevokeAdmin / AclFormRevokeResource / AclFormRevokeFunction / "
+		    "AclFormRevokeCatalog / AclFormRevokeSchema / AclFormRevokeObject / AclFormRevoke / AclFormMap / "
+		    "AclFormAlterCategory / AclFormAlterResource / AclFormAlterRole / AclFormAlterUser / AclFormAlterIssuer / "
+		    "AclFormAlterClient / AclFormAlterGrant / AclFormAlterVirtualReference / AclFormAlterVirtualCatalog / "
+		    "AclFormAlterVirtualView / AclFormAlterVirtualSchema / AclFormAlterVirtualFunction / "
+		    "AclFormAlterVirtualTable / AclFormAlterVirtual / AclFormAlterOther / AclFormComment / AclFormCheck / "
+		    "AclFormRepair / AclFormAnalyze / AclFormDropRelation / AclFormDropResource / AclFormDropCategory / "
+		    "AclFormDropReference / AclFormDropRole / AclFormDropUser / AclFormDropIdentity / AclFormDropMap / "
+		    "AclFormDropVirtualCatalog / AclFormDropVirtualSchema / AclFormDropVirtual / AclFormDropOther" +
+		    string(modules.empty() ? "" : " / AclFormModule") + " / AclFormUnknown"));
+		changes.push_back(GrammarChange::AddRule("AclFormStatement <- AclForm AclTailToken*"));
+		changes.push_back(GrammarChange::ReplaceRule("Statement <- AclFormStatement", Start<FinalizeForm>));
+		return changes;
+	}
+
+private:
+	bool forms;
+};
+
 shared_ptr<GrammarExtension> MakeMgmtGrammar() {
 	return make_shared_ptr<AclMgmtGrammar>();
+}
+
+shared_ptr<GrammarExtension> MakeRouteGrammar(bool forms) {
+	return make_shared_ptr<AclRouteGrammar>(forms);
+}
+
+StatementForm ReadStatementForm(shared_ptr<CompiledGrammar> compiled, const string &text) {
+	SplitTokenizerBehavior behavior(text);
+	compiled->GetTokenizer().TokenizeInput(behavior);
+	auto owned = make_uniq<vector<MatcherToken>>();
+	idx_t end = 0;
+	for (auto &token : behavior.tokens) {
+		if (token.type == TokenType::TERMINATOR || token.type == TokenType::END_OF_INPUT) {
+			if (owned->empty()) {
+				continue;
+			}
+			break;
+		}
+		if (owned->size() < 8) {
+			owned->push_back(token);
+			end = token.offset + token.length;
+		}
+	}
+	StatementForm form;
+	if (owned->empty()) {
+		return form;
+	}
+	form.verb = StringUtil::Lower((*owned)[0].text);
+	owned->emplace_back(";", end, TokenType::TERMINATOR);
+	ParserOptions options = ParserOptions::Builtin();
+	options.compiled_grammar = compiled;
+	Parser parser(options);
+	try {
+		TokenIterator cursor(std::move(owned));
+		auto statement = parser.ParseTopLevelStatement(cursor);
+		if (statement && statement->type == StatementType::EXTENSION_STATEMENT) {
+			auto &extension = statement->Cast<ExtensionStatement>();
+			if (extension.parse_data) {
+				auto verb = form.verb;
+				form = extension.parse_data->Cast<FormParseData>().form;
+				form.verb = verb;
+			}
+		}
+	} catch (ParserException &) {
+		form.form.clear(); // the forms read any token: none is the unknown form
+	}
+	return form;
+}
+
+vector<StatementRoute> RouteMgmtStatements(shared_ptr<CompiledGrammar> compiled, const string &text, idx_t tokens,
+                                           bool *open) {
+	// the batch on duckdb's tokens, as its tokenizer ends the statements (never throwing); each statement's first
+	// `tokens` read by the rules - what decides whose it is, whatever follows
+	SplitTokenizerBehavior behavior(text);
+	compiled->GetTokenizer().TokenizeInput(behavior);
+	auto all = std::move(behavior.tokens);
+	if (open) {
+		*open = !behavior.open.empty();
+		for (auto &token : all) {
+			*open = *open || token.unterminated;
+		}
+	}
+	ParserOptions options = ParserOptions::Builtin();
+	options.compiled_grammar = compiled;
+	Parser parser(options);
+	vector<StatementRoute> routes;
+	idx_t at = 0;
+	while (at < all.size()) {
+		while (at < all.size() && (all[at].type == TokenType::TERMINATOR || all[at].type == TokenType::END_OF_INPUT)) {
+			at++;
+		}
+		if (at >= all.size()) {
+			break;
+		}
+		auto owned = make_uniq<vector<MatcherToken>>();
+		auto start = all[at].offset;
+		idx_t end = start;
+		bool truncated = false;
+		while (at < all.size() && all[at].type != TokenType::TERMINATOR && all[at].type != TokenType::END_OF_INPUT) {
+			if (owned->size() < tokens) {
+				owned->push_back(all[at]);
+				end = all[at].offset + all[at].length;
+			} else {
+				truncated = true;
+			}
+			at++;
+		}
+		owned->emplace_back(";", end, TokenType::TERMINATOR); // the statement ends where its read tokens do
+		StatementRoute route;
+		route.start = start;
+		route.truncated = truncated;
+		try {
+			TokenIterator cursor(std::move(owned));
+			auto statement = parser.ParseTopLevelStatement(cursor);
+			if (statement && statement->type == StatementType::EXTENSION_STATEMENT) {
+				auto &extension = statement->Cast<ExtensionStatement>();
+				if (extension.parse_data) {
+					route = extension.parse_data->Cast<RouteParseData>().route;
+					route.start = start;
+					route.truncated = truncated;
+				}
+			}
+		} catch (ParserException &) {
+			// the rules read any token: a statement they refuse is none of ours to route
+			route.kind = StatementRoute::Kind::OTHER;
+		}
+		routes.push_back(route);
+	}
+	return routes;
 }
 
 vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, const string &text,
