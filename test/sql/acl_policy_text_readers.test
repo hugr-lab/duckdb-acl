@@ -1,0 +1,243 @@
+# name: test/sql/acl_policy_text_readers.test
+# description: spec 194 - the policy texts a writer takes are read by duckdb's parser: a declared result as a CREATE
+#   TABLE's columns, a parameter list as a macro's, a scalar's type as a column's, a primary key as a list of names,
+#   SET TYPES as a SET list, a reference's pairs as equalities and its arguments as a call's named arguments; a
+#   narrowed read's items carry their names to lineage.
+# group: [sql]
+
+require acl
+
+require json
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.orders (id INTEGER, "a,b" INTEGER, cust INTEGER, amount DECIMAL(10, 2), "a as b" VARCHAR);
+
+statement ok
+CREATE TABLE phys.main.cust (id INTEGER, name VARCHAR);
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r MAIN;
+
+# --- a declared result: a type with a comma is one column, a quoted name its name, NOT NULL its mark ---------------
+
+statement ok
+SELECT acl_add_table_function('c', 'report', 'SELECT id, amount FROM phys.main.orders WHERE amount >= acl_arg(1)', 'threshold DECIMAL(10, 2), "my name" VARCHAR, z, n INTEGER := 5', 'id INTEGER NOT NULL, "my col" DECIMAL(10, 2), s STRUCT(a INTEGER, b VARCHAR)', '');
+
+query TITTT
+ACL ROLE "r" SELECT column_kind, position, column_name, data_type, coalesce(is_nullable::VARCHAR, '-') FROM acl_function_columns('c') WHERE function_name = 'report' ORDER BY column_kind DESC, position;
+----
+param	1	threshold	DECIMAL(10, 2)	-
+param	2	my name	VARCHAR	-
+param	3	z	NULL	-
+param	4	n	INTEGER	-
+column	1	id	INTEGER	false
+column	2	my col	DECIMAL(10, 2)	-
+column	3	s	STRUCT(a INTEGER, b VARCHAR)	-
+
+# the probe types each argument by its own declared type: acl_arg(2) is "my name"'s VARCHAR, not a piece of a DECIMAL
+statement ok
+SELECT acl_add_table_function('c', 'typed', 'SELECT acl_arg(2) AS second', 'a DECIMAL(10, 2), b VARCHAR', '', '');
+
+query TT
+ACL ROLE "r" SELECT column_name, data_type FROM acl_function_columns('c') WHERE function_name = 'typed' AND column_kind = 'column';
+----
+second	VARCHAR
+
+# a scalar's declared type is one type, written as duckdb writes it
+statement ok
+SELECT acl_add_scalar('c', 'doubled', 'acl_arg(1) * 2', 'x DECIMAL(10, 2)', 'DECIMAL(12, 2)', '');
+
+query TT
+ACL ROLE "r" SELECT column_kind, data_type FROM acl_function_columns('c') WHERE function_name = 'doubled' ORDER BY 1 DESC;
+----
+return	DECIMAL(12, 2)
+param	DECIMAL(10, 2)
+
+# a declared result states names, types and NOT NULL - nothing a table would add
+statement error
+SELECT acl_add_table_function('c', 'bad', 'SELECT 1 AS a', '', 'a INTEGER DEFAULT 5', '');
+----
+gives "a" more than a type
+
+statement error
+SELECT acl_add_table_function('c', 'bad', 'SELECT 1 AS a', '', 'a INTEGER, PRIMARY KEY (a)', '');
+----
+states PRIMARY KEY
+
+statement error
+SELECT acl_add_table_function('c', 'bad', 'SELECT 1 AS a', '', 'a INTEGER) AS SELECT 1 --', '');
+----
+holds a comment
+
+statement error
+SELECT acl_add_table_function('c', 'bad', 'SELECT 1 AS a', 'a INTEGER) AS TABLE SELECT 2, (b', '', '');
+----
+the parameter list does not read as
+
+statement error
+SELECT acl_add_scalar('c', 'bad', 'acl_arg(1)', '', 'INTEGER, x INTEGER', '');
+----
+the declared return type is not one type
+
+# --- a primary key: a quoted name holding a comma is one column ----------------------------------------------------
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.o AS phys.main.orders PRIMARY KEY ("a,b", id);
+
+query IT
+SELECT pos, "column" FROM store.acl.keys WHERE vname = 'o' ORDER BY pos;
+----
+0	a,b
+1	id
+
+# a redefinition carries the key as stored - the comma inside the name kept
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE c.o SET RLS ('id > 0');
+
+query IT
+SELECT pos, "column" FROM store.acl.keys WHERE vname = 'o' ORDER BY pos;
+----
+0	a,b
+1	id
+
+# a stored key is carried quoted: a column named like a value (`user`) is still the column
+statement ok
+CREATE TABLE phys.main.logins ("user" VARCHAR, seen TIMESTAMP);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.logins AS phys.main.logins PRIMARY KEY ("user");
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE c.logins SET RLS ('seen IS NOT NULL');
+
+query IT
+SELECT pos, "column" FROM store.acl.keys WHERE vname = 'logins' ORDER BY pos;
+----
+0	user
+
+statement error
+ACL ADMIN CREATE VIRTUAL TABLE c.cu AS phys.main.cust PRIMARY KEY (id, id);
+----
+names "id" twice
+
+statement error
+ACL ADMIN CREATE VIRTUAL TABLE c.cu AS phys.main.cust PRIMARY KEY (c.id);
+----
+c.id is not a column name
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.cu AS phys.main.cust;
+
+# --- SET TYPES: a SET list - a quoted key is its name, DEFAULT the node's ------------------------------------------
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE c.o SET TYPES ("aliases" = keep, enums = varchar);
+
+query TT
+SELECT alias_types, enum_types FROM store.acl.relations WHERE vname = 'o';
+----
+keep	varchar
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE c.o SET TYPES (enums = DEFAULT);
+
+query TT
+SELECT alias_types, coalesce(enum_types, '-') FROM store.acl.relations WHERE vname = 'o';
+----
+keep	-
+
+statement error
+ACL ADMIN ALTER VIRTUAL TABLE c.o SET TYPES (aliases = 'keep');
+----
+a value is a word or DEFAULT
+
+statement error
+ACL ADMIN ALTER VIRTUAL TABLE c.o SET TYPES (aliases = keep, aliases = base);
+----
+sets "aliases" twice
+
+# --- a reference: pairs are equalities of names, arguments a call's named arguments --------------------------------
+
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE c.by_pair FROM c.o TO c.cu ON ("a,b" = id, cust = id);
+
+statement ok
+SELECT acl_add_table_function('c', 'find', 'SELECT * FROM phys.main.cust WHERE id = acl_arg(1)', 'k INTEGER', 'id INTEGER, name VARCHAR', '');
+
+# a quoted column in an argument is the column it names
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE c.by_arg FROM c.o TO FUNCTION c.find(k => "a,b");
+
+query TIITT
+SELECT name, pos, side = 'from', "column", coalesce(param, '-') FROM store.acl.reference_columns WHERE name IN ('by_pair', 'by_arg') ORDER BY name, pos, side;
+----
+by_arg	0	true	a,b	k
+by_pair	0	true	a,b	-
+by_pair	0	false	id	-
+by_pair	1	true	cust	-
+by_pair	1	false	id	-
+
+statement error
+ACL ADMIN CREATE VIRTUAL REFERENCE c.bad FROM c.o TO c.cu ON (cust = id + 1);
+----
+is not a pair of two column names
+
+statement error
+ACL ADMIN CREATE VIRTUAL REFERENCE c.bad FROM c.o TO FUNCTION c.find(cust);
+----
+is not a parameter and a column name
+
+statement error
+ACL ADMIN CREATE VIRTUAL REFERENCE c.bad FROM c.o TO FUNCTION c.find(nope => cust);
+----
+has no parameter "nope"
+
+# --- lineage: a narrowed read's item is named by its name, never by a cut of its text ------------------------------
+
+statement ok
+SET GLOBAL acl_lineage_level = 'on';
+
+statement ok
+SET GLOBAL acl_lineage_namespace = 'test';
+
+# `cust AS cust` reads the column of its own name: visible, as a bare `id` is
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.named AS phys.main.orders COLUMNS (id, "a as b", cust AS cust);
+
+statement ok
+ACL ADMIN CREATE ROLE reader;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE reader WITH (select) MAIN;
+
+statement ok
+SELECT acl_lineage_flush();
+
+query TTT
+SELECT t->>'key', coalesce(t->>'field', '-'), t->>'value'
+FROM (SELECT unnest(from_json(payload->'datasets'->(payload->'outputs'->>0)::INT->'tags', '["JSON"]')) AS t
+      FROM acl_lineage_events()
+      WHERE seq = (SELECT max(seq) FROM acl_lineage_events()
+                   WHERE (payload->'datasets'->(payload->'outputs'->>0)::INT->>'name') = 'c.main.named'))
+WHERE (t->>'key') = 'acl.role.reader'
+ORDER BY 2;
+----
+acl.role.reader	-	select
+acl.role.reader	a as b	visible
+acl.role.reader	cust	visible
+acl.role.reader	id	visible

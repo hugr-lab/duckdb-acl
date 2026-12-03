@@ -97,8 +97,14 @@ SELECT count(*), count(*) FILTER (WHERE tenant = 'INJECTED') FROM orders;
 # The fence applies only while a door of ours is serving (spec 043) - here one is, so a generated
 # statement whose principal cannot be recovered is refused rather than run with the operator's rights.
 
+# a drain is an INSERT's whole source, read on duckdb's AST (spec 194): a SELECT of a stream drains nothing
 statement error
 SELECT * FROM scan_data_from_quack_client('someone-elses-stream');
+----
+<REGEX>:.*not one this door opened.*
+
+statement error
+INSERT INTO orders SELECT * FROM scan_data_from_quack_client('someone-elses-stream');
 ----
 <REGEX>:.*names no connection.*
 
@@ -109,9 +115,15 @@ INSERT INTO orders SELECT * FROM scan_data_from_quack_client('conn-never:1');
 
 # a quoted identifier is the same call, read the same way
 statement error
-SELECT * FROM "scan_data_from_quack_client"('someone-elses-stream');
+INSERT INTO orders SELECT * FROM "scan_data_from_quack_client"('someone-elses-stream');
 ----
 <REGEX>:.*names no connection.*
+
+# a mention in a comment is no call: the id is the drain's own
+statement error
+/* scan_data_from_quack_client('x') */ INSERT INTO orders SELECT * FROM scan_data_from_quack_client('conn-never:2');
+----
+<REGEX>:.*has no session.*
 
 # two streams in one statement is not a shape the door generates, so not one it accepts
 statement error

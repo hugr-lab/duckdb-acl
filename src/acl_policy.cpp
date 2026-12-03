@@ -242,6 +242,14 @@ string TablePolicy::CastItems(const vector<std::pair<string, string>> &casts) {
 	return "* REPLACE (" + StringUtil::Join(items, ", ") + ")";
 }
 
+string TablePolicy::ProjectionSql() const {
+	vector<string> items;
+	for (auto &item : projection) {
+		items.push_back(item.sql);
+	}
+	return StringUtil::Join(items, ", ");
+}
+
 idx_t TablePolicy::EstimatedBytes() const {
 	idx_t bytes = sizeof(TablePolicy);
 	auto texts = [&](const vector<string> &list) {
@@ -263,7 +271,9 @@ idx_t TablePolicy::EstimatedBytes() const {
 	                   &returning_refused, &distinct_guard}) {
 		bytes += text->capacity();
 	}
-	texts(projection);
+	for (auto &item : projection) {
+		bytes += sizeof(item) + TextBytes(item.name) + TextBytes(item.sql);
+	}
 	texts(write_order);
 	texts(granted_columns.test.names);
 	pairs(granted_columns.masks);

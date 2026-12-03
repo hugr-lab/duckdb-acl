@@ -104,6 +104,53 @@ bool IsSqlValueKeyword(const string &name);
 //! The items as their rows show them (`"col" = <expr>, …`)
 string WriteValuesText(const vector<std::pair<string, string>> &items);
 
+//! spec 194: one column of a declared result (`RETURNS TABLE (…)`, a view's declared shape) - the name (unquoted), the
+//! type as duckdb prints it, whether it is NOT NULL
+struct DeclaredResultColumn {
+	string name;
+	string type;
+	bool not_null = false;
+};
+
+//! A declared result read by duckdb's parser as a CREATE TABLE's column list: `name type [NOT NULL]`, nothing else (a
+//! default, a generated column, another constraint refuse); an explicit `NULL` is duckdb's default. `what` names it
+vector<DeclaredResultColumn> ReadDeclaredResult(const string &text, const char *what);
+
+//! A scalar's declared return type: one type as duckdb reads a column's type, printed as duckdb prints it
+string ReadDeclaredType(const string &text, const char *what);
+
+//! spec 194: one declared parameter - its name (unquoted) and type as duckdb prints it ('' untyped)
+struct DeclaredParameter {
+	string name;
+	string type;
+};
+
+//! A function's declared parameters read by duckdb's parser as a macro's (`CREATE MACRO f(<text>)`): `name [type]
+//! [:= default]`; a default is the macro's and read nowhere here. `what` names the list in the refusal
+vector<DeclaredParameter> ReadDeclaredParameters(const string &text, const char *what);
+
+//! A stored parameter list as `ReadDeclaredParameters` reads it, or none when it does not read (a row a writer before
+//! spec 194 stored unchecked): listings and probes never fail on a stored row
+vector<DeclaredParameter> StoredParameters(const string &text);
+
+//! spec 194: a list of column names (a declared PRIMARY KEY) read by duckdb's parser as a SELECT list of plain names -
+//! each item one unqualified name, none twice. `what` names the list in the refusal
+vector<string> ReadNameList(const string &text, const char *what);
+
+//! The names as such a list writes them (each quoted), read back by `ReadNameList`
+string NameListText(const vector<string> &names);
+
+//! spec 194: `key = word | DEFAULT` items (SET TYPES) read by duckdb's parser as a SET list - (key, the word lowered or
+//! `default`), each key once
+vector<std::pair<string, string>> ReadWordSettings(const string &text, const char *what);
+
+//! spec 194: a reference's column pairs `a = b` read by duckdb's parser - each item an equality of two plain names
+vector<std::pair<string, string>> ReadColumnPairs(const string &text, const char *what);
+
+//! spec 194: a reference's argument substitutions `param => column` read by duckdb's parser as a call's named
+//! arguments - (parameter, column), each a plain name
+vector<std::pair<string, string>> ReadNamedArguments(const string &text, const char *what);
+
 //! Whether a column's name may be stored bare in a list (spec 150 4e): it reads back as one item that is itself - no
 //! `,` / `=` / bracket or quote that the split reads otherwise, no comment, no space at an end - and not as a path (no
 //! `.` / `[`, no leading `"`). Otherwise a writer quotes it, and the path reader takes the quotes off

@@ -7,6 +7,7 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -18,6 +19,13 @@
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_macro_info.hpp"
+#include "duckdb/parser/constraints/not_null_constraint.hpp"
+#include "duckdb/function/macro_function.hpp"
+#include "duckdb/function/table_macro_function.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
 
 namespace duckdb {
 namespace acl {
@@ -770,6 +778,289 @@ StarParts ReadStarParts(const string &star_text) {
 		parts.renamed.emplace_back(renamed.second.GetIdentifierName(), renamed.first.column.GetIdentifierName());
 	}
 	return parts;
+}
+
+namespace {
+
+//! duckdb's parse of `sql`, refused (in `what`'s words) unless it is ONE statement of `type`; a text holding a comment
+//! or ending inside a literal or a quoted name is refused first, as every list reader refuses it
+unique_ptr<SQLStatement> ParseOne(const string &text, const string &sql, StatementType type, const char *what,
+                                  const char *shape) {
+	bool open = false, comment = false;
+	ListTokens(text, &open, &comment);
+	if (comment || open) {
+		throw BinderException("acl admin: %s holds a comment or ends inside a literal or a quoted name", what);
+	}
+	Parser parser(ParserOptions::Builtin());
+	try {
+		parser.ParseQuery(sql);
+	} catch (std::exception &ex) {
+		throw BinderException("acl admin: %s does not read as %s (%s)", what, shape, ErrorData(ex).RawMessage());
+	}
+	if (parser.statements.size() != 1 || parser.statements[0]->type != type) {
+		throw BinderException("acl admin: %s holds more than %s", what, shape);
+	}
+	return std::move(parser.statements[0]);
+}
+
+} // namespace
+
+vector<DeclaredResultColumn> ReadDeclaredResult(const string &text_p, const char *what) {
+	vector<DeclaredResultColumn> columns;
+	auto text = text_p;
+	StringUtil::Trim(text);
+	if (text.empty()) {
+		return columns;
+	}
+	const char *shape = "a column list (`name type [NOT NULL]`, as CREATE TABLE writes one)";
+	auto statement = ParseOne(text, "CREATE TABLE " + string(LIST_TABLE) + " (" + text + "\n)",
+	                          StatementType::CREATE_STATEMENT, what, shape);
+	auto &create = statement->Cast<CreateStatement>();
+	if (create.info->type != CatalogType::TABLE_ENTRY) {
+		throw BinderException("acl admin: %s holds more than %s", what, shape);
+	}
+	auto &info = create.info->Cast<CreateTableInfo>();
+	if (info.query || !info.partition_keys.empty() || !info.sort_keys.empty() || info.temporary ||
+	    !info.comment.IsNull() || !info.tags.empty() || info.GetTableName().GetIdentifierName() != LIST_TABLE) {
+		throw BinderException("acl admin: %s holds more than %s", what, shape);
+	}
+	unordered_set<idx_t> not_null;
+	for (auto &constraint : info.constraints) {
+		if (constraint->type != ConstraintType::NOT_NULL) {
+			throw BinderException("acl admin: %s states %s - a declared result states names, types and NOT NULL only",
+			                      what, constraint->ToString());
+		}
+		not_null.insert(constraint->Cast<NotNullConstraint>().index.index);
+	}
+	for (auto &column : info.columns.Logical()) {
+		if (column.HasDefaultValue() || column.Generated() ||
+		    column.CompressionType() != CompressionType::COMPRESSION_AUTO || !column.Comment().IsNull()) {
+			throw BinderException("acl admin: %s gives \"%s\" more than a type - a declared result states names, types "
+			                      "and NOT NULL only",
+			                      what, column.Name().GetIdentifierName());
+		}
+		DeclaredResultColumn declared;
+		declared.name = column.Name().GetIdentifierName();
+		declared.type = column.Type().ToString();
+		declared.not_null = not_null.count(column.Logical().index) > 0;
+		columns.push_back(std::move(declared));
+	}
+	return columns;
+}
+
+string ReadDeclaredType(const string &text_p, const char *what) {
+	auto text = text_p;
+	StringUtil::Trim(text);
+	if (text.empty()) {
+		return text;
+	}
+	auto columns = ReadDeclaredResult("\"value\" " + text, what);
+	if (columns.size() != 1 || columns[0].not_null) {
+		throw BinderException("acl admin: %s is not one type", what);
+	}
+	return columns[0].type;
+}
+
+vector<DeclaredParameter> ReadDeclaredParameters(const string &text_p, const char *what) {
+	vector<DeclaredParameter> parameters;
+	auto text = text_p;
+	StringUtil::Trim(text);
+	if (text.empty()) {
+		return parameters;
+	}
+	const char *shape = "a parameter list (`name [type] [:= default]`, as CREATE MACRO writes one)";
+	auto statement = ParseOne(text, "CREATE MACRO " + string(LIST_TABLE) + "(" + text + "\n) AS TABLE SELECT 1",
+	                          StatementType::CREATE_STATEMENT, what, shape);
+	auto &create = statement->Cast<CreateStatement>();
+	if (create.info->type != CatalogType::TABLE_MACRO_ENTRY) {
+		throw BinderException("acl admin: %s holds more than %s", what, shape);
+	}
+	auto &info = create.info->Cast<CreateMacroInfo>();
+	if (info.macros.size() != 1 || info.macros[0]->type != MacroType::TABLE_MACRO ||
+	    info.macros[0]->Cast<TableMacroFunction>().query_node->ToString() != "SELECT 1") {
+		throw BinderException("acl admin: %s holds more than %s", what, shape);
+	}
+	auto &macro = *info.macros[0];
+	for (idx_t i = 0; i < macro.parameters.size(); i++) {
+		auto &parameter = *macro.parameters[i];
+		if (parameter.GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+		    parameter.Cast<ColumnRefExpression>().IsQualified()) {
+			throw BinderException("acl admin: %s holds more than %s", what, shape);
+		}
+		DeclaredParameter declared;
+		declared.name = parameter.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+		if (i < macro.types.size() && macro.types[i].id() != LogicalTypeId::UNKNOWN) {
+			declared.type = macro.types[i].ToString();
+		}
+		parameters.push_back(std::move(declared));
+	}
+	return parameters;
+}
+
+namespace {
+
+//! The items of `SELECT <text> FROM __acl_list` as duckdb's parser reads them, refused unless the text is that list
+vector<unique_ptr<ParsedExpression>> SelectItems(const string &text, const char *what, const char *shape) {
+	auto statement =
+	    ParseOne(text, "SELECT " + text + "\nFROM " + LIST_TABLE, StatementType::SELECT_STATEMENT, what, shape);
+	auto &select = statement->Cast<SelectStatement>();
+	if (!select.node || select.node->type != QueryNodeType::SELECT_NODE) {
+		throw BinderException("acl admin: %s holds more than %s", what, shape);
+	}
+	auto &node = select.node->Cast<SelectNode>();
+	if (!node.from_table || node.from_table->type != TableReferenceType::BASE_TABLE ||
+	    node.from_table->ToString() != LIST_TABLE || !OnlyTheList(node)) {
+		throw BinderException("acl admin: %s holds more than %s", what, shape);
+	}
+	return std::move(node.select_list);
+}
+
+//! The plain (unqualified, unaliased) column name `expr` is, or ''; a named argument's value carries its name as an
+//! alias (`aliased`)
+string PlainName(const ParsedExpression &expr, bool aliased = false) {
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF || (!aliased && !expr.GetAlias().empty())) {
+		return string();
+	}
+	auto &column = expr.Cast<ColumnRefExpression>();
+	return column.IsQualified() ? string() : column.GetColumnName().GetIdentifierName();
+}
+
+} // namespace
+
+vector<string> ReadNameList(const string &text_p, const char *what) {
+	vector<string> names;
+	auto text = text_p;
+	StringUtil::Trim(text);
+	if (text.empty()) {
+		return names;
+	}
+	const char *shape = "a list of column names";
+	case_insensitive_set_t named;
+	for (auto &item : SelectItems(text, what, shape)) {
+		auto name = PlainName(*item);
+		if (name.empty()) {
+			throw BinderException("acl admin: in %s, %s is not a column name - it is %s", what, item->ToString(),
+			                      shape);
+		}
+		if (!named.insert(name).second) {
+			throw BinderException("acl admin: %s names \"%s\" twice", what, name);
+		}
+		names.push_back(std::move(name));
+	}
+	return names;
+}
+
+string NameListText(const vector<string> &names) {
+	vector<string> parts;
+	for (auto &name : names) {
+		parts.push_back("\"" + StringUtil::Replace(name, "\"", "\"\"") + "\""); // always: `user` bare is a value
+	}
+	return StringUtil::Join(parts, ", ");
+}
+
+vector<std::pair<string, string>> ReadWordSettings(const string &text_p, const char *what) {
+	vector<std::pair<string, string>> items;
+	auto text = text_p;
+	StringUtil::Trim(text);
+	if (text.empty()) {
+		return items;
+	}
+	const char *shape = "a list of `key = value`";
+	auto statement =
+	    ParseOne(text, "UPDATE " + string(LIST_TABLE) + " SET " + text, StatementType::UPDATE_STATEMENT, what, shape);
+	auto &node = *statement->Cast<UpdateStatement>().node;
+	if (!node.set_info || node.from_table || !node.returning_list.empty() || node.set_info->condition ||
+	    !node.cte_map.map.empty()) {
+		throw BinderException("acl admin: %s holds more than %s", what, shape);
+	}
+	case_insensitive_set_t named;
+	for (idx_t i = 0; i < node.set_info->columns.size(); i++) {
+		auto key = StringUtil::Lower(node.set_info->columns[i].GetIdentifierName());
+		auto &expr = *node.set_info->expressions[i];
+		string value;
+		if (expr.GetExpressionClass() == ExpressionClass::DEFAULT) {
+			value = "default";
+		} else {
+			value = StringUtil::Lower(PlainName(expr));
+		}
+		if (value.empty()) {
+			throw BinderException("acl admin: %s sets \"%s\" to %s - a value is a word or DEFAULT", what, key,
+			                      expr.ToString());
+		}
+		if (!named.insert(key).second) {
+			throw BinderException("acl admin: %s sets \"%s\" twice", what, key);
+		}
+		items.emplace_back(std::move(key), std::move(value));
+	}
+	return items;
+}
+
+vector<std::pair<string, string>> ReadColumnPairs(const string &text_p, const char *what) {
+	vector<std::pair<string, string>> pairs;
+	auto text = text_p;
+	StringUtil::Trim(text);
+	if (text.empty()) {
+		return pairs;
+	}
+	const char *shape = "a list of column pairs `from = to`";
+	for (auto &item : SelectItems(text, what, shape)) {
+		string left, right;
+		if (item->GetExpressionClass() == ExpressionClass::COMPARISON && item->GetAlias().empty() &&
+		    item->GetExpressionType() == ExpressionType::COMPARE_EQUAL) {
+			auto &comparison = item->Cast<ComparisonExpression>();
+			left = PlainName(comparison.Left());
+			right = PlainName(comparison.Right());
+		}
+		if (left.empty() || right.empty()) {
+			throw BinderException("acl admin: in %s, %s is not a pair of two column names - it is %s", what,
+			                      item->ToString(), shape);
+		}
+		pairs.emplace_back(std::move(left), std::move(right));
+	}
+	return pairs;
+}
+
+vector<std::pair<string, string>> ReadNamedArguments(const string &text_p, const char *what) {
+	vector<std::pair<string, string>> arguments;
+	auto text = text_p;
+	StringUtil::Trim(text);
+	if (text.empty()) {
+		return arguments;
+	}
+	const char *shape = "a list of arguments `parameter => column`";
+	auto items = SelectItems(LIST_TABLE + string("(") + text + "\n)", what, shape);
+	if (items.size() != 1 || items[0]->GetExpressionClass() != ExpressionClass::FUNCTION ||
+	    !items[0]->GetAlias().empty()) {
+		throw BinderException("acl admin: %s holds more than %s", what, shape);
+	}
+	auto &call = items[0]->Cast<FunctionExpression>();
+	if (call.FunctionName().GetIdentifierName() != LIST_TABLE || call.Distinct() || call.Filter() ||
+	    (call.OrderBy() && !call.OrderBy()->orders.empty()) || call.ExportState() || call.IsOperator() ||
+	    !call.GetQualifiedName().Schema().empty() || !call.GetQualifiedName().Catalog().empty()) {
+		throw BinderException("acl admin: %s holds more than %s", what, shape);
+	}
+	case_insensitive_set_t named;
+	for (auto &argument : call.GetArguments()) {
+		auto column = PlainName(argument.GetExpression(), true);
+		if (!argument.HasName() || column.empty()) {
+			throw BinderException("acl admin: in %s, %s is not a parameter and a column name - it is %s", what,
+			                      argument.ToString(), shape);
+		}
+		auto parameter = argument.GetName().GetIdentifierName();
+		if (!named.insert(parameter).second) {
+			throw BinderException("acl admin: %s gives \"%s\" twice", what, parameter);
+		}
+		arguments.emplace_back(std::move(parameter), std::move(column));
+	}
+	return arguments;
+}
+
+vector<DeclaredParameter> StoredParameters(const string &text) {
+	try {
+		return ReadDeclaredParameters(text, "a stored parameter list");
+	} catch (std::exception &) {
+		return {};
+	}
 }
 
 bool StoresBare(const string &name) {

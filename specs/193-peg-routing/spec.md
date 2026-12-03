@@ -133,7 +133,7 @@ for memory. The job now builds with `CMAKE_BUILD_PARALLEL_LEVEL: 3`.
 
 **What is still read by hand.** The inventory of 2026-12-03 (spec 150's table, rechecked, plus what it lacked):
 
-- **Policy texts** (spec 150's REPLACE list, still to do; next spec):
+- **Policy texts** (spec 150's REPLACE list; done in spec 194):
   - `KeyStatements` (PRIMARY KEY);
   - the SET TYPES reader;
   - `ParseDeclaration` / `DeclaredTypes` / `StripDeclarationNullability` (duckdb's `ParseColumnList`);

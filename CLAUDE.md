@@ -455,6 +455,16 @@ markers on them (`PolicyStore::grammar`). A statement no rule reads is refused b
 `QualifiedName::ParseComponents`. duckdb's PEG reads `!X` as `X` - an exclusion is a terminal matcher
 (`AclRouteTokenMatcher`), and a slice of tokens is parsed with a terminator after it. `ATTACH … LINEAGE` stays on
 duckdb's tokens (its marker ends the statement: no rule without `!`).
+**Spec 194 - the policy texts a writer takes, read by duckdb's parser** (`acl_list_items.{hpp,cpp}`): a declared result
+as a CREATE TABLE's columns (`ReadDeclaredResult`: name, type as duckdb prints it, NOT NULL - an explicit NULL is the
+default; nothing else), a scalar's RETURNS as one type (`ReadDeclaredType`), a parameter list as a macro's
+(`ReadDeclaredParameters`; a stored one at use `StoredParameters`, which never throws), a PRIMARY KEY as plain names
+(`ReadNameList`, written back quoted by `NameListText`), SET TYPES as an UPDATE's SET list (`ReadWordSettings`), a
+reference's pairs and arguments (`ReadColumnPairs`, `ReadNamedArguments`), category members a rule (`AclFunctionSpec`
+each, the call a LIST). Our own SQL: `GetTableNames`' answers read back by the parser (`PrintedTableParts`), a narrowed
+read's items carry their names (`TablePolicy::projection` is `ProjectionItem`s, `ProjectionSql()`), a drain's stream id
+is the AST's (`DrainedStreamId`: the one INSERT's direct source, shared with `SourceIsOwnDrain`). Test
+`acl_policy_text_readers.test`.
 **Spec 084**: the doors' registry (`Servers()`) is never destroyed - a door's connections hold its
 instance, and a static map tore the instance down among the static destructors (an attached quack
 client's curl destructor on a dead mutex, abort); at exit an `atexit` stops accepting, nothing more,

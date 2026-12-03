@@ -1166,6 +1166,12 @@ string GrantOver(const RoleColumns &columns, const string &inner) {
 	return "SELECT " + ColumnsSelector(columns.test) + " FROM (" + masked + ") AS __acl_granted";
 }
 
+//! spec 194: an item that reads the column of its own name - `x`, `"x"`, or `x AS x` (a declared list keeps that as its
+//! expression) - is the column itself: lineage tags it visible, never masked
+bool ReadsOwnColumn(const string &expr, const string &name) {
+	return expr.empty() || StringUtil::CIEquals(expr, name) || StringUtil::CIEquals(expr, Ident(name));
+}
+
 } // namespace
 
 string GrantOverSql(const RoleColumns &columns, const string &inner) {
@@ -1229,8 +1235,10 @@ void CatalogBackend::ApplyGrantPolicy(const string &vname, const GrantUnion &gra
 	if (predicate.empty() && !restricts) {
 		for (auto &column : object_columns) {
 			// the stored name is bare (spec 065 unquotes at parse), so quoting is the emitter's job
-			out.projection.push_back(column.second.empty() ? Ident(column.first)
-			                                               : column.second + " AS " + Ident(column.first));
+			out.projection.push_back(
+			    {column.first,
+			     column.second.empty() ? Ident(column.first) : column.second + " AS " + Ident(column.first),
+			     ReadsOwnColumn(column.second, column.first)});
 		}
 		return;
 	}
@@ -1246,8 +1254,10 @@ void CatalogBackend::ApplyGrantPolicy(const string &vname, const GrantUnion &gra
 	}
 	if (!restricts) {
 		for (auto &column : object_columns) {
-			out.projection.push_back(column.second.empty() ? Ident(column.first)
-			                                               : column.second + " AS " + Ident(column.first));
+			out.projection.push_back(
+			    {column.first,
+			     column.second.empty() ? Ident(column.first) : column.second + " AS " + Ident(column.first),
+			     ReadsOwnColumn(column.second, column.first)});
 		}
 		out.subquery_form = out.subquery_form || !out.rls.empty();
 		return;
@@ -1326,7 +1336,9 @@ void CatalogBackend::ApplyGrantPolicy(const string &vname, const GrantUnion &gra
 		auto expr = mask             ? ExposedMask(OverObject(*mask, object_columns), cast_key, out.casts)
 		            : source_is_name ? Ident(source)
 		                             : source;
-		out.projection.push_back(expr == Ident(defined.first) ? expr : expr + " AS " + Ident(defined.first));
+		out.projection.push_back({defined.first,
+		                          expr == Ident(defined.first) ? expr : expr + " AS " + Ident(defined.first),
+		                          ReadsOwnColumn(expr, defined.first)});
 		out.visible_columns.insert(source);
 		if (!out.writable) {
 			continue;

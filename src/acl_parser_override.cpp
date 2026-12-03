@@ -583,64 +583,6 @@ bool DrainsQuackClientStream(const string &query) {
 	       CallsFunctionNamed(query, STREAM_SCAN_LEGACY, strlen(STREAM_SCAN_LEGACY));
 }
 
-//! The one stream id a generated ingest statement drains, or empty when the statement is not exactly
-//! one such call with one quoted argument. Deliberately unforgiving: every shape we do not recognise
-//! ends in a refusal, so reading this wrong costs a bulk load and never a policy.
-string ExtractStreamIdFor(const string &query, const char *scan_name) {
-	auto name_size = strlen(scan_name);
-	auto ci_match = [](char a, char b) {
-		return StringUtil::CharacterToLower(a) == b;
-	};
-	string found;
-	idx_t pos = 0;
-	while (pos < query.size()) {
-		auto it = std::search(query.begin() + UnsafeNumericCast<int64_t>(pos), query.end(), scan_name,
-		                      scan_name + name_size, ci_match);
-		if (it == query.end()) {
-			break;
-		}
-		auto at = UnsafeNumericCast<idx_t>(it - query.begin());
-		auto scan = at + name_size;
-		if (scan < query.size() && query[scan] == '"') {
-			scan++; // `"name"(…)` is the same call, and the fence above reads it the same way
-		}
-		SkipWhitespace(query, scan);
-		if (scan >= query.size() || query[scan] != '(') {
-			pos = at + 1; // the name as ordinary text, not a call
-			continue;
-		}
-		scan++;
-		SkipWhitespace(query, scan);
-		if (scan >= query.size() || query[scan] != '\'') {
-			return string(); // a call whose argument we cannot read
-		}
-		auto value = ReadQuoted(query, scan);
-		SkipWhitespace(query, scan);
-		// the id is the first argument; since quack f4328c5 the client's call carries two more
-		// (`NULL::STRUCT(...)` for the types, `ordered := ...`), so a comma ends it as well as `)`
-		if (scan >= query.size() || (query[scan] != ')' && query[scan] != ',')) {
-			return string(); // a shape we do not know
-		}
-		if (!found.empty()) {
-			return string(); // two streams in one statement is not a shape we know
-		}
-		found = value;
-		pos = scan;
-	}
-	return found;
-}
-
-//! The stream id, from whichever drain name the statement uses (embedded or a co-loaded stock quack).
-//! A statement that somehow named both would extract from neither cleanly, so the embedded name is
-//! tried first and the legacy only when the embedded is absent.
-string ExtractStreamId(const string &query) {
-	auto id = ExtractStreamIdFor(query, STREAM_SCAN);
-	if (!id.empty()) {
-		return id;
-	}
-	return ExtractStreamIdFor(query, STREAM_SCAN_LEGACY);
-}
-
 //! Recover the principal a generated ingest statement belongs to and rewrite it as an ordinary
 //! insert (spec 042). quack builds the stream id as `connection_id + ":" + uuid`, and
 //! `acl_quack_authenticate` bound that connection id to a session - so the statement carries the key
@@ -652,8 +594,19 @@ ParserOverrideResult DrainStreamUnderPrincipal(PolicyStore &store, const string 
                                                StatementAudit &audit) {
 	static constexpr const char *REFUSED = "acl: a streamed insert carries no principal, so it would be written "
 	                                       "outside the policy";
+	audit.phase = Reason::PARSE;
+	vector<unique_ptr<SQLStatement>> statements;
+	{
+		AclParseGuard guard;
+		ParserOptions inner = options;
+		inner.parser_override_setting = AllowParserOverride::DEFAULT_OVERRIDE;
+		Parser parser(inner);
+		parser.ParseQuery(query);
+		statements = std::move(parser.statements);
+	}
 	audit.phase = Reason::PRINCIPAL;
-	auto stream_id = ExtractStreamId(query);
+	// spec 194: the id is the drain call's constant on duckdb's AST - the INSERT's direct source, nothing else
+	auto stream_id = DrainedStreamId(statements);
 	if (stream_id.empty()) {
 		throw BinderException("%s (its stream is not one this door opened)", REFUSED);
 	}
@@ -680,17 +633,6 @@ ParserOverrideResult DrainStreamUnderPrincipal(PolicyStore &store, const string 
 	// read the source the server is filling for it, and no other
 	principal.ingest_stream = stream_id;
 	audit.proto.principal = principal;
-
-	audit.phase = Reason::PARSE;
-	vector<unique_ptr<SQLStatement>> statements;
-	{
-		AclParseGuard guard;
-		ParserOptions inner = options;
-		inner.parser_override_setting = AllowParserOverride::DEFAULT_OVERRIDE;
-		Parser parser(inner);
-		parser.ParseQuery(query);
-		statements = std::move(parser.statements);
-	}
 	audit.phase = Reason::POLICY_ERROR;
 	RewriteStatements(statements, principal, options, store, &audit.trail);
 	return ParserOverrideResult(std::move(statements));
@@ -1034,12 +976,11 @@ ParserOverrideResult Prefixed(PolicyStore &store, const AclPrefix &prefix, Parse
 		// the session's own (quack keeps it on the connection), so the id names a stream only this
 		// principal's connection could fill - the one exemption spec 042 grants, keyed by the exact
 		// id the statement carries, and the rewriter retargets the call to the door's own function.
-		// The text names only the CANDIDATE id; whether the statement is a drain is decided on the AST
-		// (the rewriter exempts exactly one call, constant-for-constant, and marks the statement's
-		// audit entry). A text that mentions the function in a literal, or names its stream in a
-		// shape this does not read, gets no exemption - the gate then denies a real call, and a
-		// literal is just a literal (the 2026-09-08 review).
-		principal.ingest_stream = ExtractStreamId(prefix.rest);
+		// The id is read on the AST (spec 194): the constant of the drain call that is the one INSERT's direct
+		// source - the rewriter exempts that call, constant-for-constant, and marks the statement's audit entry.
+		// A text that mentions the function in a literal, or calls it in another shape, gets no exemption - the
+		// gate then denies a real call, and a literal is just a literal (the 2026-09-08 review).
+		principal.ingest_stream = DrainedStreamId(statements);
 	}
 	if (prefix.kind == AclPrefix::Kind::INGEST) {
 		audit.proto.detail = "ingest";

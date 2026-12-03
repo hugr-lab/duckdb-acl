@@ -689,6 +689,8 @@ struct CatalogBackend {
 		string vname; // as stored: `name`, or `schema.name` in a nested virtual schema
 		string kind;  // 'table' | 'scalar'
 		string params;
+		//! spec 194: `params` as duckdb reads a macro's - (name, type; '' untyped), read once where the row is built
+		vector<std::pair<string, string>> parameters;
 		Value comment;
 		Value returns; // a scalar's declared result type
 		//! spec 115: a bare call reaches it (a flat name of the one MAIN catalog) - it then shadows an
@@ -917,10 +919,13 @@ struct CatalogBackend {
 	//! column does not: a source that cannot be reached at all answers true, since it cannot answer.
 	bool ColumnBinds(const string &source, const string &column);
 
-	//! "name TYPE, name TYPE" -> the pieces; a bare "TYPE" (a scalar's RETURNS) yields an empty name
-	static vector<std::pair<string, string>> ParseDeclaration(const string &declaration);
+	//! spec 194: a declared result (`RETURNS TABLE (…)`, a view's declared shape) as (name, type) pairs, read by
+	//! duckdb's parser (`ReadDeclaredResult`; refused when it does not read); a NOT NULL column is marked 0 in `marks`
+	static vector<std::pair<string, string>> DeclaredResult(const string &declaration,
+	                                                        case_insensitive_map_t<int8_t> *marks = nullptr);
 
-	static vector<string> DeclaredTypes(const string &declaration);
+	//! spec 194: the types of a stored parameter list, in order ('' untyped), read as duckdb reads a macro's
+	static vector<string> DeclaredTypes(const string &params);
 
 	//! Statements replacing one object's stored column schema
 	vector<string> ColumnSchemaStatements(const string &vcat, const string &vname, const string &kind,

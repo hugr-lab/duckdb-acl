@@ -238,7 +238,8 @@ Any column not listed is hidden. With no `COLUMNS` and no `RLS` the relation is 
 `INSERT` writes the columns it shows, a column not listed takes its default); a computed
 column or an `RLS` predicate makes it a read-only **subquery**. `RLS` is a predicate over
 the physical columns, AND-ed into every read and write; `acl_claim('<name>')` inside it is replaced
-by the principal's claim. `PRIMARY KEY` is declared, never enforced; it may name only columns the
+by the principal's claim. `PRIMARY KEY` is declared, never enforced; it is a list of column names, read by duckdb's
+parser (spec 194: `("a,b", id)` is two columns, each named once). It may name only columns the
 declaration has, and a computed column is refused as a key (nothing vouches that it is never NULL). The physical
 `<phys>` is not checked at write time: a source attached later is fine - except for a catalog admin, whose
 `<phys>` must lie in a source granted to it (spec 118.3), which a grant requires to be attached.
@@ -300,6 +301,7 @@ overridden per object:
 ```sql
 ACL ADMIN ALTER VIRTUAL TABLE c.accounts SET TYPES (enums = varchar);
 ACL ADMIN ALTER VIRTUAL TABLE c.legacy SET TYPES (aliases = keep, enums = default);  -- default = the node's
+-- read as an UPDATE's SET list: each key once, each value a word or DEFAULT (not a quoted string)
 ```
 
 A key not written keeps its value; an operator's redefinition (`ALTER … SET RLS`, `CREATE OR REPLACE
@@ -353,7 +355,7 @@ Functions: `acl_add_schema_alias(vcat, path, phys[, comment[, mode]])`,
 
 ```
 CREATE [OR REPLACE] VIRTUAL TABLE FUNCTION [IF NOT EXISTS] <catalog>.<name>[(<param> <TYPE>, …)]
-    [RETURNS [TABLE] (<column> <TYPE> [NOT NULL | NULL], …)] [PRIMARY KEY (<column>, …)] [COMMENT '<text>']
+    [RETURNS [TABLE] (<column> <TYPE> [NOT NULL], …)] [PRIMARY KEY (<column>, …)] [COMMENT '<text>']
     AS <select template>
   | ALIAS OF <physical function> [COMMENT '<text>']
 
@@ -396,6 +398,18 @@ list text (`threshold INTEGER`), `returns` the result declaration (`id INTEGER, 
 table function, `VARCHAR` for a scalar); the two empty strings of the alias forms are the unused
 parameter and result slots.
 
+Both forms read these texts with duckdb's parser where they are written (spec 194):
+
+- **The parameter list** as a macro's: `name [TYPE] [:= default]`. A parameter may be untyped, and its default is
+  not used by the virtual function.
+- **A table function's result** as a `CREATE TABLE`'s columns: `name TYPE [NOT NULL]` and nothing else.
+  - An explicit `NULL` is the default, as in duckdb.
+  - A default value, a generated column or a constraint is refused.
+- **A scalar's `RETURNS`** as one type.
+
+So `DECIMAL(10, 2)`, `STRUCT(a INTEGER, b VARCHAR)` and a quoted `"my col"` are one column each, and the listings
+show the types as duckdb writes them.
+
 ## References
 
 ```
@@ -419,10 +433,12 @@ far end declares a key whose every column the principal sees (what a tool's fore
 object | from_object | to_object = …` - read only the sources behind it (and, for a reference, its other
 end), not every source of the node (spec 121). Ends are virtual names, written with or
 without the reference's own catalog in front (`FROM orders` and `FROM c.orders` are the same in
-`c.…`). `ON (…)` lists column pairs; `ON EXPRESSION '…'` is arbitrary SQL in which every column must
+`c.…`). `ON (…)` lists column pairs, each `from = to` of two column names (quoted where duckdb needs it: `"a,b" =
+id`); `ON EXPRESSION '…'` is arbitrary SQL in which every column must
 be qualified by its end. Exactly one of the two is written for a relation end. For a `TO FUNCTION`
 end the parenthesis is the argument substitution - which column of the source row feeds which
-parameter, checked against the declared signature - and `ON` names columns of the function's result;
+parameter, checked against the declared signature, read as a call's named arguments (`param => column` or
+`param := column`) - and `ON` names columns of the function's result;
 either may stand alone. `CARDINALITY` and `JOIN` accept only the values listed. `OPTIONAL` says the
 far side may be absent. The trailing clauses come in any order, each once.
 

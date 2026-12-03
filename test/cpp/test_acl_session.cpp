@@ -313,21 +313,32 @@ int main(int argc, char *argv[]) {
 		      "over a session the ACL admits the call (retargeted) and the bind refuses it: " +
 		          (over_session->HasError() ? over_session->GetError() : "no error"));
 		// spec 173's review: the stream drains only into an INSERT's own source - a drain read in the INSERT's WITH, a
-		// MERGE's source or a CTAS judges no target's ingest
+		// MERGE's source or a CTAS judges no target's ingest. Spec 194: the stream's id is read on the AST from the one
+		// INSERT's direct source only, so such a statement carries no stream at all and the gate refuses the call
 		auto in_cte = con.Query("ACL SESSION '" + handle +
 		                        "' WITH s AS (SELECT * FROM scan_data_from_quack_client('handmade', "
 		                        "NULL::STRUCT(id INTEGER, tenant VARCHAR), ordered := true)) "
 		                        "INSERT INTO c.raw (id, tenant) SELECT * FROM s");
-		Check(in_cte->HasError() &&
-		          in_cte->GetError().find("drains only into the source of an INSERT") != std::string::npos,
+		Check(in_cte->HasError() && in_cte->GetError().find("table function \"scan_data_from_quack_client\" is not "
+		                                                    "allowed") != std::string::npos,
 		      "a drain in the INSERT's WITH is refused: " + (in_cte->HasError() ? in_cte->GetError() : "no error"));
 		auto in_merge = con.Query("ACL SESSION '" + handle +
 		                          "' MERGE INTO c.raw USING (SELECT * FROM scan_data_from_quack_client('handmade', "
 		                          "NULL::STRUCT(id INTEGER, tenant VARCHAR), ordered := true)) AS s ON c.raw.id = s.id "
 		                          "WHEN NOT MATCHED THEN INSERT (id, tenant) VALUES (s.id, s.tenant)");
-		Check(in_merge->HasError() &&
-		          in_merge->GetError().find("drains only into the source of an INSERT") != std::string::npos,
+		Check(in_merge->HasError() && in_merge->GetError().find("table function \"scan_data_from_quack_client\" is not "
+		                                                        "allowed") != std::string::npos,
 		      "a drain as a MERGE's source is refused: " + (in_merge->HasError() ? in_merge->GetError() : "no error"));
+		// the INSERT's source carries the stream; a second read of it elsewhere in the statement drains nothing
+		auto in_returning = con.Query(
+		    "ACL SESSION '" + handle +
+		    "' INSERT INTO c.raw (id, tenant) SELECT * FROM scan_data_from_quack_client('handmade', "
+		    "NULL::STRUCT(id INTEGER, tenant VARCHAR), ordered := true) RETURNING (SELECT count(*) FROM "
+		    "scan_data_from_quack_client('handmade', NULL::STRUCT(id INTEGER, tenant VARCHAR), ordered := true))");
+		Check(in_returning->HasError() &&
+		          in_returning->GetError().find("drains only into the source of an INSERT") != std::string::npos,
+		      "a second read of the stream outside the INSERT's source is refused: " +
+		          (in_returning->HasError() ? in_returning->GetError() : "no error"));
 		auto over_role = con.Query(std::string("ACL ROLE \"analyst\" ") + drain);
 		Check(over_role->HasError() &&
 		          over_role->GetError().find("table function \"scan_data_from_quack_client\" is not allowed") !=
