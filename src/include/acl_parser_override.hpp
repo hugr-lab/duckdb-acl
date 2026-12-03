@@ -13,13 +13,15 @@ class DBConfig;
 
 namespace acl {
 
+class AclGrammarCache;
+
 //! Register the ACL parser override on the database config, carrying the shared policy store
 void RegisterAclParser(DBConfig &config, shared_ptr<PolicyStore> store);
 
 //! spec 114: `USE SCHEMA <path>[;]` as the one statement of the text -> `SET acl_use_schema = '<path>'` (no duckdb
 //! grammar has it), `USE <catalog>.<schema path>` of three parts or more -> `SET schema = '…'`; any other text
-//! unchanged. Read on duckdb's tokens (spec 150 3g-2b). The override and the Flight door read it alike.
-string UseSchemaAsSet(const string &text);
+//! unchanged. Read by the routing rules (spec 193). The override and the Flight door read it alike.
+string UseSchemaAsSet(AclGrammarCache &grammar, const string &text);
 
 } // namespace acl
 } // namespace duckdb

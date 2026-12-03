@@ -18,6 +18,7 @@
 namespace duckdb {
 class CompiledGrammar;
 class GrammarExtension;
+class GrammarChange;
 
 namespace acl {
 
@@ -104,9 +105,59 @@ struct HeadToken {
 //! token last (`unterminated`), and its own reader refuses either; `open`, when given, says whether it does (a
 //! comment never becomes a token, so no head shows one)
 vector<vector<HeadToken>> ReadStatementHeads(const string &text, idx_t count, bool *open = nullptr, idx_t tail = 0);
+
+//! spec 193: what a statement of a batch is, by its head as the routing rules read it (`AclRoute`, on duckdb's PEG
+//! parser) - which statements are the management grammar's, the secrets service's, or a second prefix's
+struct StatementRoute {
+	enum class Kind : uint8_t { NONE, OTHER, MGMT, SECRETS_GRANT, SECRETS_REVOKE, USE };
+	Kind kind = Kind::NONE;
+	//! a client's markers (TRACE / PARENT / LINEAGE …) before it, and an `ACL [NATIVE]` mode marker
+	bool marked = false;
+	bool mode = false;
+	bool native = false;
+	//! where the statement's first token is, and the first token past its markers and its mode (none: nothing follows)
+	idx_t start = 0;
+	optional_idx rest;
+	//! spec 114: `USE SCHEMA <path>` (use_schema) or `USE <path of three parts or more>` - the path as written, parts
+	//! joined by dots ('' for any other USE: duckdb's)
+	bool use_schema = false;
+	string use_path;
+	//! the statement held more tokens than were read
+	bool truncated = false;
+
+	bool Secrets() const {
+		return !marked && !mode && (kind == Kind::SECRETS_GRANT || kind == Kind::SECRETS_REVOKE);
+	}
+	//! the management grammar's (the secrets service's statements are management too)
+	bool Mgmt() const {
+		return !marked && !mode && (kind == Kind::MGMT || Secrets());
+	}
+	//! it starts with `ACL` - a second prefix
+	bool Prefix() const {
+		return !marked && mode;
+	}
+	//! duckdb's USE (spec 114 reads `USE SCHEMA` and a path of more parts on it)
+	bool Use() const {
+		return !marked && !mode && kind == Kind::USE;
+	}
+};
+
+//! spec 193: the form a management statement no rule reads is written in, as the forms' rules read its head: the
+//! rule taken (`AclFormCreateRole`, `AclFormDropOther`, ...), its first word, the word after its verb
+struct StatementForm {
+	string form;
+	string verb;
+	string noun;
+};
+
+//! spec 193: the prefix's marker and mode rules (`AclMarker`, `AclMode`, their words) - one definition for the prefix
+//! and for the routing that reads a client's markers
+void AddPrefixMarkerRules(vector<GrammarChange> &changes);
 //! spec 150 3g-3: whether `word` heads a linked module's statements (RegisterMgmtRules, acl_mgmt_rules.hpp), and how
 //! the module says what a statement with that `verb` (the word after it) is when its rules do not read one
 bool MgmtRulesKeyword(const string &word, string *usage = nullptr, const string &verb = string());
+//! spec 193: the registered modules' keywords - the routing rules' `AclRouteModule`
+vector<string> MgmtRulesKeywords();
 
 //! The grammars the override compiles, one per set of the caller's grammar extensions
 class AclGrammarCache {
@@ -125,6 +176,11 @@ public:
 	//! in one statement): each statement's text, first token to last. Throws a ParserException when the text ends
 	//! inside a comment, a string or a quoted name - what it hides is never run without it
 	vector<string> SplitManagement(const string &text);
+	//! spec 193: each statement of `text` by its head, on the routing rules - its first `tokens` tokens are read
+	//! `open`, when given, says whether the text ends inside a comment, a string or a quoted name
+	vector<StatementRoute> RouteStatements(const string &text, idx_t tokens = 8, bool *open = nullptr);
+	//! spec 193: the form a statement no rule reads is written in (its first statement's head)
+	StatementForm FormOf(const string &text);
 
 	//! The rules as a grammar extension, registered so a connection may switch them on for completion
 	//! (`SET active_grammar_extensions = ['acl']`); the override never depends on it being on
@@ -132,6 +188,8 @@ public:
 
 private:
 	shared_ptr<CompiledGrammar> ManagementGrammar();
+	shared_ptr<CompiledGrammar> RoutingGrammar();
+	shared_ptr<CompiledGrammar> FormsGrammar();
 	struct Impl;
 	unique_ptr<Impl> impl;
 };

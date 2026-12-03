@@ -1,4 +1,5 @@
-// The batch's classification on duckdb's tokens (spec 150 stage 3g-1): a door's command detection
+// The batch's classification on the routing rules (spec 150 stage 3g-1; spec 193 - it was a table of words on
+// duckdb's tokens): a door's command detection
 // (`ClientTextIsMgmt`, the Flight door's ClientStatementIsCommand - spec 111 runs a management statement at
 // GetFlightInfo) reads a client's text as the override does behind the door's prefix - duckdb's normalized text, the
 // markers a client writes itself (TRACE / PARENT / LINEAGE parts, a value '…' or "…"), its `ACL` marker, comments
@@ -10,6 +11,7 @@
 #include "acl_test_util.hpp"
 
 #include "acl_admin_sql.hpp"
+#include "acl_grammar.hpp"
 #include "acl_attach_lineage.hpp"
 #include "acl_parser_override.hpp"
 
@@ -17,7 +19,8 @@ using namespace acl_test;
 
 int main(int argc, char *argv[]) {
 	return RunMain("a client's management text, as the override reads it (spec 150 3g-1)", [&] {
-		const std::string nbsp = "\xc2\xa0"; // U+00A0, a space duckdb's parser normalizes
+		const std::string nbsp = "\xc2\xa0";  // U+00A0, a space duckdb's parser normalizes
+		duckdb::acl::AclGrammarCache grammar; // spec 193: the routing rules the override and the doors read
 		Scenario("management, however it is spaced or commented", [&] {
 			std::vector<std::string> management = {
 			    "ACL REVOKE CATALOG c FROM ROLE r",
@@ -43,7 +46,7 @@ int main(int argc, char *argv[]) {
 			};
 			for (auto &text : management) {
 				std::string rest;
-				Check(duckdb::acl::ClientTextIsMgmt(text, rest), "management: " + text);
+				Check(duckdb::acl::ClientTextIsMgmt(grammar, text, rest), "management: " + text);
 			}
 		});
 		Scenario("a query stays a query", [&] {
@@ -62,7 +65,7 @@ int main(int argc, char *argv[]) {
 			};
 			for (auto &text : queries) {
 				std::string rest;
-				Check(!duckdb::acl::ClientTextIsMgmt(text, rest), "a query: " + text);
+				Check(!duckdb::acl::ClientTextIsMgmt(grammar, text, rest), "a query: " + text);
 			}
 		});
 		Scenario(
@@ -107,7 +110,7 @@ int main(int argc, char *argv[]) {
 			        {"/* only */", "/* only */"},
 			    };
 			    for (auto &entry : cases) {
-				    auto got = duckdb::acl::UseSchemaAsSet(entry.first);
+				    auto got = duckdb::acl::UseSchemaAsSet(grammar, entry.first);
 				    Check(got == entry.second, entry.first + " -> " + got);
 			    }
 		    });
@@ -124,7 +127,7 @@ int main(int argc, char *argv[]) {
 			    "/* lead */ CREATE TABLE t (a INT);",
 			};
 			for (auto &text : ddl) {
-				Check(duckdb::acl::ClientTextIsDdl(text), "DDL: " + text);
+				Check(duckdb::acl::ClientTextIsDdl(grammar, text), "DDL: " + text);
 			}
 			std::vector<std::string> prepared = {
 			    "CREATE SECRET s (TYPE http)",      // answers a row
@@ -139,19 +142,41 @@ int main(int argc, char *argv[]) {
 			    "CREATE TABLE (",                   // what the plain parser cannot read
 			};
 			for (auto &text : prepared) {
-				Check(!duckdb::acl::ClientTextIsDdl(text), "not DDL: " + text);
+				Check(!duckdb::acl::ClientTextIsDdl(grammar, text), "not DDL: " + text);
+			}
+		});
+
+		Scenario("a statement no rule reads is refused in the form its head is written in (spec 193)", [&] {
+			struct Case {
+				std::string text, form, noun;
+			};
+			std::vector<Case> cases = {
+			    {"CREATE TABLE t (a INT)", "AclFormCreateOther", "table"},
+			    {"CREATE OR REPLACE VIRTUAL TABLE c.t", "AclFormCreateVirtualTable", ""},
+			    {"CREATE VIRTUAL TABLE FUNCTION c.f", "AclFormCreateVirtualFunction", ""},
+			    {"GRANT CATLOG c TO ROLE r", "AclFormGrant", ""},
+			    {"REVOKE SECRET s", "AclFormRevokeSecret", ""},
+			    {"DROP FUNCTION CATEGORY x IF", "AclFormDropCategory", ""},
+			    {"ALTER /* c */ VIRTUAL VIEW c.v", "AclFormAlterVirtualView", ""},
+			    {"DROP SEQUENCE s", "AclFormDropOther", "sequence"},
+			    {"FROB x", "AclFormUnknown", ""},
+			};
+			for (auto &entry : cases) {
+				auto form = grammar.FormOf(entry.text);
+				Check(form.form == entry.form && form.noun == entry.noun,
+				      entry.text + " -> " + form.form + " / " + form.noun);
 			}
 		});
 
 		Scenario("the rest past the markers is what the door's other checks read", [&] {
 			std::string rest;
-			Check(!duckdb::acl::ClientTextIsMgmt("TRACE 'x' SELECT platform.create_role('z')", rest) &&
+			Check(!duckdb::acl::ClientTextIsMgmt(grammar, "TRACE 'x' SELECT platform.create_role('z')", rest) &&
 			          rest == "SELECT platform.create_role('z')",
 			      "a platform call behind a marker: " + rest);
-			Check(!duckdb::acl::ClientTextIsMgmt("LINEAGE JOB 'j' ACL NATIVE CREATE TABLE t (a INT)", rest) &&
+			Check(!duckdb::acl::ClientTextIsMgmt(grammar, "LINEAGE JOB 'j' ACL NATIVE CREATE TABLE t (a INT)", rest) &&
 			          rest == "CREATE TABLE t (a INT)",
 			      "a native statement behind the markers: " + rest);
-			Check(!duckdb::acl::ClientTextIsMgmt("USE SCHEMA s", rest) && rest == "USE SCHEMA s",
+			Check(!duckdb::acl::ClientTextIsMgmt(grammar, "USE SCHEMA s", rest) && rest == "USE SCHEMA s",
 			      "no marker: the text itself: " + rest);
 		});
 		Scenario("ATTACH … LINEAGE: a `--` comment ends at a carriage return, as duckdb's tokenizer ends it", [&] {

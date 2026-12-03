@@ -444,6 +444,17 @@ user's key) that `VerifyPrincipal` / `SessionOpenBody` take as a token (issuer `
 (`acl_native_user`); a new password / DROP USER replace the key and end the user's sessions here
 (`SessionKillPrincipal`); `acl_user_ticket_lifetime` (12 h); `SignInLimits` (5 failures / 5 min per login,
 4 checks at once). `platform.users`, `acl_users()`.
+**Spec 193 - which statements are acl's, on rules**: the batch's routing is the `acl_route` grammar
+(`Statement <- AclRoute <- AclMarker* AclMode? AclRouteKind? AclTailToken*`, acl_mgmt_grammar.cpp; spec 150 3g-1's word
+table `IsMgmtHead` as rules, a module's keyword `AclRouteModule`) read by `AclGrammarCache::RouteStatements` -> a
+`StatementRoute` per statement (`Mgmt()`, `Secrets()`, `Prefix()`, `Use()`), its first tokens only and never failing; the
+prefix's marker rules are shared (`AddPrefixMarkerRules`), so the Flight door's `ClientTextIsMgmt` reads a client's
+markers on them (`PolicyStore::grammar`). A statement no rule reads is refused by the form the `acl_forms` rules read
+(`FormOf`, `AclForm*` most specific first; `FormUsage` keys the usage text by the rule's name). USE's path is
+`AclRouteUseSchema` / `AclRouteUseLong` (`AclUsePathMatcher`); the rewriter reads its value with duckdb's
+`QualifiedName::ParseComponents`. duckdb's PEG reads `!X` as `X` - an exclusion is a terminal matcher
+(`AclRouteTokenMatcher`), and a slice of tokens is parsed with a terminator after it. `ATTACH … LINEAGE` stays on
+duckdb's tokens (its marker ends the statement: no rule without `!`).
 **Spec 084**: the doors' registry (`Servers()`) is never destroyed - a door's connections hold its
 instance, and a static map tore the instance down among the static destructors (an attached quack
 client's curl destructor on a dead mutex, abort); at exit an `atexit` stops accepting, nothing more,
