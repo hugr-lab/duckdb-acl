@@ -108,7 +108,7 @@ bool EntryBinds(CatalogBackend &catalog, const string &source, const std::pair<s
 	if (!acl_detail::IsStarItem(entry)) {
 		return ItemBinds(catalog, source, EntryItem(entry), error);
 	}
-	if (!acl_detail::StoredListOk({entry})) {
+	if (!acl_detail::StoredListOk(*catalog.Db(), {entry})) {
 		error = "the star does not read back as stored (spec 148)";
 		return false;
 	}
@@ -360,7 +360,7 @@ private:
 		                 " WHERE \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(relation.vname) +
 		                 " ORDER BY \"verb\", \"pos\"");
 		ResultRows read(*rows);
-		if (read.Count() == 0 || !acl_detail::StoredListOk(relation.declared)) {
+		if (read.Count() == 0 || !acl_detail::StoredListOk(*catalog.Db(), relation.declared)) {
 			return;
 		}
 		auto row = acl_detail::ObjectListSelect(relation.declared, " FROM " + relation.Source());
@@ -855,7 +855,7 @@ private:
 		if (!masks.empty()) {
 			// a mask is judged over the object's read: when that read does not bind, the object's own finding
 			// (column_missing, definition_broken) says it, and no mask is to blame
-			if (!acl_detail::StoredListOk(relation.declared)) {
+			if (!acl_detail::StoredListOk(*catalog.Db(), relation.declared)) {
 				return;
 			}
 			auto instance = catalog.Db();

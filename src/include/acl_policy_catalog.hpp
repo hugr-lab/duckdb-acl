@@ -319,7 +319,7 @@ inline vector<UnionWidening> RoleUnionWidens(const vector<std::pair<string, Gran
 bool OneExpression(const string &text, string &problem);
 //! spec 148: every non-empty text of a stored policy is one expression (verdicts kept per text) - a probe pastes
 //! stored text only then, and a read refuses a policy that holds one that is not
-bool StoredExpressionsOk(const vector<string> &texts);
+bool StoredExpressionsOk(DatabaseInstance &db, const vector<string> &texts);
 //! spec 148: refuse, where it is written, a policy expression that is not one expression
 void RequireOneExpression(const char *what, const string &text);
 
@@ -346,7 +346,7 @@ string ObjectListSelect(const DeclaredList &list, const string &from);
 //! duplicate (`ssn_1`) where a grant's test and masks name only the first
 string DistinctNamesGuard(const DeclaredList &list, const string &from);
 //! spec 148 for a stored list: each named item's expression one expression, the star one star and nothing more
-bool StoredListOk(const DeclaredList &list);
+bool StoredListOk(DatabaseInstance &db, const DeclaredList &list);
 //! spec 148: a name the memory store pastes as it is written must be one column reference
 void RequireColumnName(const char *what, const string &name);
 

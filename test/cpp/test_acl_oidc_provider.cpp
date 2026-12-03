@@ -1,8 +1,9 @@
 // The quack OIDC secret provider (spec 061) against a fake IdP: CREATE SECRET runs the configured
 // flow at create time and stores the minted token in the shape quack reads. Exercises every flow's
 // happy path and protocol refusal, the fresh-mint-on-replace rule (the cache serves refresh tokens
-// only), and — where a quack build is present — the full round trip: a TOKEN-less ATTACH rides the
-// provider-minted secret through a served quack door. Build + run via `GEN=ninja make test-cpp`.
+// only, and only the device flow's - spec 191), and — where a quack build is present — the full round trip: a
+// TOKEN-less ATTACH rides the provider-minted secret through a served quack door. Build + run via `GEN=ninja make
+// test-cpp`.
 
 #include "acl_test_util.hpp"
 
@@ -36,6 +37,7 @@ struct FakeIdp {
 	int port = 0;
 	std::atomic<int> password_grants {0};
 	std::atomic<int> refresh_grants {0};
+	std::atomic<int> device_grants {0};
 
 	std::string Issuer() const {
 		return "http://127.0.0.1:" + std::to_string(port);
@@ -90,7 +92,9 @@ struct FakeIdp {
 				return;
 			}
 			if (grant == "urn:ietf:params:oauth:grant-type:device_code") {
-				res.set_content("{\"access_token\":\"device-token\",\"expires_in\":90}", "application/json");
+				device_grants++;
+				res.set_content("{\"access_token\":\"device-token\",\"refresh_token\":\"rt-1\",\"expires_in\":90}",
+				                "application/json");
 				return;
 			}
 			deny("unsupported_grant_type");
@@ -242,33 +246,79 @@ int main(int argc, char *argv[]) {
 			      "the https request went out and the network refused it: " + error);
 		});
 
-		Scenario("a replace re-mints FRESH - through the refresh token, never a cached access token", [&] {
+		Scenario("a device replace re-mints FRESH - through the refresh token, never a cached access token", [&] {
 			auto before_refresh = idp.refresh_grants.load();
-			auto before_password = idp.password_grants.load();
-			auto replaced = con.Query("CREATE OR REPLACE SECRET pw (TYPE quack, PROVIDER oidc, SCOPE 'quack:c', "
-			                          "FLOW 'password', ISSUER '" +
-			                          idp.Issuer() + "', CLIENT_ID 'cli', USERNAME 'analyst', PASSWORD 'pw')");
+			auto before_device = idp.device_grants.load();
+			auto replaced = con.Query("CREATE OR REPLACE SECRET dev (TYPE quack, PROVIDER oidc, SCOPE 'quack:d', "
+			                          "FLOW 'device', ISSUER '" +
+			                          idp.Issuer() + "', CLIENT_ID 'cli')");
 			Check(!replaced->HasError(), "the replace mints again");
 			Check(idp.refresh_grants.load() == before_refresh + 1, "...via grant_type=refresh_token (silent)");
-			Check(idp.password_grants.load() == before_password, "...and the password never travelled again");
+			Check(idp.device_grants.load() == before_device, "...and the user was not asked again");
 			// the fake IdP's refresh answers carry NO new refresh token (RFC 6749 allows it) - the
 			// chain must survive rotation, so the SECOND replace still refreshes silently
-			auto again = con.Query("CREATE OR REPLACE SECRET pw (TYPE quack, PROVIDER oidc, SCOPE 'quack:c', "
-			                       "FLOW 'password', ISSUER '" +
-			                       idp.Issuer() + "', CLIENT_ID 'cli', USERNAME 'analyst', PASSWORD 'pw')");
+			auto again = con.Query("CREATE OR REPLACE SECRET dev (TYPE quack, PROVIDER oidc, SCOPE 'quack:d', "
+			                       "FLOW 'device', ISSUER '" +
+			                       idp.Issuer() + "', CLIENT_ID 'cli')");
 			Check(!again->HasError(), "the second replace mints too");
 			Check(idp.refresh_grants.load() == before_refresh + 2,
 			      "...still via the refresh chain (rotation without a new token did not kill it)");
-			Check(idp.password_grants.load() == before_password, "...and the password still never travelled");
+			Check(idp.device_grants.load() == before_device, "...and the user still was not asked");
 			// a different OAUTH_SCOPE is a different credential shape: it must NOT ride this chain
-			auto other_scope = con.Query("CREATE SECRET pw_narrow (TYPE quack, PROVIDER oidc, SCOPE 'quack:f', "
-			                             "FLOW 'password', ISSUER '" +
-			                             idp.Issuer() +
-			                             "', CLIENT_ID 'cli', USERNAME 'analyst', PASSWORD 'pw', "
-			                             "OAUTH_SCOPE 'narrow')");
+			auto other_scope = con.Query("CREATE SECRET dev_narrow (TYPE quack, PROVIDER oidc, SCOPE 'quack:f', "
+			                             "FLOW 'device', ISSUER '" +
+			                             idp.Issuer() + "', CLIENT_ID 'cli', OAUTH_SCOPE 'narrow')");
 			Check(!other_scope->HasError(), "a scoped secret mints");
-			Check(idp.password_grants.load() == before_password + 1,
+			Check(idp.device_grants.load() == before_device + 1,
 			      "...through the FULL grant - a different scope never rides another scope's chain");
+		});
+
+		Scenario("a password flow runs its grant every time: the IdP judges the password (spec 191)", [&] {
+			// it rode the refresh chain: a replace naming the same user minted with ANY password, never sent
+			auto before_refresh = idp.refresh_grants.load();
+			auto before_password = idp.password_grants.load();
+			auto wrong = con.Query("CREATE OR REPLACE SECRET pw (TYPE quack, PROVIDER oidc, SCOPE 'quack:c', "
+			                       "FLOW 'password', ISSUER '" +
+			                       idp.Issuer() + "', CLIENT_ID 'cli', USERNAME 'analyst', PASSWORD 'wrong')");
+			Check(wrong->HasError() && wrong->GetError().find("invalid_grant") != std::string::npos,
+			      "a replace with a wrong password is the IdP's refusal: " +
+			          (wrong->HasError() ? wrong->GetError() : std::string("it minted")));
+			auto right = con.Query("CREATE OR REPLACE SECRET pw (TYPE quack, PROVIDER oidc, SCOPE 'quack:c', "
+			                       "FLOW 'password', ISSUER '" +
+			                       idp.Issuer() + "', CLIENT_ID 'cli', USERNAME 'analyst', PASSWORD 'pw')");
+			Check(!right->HasError(), "the right password mints");
+			Check(idp.password_grants.load() == before_password + 2 && idp.refresh_grants.load() == before_refresh,
+			      "each through the password grant, none through a refresh");
+		});
+
+		Scenario("another instance in the process rides no chain of this one's (spec 191)", [&] {
+			// the chain was the OIDC core's process-wide cache: a second instance's CREATE SECRET of the same shape
+			// refreshed through the first instance's chain - its user never asked
+			DBConfig other_config;
+			other_config.SetOptionByName("allow_unsigned_extensions", Value::BOOLEAN(true));
+			other_config.SetOptionByName("autoinstall_known_extensions", Value::BOOLEAN(false));
+			other_config.SetOptionByName("autoload_known_extensions", Value::BOOLEAN(false));
+			DuckDB other(nullptr, &other_config);
+			Connection other_con(other);
+			Exec(other_con, "LOAD '" + extension + "'");
+			SecretType secret_type;
+			secret_type.name = Identifier("quack");
+			secret_type.deserializer = KeyValueSecret::Deserialize<KeyValueSecret>;
+			secret_type.default_provider = "oidc";
+			SecretManager::Get(*other.instance).RegisterSecretType(secret_type);
+			auto before_refresh = idp.refresh_grants.load();
+			auto before_device = idp.device_grants.load();
+			auto minted = other_con.Query("CREATE SECRET dev (TYPE quack, PROVIDER oidc, SCOPE 'quack:d', "
+			                              "FLOW 'device', ISSUER '" +
+			                              idp.Issuer() + "', CLIENT_ID 'cli')");
+			Check(!minted->HasError(), "the other instance mints");
+			Check(idp.device_grants.load() == before_device + 1 && idp.refresh_grants.load() == before_refresh,
+			      "through the full grant - the first instance's refresh chain is not its");
+			auto again = con.Query("CREATE OR REPLACE SECRET dev (TYPE quack, PROVIDER oidc, SCOPE 'quack:d', "
+			                       "FLOW 'device', ISSUER '" +
+			                       idp.Issuer() + "', CLIENT_ID 'cli')");
+			Check(!again->HasError() && idp.refresh_grants.load() == before_refresh + 1,
+			      "while the first instance still rides its own");
 		});
 
 		if (quack_loaded) {

@@ -31,6 +31,8 @@ unchanged** (acquisition stays client-side, design/016 §0). The flow menu is th
   never for an access token, so a token cached past its unknowable validity cannot be served. The
   cache key is issuer|client_id|flow|username (obligation #1: a collision can at worst serve the
   same credential); a spent refresh token is invalidated and the full flow runs instead.
+  Since spec 191 the chain is the instance's and the device flow's alone: a password or a client
+  secret is granted every time, so the IdP judges it (a replace with a wrong password minted).
 - Raw credentials (`PASSWORD`, `CLIENT_SECRET`) are consumed by the flow and never stored; the
   secret carries the minted token (redacted) plus the visible issuer/client_id/flow/username so
   `duckdb_secrets()` tells an operator what minted it.

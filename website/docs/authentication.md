@@ -352,7 +352,10 @@ the IdP's policy, not a setting of ours - there is no flow toggle on the node.
 `CREATE SECRET s (TYPE quack, PROVIDER oidc, SCOPE 'quack:<host>:<port>', ISSUER '...',
 CLIENT_ID '...', FLOW 'token' | 'client_credentials' | 'password' | 'device' [, CLIENT_SECRET ...]
 [, USERNAME ...] [, PASSWORD ...] [, TOKEN ...] [, OAUTH_SCOPE ...])`. Every CREATE (OR REPLACE)
-mints fresh; only the refresh token is cached, keyed by issuer, client, flow, username and scope.
+mints fresh. Only the device flow keeps its refresh token, keyed by issuer, client and scope, so a replace does not
+ask its user again - in that database instance alone: another instance in the same process runs its own flow
+(spec 191). A password or a client secret is written in the statement, so its grant runs every time and the IdP
+judges it: a replace with a wrong password is refused.
 `ISSUER` may be omitted when `SCOPE` names a concrete door - the door's
 `GET /.well-known/quack-auth` answers the issuers it trusts, and the secret refuses by count when it
 advertises none or several (*"name ISSUER explicitly"*). A missing FLOW is refused with guidance

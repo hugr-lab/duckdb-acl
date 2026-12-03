@@ -93,31 +93,23 @@ bool OneExpression(const string &text, string &problem) {
 	return true;
 }
 
-bool StoredExpressionsOk(const vector<string> &texts) {
-	// a verdict depends on the text alone: kept, so a read of many rows of the same policy parses it once
-	static mutex verdicts_lock;
-	static unordered_map<string, bool> verdicts;
+bool StoredExpressionsOk(DatabaseInstance &db, const vector<string> &texts) {
+	// a verdict depends on the text alone: kept, so a read of many rows of the same policy parses it once - in the
+	// instance's object cache (spec 191), never the process's: two instances share no cache
+	auto &cache = db.GetObjectCache();
 	for (auto &text : texts) {
 		if (text.empty()) {
 			continue;
 		}
-		{
-			lock_guard<mutex> guard(verdicts_lock);
-			auto entry = verdicts.find(text);
-			if (entry != verdicts.end()) {
-				if (!entry->second) {
-					return false;
-				}
-				continue;
-			}
+		bool ok;
+		if (auto kept = PoolCacheGet<bool>(cache, "acl_expression_verdict", text)) {
+			ok = *kept;
+		} else {
+			string problem;
+			ok = OneExpression(text, problem);
+			PoolCachePut<bool>(cache, "acl_expression_verdict", text, make_shared_ptr<const bool>(ok),
+			                   TextBytes(text) * 2 + 64);
 		}
-		string problem;
-		auto ok = OneExpression(text, problem);
-		lock_guard<mutex> guard(verdicts_lock);
-		if (verdicts.size() > 8192) {
-			verdicts.clear();
-		}
-		verdicts[text] = ok;
 		if (!ok) {
 			return false;
 		}
@@ -339,7 +331,7 @@ string DistinctNamesGuard(const DeclaredList &list, const string &from) {
 	return ObjectListSelect(list, from) + " UNION ALL BY NAME SELECT NULL AS \"__acl_distinct\" WHERE false";
 }
 
-bool StoredListOk(const DeclaredList &list) {
+bool StoredListOk(DatabaseInstance &db, const DeclaredList &list) {
 	vector<string> expressions;
 	for (auto &item : list) {
 		if (!IsStarItem(item)) {
@@ -356,11 +348,11 @@ bool StoredListOk(const DeclaredList &list) {
 			return false;
 		}
 	}
-	return StoredExpressionsOk(expressions);
+	return StoredExpressionsOk(db, expressions);
 }
 
 string CatalogBackend::DuplicateName(const string &source, const DeclaredList &list, string *error) {
-	if (!HoldsStar(list) || !StoredListOk(list)) {
+	if (!HoldsStar(list) || !StoredListOk(*Db(), list)) {
 		return string();
 	}
 	auto instance = Db();
@@ -406,7 +398,7 @@ bool CatalogBackend::ExposedColumns(const string &source, const DeclaredList &de
 	Connection con(*instance);
 	auto read = declared.empty() ? "SELECT * FROM " + source : ObjectListSelect(declared, " FROM " + source);
 	if (!declared.empty()) {
-		if (!StoredListOk(declared)) {
+		if (!StoredListOk(*Db(), declared)) {
 			return false;
 		}
 		try {
@@ -449,7 +441,7 @@ string CatalogBackend::ProjectionSchema(const string &source, const RoleColumns 
 			return "the object's \"" + item.first + "\" is " + problem + " (spec 148: one expression)";
 		}
 	}
-	if (!StoredListOk(own)) {
+	if (!StoredListOk(*Db(), own)) {
 		if (checked) {
 			*checked = true;
 		}
