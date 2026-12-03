@@ -3,6 +3,8 @@
 
 #include "acl_session_state.hpp"
 
+#include "acl_base64.hpp"
+
 #include "yyjson.hpp"
 
 #include <cctype>
@@ -14,75 +16,6 @@ namespace {
 
 using duckdb_yyjson::yyjson_doc;
 using duckdb_yyjson::yyjson_val;
-
-constexpr const char *B64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-std::string Base64UrlEncode(const std::string &in) {
-	std::string out;
-	out.reserve((in.size() + 2) / 3 * 4);
-	std::size_t i = 0;
-	for (; i + 2 < in.size(); i += 3) {
-		unsigned n = (unsigned char)in[i] << 16 | (unsigned char)in[i + 1] << 8 | (unsigned char)in[i + 2];
-		out += B64URL[n >> 18 & 63];
-		out += B64URL[n >> 12 & 63];
-		out += B64URL[n >> 6 & 63];
-		out += B64URL[n & 63];
-	}
-	if (i + 1 == in.size()) {
-		unsigned n = (unsigned char)in[i] << 16;
-		out += B64URL[n >> 18 & 63];
-		out += B64URL[n >> 12 & 63];
-	} else if (i + 2 == in.size()) {
-		unsigned n = (unsigned char)in[i] << 16 | (unsigned char)in[i + 1] << 8;
-		out += B64URL[n >> 18 & 63];
-		out += B64URL[n >> 12 & 63];
-		out += B64URL[n >> 6 & 63];
-	}
-	return out;
-}
-
-int B64Value(char c) {
-	if (c >= 'A' && c <= 'Z') {
-		return c - 'A';
-	}
-	if (c >= 'a' && c <= 'z') {
-		return c - 'a' + 26;
-	}
-	if (c >= '0' && c <= '9') {
-		return c - '0' + 52;
-	}
-	if (c == '-') {
-		return 62;
-	}
-	if (c == '_') {
-		return 63;
-	}
-	return -1;
-}
-
-//! strict: the alphabet only, no padding, no length that base64 cannot end on
-bool Base64UrlDecode(const std::string &in, std::string &out) {
-	if (in.size() % 4 == 1) {
-		return false;
-	}
-	out.clear();
-	unsigned buffer = 0;
-	int bits = 0;
-	for (char c : in) {
-		int v = B64Value(c);
-		if (v < 0) {
-			return false;
-		}
-		buffer = buffer << 6 | (unsigned)v;
-		bits += 6;
-		if (bits >= 8) {
-			bits -= 8;
-			out += (char)(buffer >> bits & 0xFF);
-		}
-	}
-	// the bits left over must be zero: one value, one spelling
-	return (buffer & ((1u << bits) - 1)) == 0;
-}
 
 std::string Quote(const std::string &value) {
 	std::string out = "\"";

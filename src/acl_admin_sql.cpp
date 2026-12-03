@@ -141,16 +141,16 @@ bool IsMgmtHead(const vector<HeadToken> &head) {
 	                         !(first == "drop" && (word(at + 2) == "cascade" || word(at + 2) == "restrict"));
 	if (first == "create") {
 		return noun == "virtual" || noun == "role" || noun == "issuer" || noun == "client" || noun == "resource" ||
-		       function_category;
+		       noun == "user" || function_category;
 	}
 	if (first == "alter") {
 		// duckdb owns ALTER TABLE/VIEW/…: our object forms carry VIRTUAL, ALTER ROLE/ISSUER/GRANT are not duckdb's
 		return noun == "virtual" || noun == "role" || noun == "issuer" || noun == "client" || noun == "grant" ||
-		       noun == "resource" || function_category;
+		       noun == "resource" || noun == "user" || function_category;
 	}
-	// DROP: our own forms carry VIRTUAL, and duckdb has no DROP ROLE/ISSUER/MAP/RELATION
+	// DROP: our own forms carry VIRTUAL, and duckdb has no DROP ROLE/ISSUER/MAP/RELATION/USER
 	return noun == "relation" || noun == "virtual" || noun == "role" || noun == "issuer" || noun == "client" ||
-	       noun == "map" || noun == "reference" || noun == "resource" || function_category;
+	       noun == "map" || noun == "reference" || noun == "resource" || noun == "user" || function_category;
 }
 
 //! The heads of a batch's statements: enough tokens for the longest decision (`CREATE OR REPLACE FUNCTION CATEGORY
@@ -390,6 +390,10 @@ struct HeadWords {
 		if (noun == "role") {
 			RefuseMovedForm("write CREATE [OR REPLACE] ROLE [IF NOT EXISTS] <role> [CLAIMS (name = 'value', ...)]");
 		}
+		if (noun == "user") {
+			RefuseMovedForm("write CREATE USER <login> PASSWORD '<password>' | VERIFIER '<verifier>' [ROLES (<role>, "
+			                "...)] [CLAIMS (name = 'value', ...)] [COMMENT '<text>'] [IN <service>]");
+		}
 		if (noun == "resource") {
 			RefuseMovedForm(
 			    "write CREATE [OR REPLACE] RESOURCE GROUP <group> [WITH] [(<limit> <value>, ...)] [DEFAULT] "
@@ -479,6 +483,10 @@ struct HeadWords {
 			RefuseMovedForm("write ALTER ROLE <role> SET COMMENT '<text>' | SET CLAIMS (name = 'value', ...) | SET "
 			                "SESSION SCRIPT '<sql>' [ON ERROR FAIL SESSION | CONTINUE] | DROP SESSION SCRIPT");
 		}
+		if (noun == "user") {
+			RefuseMovedForm("write ALTER USER <login> SET ROLES (<role>, ...) | SET CLAIMS (name = 'value', ...) | SET "
+			                "COMMENT '<text>' | SET PASSWORD '<password>' | SET VERIFIER '<verifier>'");
+		}
 		if (noun == "issuer") {
 			RefuseMovedForm(
 			    "write ALTER ISSUER <issuer> SET URL '<url>' | [CLIENT] FROM SECRET <secret> [IN <service>] | "
@@ -524,6 +532,9 @@ struct HeadWords {
 		}
 		if (noun == "role") {
 			RefuseMovedForm("write DROP ROLE [IF EXISTS] <role>");
+		}
+		if (noun == "user") {
+			RefuseMovedForm("write DROP USER [IF EXISTS] <login>");
 		}
 		if (noun == "issuer" || noun == "client") {
 			RefuseMovedForm("write DROP ISSUER | CLIENT [IF EXISTS] <name>");

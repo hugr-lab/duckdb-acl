@@ -382,7 +382,19 @@ string PolicyStore::SessionOpenBody(const string &token, const string &door, Pri
 	}
 	int64_t expires_at = 0;
 	string issuer;
-	if (LooksLikeJwt(token, issuer)) {
+	if (LooksLikeTicket(token)) {
+		// spec 192: a native user's ticket, refused as a token is (the door learns nothing, the audit why)
+		TakeDenyReason();
+		try {
+			VerifyTicketPrincipal(token, principal, false, &expires_at);
+		} catch (std::exception &ex) {
+			auto code = TakeDenyReason();
+			return refused(principal, code.empty() ? "principal" : code.c_str(), ErrorData(ex).RawMessage());
+		}
+		if (catalog) {
+			CatalogLoadRoleClaims(principal);
+		}
+	} else if (LooksLikeJwt(token, issuer)) {
 		// the real path: whatever refuses a token in the prefix refuses it here, and for the same
 		// reason - a session must never be a way to get in with something a prefix would reject
 		TakeDenyReason(); // a note a refusal nobody audited left on this thread must not name this one
@@ -919,6 +931,36 @@ string PolicyStore::SessionDoorOf(const string &id) {
 		}
 	}
 	return string();
+}
+
+void PolicyStore::AuditSignInRefused(const string &door, const string &login, const char *reason_code,
+                                     const string &reason) {
+	Principal who;
+	who.issuer = NATIVE_ISSUER;
+	who.subject = login;
+	SessionEvent(audit.get(), who, door, "", -1, "refused", reason_code, reason, -1);
+}
+
+idx_t PolicyStore::SessionKillPrincipal(const string &issuer, const string &subject) {
+	DeliverSessionNotices deliver(session_notices); // spec 078: after the lock below is released
+	auto now = NowSeconds();
+	idx_t ended = 0;
+	lock_guard<mutex> guard(lock);
+	for (auto entry = sessions.begin(); entry != sessions.end();) {
+		auto &principal = entry->second.principal;
+		if (principal.issuer != issuer || !StringUtil::CIEquals(principal.subject, subject)) {
+			++entry;
+			continue;
+		}
+		auto handle = entry->first;
+		SessionClosed(entry->second, "killed", now);
+		entry = sessions.erase(entry);
+		for (auto binding = session_bindings.begin(); binding != session_bindings.end();) {
+			binding = binding->second == handle ? session_bindings.erase(binding) : std::next(binding);
+		}
+		ended++;
+	}
+	return ended;
 }
 
 bool PolicyStore::SessionKill(const string &id) {
@@ -1624,7 +1666,10 @@ vector<std::pair<string, int64_t>> PolicyStore::JwksAges() {
 bool PolicyStore::VerifyPrincipal(bool is_token, const string &value, Principal &out, bool ignore_exp) {
 	if (is_token) {
 		string issuer;
-		if (LooksLikeJwt(value, issuer)) {
+		if (LooksLikeTicket(value)) {
+			// spec 192: a native user's ticket - never a JWT, never the dev stub; throws as a JWT's check does
+			VerifyTicketPrincipal(value, out, ignore_exp);
+		} else if (LooksLikeJwt(value, issuer)) {
 			// the real path (spec 007): signature + claims against the issuer registry; throws on
 			// failure, so a bad JWT can never fall back to the dev stub below. Counted either way
 			// (spec 069): a verification is not an event, but its rate is a state of the node.
@@ -2077,6 +2122,10 @@ vector<string> AttachedSecretServices(const weak_ptr<DatabaseInstance> &instance
 
 bool PolicyStore::SecretServiceAttached() {
 	return !AttachedSecretServices(instance).empty();
+}
+
+vector<string> PolicyStore::SecretServicesAttached() {
+	return AttachedSecretServices(instance);
 }
 
 string PolicyStore::SecretService(const string &named) {

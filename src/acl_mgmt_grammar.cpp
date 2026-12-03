@@ -2647,6 +2647,120 @@ arena_ptr<TransformResultValue> FinalizeAlterGroupScript(PEGTransformer &transfo
 	return SessionScriptCall(transformer, list.GetChild(5), group, role);
 }
 
+// --- native users (spec 192) ---------------------------------------------------------------------------------------
+
+//! `AclUserSecret <- AclUserPassword / AclUserVerifier` (each `'PASSWORD' | 'VERIFIER' AclQuotedValue`) as the spec's
+//! field: `"password": …` or `"verifier": …`
+string UserSecretField(PEGTransformer &transformer, ParseResult &result, MgmtParseData &data) {
+	auto &node = Strip(result);
+	bool verifier = node.Name() == "AclUserVerifier";
+	auto value = Quoted(transformer, node.Cast<ListParseResult>(), 1, verifier ? "a verifier" : "a password", data);
+	return JsonQuote(verifier ? "verifier" : "password") + ":" + JsonQuote(value);
+}
+
+//! `AclNameList <- '(' AclName AclNameListMore* ')'` of `ROLES (r, …)` as a JSON array: each a role's name, read as
+//! CREATE ROLE reads one (duckdb's identifier)
+string UserRolesJson(ParseResult &result) {
+	string out;
+	for (auto &role : ListEntries(result)) {
+		out += (out.empty() ? "" : ",") + JsonQuote(NameOf(role, "a role name"));
+	}
+	return "[" + out + "]";
+}
+
+//! `AclClaimItems` of `CLAIMS (name = value, …)` as a JSON object: the claims read as a role's are (ClaimsInto)
+string UserClaimsJson(PEGTransformer &transformer, ParseResult &result, MgmtParseData &data) {
+	auto slot = data.args.size();
+	data.args.emplace_back();
+	ClaimsInto(transformer, result, slot, data);
+	auto csv = data.args[slot].IsNull() ? string() : data.args[slot].ToString();
+	data.args.pop_back();
+	string out;
+	for (auto &claim : ParseClaims(csv)) {
+		out += (out.empty() ? "" : ",") + JsonQuote(claim.first) + ":" + JsonQuote(claim.second);
+	}
+	return "{" + out + "}";
+}
+
+// AclCreateUser <- 'CREATE' 'USER' AclNameValue AclUserSecret AclUserRoles? AclUserClaims? AclComment? AclUserIn?
+arena_ptr<TransformResultValue> FinalizeCreateUser(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto data = Call("acl_create_user");
+	auto login = NameValueOf(transformer, list.GetChild(2), "a login", *data);
+	auto spec = "{" + UserSecretField(transformer, list.GetChild(3), *data);
+	auto &roles = list.Child<OptionalParseResult>(4);
+	if (roles.HasResult()) {
+		spec += ",\"roles\":" + UserRolesJson(ClauseList(roles.GetResult()).GetChild(1));
+	}
+	auto &claims = list.Child<OptionalParseResult>(5);
+	if (claims.HasResult()) {
+		spec += ",\"claims\":" + UserClaimsJson(transformer, ClauseList(claims.GetResult()).GetChild(1), *data);
+	}
+	auto &comment = list.Child<OptionalParseResult>(6);
+	if (comment.HasResult()) {
+		spec += ",\"comment\":" + JsonQuote(Quoted(transformer, ClauseList(comment.GetResult()), 1, "comment", *data));
+	}
+	auto &service = list.Child<OptionalParseResult>(7);
+	if (service.HasResult()) {
+		// AclUserIn <- 'IN' AclSecretServiceName (StringLiteral / AclName)
+		auto &clause = ClauseList(service.GetResult());
+		auto &value = Strip(clause.GetChild(1));
+		auto named = value.Name() == "AclName" || value.Name() == "AclNameToken"
+		                 ? NameOf(value, "a secrets service")
+		                 : Quoted(transformer, clause, 1, "secrets service", *data);
+		if (named.empty()) {
+			throw BinderException("acl admin: IN names a secrets service - '' names none (leave it out for the one "
+			                      "attached)");
+		}
+		spec += ",\"service\":" + JsonQuote(named);
+	}
+	data->args = {Value(login), Value(spec + "}")};
+	return MgmtResult(transformer, std::move(data));
+}
+
+// AclAlterUser <- 'ALTER' 'USER' AclNameValue AclUserChange - SET ROLES / CLAIMS / COMMENT change the user and keep
+// their tickets (acl_alter_user); SET PASSWORD / VERIFIER is a new password and a new key (acl_reset_user_password)
+arena_ptr<TransformResultValue> FinalizeAlterUser(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto &change = Strip(list.GetChild(3)).Cast<ListParseResult>();
+	if (change.Name() == "AclAlterUserSecret") {
+		// AclAlterUserSecret <- 'SET' AclUserSecret
+		auto data = Call("acl_reset_user_password");
+		auto login = NameValueOf(transformer, list.GetChild(2), "a login", *data);
+		auto &secret = Strip(change.GetChild(1));
+		bool verifier = secret.Name() == "AclUserVerifier";
+		auto value =
+		    Quoted(transformer, secret.Cast<ListParseResult>(), 1, verifier ? "a verifier" : "a password", *data);
+		data->args = {Value(login), Value(value), Value::BOOLEAN(verifier)};
+		return MgmtResult(transformer, std::move(data));
+	}
+	auto data = Call("acl_alter_user");
+	auto login = NameValueOf(transformer, list.GetChild(2), "a login", *data);
+	string spec;
+	if (change.Name() == "AclAlterUserRoles") {
+		// AclAlterUserRoles <- 'SET' 'ROLES' AclNameList
+		spec = "{\"roles\":" + UserRolesJson(change.GetChild(2)) + "}";
+	} else if (change.Name() == "AclAlterUserClaims") {
+		// AclAlterUserClaims <- 'SET' 'CLAIMS' AclClaimItems
+		spec = "{\"claims\":" + UserClaimsJson(transformer, change.GetChild(2), *data) + "}";
+	} else {
+		// AclAlterUserComment <- 'SET' AclComment (AclComment <- 'COMMENT' AclQuotedValue)
+		spec = "{\"comment\":" +
+		       JsonQuote(Quoted(transformer, Strip(change.GetChild(1)).Cast<ListParseResult>(), 1, "comment", *data)) +
+		       "}";
+	}
+	data->args = {Value(login), Value(spec)};
+	return MgmtResult(transformer, std::move(data));
+}
+
+// AclDropUser <- 'DROP' 'USER' AclIfExists? AclNameValue
+arena_ptr<TransformResultValue> FinalizeDropUser(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto data = Call("acl_drop_user");
+	data->args = {Value(NameValueOf(transformer, list.GetChild(3), "a login", *data)), Value(DropMode(list, 2))};
+	return MgmtResult(transformer, std::move(data));
+}
+
 // AclDropResourceGroup <- 'DROP' 'RESOURCE' 'GROUP' AclIfExists? AclName - its role bindings go too
 arena_ptr<TransformResultValue> FinalizeDropResourceGroup(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
@@ -3302,6 +3416,28 @@ public:
 		changes.push_back(GrammarChange::AddRule(
 		    "AclRevokeResourceGroup <- 'REVOKE' 'RESOURCE' 'GROUP' AclName 'FROM' 'ROLE' AclName",
 		    Start<FinalizeResourceGroupGrant>));
+		// spec 192: native users
+		changes.push_back(GrammarChange::AddRule("AclUserPassword <- 'PASSWORD' AclQuotedValue"));
+		changes.push_back(GrammarChange::AddRule("AclUserVerifier <- 'VERIFIER' AclQuotedValue"));
+		changes.push_back(GrammarChange::AddRule("AclUserSecret <- AclUserPassword / AclUserVerifier"));
+		changes.push_back(GrammarChange::AddRule("AclNameListMore <- ',' AclName"));
+		changes.push_back(GrammarChange::AddRule("AclNameList <- '(' AclName AclNameListMore* ')'"));
+		changes.push_back(GrammarChange::AddRule("AclUserRoles <- 'ROLES' AclNameList"));
+		changes.push_back(GrammarChange::AddRule("AclUserClaims <- 'CLAIMS' AclClaimItems"));
+		changes.push_back(GrammarChange::AddRule("AclUserIn <- 'IN' AclSecretServiceName"));
+		changes.push_back(GrammarChange::AddRule("AclCreateUser <- 'CREATE' 'USER' AclNameValue AclUserSecret "
+		                                         "AclUserRoles? AclUserClaims? AclComment? AclUserIn?",
+		                                         Start<FinalizeCreateUser>));
+		changes.push_back(GrammarChange::AddRule("AclAlterUserRoles <- 'SET' 'ROLES' AclNameList"));
+		changes.push_back(GrammarChange::AddRule("AclAlterUserClaims <- 'SET' 'CLAIMS' AclClaimItems"));
+		changes.push_back(GrammarChange::AddRule("AclAlterUserComment <- 'SET' AclComment"));
+		changes.push_back(GrammarChange::AddRule("AclAlterUserSecret <- 'SET' AclUserSecret"));
+		changes.push_back(GrammarChange::AddRule(
+		    "AclUserChange <- AclAlterUserRoles / AclAlterUserClaims / AclAlterUserComment / AclAlterUserSecret"));
+		changes.push_back(GrammarChange::AddRule("AclAlterUser <- 'ALTER' 'USER' AclNameValue AclUserChange",
+		                                         Start<FinalizeAlterUser>));
+		changes.push_back(
+		    GrammarChange::AddRule("AclDropUser <- 'DROP' 'USER' AclIfExists? AclNameValue", Start<FinalizeDropUser>));
 		// the node's secrets service (spec 082)
 		changes.push_back(GrammarChange::AddRule("AclSecretPrincipalKind <- 'ROLE' / 'GROUP'"));
 		changes.push_back(GrammarChange::AddRule("AclSecretPrincipal <- AclSecretPrincipalKind AclNameValue"));
@@ -3353,7 +3489,7 @@ public:
 		    "AclAlterFunctionCategory / AclDropFunctionCategory / AclGrantSource / AclRevokeSource / "
 		    "AclCreateResourceGroup / AclAlterResourceGroup / AclAlterGroupScript / AclDropResourceGroup / "
 		    "AclGrantResourceGroup / "
-		    "AclRevokeResourceGroup / AclGrantSecret / AclRevokeSecret" +
+		    "AclRevokeResourceGroup / AclGrantSecret / AclRevokeSecret / AclCreateUser / AclAlterUser / AclDropUser" +
 		    (modules.empty() ? string() : " / " + modules.substr(0, modules.size() - 3))));
 		// the batch holds management statements only: duckdb's own are not ours to read here
 		changes.push_back(GrammarChange::ReplaceRule("Statement <- AclMgmtStatement", Start<FinalizeStatement>));

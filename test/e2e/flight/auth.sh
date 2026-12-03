@@ -64,6 +64,7 @@ mkfifo "$FIFO"
 SERVER_PID=$!
 exec 3>"$FIFO"
 cat >&3 <<SQL
+SET secret_directory = '$TMP/secrets';
 LOAD '$ACL_EXT';
 CREATE TABLE orders AS SELECT i AS id, CASE WHEN i%2=0 THEN 'acme' ELSE 'globex' END AS tenant FROM range(6) t(i);
 ATTACH ':memory:' AS store;
@@ -176,6 +177,27 @@ case "$got" in *"refused the password grant"*) ;; *) fail "a wrong password was 
 got="$(ask "$URI" password noropc x "SELECT 1" --tls-roots "$TMP/cert.pem")"
 case "$got" in *"refused the password grant"*) ;; *) fail "the ROPC-off refusal was not surfaced: $got";; esac
 
+# --- spec 192: a native user signs in on the same handshake, decided by the node ------------------------
+cat >&3 <<SQL
+SET GLOBAL acl_allow_anonymous_admin=true;
+ACL ADMIN CREATE USER nat PASSWORD 'native-pw' ROLES (analyst) CLAIMS (tenant = 'acme');
+SET GLOBAL acl_allow_anonymous_admin=false;
+SELECT 1;
+SQL
+for _ in $(seq 1 40); do
+	got="$(ask "$URI" password nat native-pw "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
+	case "$got" in *"'n': [3]"*) break;; esac
+	sleep 0.25
+done
+echo "$got" | grep -q "'n': \[3\]" || fail "a native user's password did not earn the tenant's slice: $got"
+# a wrong password is the node's refusal - it never goes on to the IdP
+got="$(ask "$URI" password nat wrong "SELECT 1" --tls-roots "$TMP/cert.pem")"
+case "$got" in *"refused the password grant"*) fail "a native user's wrong password went to the IdP: $got";; esac
+case "$got" in *"authentication failed"*) ;; *) fail "a native user's wrong password was not refused: $got";; esac
+# a login the node does not know still goes to the IdP's password client
+got="$(ask "$URI" password alice wonder "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
+echo "$got" | grep -q "'n': \[3\]" || fail "an IdP user's handshake broke beside native users: $got"
+
 # --- the cleartext door refuses the password before anything reads it ------------------------------
 got="$(ask "$PLAIN_URI" password alice wonder "SELECT 1")"
 case "$got" in *"needs a TLS door"*) ;; *) fail "a cleartext door accepted a password handshake: $got";; esac
@@ -241,4 +263,4 @@ grep -q 'COUNTER acl.door.discoveries.*"result":"denied".*1' "$TMP/server.log" \
 
 echo "SELECT acl_flight_stop('$URI'); SELECT acl_flight_stop('$PLAIN_URI');" >&3
 
-echo "PASS: discovery answered unauthenticated from the live policy, the password handshake earned the tenant's slice, the IdP's refusals were surfaced, the cleartext door refused, the bearer path held, and a broken policy source refused both paths without a word about itself"
+echo "PASS: discovery answered unauthenticated from the live policy, the password handshake earned the tenant's slice (an IdP user's and a native user's), the IdP's refusals were surfaced, the cleartext door refused, the bearer path held, and a broken policy source refused both paths without a word about itself"

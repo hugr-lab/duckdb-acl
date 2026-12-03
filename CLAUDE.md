@@ -431,6 +431,19 @@ device flow's alone, `KeepsChain`: a password / client secret is granted every t
 entries of the instance's `ObjectCache`. What stays process-wide is code and ports: the registrations of linked modules
 (platform views / functions, management rules, never-callable prefixes, admin scopes), the doors' registry by URI, the
 epoch counter (ids only).
+**Spec 192 - native users**: a user the node checks itself - a secret of type `acl_user` (`acl_users.{hpp,cpp}`: the
+login, an argon2id verifier - OpenSSL's, never the password -, a random key, the roles and claims a token would carry)
+in the secrets service, or a standalone node's `local_file`. `CREATE USER <login> PASSWORD | VERIFIER '…' [ROLES (…)]
+[CLAIMS (…)] [COMMENT …] [IN <service>]`, `ALTER USER … SET ROLES | CLAIMS | COMMENT | PASSWORD | VERIFIER`, `DROP USER`
+(rules of the management grammar, `AclNameList` reusable) -> `acl_create_user` / `acl_alter_user` /
+`acl_reset_user_password` / `acl_drop_user`, the policy bundle's alone; a user who administers is passthrough's
+(`AuthorizeRoleTargets`); a principal's CREATE / DROP SECRET of one refused. A sign-in (`NativeSignIn`: the Flight Basic
+handshake before spec 064's IdP path, the quack TLS door's `POST /acl/token` - the OAuth password grant, so spec 061's
+provider signs in unchanged -, `acl_user_sign_in`) answers a ticket `acl1.<payload>.<mac>` (HMAC-SHA256 under the
+user's key) that `VerifyPrincipal` / `SessionOpenBody` take as a token (issuer `local`); the key cached 60 s
+(`acl_native_user`); a new password / DROP USER replace the key and end the user's sessions here
+(`SessionKillPrincipal`); `acl_user_ticket_lifetime` (12 h); `SignInLimits` (5 failures / 5 min per login,
+4 checks at once). `platform.users`, `acl_users()`.
 **Spec 084**: the doors' registry (`Servers()`) is never destroyed - a door's connections hold its
 instance, and a static map tore the instance down among the static destructors (an attached quack
 client's curl destructor on a dead mutex, abort); at exit an `atexit` stops accepting, nothing more,

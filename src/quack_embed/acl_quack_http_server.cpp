@@ -397,6 +397,56 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 		            });
 	}
 
+	// spec 192: the door is the token endpoint of its own users - the OAuth password grant, nothing else, so a client's
+	// provider secret (spec 061) and a driver's password flow sign a native user in unchanged. Its discovery document
+	// names the door as the client reached it: a Host of anything but a host and a port is refused. TLS only.
+	if (discovery && cfg.sign_in && !cert_pem.empty()) {
+		auto host_ok = [](const string &host) {
+			if (host.empty() || host.size() > 255) {
+				return false;
+			}
+			for (auto c : host) {
+				if (!StringUtil::CharacterIsAlphaNumeric(c) && c != '.' && c != '-' && c != ':' && c != '[' &&
+				    c != ']') {
+					return false;
+				}
+			}
+			return true;
+		};
+		server->Get("/.well-known/openid-configuration",
+		            [host_ok](const duckdb_httplib::Request &req, duckdb_httplib::Response &res) {
+			            auto host = req.get_header_value("Host");
+			            if (!host_ok(host)) {
+				            res.status = 400;
+				            res.set_content("bad host\n", "text/plain");
+				            return;
+			            }
+			            auto base = "https://" + host;
+			            res.set_content("{\"issuer\":\"" + base + "\",\"token_endpoint\":\"" + base +
+			                                "/acl/token\",\"grant_types_supported\":[\"password\"]}",
+			                            "application/json");
+		            });
+		auto si = cfg.sign_in;
+		server->Post("/acl/token", [si](const duckdb_httplib::Request &req, duckdb_httplib::Response &res) {
+			res.set_header("Cache-Control", "no-store");
+			auto refuse = [&](const char *error) {
+				res.status = 400;
+				res.set_content(string("{\"error\":\"") + error + "\"}", "application/json");
+			};
+			if (req.get_param_value("grant_type") != "password") {
+				refuse("unsupported_grant_type");
+				return;
+			}
+			if (!req.has_param("username") || !req.has_param("password")) {
+				refuse("invalid_request");
+				return;
+			}
+			auto answer = si(req.get_param_value("username"), req.get_param_value("password"));
+			res.status = answer.status;
+			res.set_content(answer.body, "application/json");
+		});
+	}
+
 	// spec 069: GET /metrics, opt-in (`acl_metrics_endpoint`) - the Prometheus text of acl_metrics(),
 	// composed per request so a SET after the serve takes effect; 404 while off, like a route that is
 	// not there. Since spec 097 only to a bearer token whose roles hold `observe` (or opened by the

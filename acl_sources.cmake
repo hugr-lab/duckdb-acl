@@ -62,6 +62,7 @@ set(EXTENSION_SOURCES
     ${ACL_ROOT}/src/acl_token.cpp
     ${ACL_ROOT}/src/acl_identity.cpp
     ${ACL_ROOT}/src/acl_identity_store.cpp
+    ${ACL_ROOT}/src/acl_users.cpp
     ${ACL_ROOT}/third_party/p256-m/p256-m.c)
 # spec 182: GCC 14.2.1 (el8's gcc-toolset-14, the Linux build images) on aarch64 miscompiles p256-m at -O2 and up -
 # every valid ES256 signature is refused; -fexpensive-optimizations is the pass, and without it the file is right.

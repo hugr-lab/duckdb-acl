@@ -818,6 +818,10 @@ void ValidateIdentity(const IdentityModel &model, const IdentityCheckContext &co
 		if (url.empty()) {
 			Bad("issuer \"" + issuer.name + "\" has no URL - write URL '<url>' or keep it in its secret");
 		}
+		if (StringUtil::CIEquals(url, "local")) {
+			// spec 192: `local` is the issuer a native user's principal names
+			Bad("issuer \"" + issuer.name + "\": the URL \"local\" names the node's own users");
+		}
 		auto taken = urls.find(url);
 		if (taken != urls.end()) {
 			Bad("issuers \"" + taken->second + "\" and \"" + issuer.name + "\" have the same URL \"" + url +

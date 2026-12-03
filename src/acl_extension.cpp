@@ -17,6 +17,7 @@
 #include "duckdb/main/settings.hpp"
 
 #include "acl_admin_functions.hpp"
+#include "acl_users.hpp"
 #include "acl_audit_pipeline.hpp"
 #include "acl_introspection.hpp"
 #include "acl_maintenance.hpp"
@@ -86,6 +87,9 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("acl_jwt_clock_skew", "acl: allowed clock skew in seconds for JWT exp/nbf checks",
 	                          LogicalType::BIGINT, Value::BIGINT(60), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("acl_user_ticket_lifetime",
+	                          "acl: seconds a native user's ticket lives after a sign-in (spec 192)",
+	                          LogicalType::BIGINT, Value::BIGINT(43200), nullptr, SetScope::GLOBAL);
 	// the audit (spec 069): the instance's level, the pipeline's bounds, the base file sink, the node's
 	// name on every event, the Prometheus rendering on the embedded listener - all read through the
 	// instance by the audit thread and the emitting seams, so GLOBAL
@@ -573,6 +577,7 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	// connection and nothing else - the embedded quack server's drain thread (spec 069)
 	db.GetObjectCache().GetOrCreate<acl::PolicyStoreHandle>(acl::PolicyStoreHandle::ObjectType())->store = store;
 	acl::RegisterAclAdminFunctions(loader, store);
+	acl::RegisterAclNativeUsers(loader, store); // spec 192: the acl_user secret type, CREATE USER's functions
 	return store;
 }
 
