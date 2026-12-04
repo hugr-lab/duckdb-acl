@@ -465,6 +465,15 @@ each, the call a LIST). Our own SQL: `GetTableNames`' answers read back by the p
 read's items carry their names (`TablePolicy::projection` is `ProjectionItem`s, `ProjectionSql()`), a drain's stream id
 is the AST's (`DrainedStreamId`: the one INSERT's direct source, shared with `SourceIsOwnDrain`). Test
 `acl_policy_text_readers.test`.
+**Spec 195 - what a writer and a client write, on duckdb's parser and tokens** (spec 193's "found now"): a role's
+claims are a SET list (`ReadClaims`: a name an identifier, quoted when it is no word - the list rule writes each quoted;
+a value a string, a number / true / false as written, or a name; `eu-west`, NULL, a call refused; `ParseClaims` gone);
+VERSIONS picks its form by duckdb's first token; `SqlTokens` (acl_list_items) is duckdb's tokenizer for every token
+reader - `WrittenNameEnd` (a backtick name and a comment between parts now written whole), `ClientWrote`, the MASK split
+(`ReadMasks` - kept: no duckdb construct reads `<column> AS <expression>`); spec 158's dead column-list helpers
+(`ParseColumnList` … `StoresBare`, `SplitListItems`, `acl_field_paths.hpp`) gone; `platform.functions.params` by
+`acl_platform_params` (`StoredParameters`), a catalog grant's stored COLUMNS shown whole. Test
+`acl_written_text_readers.test`.
 **Spec 084**: the doors' registry (`Servers()`) is never destroyed - a door's connections hold its
 instance, and a static map tore the instance down among the static destructors (an attached quack
 client's curl destructor on a dead mutex, abort); at exit an `atexit` stops accepting, nothing more,
@@ -579,9 +588,9 @@ function's one part by its function mask; nothing of ours on top; a refusal name
 stays the scanner's word, `ToGrammar` quotes as `KeywordHelper::RequiresQuotes`, every revoke of nothing refused
 (`ThrowNothingToRevoke`), `PlainColumnName` = duckdb's parser; 4b built: a group's limits are a rule (`AclLimits`,
 `LimitsJson`); 4c built: a client's lists are rules (`AclItems`, `AclRequireList`, `AclAttributeList`, `AclClaimMapList`;
-`AdminScanner` gone); 4d built: a role's claims are a rule (`AclClaimItems`; `ParseClaims` the one csv reader); 4e built: a grant's column list is a rule (`AclGrantColumnItems`:
-a path of duckdb identifiers, a mask duckdb's `Expression`) and a stored list is split on duckdb's tokens (`SplitListItems`, `acl_list_items.cpp`; a
-writer's list must read back as written - `RequireColumnsReadBack`); 4f built: an object's own column list is a rule (`AclDeclaredItems`: `name [= Expression]` or `Expression AS name`, NULL marks) read by ONE reader on duckdb's tokens (`SplitDeclaredColumns` - the function forms, REMAP and the body gate too; `UnquoteColumnsList` gone); spec 150 lists the hand-written readers left, each replace / keep). Tests `acl_prefix_grammar.test`,
+`AdminScanner` gone); 4d built: a role's claims are a rule (`AclClaimItems`; one reader of their text - `ReadClaims` since spec 195); 4e built: a grant's column list is a rule (`AclGrantColumnItems`:
+a path of duckdb identifiers, a mask duckdb's `Expression`) and a stored list is split on duckdb's tokens (`acl_list_items.cpp`; since
+spec 158 read by duckdb's parser, spec 195 removed the split); 4f built: an object's own column list is a rule (`AclDeclaredItems`: `name [= Expression]` or `Expression AS name`, NULL marks) read by ONE reader on duckdb's tokens (`SplitDeclaredColumns` - the function forms, REMAP and the body gate too; `UnquoteColumnsList` gone); spec 150 lists the hand-written readers left, each replace / keep). Tests `acl_prefix_grammar.test`,
 `acl_prefix_completion.test`, `acl_mgmt_grammar.test`, `test_acl_client_mgmt.cpp`, `test_acl_mgmt_rules.cpp`.
 
 **Spec 082 — secrets through the ACL** (tresor spec 009's acl side): the node's secrets live in an
@@ -690,8 +699,8 @@ that does not bind over the exposed type) and `types_mismatch` (an entry that ma
 e2e: `test/e2e/door/types.sh` (a quack client without mssql reads an mssql table), Flight run.sh.
 
 **Spec 102 — fields of structured types per role** (superseded by spec 158, its code removed in 158's stage 3:
-field trees, field writes, `acl_listed_type`, `grant_columns` - schema v27, min_reader 27; `acl_field_paths.hpp` keeps
-only the reading of a stored list's names: `ParseFieldPath`, `ItemHead`, `ItemsCsv`, `QuotedName`).
+field trees, field writes, `acl_listed_type`, `grant_columns` - schema v27, min_reader 27; `acl_field_paths.hpp` went in
+spec 195).
 
 **Spec 107 — lineage for OpenLineage**: the node emits a `lineage` event kind (ext-common spec 014,
 `acl_audit` v3: `AuditLineage`, delivered only to sinks with `WantsLineage()` and to its own ring

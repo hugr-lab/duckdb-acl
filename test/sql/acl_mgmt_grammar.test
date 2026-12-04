@@ -1553,7 +1553,7 @@ caps JSON holds no escape
 statement error
 ACL ADMIN CREATE ROLE commented_csv CLAIMS 'tenant=''a'', /* unit=''b'', */ region=''c''';
 ----
-a comment in a quoted claims list
+the claims list holds a comment
 
 statement error
 ACL ADMIN GRANT TABLE granted.t TO ROLE schema_only COLUMNS 'a; /*, tenant, */ b';
@@ -3110,17 +3110,6 @@ ACL ADMIN ALTER ROLE claims4d SET CLAIMS ('  ' = 'x');
 ----
 a claim's name is one word or a quoted name
 
-# ... and holds nothing the stored csv's reader splits at: `"a(" = 'x', b = 'y'` read back as one claim `a(`
-statement error
-ACL ADMIN ALTER ROLE claims4d SET CLAIMS ("a(" = 'x', b = 'y');
-----
-a claim's name holds no =, comma, quote or parenthesis, got "a("
-
-statement error
-ACL ADMIN ALTER ROLE claims4d SET CLAIMS ("a=b" = 'x');
-----
-a claim's name holds no =, comma, quote or parenthesis
-
 # two literals with no separator, a value in parentheses, a `+` sign: no claims list
 statement error
 ACL ADMIN ALTER ROLE claims4d SET CLAIMS (a = 'x' 'y');
@@ -3143,20 +3132,25 @@ SELECT count(*) FROM aclcat.acl.role_claims WHERE role = 'claims4d';
 ----
 3
 
-# the quoted form and the function forms are the csv, read by one reader: an item that names no claim is refused
-# (it was skipped - the claim went missing silently)
+# spec 195: the quoted form and the function forms are read by duckdb's parser as a SET list, as the list form's text
+# is: an item that names no claim, or an empty one, is refused
 statement error
 ACL ADMIN ALTER ROLE claims4d SET CLAIMS 'tenant';
 ----
-a claim is written as name='value', got "tenant"
+does not read as a list of claims
 
 statement error
 SELECT acl_alter_role('claims4d', 'a=''x'',=''y''');
 ----
-a claim is written as name='value', got "='y'"
+does not read as a list of claims
+
+statement error
+SELECT acl_alter_role('claims4d', 'a=''x'',, b = ''y''');
+----
+does not read as a list of claims
 
 statement ok
-SELECT acl_alter_role('claims4d', 'a=''x'',, b = ''y''');
+SELECT acl_alter_role('claims4d', 'a=''x'', b = ''y''');
 
 query II
 SELECT claim, value FROM aclcat.acl.role_claims WHERE role = 'claims4d' ORDER BY claim;
@@ -3202,7 +3196,7 @@ SELECT count(*) FROM aclcat.acl.roles WHERE role LIKE 'twice4d%';
 statement error
 ACL ADMIN CREATE ROLE loose4d; CREATE ROLE loose4d_b CLAIMS 'q';
 ----
-a claim is written as name='value', got "q"
+does not read as a list of claims
 
 query I
 SELECT count(*) FROM aclcat.acl.roles WHERE role LIKE 'loose4d%';
@@ -3212,44 +3206,39 @@ SELECT count(*) FROM aclcat.acl.roles WHERE role LIKE 'loose4d%';
 statement error
 ACL ADMIN CREATE ROLE loose4d CLAIMS 'a=''x'' y';
 ----
-claim "a"'s quoted value is one '...' literal, got 'x' y
+does not read as a list of claims
 
 statement error
 ACL ADMIN CREATE ROLE loose4d CLAIMS 'a=''x';
 ----
-quoted value is one '...' literal
+ends inside a literal
 
-# a quoted name means the name it quotes; a space at its ends would be trimmed by the csv's reader - refused
-statement error
-ACL ADMIN CREATE ROLE padded4d CLAIMS (" t " = 'x');
-----
-a claim's name has no space at its ends, got " t "
+# spec 195: a quoted name is the name it quotes, whatever it holds - a space at its ends, `=`, a comma, a quote, a
+# parenthesis - written quoted into the text its call reads, so it reads back as written
+statement ok
+ACL ADMIN CREATE ROLE odd4d CLAIMS (" t " = 'a', "a=b" = 'b', "a,b" = 'c', "a'b" = 'd', "a""b" = 'e', "a(" = 'f', b = 'g');
 
-statement error
-ACL ADMIN CREATE ROLE padded4d CLAIMS '"Tenant"=''x''';
+query II
+SELECT '[' || claim || ']', value FROM aclcat.acl.role_claims WHERE role = 'odd4d' ORDER BY value;
 ----
-a claim's name holds no quote or parenthesis, got ""Tenant""
+[ t ]	a
+[a=b]	b
+[a,b]	c
+[a'b]	d
+[a"b]	e
+[a(]	f
+[b]	g
 
-# the rest of what a name holds no more than the csv's reader can carry
-statement error
-ACL ADMIN CREATE ROLE odd4d CLAIMS ("a,b" = 'x');
-----
-holds no =, comma, quote or parenthesis
+statement ok
+ACL ADMIN ALTER ROLE odd4d SET CLAIMS '"Tenant"=''x''';
 
-statement error
-ACL ADMIN CREATE ROLE odd4d CLAIMS ("a'b" = 'x');
+query II
+SELECT claim, value FROM aclcat.acl.role_claims WHERE role = 'odd4d';
 ----
-holds no =, comma, quote or parenthesis
+Tenant	x
 
-statement error
-ACL ADMIN CREATE ROLE odd4d CLAIMS ("a""b" = 'x');
-----
-holds no =, comma, quote or parenthesis
-
-statement error
-ACL ADMIN CREATE ROLE odd4d CLAIMS ("a)" = 'x');
-----
-holds no =, comma, quote or parenthesis
+statement ok
+ACL ADMIN DROP ROLE odd4d;
 
 # a keyword is a name, as an attribute's; NULL is the text NULL, as before
 statement ok

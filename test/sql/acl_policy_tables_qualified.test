@@ -159,15 +159,26 @@ ACL ADMIN CREATE VIRTUAL VIEW c.f1 AS 'SELECT k FROM ''tenants'' q';
 ----
 write it as memory.main.tenants
 
-statement error
+# spec 195: a backtick name is one identifier token of duckdb's - written whole in place, as a quoted one is
+statement ok
 ACL ADMIN GRANT TABLE c.t TO ROLE r RLS (id IN (SELECT k FROM `tenants`));
-----
-write it as memory.main.tenants
 
-statement error
-ACL ADMIN CREATE VIRTUAL VIEW c.f2 AS 'SELECT k FROM main/*c*/.tenants';
+query T
+SELECT rls FROM store.acl.role_object_caps WHERE role = 'r' AND vname = 't';
 ----
-write it as memory.main.tenants
+id IN (SELECT k FROM memory.main.tenants)
+
+statement ok
+ACL ADMIN REVOKE TABLE c.t FROM ROLE r;
+
+# a comment between a name's parts is no token of duckdb's: the name is written whole, the comment with it
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW c.f2 AS 'SELECT k FROM main/*c*/.tenants';
+
+query T
+SELECT view_sql FROM store.acl.relations WHERE vname = 'f2';
+----
+SELECT k FROM memory.main.tenants
 
 statement error
 ACL ADMIN GRANT TABLE c.t TO ROLE r RLS (id IN (SELECT max::INTEGER FROM (SUMMARIZE tenants)));

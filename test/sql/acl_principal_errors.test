@@ -172,6 +172,12 @@ ACL ROLE "wide" SELECT secre FROM vs.payroll;
 ----
 <REGEX>:Binder Error: Referenced column "secre" not found in FROM clause!.*
 
+# spec 195: what the client wrote is read on duckdb's tokens - a name in backticks is the name it quotes
+statement error
+ACL ROLE "wide" SELECT `secre` FROM vs.payroll;
+----
+<REGEX>:Binder Error: Referenced column "secre" not found in FROM clause!.*
+
 # --- an implicit PIVOT runs as one query under its first part's text: still the principal's -----------------------
 
 statement ok

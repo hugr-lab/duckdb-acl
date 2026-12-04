@@ -2724,6 +2724,12 @@ string ScriptColumnsSql(bool shown) {
 	       "'fail') END AS \"session_on_error\"";
 }
 
+//! spec 195: a catalog grant's stored COLUMNS (spec 158: no writer stores one; a read under it refuses) shown whole, as
+//! one item - nothing reads its items
+string CatalogGrantColumnsSql() {
+	return "CASE WHEN coalesce(trim(\"columns\"), '') = '' THEN []::VARCHAR[] ELSE [\"columns\"] END";
+}
+
 //! The body of a view read from the policy catalog's tables; empty when the view does not read them
 string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool scoped, const std::set<string> &cats,
                  bool scripts_shown) {
@@ -2758,7 +2764,7 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 	}
 	if (view == "functions") {
 		return "SELECT \"vcat\" AS \"catalog\", \"vname\" AS \"name\", \"kind\", \"form\", \"target\", \"template\","
-		       " acl_platform_list(\"params\") AS \"params\", \"comment\", \"created_by\" FROM " +
+		       " acl_platform_params(\"params\") AS \"params\", \"comment\", \"created_by\" FROM " +
 		       table("functions") + where("\"vcat\"");
 	}
 	if (view == "function_columns") {
@@ -2797,8 +2803,9 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 	}
 	if (view == "grants") {
 		return "SELECT \"role\", \"vcat\" AS \"catalog\", \"is_main\", acl_platform_caps(\"caps\") AS \"caps\", "
-		       "\"rls\", \"rls_checked\", acl_platform_list(\"columns\") AS \"columns\", \"versions\" FROM " +
-		       table("role_catalogs") + where("\"vcat\"");
+		       "\"rls\", \"rls_checked\", " +
+		       CatalogGrantColumnsSql() + " AS \"columns\", \"versions\" FROM " + table("role_catalogs") +
+		       where("\"vcat\"");
 	}
 	if (view == "schema_grants") {
 		return "SELECT \"role\", \"vcat\" AS \"catalog\", \"schema_path\", acl_platform_caps(\"caps\") AS \"caps\", "
@@ -3417,9 +3424,27 @@ void CapsFunc(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
-//! acl_platform_list(text) -> VARCHAR[]: a JSON array, or a top-level csv (a column list, a parameter list) split on
-//! duckdb's tokens
+//! acl_platform_list(text) -> VARCHAR[]: a client's stored list (audiences, flows, …) as the policy reads it
+//! (`ParseStoredList`)
 void ListFunc(DataChunk &args, ExpressionState &, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto value = args.GetValue(0, row);
+		if (value.IsNull()) {
+			result.SetValue(row, Value(LogicalType::LIST(LogicalType::VARCHAR)));
+			continue;
+		}
+		vector<Value> items;
+		for (auto &item : ParseStoredList(value.ToString())) {
+			items.emplace_back(item);
+		}
+		result.SetValue(row, Value::LIST(LogicalType::VARCHAR, std::move(items)));
+	}
+}
+
+//! acl_platform_params(text) -> VARCHAR[]: a function's stored parameter list read as its probes read it (spec 194's
+//! `StoredParameters`): `name` or `name TYPE`, the type as duckdb prints it; a row that does not read is one item, its
+//! text - a listing neither fails on it nor hides it
+void ParamsFunc(DataChunk &args, ExpressionState &, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto value = args.GetValue(0, row);
 		if (value.IsNull()) {
@@ -3429,14 +3454,13 @@ void ListFunc(DataChunk &args, ExpressionState &, Vector &result) {
 		auto text = value.ToString();
 		StringUtil::Trim(text);
 		vector<Value> items;
-		if (!text.empty() && text[0] == '[') {
-			JsonDocument doc(text);
-			items = JsonStrings(doc.Root());
-		} else if (!text.empty()) {
-			// split as the read splits it (spec 150 4e: on duckdb's tokens - a mask's `[ ]` / `{ }` is one item's)
-			for (auto &part : SplitListItems(text)) {
-				items.emplace_back(part.text);
-			}
+		auto parameters = StoredParameters(text);
+		for (auto &parameter : parameters) {
+			auto name = SQLIdentifier::ToString(parameter.name);
+			items.emplace_back(parameter.type.empty() ? name : name + " " + parameter.type);
+		}
+		if (parameters.empty() && !text.empty()) {
+			items.emplace_back(text);
 		}
 		result.SetValue(row, Value::LIST(LogicalType::VARCHAR, std::move(items)));
 	}
@@ -3572,6 +3596,7 @@ void RegisterAclPlatform(ExtensionLoader &loader, const shared_ptr<PolicyStore> 
 	};
 	scalar("acl_platform_caps", CapsType(), CapsFunc);
 	scalar("acl_platform_list", LogicalType::LIST(LogicalType::VARCHAR), ListFunc);
+	scalar("acl_platform_params", LogicalType::LIST(LogicalType::VARCHAR), ParamsFunc);
 	scalar("acl_platform_map", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR), MapFunc);
 	scalar("acl_platform_conditions", ConditionsType(), ConditionsFunc);
 	scalar("acl_platform_attributes", AttributesType(), AttributesFunc);

@@ -139,14 +139,14 @@ Policy views (the `policy` bundle; marked *c* - also a catalog admin, narrowed):
 | `relation_columns` *c* | catalog, relation, pos BIGINT, name, expr, nullable BOOLEAN |
 | `write_values` *c* | catalog, relation, verb (`insert` / `update`), pos BIGINT, column, expr - what a write sets by itself (spec 172) |
 | `schemas` *c* | catalog, path, phys_path, origin, comment, created_by |
-| `functions` *c* | catalog, name, kind, form, target, template, params VARCHAR[], comment, created_by |
+| `functions` *c* | catalog, name, kind, form, target, template, params VARCHAR[] (each `name [TYPE]`, read as the probes read the list; a stored list that does not read is one item, its text), comment, created_by |
 | `function_columns` *c* | catalog, function, kind, pos BIGINT, name, type, comment, nullable BOOLEAN |
 | `references` *c* | catalog, name, from_object, to_object, to_kind, expression, cardinality, optional BOOLEAN, join_method, comment, created_by |
 | `reference_columns` *c* | catalog, reference, pos BIGINT, side, column, param |
 | `keys` *c* | catalog, object, kind, pos BIGINT, column |
 | `roles` *c* | role, comment, session_script, session_on_error (spec 181; NULL to a catalog admin) |
 | `role_claims` | role, claim, value |
-| `grants` *c* | role, catalog, is_main BOOLEAN, caps, rls, rls_checked BOOLEAN, columns VARCHAR[] |
+| `grants` *c* | role, catalog, is_main BOOLEAN, caps, rls, rls_checked BOOLEAN, columns VARCHAR[] (a catalog grant states no columns since spec 158: an older build's stored list, shown whole) |
 | `schema_grants` *c* | role, catalog, schema_path, caps, inherited BOOLEAN, into, virtual_only BOOLEAN, comment |
 | `object_grants` *c* | role, catalog, object, caps, rls, rls_checked BOOLEAN, columns VARCHAR[] |
 | `admins` | role, scope, catalog (NULL = global) |

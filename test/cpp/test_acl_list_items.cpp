@@ -1,8 +1,8 @@
-// Spec 150 4e: a stored list's items (`SplitListItems`) are what duckdb's parser reads the same text as - a
-// differential over expression lists holding every literal and bracket the old comma counter misread (`[ ]`, `{ }`,
-// `$$…$$`, `E'…'`, comments, lambdas), and the `name = <mask>` form a grant stores: each name the text before the
-// first top-level `=`, each mask one expression duckdb reads as written. src/acl_list_items.cpp is compiled into this
-// test. Build + run via `GEN=ninja make test-cpp`.
+// Specs 150 4e / 195: the list readers on duckdb's tokens and parser. A grant's MASK items (`ReadMasks`: split at the
+// top-level commas of duckdb's tokens, each half read by duckdb's parser) are what duckdb reads each expression as -
+// a differential over expressions holding every literal and bracket a comma counter misreads (`[ ]`, `{ }`, `$$…$$`,
+// `E'…'`, lambdas); `SqlTokens` is duckdb's tokenizer as its parser runs it. src/acl_list_items.cpp is compiled into
+// this test. Build + run via `GEN=ninja make test-cpp`.
 
 #include "acl_test_util.hpp"
 
@@ -13,131 +13,84 @@
 using namespace acl_test;
 using duckdb::Parser;
 using duckdb::ParserOptions;
+using duckdb::acl::ReadMasks;
 using duckdb::acl::SplitDeclaredColumns;
-using duckdb::acl::SplitListItems;
+using duckdb::acl::SqlTokens;
 
 namespace {
 
-std::vector<std::string> Parsed(const std::string &list) {
-	std::vector<std::string> out;
+std::string Parsed(const std::string &expression) {
 	Parser parser(ParserOptions::Builtin());
-	for (auto &expression : parser.ParseExpressionList(list)) {
-		out.push_back(expression->ToString());
-	}
-	return out;
+	auto list = parser.ParseExpressionList(expression);
+	return list.size() == 1 ? list[0]->ToString() : "<" + std::to_string(list.size()) + " expressions>";
 }
 
-//! the items as duckdb's parser reads each one alone
-std::vector<std::string> SplitThenParsed(const std::string &list) {
-	std::vector<std::string> out;
-	for (auto &item : SplitListItems(list)) {
-		auto one = Parsed(item.text);
-		if (one.size() != 1) {
-			out.push_back("<" + std::to_string(one.size()) + " expressions in " + item.text + ">");
-			continue;
-		}
-		out.push_back(one[0]);
-	}
-	return out;
-}
-
-void Differential() {
-	const std::vector<std::string> lists = {
-	    "a, b",
-	    "coalesce(a, b), c",
-	    "['a', 'b'], {'k': 1, 'j': 2}",
-	    "[1, [2, 3]][1], d",
-	    "MAP {'a': 1, 'b': 2}, x",
-	    "list_transform(l, lambda x: x + 1), y",
-	    "list_transform(l, x -> x + 1), y",
-	    "'a,b', \"c,d\"",
-	    "x::DECIMAL(10, 2), y",
-	    "struct_pack(a := 1, b := 2), c",
-	    "CASE WHEN a = 1 THEN 'x,y' ELSE 'z' END, e",
-	    "a = 1, b >= 2, c",
-	    "(a, b), c",
-	    "{'k': [1, 2], 'j': {'n': (3, 4)}}, d",
-	    "'it''s, here', f",
-	    "$$x$$, y",
+void MaskDifferential() {
+	const std::vector<std::vector<std::string>> cases = {
+	    {"a", "b"},
+	    {"coalesce(a, b)", "c"},
+	    {"['a', 'b']", "{'k': 1, 'j': 2}"},
+	    {"[1, [2, 3]][1]", "d"},
+	    {"MAP {'a': 1, 'b': 2}", "x"},
+	    {"list_transform(l, lambda x: x + 1)", "y"},
+	    {"'a,b'", "\"c,d\""},
+	    {"x::DECIMAL(10, 2)", "y"},
+	    {"struct_pack(a := 1, b := 2)", "c"},
+	    {"CASE WHEN a = 1 THEN 'x,y' ELSE 'z' END", "e"},
+	    {"(a, b)", "c"},
+	    {"{'k': [1, 2], 'j': {'n': (3, 4)}}", "d"},
+	    {"'it''s, here'", "f"},
+	    {"$$x, y$$", "z"},
+	    {"E'a\\', b'", "w"},
 	};
-	for (auto &list : lists) {
-		auto expected = Parsed(list);
-		auto split = SplitThenParsed(list);
-		Check(split == expected, "split as duckdb parses: " + list);
-	}
-}
-
-void NamedItems() {
-	// what a grant stores: `name` or `name = <mask>`, the name the text before the first top-level `=`
-	auto items = SplitListItems("id, tags = ['a', 'b'], s = {'x': 9, 'y': 8}, odd name, note = a = b, "
-	                            "m = MAP {'k': 1}, \"a=b\", items[].price, f = list_filter(l, x -> x = 1)");
-	std::vector<std::pair<std::string, std::string>> got;
-	for (auto &item : items) {
-		got.emplace_back(item.has_value ? item.name : item.text, item.has_value ? item.value : "");
-	}
-	std::vector<std::pair<std::string, std::string>> want = {
-	    {"id", ""},       {"tags", "['a', 'b']"}, {"s", "{'x': 9, 'y': 8}"},
-	    {"odd name", ""}, {"note", "a = b"},      {"m", "MAP {'k': 1}"},
-	    {"\"a=b\"", ""},  {"items[].price", ""},  {"f", "list_filter(l, x -> x = 1)"},
-	};
-	Check(got == want, "names before the first top-level '=', masks as written");
-	for (auto &item : items) {
-		if (item.has_value) {
-			Check(Parsed(item.value).size() == 1, "one expression: " + item.value);
+	for (auto &items : cases) {
+		std::string text;
+		for (size_t i = 0; i < items.size(); i++) {
+			text += (i ? ", " : "") + std::string("c") + std::to_string(i) + " AS " + items[i];
 		}
+		auto masks = ReadMasks(text);
+		bool same = masks.size() == items.size();
+		for (size_t i = 0; same && i < items.size(); i++) {
+			same = masks[i].first == "c" + std::to_string(i) && masks[i].second == Parsed(items[i]);
+		}
+		Check(same, "masks read as duckdb parses each: " + text);
 	}
 }
 
-void Edges() {
-	Check(SplitListItems("").empty(), "an empty text has no item");
-	Check(SplitListItems(" , ,, ").empty(), "separators only have no item");
-	Check(SplitListItems("a,,b").size() == 2, "an empty item is left out");
-	bool open = false;
-	SplitListItems("a, b /* open", &open);
+bool MasksRefused(const std::string &text) {
+	try {
+		ReadMasks(text);
+	} catch (std::exception &) {
+		return true;
+	}
+	return false;
+}
+
+void MaskRefusals() {
+	Check(MasksRefused("a AS 1 2"), "two expressions in one item are refused");
+	Check(MasksRefused("a AS x(], b AS 1"),
+	      "a closer of another bracket leaves the item open: refused, never re-split");
+	Check(MasksRefused("a AS 1, a AS 2"), "a column masked twice is refused");
+	Check(MasksRefused("a AS 1 -- note"), "a comment is refused");
+	Check(MasksRefused("a AS 'open"), "an open literal is refused");
+	Check(MasksRefused("a.b AS 1"), "a qualified column is refused");
+	Check(ReadMasks("").empty() && ReadMasks(" , ").empty(), "no item, no mask");
+}
+
+void Tokens() {
+	bool open = false, comment = false;
+	auto tokens = SqlTokens("a, \"b,c\" -- note", &open, &comment);
+	Check(tokens.size() == 3 && tokens[2].text == "\"b,c\"" && !open && comment,
+	      "a quoted name is one token; a comment is noted");
+	SqlTokens("a, 'b", &open, &comment);
+	Check(open && !comment, "a text ending inside a literal is open");
+	SqlTokens("a /* x", &open, nullptr);
 	Check(open, "a text ending inside a comment is open");
-	open = false;
-	SplitListItems("a, 'b", &open);
-	Check(open, "a text ending inside a literal is open");
-	open = false;
-	SplitListItems("a, \"b", &open);
-	Check(open, "a text ending inside a quoted name is open");
-	open = true;
-	SplitListItems("a, b -- closed by the end", &open);
-	Check(!open, "a line comment to the end is not open");
-	Check(SplitListItems("a, b; c").size() == 2, "a ';' belongs to the item it stands in");
-	// an operator the tokenizer joins to `=` still splits the item, as the text reader split it
-	auto joined = SplitListItems("ssn=~ssn, x=@x, y >= 1");
-	Check(joined.size() == 3 && joined[0].name == "ssn" && joined[0].value == "~ssn" && joined[1].value == "@x" &&
-	          !joined[2].has_value,
-	      "`=~` / `=@` split the item; `>=` does not");
-}
-
-//! A text holding a comment is read as the builds before 4e read it: they stored a name holding `--` or `/*` as it is
-void StoredWithComment() {
-	bool comment = false;
-	auto items = SplitListItems("a--b, c", nullptr, &comment);
-	Check(comment && items.size() == 2 && items[0].text == "a--b" && items[1].text == "c",
-	      "a stored name holding -- is that name, not a and a comment");
-	items = SplitListItems("c, a/*b");
-	Check(items.size() == 2 && items[1].text == "a/*b", "a stored name holding /* is that name");
-	items = SplitListItems("-- x");
-	Check(items.size() == 1 && items[0].text == "-- x", "a list that is only a comment still names something");
-	items = SplitListItems("a = 1 -- note");
-	Check(items.size() == 1 && items[0].name == "a" && items[0].value == "1 -- note",
-	      "a stored comment stays in the item it stood in");
-	comment = true;
-	SplitListItems("a, '--', \"/*\"", nullptr, &comment);
+	SqlTokens("'--', \"/*\"", nullptr, &comment);
 	Check(!comment, "-- inside a literal and /* inside a quoted name are no comment");
-	// a literal the text reader did not know is read with it too - an older build stored `id, $$'$$, ssn, x'`, which
-	// it read inside the `'` it opened
-	items = SplitListItems("id, $$'$$, ssn, x'");
-	Check(items.size() == 2 && items[0].text == "id", "a $$ string is read as the text reader read it");
-	items = SplitListItems("id, E'\\'', ssn, x'");
-	Check(items.size() == 2, "an E'' string is read as the text reader read it");
-	Check(SplitListItems("id, `a,b`").size() == 3, "a backtick name is read as the text reader read it");
-	// a closer ends only the bracket it matches
-	items = SplitListItems("id, x(], ssn");
-	Check(items.size() == 2 && items[1].text == "x(], ssn", "a closer of another bracket does not end a (");
+	tokens = SqlTokens("main /* c */ . `t`");
+	Check(tokens.size() == 3 && tokens[1].text == "." && tokens[2].text == "`t`",
+	      "comments are no tokens; a backtick name is one");
 }
 
 //! spec 158: an object's declared list is a SELECT list read by duckdb's parser - `name`, `<expr> AS name`,
@@ -190,10 +143,9 @@ void DeclaredColumns() {
 } // namespace
 
 int main() {
-	Differential();
-	NamedItems();
-	Edges();
-	StoredWithComment();
+	MaskDifferential();
+	MaskRefusals();
+	Tokens();
 	DeclaredColumns();
 	if (failures) {
 		std::cout << failures << " FAILED\n";

@@ -7,6 +7,7 @@
 #include "acl_session_hooks.hpp"
 
 #include "acl_audit_pipeline.hpp"
+#include "acl_list_items.hpp"
 #include "acl_policy.hpp"
 
 #include "duckdb/common/enums/physical_operator_type.hpp"
@@ -246,34 +247,28 @@ struct NullSink : BaseTreeRenderer {
 	}
 };
 
-//! spec 155: whether the client's own text names `name` - an identifier or keyword token of it (or a part of one),
-//! never a string constant or a comment, compared in duckdb's ASCII fold
+//! spec 155: whether the client's own text names `name` - an identifier or keyword token of it, never a string
+//! constant or a comment, compared in duckdb's ASCII fold; spec 195: duckdb's tokens, a quoted one (`"…"`, a backtick
+//! name) without its quotes
 bool ClientWrote(const string &query, const string &name) {
 	if (name.empty() || query.empty()) {
 		return false;
 	}
 	auto want = StringUtil::Lower(name);
-	auto tokens = Parser::Tokenize(query);
-	for (idx_t index = 0; index < tokens.size(); index++) {
-		auto type = tokens[index].type;
-		if (type != SimplifiedTokenType::SIMPLIFIED_TOKEN_IDENTIFIER &&
-		    type != SimplifiedTokenType::SIMPLIFIED_TOKEN_KEYWORD) {
+	for (auto &token : SqlTokens(query)) {
+		if (token.type != TokenType::IDENTIFIER && token.type != TokenType::KEYWORD) {
 			continue;
 		}
-		auto start = tokens[index].start;
-		auto end = index + 1 < tokens.size() ? tokens[index + 1].start : query.size();
-		auto text = query.substr(start, end - start);
-		StringUtil::Trim(text);
-		if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
-			if (StringUtil::Lower(StringUtil::Replace(text.substr(1, text.size() - 2), "\"\"", "\"")) == want) {
-				return true;
+		auto &text = token.text;
+		auto written = text;
+		for (auto quote : {'"', '`'}) {
+			if (text.size() >= 2 && text.front() == quote && text.back() == quote) {
+				auto doubled = string(2, quote);
+				written = StringUtil::Replace(text.substr(1, text.size() - 2), doubled, string(1, quote));
 			}
-			continue;
 		}
-		for (auto &part : StringUtil::Split(text, '.')) {
-			if (StringUtil::Lower(part) == want) {
-				return true;
-			}
+		if (StringUtil::Lower(written) == want) {
+			return true;
 		}
 	}
 	return false;

@@ -464,23 +464,25 @@ with `to_kind` `relation` (default) or `function`, `args` the substitution text 
 ## Roles
 
 ```
-CREATE [OR REPLACE] ROLE [IF NOT EXISTS] <role> [CLAIMS (<name> = '<value>', …) | CLAIMS '<name>=<value>,…']
-ALTER ROLE <role> SET CLAIMS (<name> = '<value>', …) | '<name>=<value>,…'
+CREATE [OR REPLACE] ROLE [IF NOT EXISTS] <role> [CLAIMS (<name> = '<value>', …) | CLAIMS '<name> = <value>, …']
+ALTER ROLE <role> SET CLAIMS (<name> = '<value>', …) | '<name> = <value>, …'
 ALTER ROLE <role> SET COMMENT '<text>'
 ALTER ROLE <role> SET SESSION SCRIPT '<sql>' [ON ERROR FAIL SESSION | CONTINUE]   -- spec 181: Session scripts
 ALTER ROLE <role> DROP SESSION SCRIPT
 DROP ROLE [IF EXISTS] <role>
 ```
 
-In the list form a claim's name is one word or a quoted name (`"custom:tenant"`, `"tenant id"`) holding no `=`, `,`,
-quote or parenthesis. A value is a word, words joined by `.`, a signed number (`-1`), or a quoted literal
-(`'eu-west'`), which may hold `,`, `=` or `'` (doubled). Anything else is quoted: a bare `custom:tenant` or `eu-west`
-is refused, and so is a value written `E'…'` or `$$…$$`. A comment inside the list is ignored, and an empty item is
-none. A quoted name is the name it quotes (`"tenant id"` is the claim `tenant id`) and has no space at its ends. In
-the quoted csv form a value with a comma is written in quotes of its own: `CLAIMS 'tenant=''a,b'''`. In every form,
-the function forms too, each item names its claim, once in any case (`tenant = 'a', TENANT = 'b'` is refused), a name
-holds no quote or parenthesis, a quoted value is one literal (`'tenant=''a'' b'` is refused), and an unquoted one
-holds no quote or parenthesis (`'tenant=a''b,unit=c'` is refused - it would have read one claim).
+In the list form a claim's name is one word or a quoted name (`"custom:tenant"`, `"tenant id"`). A value is a word,
+words joined by `.`, a signed number (`-1`), or a quoted literal (`'eu-west'`), which may hold `,`, `=` or `'`
+(doubled). Anything else is quoted: a bare `custom:tenant` or `eu-west` is refused, and so is a value written `E'…'`
+or `$$…$$`. A comment inside the list is ignored, and an empty item is none. A quoted name is the name it quotes,
+whatever it holds (`"tenant id"` is the claim `tenant id`, `" t "` keeps its spaces).
+
+The quoted form and the function forms (`claims_csv` below) take the same items as a text, which duckdb's parser reads
+as a SET list (spec 195): `CLAIMS '"custom:tenant" = ''acme'', unit = eu'`. In that text a name is quoted as duckdb
+quotes an identifier, and a value is a string literal, a number, `true` / `false` or a name (words joined by `.`).
+Anything else is refused, naming the claim: `eu-west` (it reads as a subtraction), `NULL`, a call, an empty item, a
+comment. In every form each item names its claim once, in any case (`tenant = 'a', TENANT = 'b'` is refused).
 
 A role is an internal name that grants attach to. Its claims are defaults: they are what
 `acl_claim('<name>')` answers under the bare `ACL ROLE "r"` form, and under a token they fill in only
@@ -491,7 +493,7 @@ list. Dropping a role takes its grants, object capabilities, admin scope and map
 ```sql
 ACL ADMIN CREATE ROLE analyst CLAIMS (tenant = 'acme');
 ACL ADMIN CREATE ROLE IF NOT EXISTS analyst;
-ACL ADMIN ALTER ROLE analyst SET CLAIMS 'tenant=globex';
+ACL ADMIN ALTER ROLE analyst SET CLAIMS 'tenant = globex';
 ACL ADMIN DROP ROLE IF EXISTS nobody;
 ```
 

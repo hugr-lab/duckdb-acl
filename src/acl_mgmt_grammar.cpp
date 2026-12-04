@@ -642,10 +642,10 @@ string ValueTextOf(PEGTransformer &transformer, ParseResult &result, const char 
 vector<reference<ParseResult>> ListEntries(ParseResult &result);
 
 //! `AclClaims <- AclClaimItems / AclParenList / AclQuotedValue` into argument `arg` (spec 150 4d): the claims as the
-//! csv the admin functions read (`ParseClaims`, the one reader of a list's text - the quoted form and the function
-//! forms): `AclClaimItems <- '(' AclClaimEntry AclClaimMore* ')'`, each `AclClaimItem <- AclAttrName '=' AclValue` -
-//! the name as an attribute's (the claim RLS reads), the value a word, words joined by `.`, a signed number or quoted,
-//! as written; an empty item none. The quoted form is that csv as it stands
+//! text the admin functions read (`ReadClaims`, spec 195: duckdb's SET list - the quoted form and the function forms):
+//! `AclClaimItems <- '(' AclClaimEntry AclClaimMore* ')'`, each `AclClaimItem <- AclAttrName '=' AclValue` - the name
+//! as an attribute's (the claim RLS reads), written quoted; the value a word, words joined by `.`, a signed number or
+//! quoted, as written, written as a string literal; an empty item none. The quoted form is that text as it stands
 void ClaimsInto(PEGTransformer &transformer, ParseResult &result, idx_t arg, MgmtParseData &data) {
 	auto &node = Strip(result);
 	if (node.Name() == "AclParenList") {
@@ -667,30 +667,18 @@ void ClaimsInto(PEGTransformer &transformer, ParseResult &result, idx_t arg, Mgm
 		span.resolved = true;
 		span.text = entry.value;
 		data.spans.push_back(std::move(span));
-		ParseClaims(entry.value); // refused at parse, the batch whole - not at its call, after the calls before it
+		ReadClaims(entry.value); // refused at parse, the batch whole - not at its call, after the calls before it
 		return;
 	}
 	vector<string> entries;
 	for (auto &item : ListEntries(node)) {
 		auto &claim = item.get().Cast<ListParseResult>();
 		auto name = AttrNameOf(transformer, claim.GetChild(0), "a claim", data);
-		auto trimmed = name;
-		StringUtil::Trim(trimmed);
-		if (trimmed != name) {
-			// the csv's reader trims a name: `" t "` would be the claim `t`
-			throw BinderException("acl admin: a claim's name has no space at its ends, got \"%s\"", name);
-		}
-		// the csv's reader splits at the first `=` and at a `,` outside quotes and parentheses: a name holding one of
-		// them would be read back as other claims than written
-		if (name.find_first_of("=,'\"()") != string::npos) {
-			throw BinderException("acl admin: a claim's name holds no =, comma, quote or parenthesis, got \"%s\"",
-			                      name);
-		}
 		auto value = ValueTextOf(transformer, claim.GetChild(2), "a claim's value", data);
-		entries.push_back(name + "='" + StringUtil::Replace(value, "'", "''") + "'");
+		entries.push_back(SQLQuotedIdentifier::ToString(name) + " = " + SQLString::ToString(value));
 	}
-	auto csv = StringUtil::Join(entries, ",");
-	ParseClaims(csv); // what the call will read: a claim named twice refused here, the batch whole
+	auto csv = StringUtil::Join(entries, ", ");
+	ReadClaims(csv); // what the call will read: a claim named twice refused here, the batch whole
 	data.args[arg] = Value(csv);
 }
 
@@ -2693,7 +2681,7 @@ string UserClaimsJson(PEGTransformer &transformer, ParseResult &result, MgmtPars
 	auto csv = data.args[slot].IsNull() ? string() : data.args[slot].ToString();
 	data.args.pop_back();
 	string out;
-	for (auto &claim : ParseClaims(csv)) {
+	for (auto &claim : ReadClaims(csv)) {
 		out += (out.empty() ? "" : ",") + JsonQuote(claim.first) + ":" + JsonQuote(claim.second);
 	}
 	return "{" + out + "}";
