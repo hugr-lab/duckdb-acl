@@ -163,6 +163,10 @@ INSERT INTO store.acl.issuers VALUES ('test/idp/rs', '{"keys":[{"kty":"oct","k":
 statement ok
 INSERT INTO store.acl.issuers VALUES ('test/idp/a', NULL, '', 'RS256', 'roles', NULL, NULL, NULL, NULL);
 
+# spec 196: v16's audiences separated by commas, and a role claim holding a quote - the step writes JSON arrays
+statement ok
+INSERT INTO store.acl.issuers VALUES ('test/idp/c', NULL, 'api://c1, api://c2,', 'RS256', 'realm"x', NULL, NULL, NULL, NULL);
+
 statement ok
 CREATE TABLE store.acl.role_mappings("issuer" VARCHAR, "source" VARCHAR, "external_value" VARCHAR, "role" VARCHAR, PRIMARY KEY ("issuer", "source", "external_value", "role"));
 
@@ -209,12 +213,19 @@ query IIII
 SELECT name, url, secret_service, secret FROM store.acl.issuers ORDER BY name;
 ----
 test/idp/a	test/idp/a	NULL	NULL
+test/idp/c	test/idp/c	NULL	NULL
 test/idp/rs	test/idp/rs	NULL	NULL
 
+# spec 196: a client's lists are JSON arrays, as every writer stores them
 query IIIIIIII
 SELECT name, issuer, audiences, roles_from, attributes, client_id, flows, implicit FROM store.acl.clients WHERE name = 'test/idp/rs';
 ----
-test/idp/rs	test/idp/rs	api://acl-test	roles	{"tid": "tenant"}	door-app	password	true
+test/idp/rs	test/idp/rs	["api://acl-test"]	["roles"]	{"tid": "tenant"}	door-app	["password"]	true
+
+query TTT
+SELECT audiences, roles_from, acl_platform_list(roles_from)[1] FROM store.acl.clients WHERE name = 'test/idp/c';
+----
+["api://c1","api://c2"]	["realm\"x"]	realm"x
 
 query I
 SELECT count(*) FROM duckdb_columns() WHERE database_name = 'store' AND schema_name = 'acl'

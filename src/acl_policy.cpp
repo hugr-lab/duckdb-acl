@@ -218,8 +218,8 @@ idx_t TablePolicy::EstimatedBytes() const {
 			bytes += TextBytes(name) + 32; // a node of the set
 		}
 	};
-	for (auto *text : {&phys, &canonical, &rls, &query, &invoker_query, &invoker_shape, &versions, &wrap_sql,
-	                   &returning_refused, &distinct_guard}) {
+	for (auto *text : {&phys, &canonical, &rls, &query, &invoker_query, &invoker_before, &invoker_after, &versions,
+	                   &wrap_sql, &returning_refused, &distinct_guard}) {
 		bytes += text->capacity();
 	}
 	for (auto &item : projection) {
@@ -263,6 +263,34 @@ string TablePolicy::ReadFrom() const {
 //! That failure is silent and total, so it is checked for rather than assumed: two independent
 //! devices agreeing on 64 bits means the device is deterministic, and a credential from it would be
 //! guessable by anyone with the same toolchain. Refusing to mint beats minting that.
+bool LegacyPrincipalView(const string &view_sql) {
+	if (!StringUtil::Contains(StringUtil::Lower(view_sql), "__acl_")) {
+		return false; // a prefilter: the names those builds wrote all start so
+	}
+	unique_ptr<SQLStatement> statement;
+	try {
+		Parser parser(ParserOptions::Builtin());
+		parser.ParseQuery(view_sql);
+		if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+			return false;
+		}
+		statement = std::move(parser.statements[0]);
+	} catch (std::exception &) {
+		return false; // no body of those builds: its read refuses at bind
+	}
+	auto &node = *statement->Cast<SelectStatement>().node;
+	for (auto &entry : node.cte_map.map) {
+		auto name = StringUtil::Lower(entry.first.GetIdentifierName());
+		for (string prefix : {"__acl_read_", "__acl_probe_"}) {
+			if (StringUtil::StartsWith(name, prefix) && name.size() > prefix.size() &&
+			    name.find_first_not_of("0123456789", prefix.size()) == string::npos) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 string MintRandomHex(idx_t bytes) {
 	std::random_device source;
 	{
@@ -1316,7 +1344,7 @@ vector<std::pair<string, int64_t>> PolicyStore::SessionCountsByDoor() {
 	return Tally(string(), false).by_door;
 }
 
-void PolicyStore::NoteSessionDrain(const string &id, const string &stream) {
+void PolicyStore::NoteSessionDrain(const string &id, const string &stream, uint64_t text_hash) {
 	if (id.empty()) {
 		return;
 	}
@@ -1324,20 +1352,22 @@ void PolicyStore::NoteSessionDrain(const string &id, const string &stream) {
 	for (auto &entry : sessions) {
 		if (entry.second.id == id) {
 			entry.second.drain_stream = stream;
+			entry.second.drain_text_hash = text_hash;
 			return;
 		}
 	}
 }
 
-string PolicyStore::TakeSessionDrain(const string &handle) {
+std::pair<string, uint64_t> PolicyStore::TakeSessionDrain(const string &handle) {
 	lock_guard<mutex> guard(lock);
 	auto entry = sessions.find(handle);
 	if (entry == sessions.end()) {
-		return string();
+		return {};
 	}
-	auto stream = std::move(entry->second.drain_stream);
+	std::pair<string, uint64_t> drain(std::move(entry->second.drain_stream), entry->second.drain_text_hash);
 	entry->second.drain_stream.clear();
-	return stream;
+	entry->second.drain_text_hash = 0;
+	return drain;
 }
 
 bool PolicyStore::SetSessionTrace(const string &id, const string &name, const string &value) {

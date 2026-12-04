@@ -85,8 +85,11 @@ string DiscoveryLocation(const string &url);
 
 // --- the stored shapes ---------------------------------------------------------------------------
 
-//! A stored list: a JSON array of strings, or (the v16 shape a migrated catalog carries) a csv
-vector<string> ParseStoredList(const string &text);
+//! A stored list of the policy: a JSON array of strings (our writers' `StoredList`), '' none; any other text refuses
+vector<string> ReadStoredList(const string &text);
+//! spec 196: a list in an `oidc_issuer` / `oidc_client` secret's field (`ALGS`, `AUDIENCES`) - the service's string as
+//! a person writes it: a JSON array, or values separated by commas
+vector<string> SecretFieldList(const string &text);
 string StoredList(const vector<string> &values);
 //! A stored attribute list: a JSON array of {"name","paths"|"constant"}, or the v16 claim map
 //! {"<jwt path>": "<name>"}

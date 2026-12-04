@@ -298,7 +298,7 @@ PolicyStore::ResolvedIssuer PolicyStore::ResolveIssuer(const IdentityIssuer &iss
 		NoteDenyReason(Reason::POLICY_ERROR);
 		Reject("the secret of issuer \"" + issuer.name + "\" carries both KEYS and KEYS_FROM");
 	}
-	for (auto &alg : ParseStoredList(Field(fields, "algs"))) {
+	for (auto &alg : SecretFieldList(Field(fields, "algs"))) {
 		out.algs.insert(alg);
 	}
 	if (!out.keys_json.empty() || !out.keys_from.empty()) {
@@ -327,7 +327,7 @@ PolicyStore::ResolvedClient PolicyStore::ResolveClient(const IdentityClient &cli
 		Reject("the secret of client \"" + client.name + "\" (" + client.secret_service + "." + client.secret +
 		       ") cannot be read");
 	}
-	auto audiences = ParseStoredList(Field(fields, "audiences"));
+	auto audiences = SecretFieldList(Field(fields, "audiences"));
 	auto client_id = Field(fields, "client_id");
 	if ((!audiences.empty() && !client.audiences.empty()) || (!client_id.empty() && !client.client_id.empty())) {
 		NoteDenyReason(Reason::POLICY_ERROR);

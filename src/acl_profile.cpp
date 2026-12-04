@@ -856,9 +856,11 @@ static constexpr const char *WRITE_GUARD_OPEN = "\n/* acl:guard:";
 static constexpr const char *WRITE_GUARD_CLOSE = " */";
 static constexpr idx_t WRITE_GUARD_KEY = 32;
 
-string WriteGuardKey(const string &read) {
+string WriteGuardKey(const GuardRead &read) {
+	// spec 196: the kind and the object are part of what the read is - the same text of two kinds is two entries
+	auto what = std::to_string(static_cast<int>(read.kind)) + '\x1f' + read.object + '\x1f' + read.sql;
 	unsigned char hash[32];
-	mbedtls_sha256(reinterpret_cast<const unsigned char *>(read.data()), read.size(), hash, 0);
+	mbedtls_sha256(reinterpret_cast<const unsigned char *>(what.data()), what.size(), hash, 0);
 	static constexpr const char *HEX = "0123456789abcdef";
 	string key;
 	for (idx_t i = 0; i < WRITE_GUARD_KEY / 2; i++) {
@@ -924,9 +926,9 @@ void WriteGuardPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOpe
 		return; // no statement running (ExtractPlan), or one no decision marked
 	}
 	auto store = static_cast<WriteGuardInfo &>(*input.info).store.lock();
-	vector<string> reads;
+	vector<GuardRead> reads;
 	for (auto &key : state->guard_keys) {
-		string read;
+		GuardRead read;
 		if (!store || !store->write_guards.Find(key, read)) {
 			throw BinderException("acl: this statement's decision is no longer known - run it again");
 		}
@@ -935,15 +937,11 @@ void WriteGuardPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOpe
 	for (auto &read : reads) {
 		// spec 164: a call's probe (its caller's arguments NULL) refuses only a name it cannot resolve - an untyped
 		// NULL may leave an overload or an UNNEST without a type, which says nothing about scope
-		bool names_only = StringUtil::StartsWith(read, WRITE_GUARD_NAMES_ONLY);
-		string distinct; // spec 158 stage 2: the object whose list must read no name twice
-		if (StringUtil::StartsWith(read, WRITE_GUARD_DISTINCT)) {
-			auto end = read.find('\n');
-			distinct = read.substr(strlen(WRITE_GUARD_DISTINCT), end - strlen(WRITE_GUARD_DISTINCT));
-		}
+		bool names_only = read.kind == GuardRead::Kind::NAMES_ONLY;
+		bool distinct = read.kind == GuardRead::Kind::DISTINCT; // spec 158 stage 2: its object reads no name twice
 		// a statement of its own: no name of the write is in scope to bind a name the source lost to
 		Parser parser(ParserOptions::Builtin());
-		parser.ParseQuery(read);
+		parser.ParseQuery(read.sql);
 		try {
 			auto binder = Binder::CreateBinder(input.context);
 			binder->Bind(*parser.statements[0]);
@@ -952,10 +950,10 @@ void WriteGuardPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOpe
 			if (names_only && !NameNotFound(error)) {
 				continue;
 			}
-			if (!distinct.empty() && StringUtil::Contains(error.RawMessage(), "duplicate names")) {
+			if (distinct && StringUtil::Contains(error.RawMessage(), "duplicate names")) {
 				throw BinderException("acl: the object %s reads a column name twice - its list's star and another "
 				                      "column share it (acl_check_catalog names it)",
-				                      distinct);
+				                      read.object);
 			}
 			auto info = error.ExtraInfo();
 			info.erase("position"); // an offset into the read, not into the client's text

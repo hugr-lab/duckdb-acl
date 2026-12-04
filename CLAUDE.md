@@ -474,6 +474,17 @@ reader - `WrittenNameEnd` (a backtick name and a comment between parts now writt
 (`ParseColumnList` … `StoresBare`, `SplitListItems`, `acl_field_paths.hpp`) gone; `platform.functions.params` by
 `acl_platform_params` (`StoredParameters`), a catalog grant's stored COLUMNS shown whole. Test
 `acl_written_text_readers.test`.
+**Spec 196 - our own generated SQL, carried as data** (spec 193's third group): a guard read is a `GuardRead`
+(kind `READ` / `NAMES_ONLY` / `DISTINCT`, object, sql; the key hashes all three - no `-- acl:` header lines); a principal's
+view keeps the grants' wrapping in two halves (`TablePolicy::invoker_before` / `invoker_after`, `GrantOverParts`) and the
+reader's read goes between them (no search, no "could not be composed"); `LegacyPrincipalView` reads the root's CTE names
+on duckdb's parse; a quack drain's note carries the hash of the text it was decided in (`NoteDrain` in the override, the
+completion hook compares hashes); a session script's statements are located on duckdb's tokens (`;` is a `TERMINATOR`);
+the schema and migration statements are parts (`AclSchemaPart` / `AclSchemaStatement`, written by gen_schema.py,
+`RenderSchemaStatement`); the policy's stored lists are JSON only (`ReadStoredList`; the v17 step writes JSON) and a
+secret's `ALGS` / `AUDIENCES` its own reader (`SecretFieldList`); a mask expression carries its offset (`ReadMasks`'
+`written`); the listing's relation scope is built with its qualifier. Kept: the guard keys at the end of a statement's
+text (the one carrier through every execution). Test `acl_generated_sql_readers.test`.
 **Spec 084**: the doors' registry (`Servers()`) is never destroyed - a door's connections hold its
 instance, and a static map tore the instance down among the static destructors (an attached quack
 client's curl destructor on a dead mutex, abort); at exit an `atexit` stops accepting, nothing more,
@@ -950,7 +961,7 @@ is named as if spliced (`acl_carrier_names.test`).
 **Spec 164 — a call with the caller's arguments is bound alone too**: `ProbeCall` builds a non-closed table function call
 (spec 163) with its non-spliceable arguments NULL - template or alias target, plus the grant's wrapper - and adds it to the
 statement's guards (spec 159), so a name its template or policy lost refuses instead of binding to the caller's columns;
-the probe refuses only a name not found (`WRITE_GUARD_NAMES_ONLY` - an untyped NULL may fail an overload), and a system
+the probe refuses only a name not found (a `NAMES_ONLY` guard - an untyped NULL may fail an overload), and a system
 table function is not probed. Test `acl_call_bound_alone.test`.
 
 **Spec 165 — a call in a principal's view keeps its probe** (superseded by spec 169: the probe is the reader's
@@ -961,7 +972,7 @@ principal's `CREATE VIEW` stores `relations.query` (schema v26, min_reader 26) -
 qualified to its canonical virtual key by the author's reading (`QualifyWrittenNames` with `ViewNameReading`; a
 session temp refused, a virtual function call must name its catalog) - beside `view_sql`, the author's resolution,
 now the view's SHAPE only (the write-time probes, types, a grant's RLS / MASK over it, the check, lineage). At read
-the resolver gives `TablePolicy::invoker_query` / `invoker_shape`, and the rewriter's `InvokerRead` rewrites the
+the resolver gives `TablePolicy::invoker_query` / `invoker_before` / `invoker_after`, and the rewriter's `InvokerRead` rewrites the
 query under the reader's grants (canonical names checked, USE and CTE scope cleared, a cycle or nesting past 16
 refused) and puts it in place of the shape inside the reader's grant wrapping on the view. A refusal inside names
 the outermost view (`reads what this principal may not read`). Reading needs `select` on the view AND the reader's
@@ -994,7 +1005,7 @@ Stage 2: one star in an object's list (`*`, `EXCLUDE` / `REPLACE` / `RENAME`, `C
 written (`ObjectListSelect`), the grant over it as over a live object (`GrantOver`, masks cast by `StarCastKey`),
 listings from the snapshot (`object_columns`, write / ANALYZE), read-only. A name read twice (a subquery suffixes it,
 `ssn_1`, past a grant's mask) fails closed: `DuplicateName` where the list or its source is written, a guard per read
-(`DistinctNamesGuard`: `… UNION ALL BY NAME …`, first line `WRITE_GUARD_DISTINCT`), the check's `column_duplicate`.
+(`DistinctNamesGuard`: `… UNION ALL BY NAME …`, a `DISTINCT` guard), the check's `column_duplicate`.
 Test `acl_object_list_star.test`.
 
 **Spec 172 — values an object computes on a write**: `ON INSERT SET (…)` / `ON UPDATE SET (…)` on `CREATE VIRTUAL

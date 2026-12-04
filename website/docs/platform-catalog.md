@@ -128,7 +128,9 @@ Every column is typed - no packed JSON or csv. A capability set is `caps STRUCT(
 "insert" BOOLEAN, "update" BOOLEAN, "delete" BOOLEAN, "merge" BOOLEAN, "create" BOOLEAN, "drop"
 BOOLEAN, "temp" BOOLEAN, "explain" BOOLEAN, secrets BOOLEAN, lineage BOOLEAN, ingest BOOLEAN, manage BOOLEAN)` (NULL = unstated:
 on a catalog grant every data capability, on an object grant inherited); a list is `VARCHAR[]`. The listing
-of a view and `DESCRIBE platform.<view>` agree column for column.
+of a view and `DESCRIBE platform.<view>` agree column for column. A stored row the policy does not read (a client's
+list that is no JSON array, a function's parameters that do not parse) is listed as one item, its text - a listing
+neither fails on it nor hides it.
 
 Policy views (the `policy` bundle; marked *c* - also a catalog admin, narrowed):
 

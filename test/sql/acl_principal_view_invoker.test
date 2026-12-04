@@ -194,7 +194,8 @@ ACL ROLE "outsider" SELECT * FROM home.us_ids;
 ----
 the view "c.home.us_ids" reads what this principal may not read
 
-# --- review: a view grant's mask holding the view's shape text leaves no way to tell the read - refused ------------
+# --- a view grant's mask holding the view's shape text is a mask like any other: the reader's read goes where the
+# grants put the shape (spec 196: the wrapping is kept in two halves, nothing looked for - spec 169 refused it) -------
 
 statement ok
 ACL ADMIN CREATE ROLE m; GRANT CATALOG c TO ROLE m MAIN; GRANT SCHEMA c.home TO ROLE m;
@@ -202,10 +203,12 @@ ACL ADMIN CREATE ROLE m; GRANT CATALOG c TO ROLE m MAIN; GRANT SCHEMA c.home TO 
 statement ok
 ACL ADMIN GRANT VIEW c.home.cards TO ROLE m MASK (ssn AS (SELECT max(ssn) FROM (SELECT id, ssn FROM phys.lake.people AS people) AS q));
 
-statement error
-ACL ROLE "m" SELECT * FROM home.cards;
+query IT
+ACL ROLE "m" SELECT * FROM home.cards ORDER BY id;
 ----
-could not be composed
+1	333-33-3333
+2	333-33-3333
+3	333-33-3333
 
 # --- review: a view only reads - a data-modifying CTE in it is refused ---------------------------------------------
 

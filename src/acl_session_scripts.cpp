@@ -8,6 +8,7 @@
 
 #include "acl_session_scripts.hpp"
 #include "acl_policy_catalog.hpp"
+#include "acl_list_items.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
@@ -293,6 +294,11 @@ struct ScriptRun {
 ScriptRun RunScript(Connection &con, const string &sql) {
 	ScriptRun run;
 	try {
+		// spec 196: where each statement starts, on duckdb's tokens - the iterator tokenizes the script once, before
+		// any statement runs, and gives each statement its slice from where the one before ended, past a
+		// separator-only `;`
+		auto tokens = SqlTokens(sql);
+		idx_t next = 0;
 		auto statements = con.context->IterateStatements(sql);
 		idx_t cursor = 0;
 		bool more = statements.Peek();
@@ -302,10 +308,26 @@ ScriptRun RunScript(Connection &con, const string &sql) {
 			if (!statement) {
 				continue;
 			}
-			// the parser hands each statement its own text, located from 0: found in the script after the one before
-			auto found = sql.find(statement->query, cursor);
-			idx_t start = found == string::npos ? cursor : found;
-			cursor = start + statement->query.size();
+			while (next < tokens.size() && tokens[next].offset < cursor) {
+				next++;
+			}
+			// a separator-only run is `;`s and the comments between them; a comment after its last `;` is the
+			// statement's own
+			for (auto scan = next; scan < tokens.size(); scan++) {
+				auto &token = tokens[scan];
+				bool separator = token.type == TokenType::TERMINATOR;
+				if (!separator && token.type != TokenType::COMMENT) {
+					break;
+				}
+				if (separator) {
+					cursor = token.offset + token.length;
+					next = scan + 1;
+				}
+			}
+			idx_t start = cursor;
+			if (sql.compare(start, statement->query.size(), statement->query) == 0) {
+				cursor += statement->query.size();
+			} // else a statement a parser override composed: its place is where the cursor stands
 			while (start < sql.size() && StringUtil::CharacterIsSpace(sql[start])) {
 				start++;
 			}

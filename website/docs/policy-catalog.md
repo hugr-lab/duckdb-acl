@@ -154,7 +154,7 @@ another engine. The shipped steps are:
 | `v14` | 072 | adds the function categories, seeded |
 | `v15` | 085 | adds the resource groups |
 | `v16` | 093 | adds the cluster profile; stamps `min_reader_version` 15 |
-| `v17` | 095 | rebuilds `issuers` (name, URL, secret), adds `clients`, scopes `role_mappings`; each issuer becomes the short form (an issuer named by its URL and its implicit client); keys, algs, `jwks_uri` and `client_secret` are **dropped** - an issuer that relied on them needs an `oidc_issuer` / `oidc_client` secret or reads its keys by discovery; an audience `*` no longer means "any" |
+| `v17` | 095 | rebuilds `issuers` (name, URL, secret), adds `clients`, scopes `role_mappings`; each issuer becomes the short form (an issuer named by its URL and its implicit client); keys, algs, `jwks_uri` and `client_secret` are **dropped** - an issuer that relied on them needs an `oidc_issuer` / `oidc_client` secret or reads its keys by discovery; an audience `*` no longer means "any"; a client's lists are JSON arrays (spec 196 - the policy reads no other form) |
 | `v18` | 096 | adds `is_default` to `resource_groups` (the default group); keeps `min_reader_version` 17 |
 | `v19` | 099 | adds `alias_types` / `enum_types` to `relations` and the `relation_types` facts (empty until an object is written or `ANALYZE`d - `acl_check_catalog` reports `types_stale` until then); keeps `min_reader_version` 18 |
 | `v20` | 116 | names may hold a quoted part and compare case-insensitively; refuses case collisions; stamps `min_reader_version` 20 |

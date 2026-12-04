@@ -1105,7 +1105,7 @@ string QualifyWrittenNames(const string &text, const std::function<vector<string
 }
 
 string QualifiedBodyTables(DatabaseInstance &db, const string &text, bool select,
-                           const vector<string> &item_expressions, vector<string> *unwritable) {
+                           const vector<std::pair<idx_t, string>> &item_expressions, vector<string> *unwritable) {
 	static constexpr const char *PREFIX = "SELECT ";
 	Connection con(db);
 	vector<std::tuple<idx_t, idx_t, string>> replacements;
@@ -1130,16 +1130,10 @@ string QualifiedBodyTables(DatabaseInstance &db, const string &text, bool select
 		if (qualify(text, 0, select) || item_expressions.empty()) {
 			return;
 		}
-		// a list that is no select list as a whole (a path `items[].price`, a NULL mark): each item's expression where
-		// it is written, in order
-		idx_t from = 0;
+		// a list that is no select list as a whole (a grant's MASK): each item's expression where it is written - its
+		// offset the reader's (spec 196)
 		for (auto &expression : item_expressions) {
-			auto at = text.find(expression, from);
-			if (at == string::npos) {
-				continue;
-			}
-			qualify(expression, at, false);
-			from = at + expression.size();
+			qualify(expression.second, expression.first, false);
 		}
 	});
 	if (unwritable) {

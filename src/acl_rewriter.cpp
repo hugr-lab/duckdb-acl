@@ -1840,7 +1840,7 @@ private:
 
 	unique_ptr<TableRef> ReadRef(unique_ptr<SelectStatement> select_stmt, const Identifier &alias,
 	                             vector<Identifier> column_aliases, unique_ptr<SampleOptions> sample) {
-		guards.push_back(select_stmt->ToString());
+		Guard(GuardRead::Kind::READ, select_stmt->ToString());
 		auto sub = make_uniq<SubqueryRef>(std::move(select_stmt), alias);
 		sub->column_name_alias = std::move(column_aliases);
 		sub->sample = std::move(sample);
@@ -2868,17 +2868,8 @@ private:
 					// spec 169: a principal's view is read under the reader's grants - its query, rewritten here, in
 					// place of its shape inside what the reader's grants on the view wrapped it in
 					auto read = InvokerRead(policy.canonical.empty() ? key : policy.canonical, policy.invoker_query);
-					auto shape = "(" + policy.invoker_shape + ")";
-					auto at = policy.query.find(shape);
-					if (policy.query == policy.invoker_shape) {
-						policy.query = read;
-					} else if (at != string::npos && policy.query.find(shape, at + 1) == string::npos) {
-						// once: the wrapping's FROM always holds it, so a second (a mask's text) leaves no way to
-						// tell which is the read - refused, never the author's shape run for the reader
-						policy.query.replace(at, shape.size(), "(" + read + ")");
-					} else {
-						Deny(Reason::POLICY_ERROR, "the read of the view " + Shown(key) + " could not be composed");
-					}
+					// spec 196: between the halves the grants wrapped the shape in - never looked for in the text
+					policy.query = policy.invoker_before + read + policy.invoker_after;
 				}
 			} else {
 				base.at_clause = VersionedAt(key, policy, std::move(base.at_clause));
@@ -3023,7 +3014,7 @@ private:
 				// a closed call (spec 159): a name of the template's or the grant's that its source lost refuses
 				// instead of binding to the caller's columns. A system table function's columns are fixed: nothing to
 				// lose there
-				guards.push_back(string(WRITE_GUARD_NAMES_ONLY) + ProbeCall(ref, leaf, policy, alias)->ToString());
+				Guard(GuardRead::Kind::NAMES_ONLY, ProbeCall(ref, leaf, policy, alias)->ToString());
 			}
 
 			if (policy.subquery_form) {
@@ -3053,7 +3044,7 @@ private:
 			WrapWithGrantPolicy(ref, policy, alias);
 			if (closed && ref->type == TableReferenceType::SUBQUERY) {
 				auto &sub = ref->Cast<SubqueryRef>();
-				guards.push_back(sub.subquery->ToString()); // spec 159: bound alone first
+				Guard(GuardRead::Kind::READ, sub.subquery->ToString()); // spec 159: bound alone first
 			}
 			if (!column_aliases.empty()) {
 				ref->column_name_alias = std::move(column_aliases);
@@ -3136,9 +3127,8 @@ private:
 					}
 					Note(dml_target_name, "ingest");
 					if (trail) {
-						trail->detail = "drain";
+						trail->detail = "drain"; // spec 196: the override notes it on the session with its text
 					}
-					store.NoteSessionDrain(principal.session, principal.ingest_stream);
 					return;
 				}
 			}
@@ -3699,7 +3689,7 @@ private:
 					SourceAt(*setop.children[0], std::move(at), vname);
 				}
 			}
-			guards.push_back(string(WRITE_GUARD_DISTINCT) + Shown(vname) + "\n" + guard->ToString());
+			Guard(GuardRead::Kind::DISTINCT, guard->ToString(), Shown(vname));
 		}
 		return ReadRef(std::move(select_stmt), vname, original);
 	}
@@ -3749,7 +3739,7 @@ private:
 		}
 		auto select_stmt = store.InstantiateSelect(read, template_options);
 		BakeMarkersInNode(*select_stmt->node, nullptr);
-		guards.push_back(select_stmt->ToString());
+		Guard(GuardRead::Kind::READ, select_stmt->ToString());
 	}
 
 	//! `(SELECT * RENAME (phys AS virt, …) FROM <source>) AS <alias>` - the read shape of a renamed (or
@@ -5727,7 +5717,14 @@ public:
 	AuditTrail::Statement *trail = nullptr;
 	//! spec 157 / 159: the reads this statement binds alone first - its writes' targets (NoteReadableGuard), every
 	//! policy read (ReadRef)
-	vector<string> guards;
+	vector<GuardRead> guards;
+	void Guard(GuardRead::Kind kind, string sql, string object = string()) {
+		GuardRead read;
+		read.kind = kind;
+		read.object = std::move(object);
+		read.sql = std::move(sql);
+		guards.push_back(std::move(read));
+	}
 
 	//! Record an object the statement touches and the capability its decision needed. Noted where
 	//! the object resolved and before the capability is judged, so a refusal's event names what it
@@ -5993,7 +5990,7 @@ void RewriteStatements(vector<unique_ptr<SQLStatement>> &statements, const Princ
 				// spec 157 / 159: each read bound alone before the statement is optimized - its own texts' databases
 				try {
 					Parser parser(ParserOptions::Builtin());
-					parser.ParseQuery(guard);
+					parser.ParseQuery(guard.sql);
 					for (auto &read : parser.statements) {
 						StatementDatabases(*read, databases);
 					}
@@ -6033,12 +6030,7 @@ void RewriteStatements(vector<unique_ptr<SQLStatement>> &statements, const Princ
 				// bound with each marker a NULL, as the shape's own probes bind it
 				auto read = guard;
 				if (guarded.get() != stmt.get() && guarded.get() != rewriter.replacement.get()) {
-					// a first line `-- acl:…` (names only, distinct) stays as it is
-					string head;
-					if (StringUtil::StartsWith(guard, "-- acl:")) {
-						head = guard.substr(0, guard.find('\n') + 1);
-					}
-					read = head + BakeTemplateForProbe(guard.substr(head.size()), ParserOptions::Builtin(), false, {});
+					read.sql = BakeTemplateForProbe(guard.sql, ParserOptions::Builtin(), false, {});
 				}
 				auto key = WriteGuardKey(read);
 				if (std::find(keys.begin(), keys.end(), key) == keys.end()) {

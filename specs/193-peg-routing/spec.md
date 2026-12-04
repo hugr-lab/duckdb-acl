@@ -151,7 +151,7 @@ for memory. The job now builds with `CMAKE_BUILD_PARALLEL_LEVEL: 3`.
   - `WrittenNameEnd`;
   - `ClientWrote`;
   - the profile's filter / projection counts (quote-blind, metrics only).
-- **Our own generated SQL searched as text** (better carried as data):
+- **Our own generated SQL searched as text** (better carried as data; done in spec 196):
   - the guard keys and header;
   - the invoker view's splice;
   - `LegacyPrincipalView`;

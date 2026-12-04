@@ -758,7 +758,6 @@ bool CatalogBackend::LookupRelation(const Principal &principal, const string &vn
 		// author's resolution) is then its shape only, replaced by that rewrite where the view is read
 		auto vquery = result->Collection().GetValue(result->ColumnCount() - 4, 0);
 		out.invoker_query = vquery.IsNull() ? string() : vquery.ToString();
-		out.invoker_shape = out.invoker_query.empty() ? string() : out.query;
 		if (out.invoker_query.empty() && LegacyPrincipalView(out.query)) {
 			NoteDenyReason(Reason::POLICY_ERROR);
 			throw BinderException("acl: the view \"%s\" was created by a principal on an earlier build - its body "
@@ -1154,16 +1153,31 @@ string ColumnsSelector(const ColumnTest &test) {
 	       (test.kind == ColumnTest::Kind::EXCEPT ? " NOT IN (" : " IN (") + StringUtil::Join(names, ", ") + "))";
 }
 
-string GrantOver(const RoleColumns &columns, const string &inner) {
-	string masked = inner;
+//! spec 196: what a wrapping puts before and after the query it wraps - kept where a principal's view is read, so the
+//! reader's read takes the shape's place without the shape being looked for
+struct Wrapping {
+	string before;
+	string after;
+};
+
+Wrapping GrantOverParts(const RoleColumns &columns) {
+	Wrapping out;
+	out.before = "SELECT " + ColumnsSelector(columns.test) + " FROM (";
+	out.after = ") AS __acl_granted";
 	if (!columns.masks.empty()) {
 		vector<string> replaces;
 		for (auto &mask : columns.masks) {
 			replaces.push_back(mask.second + " AS " + Ident(mask.first));
 		}
-		masked = "SELECT * REPLACE (" + StringUtil::Join(replaces, ", ") + ") FROM (" + inner + ") AS __acl_object";
+		out.before += "SELECT * REPLACE (" + StringUtil::Join(replaces, ", ") + ") FROM (";
+		out.after = ") AS __acl_object" + out.after;
 	}
-	return "SELECT " + ColumnsSelector(columns.test) + " FROM (" + masked + ") AS __acl_granted";
+	return out;
+}
+
+string GrantOver(const RoleColumns &columns, const string &inner) {
+	auto parts = GrantOverParts(columns);
+	return parts.before + inner + parts.after;
 }
 
 //! spec 194: an item that reads the column of its own name - `x`, `"x"`, or `x AS x` (a declared list keeps that as its
@@ -1189,13 +1203,26 @@ void CatalogBackend::ApplyGrantPolicy(const string &vname, const GrantUnion &gra
 	auto columns = grants.Columns(vname);
 	bool restricts = !columns.test.All() || !columns.masks.empty();
 	out.rls_unchecked = out.rls_unchecked || grants.Unchecked();
+	// a view's query wrapped in the grants' SELECTs: `inner` around it, the grant's columns and masks around that.
+	// spec 196: a principal's view keeps both halves, where the reader's read of it goes in place of its shape
+	auto wrap_view = [&](Wrapping inner) {
+		if (restricts) {
+			auto granted = GrantOverParts(columns);
+			inner.before = granted.before + inner.before;
+			inner.after += granted.after;
+		}
+		out.query = inner.before + out.query + inner.after;
+		if (!out.invoker_query.empty()) {
+			out.invoker_before = inner.before + out.invoker_before;
+			out.invoker_after += inner.after;
+		}
+	};
 	if (!out.query.empty() && !out.casts.empty()) {
 		// spec 099: a view's output is cast right above the grant's row filter - the predicate reads
 		// the view's own values, the grant's columns and masks the exposed ones
-		auto filtered = "SELECT " + TablePolicy::CastItems(out.casts) + " FROM (" + out.query + ") AS __acl_typed" +
-		                (predicate.empty() ? "" : " WHERE " + predicate);
+		wrap_view({"SELECT " + TablePolicy::CastItems(out.casts) + " FROM (",
+		           ") AS __acl_typed" + (predicate.empty() ? "" : " WHERE " + predicate)});
 		out.casts.clear();
-		out.query = restricts ? GrantOver(columns, filtered) : filtered;
 		return;
 	}
 	if (!out.is_view && HoldsStar(object_columns)) {
@@ -1244,9 +1271,7 @@ void CatalogBackend::ApplyGrantPolicy(const string &vname, const GrantUnion &gra
 	}
 	if (!out.query.empty()) {
 		// a view has no column list of its own: the grant's columns and predicate apply to the view's output
-		auto filtered =
-		    "SELECT * FROM (" + out.query + ") AS __acl_viewed" + (predicate.empty() ? "" : " WHERE " + predicate);
-		out.query = restricts ? GrantOver(columns, filtered) : filtered;
+		wrap_view({"SELECT * FROM (", ") AS __acl_viewed" + (predicate.empty() ? "" : " WHERE " + predicate)});
 		return;
 	}
 	if (!predicate.empty()) {
@@ -2066,17 +2091,17 @@ IdentityModel CatalogBackend::IdentityFromRows(QueryResult *issuers, QueryResult
 			IdentityClient client;
 			client.name = Cell(rows, 0, row);
 			client.issuer = Cell(rows, 1, row);
-			client.audiences = ParseStoredList(Cell(rows, 2, row));
-			client.azp = ParseStoredList(Cell(rows, 3, row));
+			client.audiences = ReadStoredList(Cell(rows, 2, row));
+			client.azp = ReadStoredList(Cell(rows, 3, row));
 			client.conditions = ParseStoredConditions(Cell(rows, 4, row));
-			client.roles_from = ParseStoredList(Cell(rows, 5, row));
-			client.roles_constant = ParseStoredList(Cell(rows, 6, row));
+			client.roles_from = ReadStoredList(Cell(rows, 5, row));
+			client.roles_constant = ReadStoredList(Cell(rows, 6, row));
 			client.unmapped_as_role = Cell(rows, 7, row) == "as_role";
 			client.attributes = ParseStoredAttributes(Cell(rows, 8, row));
-			client.subject = ParseStoredList(Cell(rows, 9, row));
+			client.subject = ReadStoredList(Cell(rows, 9, row));
 			client.token_type = Cell(rows, 10, row);
 			client.client_id = Cell(rows, 11, row);
-			client.flows = ParseStoredList(Cell(rows, 12, row));
+			client.flows = ReadStoredList(Cell(rows, 12, row));
 			client.secret_service = Cell(rows, 13, row);
 			client.secret = Cell(rows, 14, row);
 			auto implicit = rows.GetValue(15, row);
@@ -2288,22 +2313,25 @@ void CatalogBackend::KnownRoles(const vector<string> &values, case_insensitive_s
 	}
 }
 
-string CatalogBackend::ResolveSchemaNames(const string &sql) {
+string CatalogBackend::RenderSchemaStatement(const AclSchemaStatement &statement) {
 	string out;
-	for (idx_t i = 0; i < sql.size();) {
-		if (sql[i] == '<') {
-			idx_t j = i + 1;
-			while (j < sql.size() && ((sql[j] >= 'a' && sql[j] <= 'z') || sql[j] == '_')) {
-				j++;
-			}
-			if (j > i + 1 && j < sql.size() && sql[j] == '>') {
-				auto name = sql.substr(i + 1, j - i - 1);
-				out += name == "schema" ? Ident(db_name) + "." + Ident(schema) : Tbl(name.c_str());
-				i = j + 1;
-				continue;
-			}
+	for (int i = 0; i < statement.count; i++) {
+		auto &part = statement.parts[i];
+		switch (part.kind) {
+		case AclSchemaPart::Kind::SQL:
+			out += part.text;
+			break;
+		case AclSchemaPart::Kind::SCHEMA:
+			out += Ident(db_name) + "." + Ident(schema);
+			break;
+		case AclSchemaPart::Kind::TABLE:
+			out += Tbl(part.text);
+			break;
+		case AclSchemaPart::Kind::KEY_TYPE:
+			// spec 033: the type key columns are declared with follows the catalog's own kind
+			out += KeyColumnType();
+			break;
 		}
-		out += sql[i++];
 	}
 	return out;
 }
@@ -2418,8 +2446,7 @@ string CatalogBackend::Migrate() {
 			}
 			for (int i = 0; i < step.count; i++) {
 				// a key column takes the type this catalog's kind indexes (spec 033), as the schema's own do
-				auto statement =
-				    StringUtil::Replace(ResolveSchemaNames(step.statements[i]), "ACL_KEY_TEXT", KeyColumnType());
+				auto statement = RenderSchemaStatement(step.statements[i]);
 				auto result = con.Query(statement);
 				if (result->HasError()) {
 					throw BinderException("acl_migrate_catalog: step v%d failed: %s", step.version, result->GetError());
@@ -2503,17 +2530,12 @@ void CatalogBackend::InitSchema() {
 		JudgeSchema(stamped, min_reader, "at init");
 		return;
 	}
+	// spec 033: the type key columns are declared with follows the catalog's own kind (KeyColumnType). duckdb and
+	// postgres index a VARCHAR of any length; SQL Server's scanner creates every VARCHAR as NVARCHAR(MAX), which
+	// cannot carry an index at all (error 1750), so there they are declared with the scanner's own bounded type
 	vector<string> ddl;
-	for (auto statement : ACL_SCHEMA_SQL) {
-		ddl.push_back(ResolveSchemaNames(statement));
-	}
-	// spec 033: the type key columns are declared with follows the catalog's own kind. duckdb and
-	// postgres index a VARCHAR of any length; SQL Server's scanner creates every VARCHAR as
-	// NVARCHAR(MAX), which cannot carry an index at all (error 1750), so there they are declared
-	// with the scanner's own bounded type instead.
-	auto key_type = KeyColumnType();
-	for (auto &sql : ddl) {
-		sql = StringUtil::Replace(sql, "ACL_KEY_TEXT", key_type);
+	for (auto &statement : ACL_SCHEMA_SQL) {
+		ddl.push_back(RenderSchemaStatement(statement));
 	}
 	for (auto &sql : ddl) {
 		auto result = con.Query(sql);

@@ -126,13 +126,13 @@ namespace {
 //! comma inside one is no comma here - each item from its first token to its last as written; an item without a token
 //! is left out. Each item is then read by duckdb's parser (`ReadMasks`): a split that is wrong reads as no item,
 //! refused
-vector<string> SplitOnTokens(const string &text, const vector<MatcherToken> &tokens) {
-	vector<string> items;
+vector<std::pair<idx_t, string>> SplitOnTokens(const string &text, const vector<MatcherToken> &tokens) {
+	vector<std::pair<idx_t, string>> items;
 	optional_idx first;
 	idx_t last_end = 0;
 	auto flush = [&]() {
 		if (first.IsValid()) {
-			items.push_back(text.substr(first.GetIndex(), last_end - first.GetIndex()));
+			items.emplace_back(first.GetIndex(), text.substr(first.GetIndex(), last_end - first.GetIndex()));
 			first.SetInvalid();
 		}
 	};
@@ -493,7 +493,7 @@ string ColumnTestText(const acl_detail::ColumnTest &test) {
 	return string();
 }
 
-acl_detail::GrantMasks ReadMasks(const string &text, vector<string> *written) {
+acl_detail::GrantMasks ReadMasks(const string &text, vector<std::pair<idx_t, string>> *written) {
 	const char *what = "the grant's MASK";
 	acl_detail::GrantMasks masks;
 	bool open = false, comment = false;
@@ -505,7 +505,8 @@ acl_detail::GrantMasks ReadMasks(const string &text, vector<string> *written) {
 		// spec 148: a mask is one expression - a comment in it is refused as an RLS's is
 		throw BinderException("acl admin: %s holds a comment - write each mask as one expression", what);
 	}
-	for (auto &item : SplitOnTokens(text, tokens)) {
+	for (auto &split : SplitOnTokens(text, tokens)) {
+		auto &item = split.second;
 		vector<MatcherToken> words;
 		for (auto &token : SqlTokens(item)) {
 			if (token.type != TokenType::COMMENT) {
@@ -533,7 +534,7 @@ acl_detail::GrantMasks ReadMasks(const string &text, vector<string> *written) {
 		}
 		masks.emplace_back(column, read[0].expr);
 		if (written) {
-			written->push_back(expression);
+			written->emplace_back(split.first + words[2].offset, expression);
 		}
 	}
 	return masks;

@@ -190,18 +190,30 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 			}
 			return " AND " + KeyFoldSql(expr) + " IN (" + StringUtil::Join(keys, ", ") + ")";
 		};
-		string relation_scope, alias_scope;
+		// the relations' scope over their columns as `qualifier` names them (spec 196: built for each query, never
+		// rewritten after - a literal may hold a column's name)
+		auto relation_scope_of = [&](const string &qualifier) {
+			string out;
+			auto vcat = qualifier + "\"vcat\"";
+			auto vname = qualifier + "\"vname\"";
+			if (!scope.catalogs.empty()) {
+				out += in_list(scope.catalogs, vcat, false);
+			}
+			if (!scope.schemas.empty()) {
+				out += in_list(scope.schemas, "coalesce(nullif(" + KeyParentSql(vname) + ", ''), 'main')", true);
+			}
+			if (!scope.tables.empty()) {
+				out += in_list(scope.tables, KeyLeafSql(vname), false);
+			}
+			return out;
+		};
+		auto relation_scope = relation_scope_of("");
+		string alias_scope;
 		if (!scope.catalogs.empty()) {
-			relation_scope += in_list(scope.catalogs, "\"vcat\"", false);
 			alias_scope += in_list(scope.catalogs, "\"vcat\"", false);
 		}
 		if (!scope.schemas.empty()) {
-			relation_scope +=
-			    in_list(scope.schemas, "coalesce(nullif(" + KeyParentSql("\"vname\"") + ", ''), 'main')", true);
 			alias_scope += in_list(scope.schemas, "\"path\"", true);
-		}
-		if (!scope.tables.empty()) {
-			relation_scope += in_list(scope.tables, KeyLeafSql("\"vname\""), false);
 		}
 		bool narrowed = !scope.Empty();
 		std::set<string> seen;
@@ -253,8 +265,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		    Query("SELECT DISTINCT r.\"phys\" FROM " + Tbl("relations") + " r JOIN " + Tbl("relation_columns") +
 		          " dc ON dc.\"vcat\" = r.\"vcat\" AND dc.\"vname\" = r.\"vname\" WHERE r.\"form\" IN ('alias',"
 		          " 'subquery') AND r.\"phys\" IS NOT NULL" +
-		          StringUtil::Replace(StringUtil::Replace(relation_scope, "\"vcat\"", "r.\"vcat\""), "\"vname\"",
-		                              "r.\"vname\""));
+		          relation_scope_of("r."));
 		ResultRows declared_phys_rows(*declared_rows);
 		for (idx_t i = 0; i < declared_phys_rows.Count(); i++) {
 			declared_phys.push_back(Lit(declared_phys_rows.GetValue(0, i).ToString()));

@@ -326,18 +326,24 @@ string DiscoveryLocation(const string &url) {
 	return url + (StringUtil::EndsWith(url, "/") ? "" : "/") + ".well-known/openid-configuration";
 }
 
-vector<string> ParseStoredList(const string &text) {
+vector<string> ReadStoredList(const string &text) {
 	auto trimmed = text;
 	StringUtil::Trim(trimmed);
 	if (trimmed.empty()) {
 		return {};
 	}
-	if (trimmed[0] == '[') {
-		Json json(trimmed);
-		if (!json.Root()) {
-			throw BinderException("acl: a stored list is not valid JSON: %s", trimmed);
-		}
-		return StringArray(json.Root(), "list");
+	Json json(trimmed);
+	if (!json.Root() || !duckdb_yyjson::yyjson_is_arr(json.Root())) {
+		throw BinderException("acl: a stored list is no JSON array of strings: %s", trimmed);
+	}
+	return StringArray(json.Root(), "list");
+}
+
+vector<string> SecretFieldList(const string &text) {
+	auto trimmed = text;
+	StringUtil::Trim(trimmed);
+	if (!trimmed.empty() && trimmed[0] == '[') {
+		return ReadStoredList(trimmed);
 	}
 	vector<string> out;
 	for (auto &item : StringUtil::Split(trimmed, ',')) {
@@ -802,7 +808,7 @@ void ValidateIdentity(const IdentityModel &model, const IdentityCheckContext &co
 			}
 			auto algs = fields.find("algs");
 			if (algs != fields.end()) {
-				for (auto &alg : ParseStoredList(algs->second)) {
+				for (auto &alg : SecretFieldList(algs->second)) {
 					if (alg != "RS256" && alg != "ES256" && alg != "HS256") {
 						Bad("issuer \"" + issuer.name + "\": ALGS names RS256, ES256 or HS256 - got \"" + alg + "\"");
 					}
@@ -863,7 +869,7 @@ void ValidateIdentity(const IdentityModel &model, const IdentityCheckContext &co
 					Bad("client \"" + client.name +
 					    "\" has its AUDIENCES both on the client and in its secret - keep them in one place");
 				}
-				audiences = ParseStoredList(in_secret->second);
+				audiences = SecretFieldList(in_secret->second);
 			}
 			auto id = fields.find("client_id");
 			if (id != fields.end() && !id->second.empty()) {

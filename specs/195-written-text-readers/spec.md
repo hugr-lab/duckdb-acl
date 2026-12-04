@@ -166,6 +166,8 @@ marker. It is spec 150 4e's `ListTokens`, now shared.
 
 ## Follow-ups
 
+Both done in spec 196.
+
 - **`ParseStoredList`** (spec 095), found by this spec and missing from spec 193's inventory. It reads a client's
   stored lists and an `oidc_issuer` / `oidc_client` secret's fields (`ALGS`, `AUDIENCES`) as a JSON array, else as a
   csv cut at its commas. Our writers store JSON. A secret's field is the service's string, which a person may write

@@ -51,8 +51,9 @@ string ColumnTestText(const acl_detail::ColumnTest &test);
 
 //! An object grant's `MASK` items (spec 158): `<column> AS <expression>`, each split on duckdb's tokens, the
 //! expression one expression read by duckdb's parser and kept as it prints it; a column named twice refuses
-//! `written`, when given, receives each mask's expression as it stands in `text` (where spec 160 qualifies its tables)
-acl_detail::GrantMasks ReadMasks(const string &text, vector<string> *written = nullptr);
+//! `written`, when given, receives each mask's expression as it stands in `text`, with its byte offset there (where
+//! spec 160 qualifies its tables - spec 196: never looked for)
+acl_detail::GrantMasks ReadMasks(const string &text, vector<std::pair<idx_t, string>> *written = nullptr);
 
 //! The masks as their rows store them (`"ssn" AS <expr>, …`), read back by `ReadMasks`
 string MasksText(const acl_detail::GrantMasks &masks);

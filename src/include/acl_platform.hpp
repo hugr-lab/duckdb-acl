@@ -228,7 +228,8 @@ void StatementDatabases(SQLStatement &statement, case_insensitive_set_t &databas
 //! `unwritable`: the tables (whole) it names in a form not rewritten in place - a string, backticks, a comment between
 //! the parts, a SUMMARIZE / DESCRIBE / SHOW's table.
 string QualifiedBodyTables(DatabaseInstance &db, const string &text, bool select,
-                           const vector<string> &item_expressions = {}, vector<string> *unwritable = nullptr);
+                           const vector<std::pair<idx_t, string>> &item_expressions = {},
+                           vector<string> *unwritable = nullptr);
 //! spec 169: a SELECT with each relation it names (not a CTE of its scope) written as `resolve` reads it - the parts it
 //! answers, or itself when it answers none; the rest of the text as written. `unwritable`: names `resolve` rewrote that
 //! are written in a form not replaced in place (see QualifiedBodyTables). Throws when the text is not one SELECT.
@@ -236,8 +237,9 @@ string QualifyWrittenNames(const string &text, const std::function<vector<string
                            vector<string> &unwritable);
 //! spec 160: ResolvedReference on a context the caller holds a transaction on (one connection for many names)
 vector<string> ResolvedReference(ClientContext &context, const vector<string> &parts);
-//! spec 160: a list body's item expressions (a grant's masks, an object's computed columns); empty for other shapes
-vector<string> BodyItemExpressions(const string &text, BodyShape shape);
+//! spec 160: a list body's item expressions where they stand in it (offset, text) - a grant's masks, which read as no
+//! select list as a whole; empty for other shapes (an object's own list reads as one, or is refused where written)
+vector<std::pair<idx_t, string>> BodyItemExpressions(const string &text, BodyShape shape);
 //! spec 160: every body a compiled management call stores, its tables written whole (QualifiedBodyTables)
 void QualifyBodies(vector<unique_ptr<SQLStatement>> &statements, PolicyStore &store);
 //! spec 138: the catalog entry a reference names, as duckdb's binder resolves it (catalog-or-schema, the search path,

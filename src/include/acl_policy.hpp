@@ -117,11 +117,9 @@ string MintRandomHex(idx_t bytes);
 
 //! spec 169: a view body a principal's CREATE VIEW stored before v26 - its policy reads hoisted to root CTEs (spec
 //! 162, `__acl_read_<n>`) or its calls' probes kept there (spec 165, `__acl_probe_<n>`): its author's policy, read
-//! with its reader's markers, and no longer probed. Refused where read, named by acl_check_catalog.
-inline bool LegacyPrincipalView(const string &view_sql) {
-	auto lower = StringUtil::Lower(view_sql);
-	return StringUtil::Contains(lower, "__acl_read_") || StringUtil::Contains(lower, "__acl_probe_");
-}
+//! with its reader's markers, and no longer probed. Refused where read, named by acl_check_catalog. spec 196: the
+//! root's CTE names as duckdb's parser reads them - a literal holding the word is no such body
+bool LegacyPrincipalView(const string &view_sql);
 
 //! spec 194: one item of a narrowed read - the column's name, the item as the read writes it (`"c"` or `<expr> AS
 //! "c"`), and whether it reads the column of its own name (`c`, `c AS c`: no mask, no computation)
@@ -157,9 +155,10 @@ struct TablePolicy {
 	//! spec 169: a principal's view as written, its relations qualified to canonical virtual keys - rewritten under
 	//! the reader's grants where it is read, the rewrite then standing in `query`; empty = an operator's view
 	string invoker_query;
-	//! spec 169: the view's shape (its author's resolution) as `query` holds it, inside whatever the grants wrapped it
-	//! in - where the reader's rewrite of `invoker_query` takes its place
-	string invoker_shape;
+	//! spec 169 / 196: what the grants wrapped the view's shape (its author's resolution, `query` as stored) in - the
+	//! text before and after it; the reader's rewrite of `invoker_query` goes between them
+	string invoker_before;
+	string invoker_after;
 	//! spec 167: the versions of a time-travel table the roles' grants admit - the stored clause (`ANY` every version,
 	//! `CURRENT`, `AT (…)`, `BETWEEN … AND …`, acl_versions.hpp; '' - nothing stated, a driver, the memory store - is
 	//! `CURRENT`, spec 168); `versions_differ` when the roles' clauses differ, which refuses the read (never one role's
@@ -500,12 +499,22 @@ private:
 	std::unordered_map<uint64_t, Entry> texts;
 };
 
-//! spec 157 / 159: the policy reads a principal's statements bind alone first, each by the hash of its text
+//! spec 157 / 159 / 196: a read a statement binds alone before it is optimized. `NAMES_ONLY` (spec 164, a call's
+//! probe) refuses only a name it cannot resolve; `DISTINCT` (spec 158 stage 2, a star list's names) refuses a name read
+//! twice, naming `object`
+struct GuardRead {
+	enum class Kind : uint8_t { READ, NAMES_ONLY, DISTINCT };
+	Kind kind = Kind::READ;
+	string object;
+	string sql;
+};
+
+//! spec 157 / 159: the policy reads a principal's statements bind alone first, each by the hash of what it is
 //! (WriteGuardKey) - the keys the rewriter puts at the end of the statement's text (WriteGuardMarker), so every
 //! execution finds them, whichever connection runs it; a key no longer here refuses (WriteGuardPreOptimize)
 class WriteGuardRegistry {
 public:
-	void Note(const string &key, const string &read) {
+	void Note(const string &key, const GuardRead &read) {
 		lock_guard<mutex> guard(lock);
 		auto found = entries.find(key);
 		if (found != entries.end()) {
@@ -526,7 +535,7 @@ public:
 			order.pop_front();
 		}
 	}
-	bool Find(const string &key, string &out) {
+	bool Find(const string &key, GuardRead &out) {
 		lock_guard<mutex> guard(lock);
 		auto found = entries.find(key);
 		if (found == entries.end()) {
@@ -539,16 +548,16 @@ public:
 	PoolHeld pool;
 
 private:
-	//! spec 190: the read's text and its key, twice (the map's and the order's), and the nodes
-	static idx_t Weight(const string &key, const string &read) {
-		return 3 * sizeof(string) + 2 * key.size() + read.size() + 96;
+	//! spec 190: the read's texts and its key, twice (the map's and the order's), and the nodes
+	static idx_t Weight(const string &key, const GuardRead &read) {
+		return 4 * sizeof(string) + 2 * key.size() + read.object.size() + read.sql.size() + 96;
 	}
 	static constexpr idx_t CAPACITY = 65536;
 	static constexpr idx_t MAX_BYTES = 64 * 1024 * 1024; // a read's text carries a call's constants
 	mutex lock;
 	idx_t bytes = 0;
 	std::list<string> order;
-	std::unordered_map<string, std::pair<string, std::list<string>::iterator>> entries;
+	std::unordered_map<string, std::pair<GuardRead, std::list<string>::iterator>> entries;
 };
 
 struct PolicyStore {
@@ -614,8 +623,9 @@ struct PolicyStore {
 		bool declared_view_as = false;
 		//! The stream the session's last rewritten statement drained (spec 042, judged on the AST), for
 		//! the door's completion hook to tell a load's outcome from any other statement's (spec 069);
-		//! taken once
+		//! taken once. spec 196: with the hash of the text it was decided in - the completed text's must match
 		string drain_stream;
+		uint64_t drain_text_hash = 0;
 		//! spec 085: what its resource groups allow, resolved at open
 		ResourceLimits limits;
 	};
@@ -1341,8 +1351,9 @@ struct PolicyStore {
 	//! The rewriter found the session's statement to drain `stream` (spec 042): remembered by ops id
 	//! for the completion hook, which takes it by handle - once - and ignores any statement that left
 	//! no note. What the audit calls an ingest is decided on the AST, never on a statement's text.
-	void NoteSessionDrain(const string &id, const string &stream);
-	string TakeSessionDrain(const string &handle);
+	void NoteSessionDrain(const string &id, const string &stream, uint64_t text_hash);
+	//! The drain noted on the session (stream empty when none), taken: its stream and its text's hash
+	std::pair<string, uint64_t> TakeSessionDrain(const string &handle);
 	//! The audit's seams for what is not a statement decision (spec 069). Each emits one event -
 	//! whatever the level: counted always, recorded where the level says - and never throws.
 	//! An ingest drain completed on the session behind `handle`: the rows it wrote, or why it failed
