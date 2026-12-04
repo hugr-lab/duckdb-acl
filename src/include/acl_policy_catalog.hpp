@@ -5,7 +5,6 @@
 
 #pragma once
 
-#include "acl_field_paths.hpp"
 #include "acl_policy.hpp"
 
 #include "duckdb/common/error_data.hpp"
@@ -43,63 +42,6 @@ inline string LitList(const vector<string> &values) {
 		quoted.push_back(Lit(value));
 	}
 	return StringUtil::Join(quoted, ", ");
-}
-
-//! A column name as a grant's (name, expr) items carry it: bare when the stored list reads it back as itself
-//! (`StoresBare`), else quoted - the form `ItemHead` takes the quotes off
-inline string ItemName(const string &name) {
-	return StoresBare(name) ? name : "\"" + StringUtil::Replace(name, "\"", "\"\"") + "\"";
-}
-
-//! A grant's column list (spec 158): a SELECT list read by duckdb's parser (`ReadSelectList`), as (name, expr) items -
-//! expr '' a column as it is, else what the role reads in its place. A stored list that does not read so (one an older
-//! build stored, `ssn = 'x'`) refuses
-inline vector<std::pair<string, string>> ParseColumnList(const string &csv) {
-	vector<std::pair<string, string>> columns;
-	for (auto &item : ReadSelectList(csv, "the grant's column list", false)) {
-		columns.emplace_back(ItemName(item.name), item.expr);
-	}
-	return columns;
-}
-
-//! A grant's column list as a writer gives it: read as `ParseColumnList` reads it, and refused when it names a column
-//! twice (`ssn, '***' AS ssn`)
-inline vector<std::pair<string, string>> ParseWrittenColumnList(const string &csv) {
-	auto items = ParseColumnList(csv);
-	case_insensitive_set_t named;
-	for (auto &item : items) {
-		bool is_path = false;
-		auto head = ItemHead(item.first, is_path);
-		if (!named.insert(head).second) {
-			throw BinderException("acl admin: the grant's column list names \"%s\" twice - name a column once, bare "
-			                      "or masked",
-			                      head);
-		}
-	}
-	return items;
-}
-
-//! A writer's column list must read back as the items it wrote: the stored text read by `ParseColumnList` gives the
-//! same names and masks in the same order, or the write is refused
-inline void RequireColumnsReadBack(const vector<std::pair<string, string>> &items, const string &csv) {
-	auto read = ParseColumnList(csv);
-	for (idx_t i = 0; i < MaxValue(items.size(), read.size()); i++) {
-		if (i < items.size() && i < read.size() && read[i] == items[i]) {
-			continue;
-		}
-		auto &named = i < items.size() ? items[i].first : read[i].first;
-		throw BinderException("acl admin: column \"%s\" cannot be carried by a COLUMNS list - its stored form would "
-		                      "read back as other items than written",
-		                      named);
-	}
-}
-
-//! A grant's column list as its rows store it (spec 158): the items as duckdb prints a SELECT list, read back alike
-inline string NormalizedColumnList(const string &csv) {
-	auto items = ParseWrittenColumnList(csv);
-	auto stored = ItemsCsv(items);
-	RequireColumnsReadBack(items, stored);
-	return stored;
 }
 
 //! The policy one role's grant chain imposes on one object (spec 011): the levels' predicates AND-ed, and - spec 158 -

@@ -1,0 +1,176 @@
+# name: test/sql/acl_written_text_readers.test
+# description: spec 195 - what a writer writes is read by duckdb's parser and tokens: a role's claims as a SET list (a
+#   name an identifier, quoted when it is no word; a value a string, a number or true / false as written, or a name),
+#   VERSIONS by its first token, a function's parameters listed as its probes read them.
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.orders (id INTEGER, tenant VARCHAR);
+
+statement ok
+INSERT INTO phys.main.orders VALUES (1, 'acme'), (2, 'globex'), (3, 'a b');
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+ACL ADMIN CREATE ROLE boss; GRANT ADMIN passthrough TO ROLE boss;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.orders AS phys.main.orders RLS (tenant = acl_claim('custom:tenant'));
+
+# --- a role's claims: a SET list ----------------------------------------------------------------------------------
+
+# a quoted name is the claim it names - a colon, a space, a case, an `=` are its own
+statement ok
+SELECT acl_define_role('r', '"custom:tenant" = ''acme'', "Tenant Name" = ''x'', "a=b" = ''y'', n = -5, x = 1.50, b = true, d = acme.corp, w = acme');
+
+query TT
+ACL ROLE "boss" SELECT claim, value FROM platform.role_claims WHERE role = 'r' ORDER BY claim;
+----
+Tenant Name	x
+a=b	y
+b	true
+custom:tenant	acme
+d	acme.corp
+n	-5
+w	acme
+x	1.50
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r WITH (select) MAIN;
+
+query I
+ACL ROLE "r" SELECT id FROM orders;
+----
+1
+
+# the statement form writes each name quoted: the same names read back
+statement ok
+ACL ADMIN ALTER ROLE r SET CLAIMS ("custom:tenant" = 'a b', " t " = 'z');
+
+query TT
+ACL ROLE "boss" SELECT '[' || claim || ']', value FROM platform.role_claims WHERE role = 'r' ORDER BY claim;
+----
+[ t ]	z
+[custom:tenant]	a b
+
+query I
+ACL ROLE "r" SELECT id FROM orders;
+----
+3
+
+# the quoted form is the same text
+statement ok
+ACL ADMIN ALTER ROLE r SET CLAIMS '"custom:tenant" = ''globex''';
+
+query I
+ACL ROLE "r" SELECT id FROM orders;
+----
+2
+
+# a value that is no single value is refused, naming the claim - it was stored as written
+statement error
+SELECT acl_define_role('bad', 'region=eu-west');
+----
+claim "region" is (eu - west)
+
+statement error
+ACL ADMIN CREATE ROLE bad CLAIMS 'a=x y';
+----
+does not read as a list of claims
+
+statement error
+SELECT acl_define_role('bad', 'a=NULL');
+----
+claim "a" is NULL
+
+statement error
+SELECT acl_define_role('bad', 'a=DEFAULT');
+----
+claim "a" is DEFAULT
+
+statement error
+SELECT acl_define_token('tok', 'r', 'a=lower(''X'')');
+----
+claim "a" is lower('X')
+
+statement error
+SELECT acl_alter_role('r', 'a=''x'',, b=''y''');
+----
+does not read as a list of claims
+
+statement error
+SELECT acl_define_role('bad', 'a=''x'' /* note */');
+----
+holds a comment
+
+statement error
+SELECT acl_define_role('bad', 't=''x'', T=''y''');
+----
+claim "T" is named twice
+
+# --- VERSIONS: chosen by duckdb's first token ----------------------------------------------------------------------
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.o2 AS phys.main.orders;
+
+statement ok
+SELECT acl_grant_object('r', 'c', 'o2', '', '', '', 'at (version => 3)');
+
+query T
+SELECT versions FROM store.acl.role_object_caps WHERE vname = 'o2';
+----
+AT (VERSION => 3)
+
+statement ok
+SELECT acl_grant_object('r', 'c', 'o2', '', '', '', '
+  BETWEEN TIMESTAMPTZ ''2026-01-01 00:00:00+00'' AND TIMESTAMPTZ ''2026-02-01 00:00:00+00''');
+
+query T
+SELECT versions FROM store.acl.role_object_caps WHERE vname = 'o2';
+----
+BETWEEN TIMESTAMPTZ '2026-01-01 00:00:00.000000+00' AND TIMESTAMPTZ '2026-02-01 00:00:00.000000+00'
+
+statement error
+SELECT acl_grant_object('r', 'c', 'o2', '', '', '', '/* pinned */ AT (VERSION => 3)');
+----
+holds a comment
+
+statement error
+SELECT acl_grant_object('r', 'c', 'o2', '', '', '', '"AT" (VERSION => 3)');
+----
+is no VERSIONS clause
+
+# --- a function's parameters, listed as its probes read them -------------------------------------------------------
+
+statement ok
+SELECT acl_add_table_function('c', 'report', 'SELECT id FROM phys.main.orders WHERE id >= acl_arg(1)', 'threshold DECIMAL(10, 2), "my name" VARCHAR, z', 'id INTEGER', '');
+
+query T
+ACL ROLE "boss" SELECT params FROM platform.functions WHERE name = 'report';
+----
+['threshold DECIMAL(10, 2)', '"my name" VARCHAR', z]
+
+# a catalog grant's stored COLUMNS (spec 158: no writer stores one) is shown whole - nothing splits it
+statement ok
+UPDATE store.acl.role_catalogs SET columns = 'id, ''a,b'' AS x' WHERE role = 'r' AND vcat = 'c';
+
+query T
+ACL ROLE "boss" SELECT columns FROM platform.grants WHERE role = 'r' AND catalog = 'c';
+----
+['id, \'a,b\' AS x']

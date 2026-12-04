@@ -57,32 +57,6 @@ public:
 	bool comment = false;
 };
 
-//! The reading of every build before 4e (`SplitTopLevel` and the first `=` of an item, wherever it stands)
-vector<ListItemText> SplitListItemsAsStored(const string &text) {
-	vector<ListItemText> items;
-	idx_t from = 0;
-	for (auto &part : SplitTopLevel(text, ',')) {
-		if (part.empty()) {
-			continue;
-		}
-		ListItemText item;
-		item.text = part;
-		auto at = text.find(part, from);
-		item.end = at == string::npos ? text.size() : at + part.size();
-		from = item.end;
-		auto pos = part.find('=');
-		if (pos != string::npos) {
-			item.has_value = true;
-			item.name = part.substr(0, pos);
-			item.value = part.substr(pos + 1);
-			StringUtil::Trim(item.name);
-			StringUtil::Trim(item.value);
-		}
-		items.push_back(std::move(item));
-	}
-	return items;
-}
-
 } // namespace
 
 vector<string> SplitTopLevel(const string &text, char delimiter) {
@@ -125,18 +99,19 @@ vector<string> SplitTopLevel(const string &text, char delimiter) {
 	return parts;
 }
 
-namespace {
-
-vector<MatcherToken> ListTokens(const string &text, bool *open, bool *comment) {
-	vector<MatcherToken> tokens;
+vector<MatcherToken> SqlTokens(const string &text, bool *open, bool *comment) {
 	ListTokenizerBehavior behavior(text);
 	CompiledGrammar::DefaultGrammar()->GetTokenizer().TokenizeInput(behavior);
-	tokens = std::move(behavior.tokens); // duckdb 2.0.1: the behavior owns its tokens
-	if (open) {
-		*open = behavior.open;
-		for (auto &token : tokens) {
-			*open = *open || token.unterminated;
+	vector<MatcherToken> tokens;
+	bool unterminated = behavior.open;
+	for (auto &token : behavior.tokens) { // duckdb 2.0.1: the behavior owns its tokens
+		unterminated = unterminated || token.unterminated;
+		if (token.type != TokenType::END_OF_INPUT && token.type != TokenType::END_OF_INPUT_AUTOCOMPLETE) {
+			tokens.push_back(std::move(token));
 		}
+	}
+	if (open) {
+		*open = unterminated;
 	}
 	if (comment) {
 		*comment = behavior.comment;
@@ -144,73 +119,28 @@ vector<MatcherToken> ListTokens(const string &text, bool *open, bool *comment) {
 	return tokens;
 }
 
-vector<ListItemText> SplitOnTokens(const string &text, const vector<MatcherToken> &tokens);
-
-} // namespace
-
-vector<ListItemText> SplitListItems(const string &text, bool *open, bool *comment) {
-	bool has_comment = false;
-	auto tokens = ListTokens(text, open, &has_comment);
-	if (comment) {
-		*comment = has_comment;
-	}
-	// a literal the text reader did not know - a `$…$` string, an `E'…'` one, a backtick name - is read with it too: a
-	// row an older build stored with one (`id, $$'$$, ssn, x'`) was read inside the `'` it opened, duckdb's tokens read
-	// `ssn` out of it; since 4e a writer stores such a list only if this reading gives its items back
-	bool legacy = has_comment;
-	for (auto &token : tokens) {
-		auto &written = token.text;
-		legacy = legacy || (!written.empty() &&
-		                    (written[0] == '`' || (token.type == TokenType::STRING_LITERAL &&
-		                                           (written[0] == '$' || written[0] == 'E' || written[0] == 'e'))));
-	}
-	if (legacy) {
-		return SplitListItemsAsStored(text);
-	}
-	return SplitOnTokens(text, tokens);
-}
-
 namespace {
 
-vector<ListItemText> SplitOnTokens(const string &text, const vector<MatcherToken> &tokens) {
-	vector<ListItemText> items;
-	optional_idx first, equals;
-	idx_t last_end = 0, equals_end = 0;
+//! A MASK's items (spec 195: no duckdb construct reads `<column> AS <expression>`): split at the commas outside every
+//! `( )`, `[ ]` and `{ }` of duckdb's tokens - a literal, a quoted name and a comment are tokens of their own, so a
+//! comma inside one is no comma here - each item from its first token to its last as written; an item without a token
+//! is left out. Each item is then read by duckdb's parser (`ReadMasks`): a split that is wrong reads as no item,
+//! refused
+vector<string> SplitOnTokens(const string &text, const vector<MatcherToken> &tokens) {
+	vector<string> items;
+	optional_idx first;
+	idx_t last_end = 0;
 	auto flush = [&]() {
-		if (!first.IsValid()) {
-			return;
+		if (first.IsValid()) {
+			items.push_back(text.substr(first.GetIndex(), last_end - first.GetIndex()));
+			first.SetInvalid();
 		}
-		ListItemText item;
-		item.text = text.substr(first.GetIndex(), last_end - first.GetIndex());
-		item.end = last_end;
-		if (equals.IsValid()) {
-			item.has_value = true;
-			item.name = text.substr(first.GetIndex(), equals.GetIndex() - first.GetIndex());
-			item.value = equals_end < last_end ? text.substr(equals_end, last_end - equals_end) : string();
-			StringUtil::Trim(item.name);
-			StringUtil::Trim(item.value);
-		}
-		items.push_back(std::move(item));
-		first.SetInvalid();
-		equals.SetInvalid();
 	};
-	// the brackets open, innermost last: a closer ends only the bracket it matches (`x(], ssn` stays inside the `(`, as
-	// the text reader read it)
+	// the brackets open, innermost last: a closer ends only the bracket it matches
 	string open_brackets;
 	for (auto &token : tokens) {
-		if (token.type == TokenType::END_OF_INPUT || token.type == TokenType::END_OF_INPUT_AUTOCOMPLETE) {
-			break;
-		}
-		// a bracket, a comma and `=` are operator tokens of one character (inside a literal or a quoted name, a comment
-		// or `>=` they are none) - but an operator token that starts with `=` after the item's name is that `=` and its
-		// mask's first operator, as the text reader split it (`ssn=~ssn`, `x=@x`: the tokenizer joins `=~`)
 		auto c = token.type == TokenType::OPERATOR && token.text.size() == 1 ? token.text[0] : '\0';
 		bool top = open_brackets.empty();
-		if (token.type == TokenType::OPERATOR && token.text.size() > 1 && token.text[0] == '=' && top &&
-		    first.IsValid() && !equals.IsValid()) {
-			equals = token.offset;
-			equals_end = token.offset + 1;
-		}
 		if (c == ',' && top) {
 			flush();
 			continue;
@@ -222,9 +152,6 @@ vector<ListItemText> SplitOnTokens(const string &text, const vector<MatcherToken
 			if (!top && open_brackets.back() == opener) {
 				open_brackets.pop_back();
 			}
-		} else if (c == '=' && top && first.IsValid() && !equals.IsValid()) {
-			equals = token.offset;
-			equals_end = token.offset + token.length;
 		}
 		if (!first.IsValid()) {
 			first = token.offset;
@@ -347,7 +274,7 @@ vector<SelectListItem> ReadSelectList(const string &text_p, const char *what, bo
 		return items;
 	}
 	bool open = false, comment = false;
-	ListTokens(text, &open, &comment);
+	SqlTokens(text, &open, &comment);
 	if (comment || open) {
 		// spec 148: a list is read as written, item by item - a comment (a stored one: `a--b, c` read `a`) is refused
 		RefuseList(what, "holds a comment or ends inside a literal or a quoted name");
@@ -489,7 +416,7 @@ acl_detail::ColumnTest ReadColumnTest(const string &text_p) {
 		return test;
 	}
 	bool open = false, comment = false;
-	ListTokens(text, &open, &comment);
+	SqlTokens(text, &open, &comment);
 	if (comment || open) {
 		RefuseList(what, "holds a comment or ends inside a literal or a quoted name");
 	}
@@ -570,7 +497,7 @@ acl_detail::GrantMasks ReadMasks(const string &text, vector<string> *written) {
 	const char *what = "the grant's MASK";
 	acl_detail::GrantMasks masks;
 	bool open = false, comment = false;
-	auto tokens = ListTokens(text, &open, &comment);
+	auto tokens = SqlTokens(text, &open, &comment);
 	if (open) {
 		throw BinderException("acl admin: %s ends inside a literal, a quoted name or a comment", what);
 	}
@@ -580,9 +507,8 @@ acl_detail::GrantMasks ReadMasks(const string &text, vector<string> *written) {
 	}
 	for (auto &item : SplitOnTokens(text, tokens)) {
 		vector<MatcherToken> words;
-		for (auto &token : ListTokens(item.text, nullptr, nullptr)) {
-			if (token.type != TokenType::END_OF_INPUT && token.type != TokenType::END_OF_INPUT_AUTOCOMPLETE &&
-			    token.type != TokenType::COMMENT) {
+		for (auto &token : SqlTokens(item)) {
+			if (token.type != TokenType::COMMENT) {
 				words.push_back(token);
 			}
 		}
@@ -591,13 +517,13 @@ acl_detail::GrantMasks ReadMasks(const string &text, vector<string> *written) {
 			throw BinderException("acl admin: %s is items `<column> AS <expression>`", what);
 		}
 		// the column read as duckdb reads an identifier, the expression as one item of a SELECT list naming it
-		auto column_items = ReadSelectList(item.text.substr(0, words[0].offset + words[0].length), what, false);
+		auto column_items = ReadSelectList(item.substr(0, words[0].offset + words[0].length), what, false);
 		if (column_items.size() != 1 || !column_items[0].expr.empty()) {
 			throw BinderException("acl admin: %s is items `<column> AS <expression>` - \"%s\" is no column name", what,
 			                      words[0].text);
 		}
 		auto &column = column_items[0].name;
-		auto expression = item.text.substr(words[2].offset);
+		auto expression = item.substr(words[2].offset);
 		auto read = ReadSelectList(expression + " AS __acl_mask", what, false);
 		if (read.size() != 1 || read[0].name != "__acl_mask" || read[0].expr.empty()) {
 			throw BinderException("acl admin: the mask of \"%s\" is one expression", column);
@@ -709,7 +635,7 @@ vector<std::pair<string, string>> ReadWriteValues(const string &text_p, const ch
 		                      what, why, on_update ? ", a bare column the row's current value" : "");
 	};
 	bool open = false, comment = false;
-	ListTokens(text, &open, &comment);
+	SqlTokens(text, &open, &comment);
 	if (comment || open) {
 		refuse("holds a comment or ends inside a literal or a quoted name");
 	}
@@ -787,7 +713,7 @@ namespace {
 unique_ptr<SQLStatement> ParseOne(const string &text, const string &sql, StatementType type, const char *what,
                                   const char *shape) {
 	bool open = false, comment = false;
-	ListTokens(text, &open, &comment);
+	SqlTokens(text, &open, &comment);
 	if (comment || open) {
 		throw BinderException("acl admin: %s holds a comment or ends inside a literal or a quoted name", what);
 	}
@@ -995,6 +921,54 @@ vector<std::pair<string, string>> ReadWordSettings(const string &text_p, const c
 	return items;
 }
 
+case_insensitive_map_t<string> ReadClaims(const string &text_p, const char *what) {
+	case_insensitive_map_t<string> claims;
+	auto text = text_p;
+	StringUtil::Trim(text);
+	if (text.empty()) {
+		return claims;
+	}
+	const char *shape = "a list of claims `name = value` (a name quoted when it is no word: \"custom:tenant\")";
+	auto statement =
+	    ParseOne(text, "UPDATE " + string(LIST_TABLE) + " SET " + text, StatementType::UPDATE_STATEMENT, what, shape);
+	auto &node = *statement->Cast<UpdateStatement>().node;
+	if (!node.set_info || node.from_table || !node.returning_list.empty() || node.set_info->condition ||
+	    !node.cte_map.map.empty()) {
+		throw BinderException("acl admin: %s holds more than %s", what, shape);
+	}
+	for (idx_t i = 0; i < node.set_info->columns.size(); i++) {
+		auto name = node.set_info->columns[i].GetIdentifierName();
+		auto &expr = *node.set_info->expressions[i];
+		string value;
+		bool read = false;
+		if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+			// a string's text; a number or true / false as written (the literal keeps the text, a sign included)
+			auto &literal = expr.Cast<ConstantExpression>().GetLiteral();
+			read = literal.kind == LiteralKind::STRING || literal.kind == LiteralKind::INTEGER ||
+			       literal.kind == LiteralKind::NUMERIC || literal.kind == LiteralKind::BOOLEAN;
+			value = literal.text;
+		} else if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			// a word, or words joined by `.` (`eu`, `acme.corp`), as written
+			vector<string> parts;
+			for (auto &part : expr.Cast<ColumnRefExpression>().ColumnNames()) {
+				parts.push_back(part.GetIdentifierName());
+			}
+			value = StringUtil::Join(parts, ".");
+			read = true;
+		}
+		if (!read) {
+			throw BinderException("acl admin: in %s, claim \"%s\" is %s - a value is '…', a number, true / false or a "
+			                      "name; quote it",
+			                      what, name, expr.ToString());
+		}
+		if (!claims.emplace(name, std::move(value)).second) {
+			// claims compare in any case: `t = 'x', T = 'y'` would replace one by the other
+			throw BinderException("acl admin: in %s, claim \"%s\" is named twice", what, name);
+		}
+	}
+	return claims;
+}
+
 vector<std::pair<string, string>> ReadColumnPairs(const string &text_p, const char *what) {
 	vector<std::pair<string, string>> pairs;
 	auto text = text_p;
@@ -1061,16 +1035,6 @@ vector<DeclaredParameter> StoredParameters(const string &text) {
 	} catch (std::exception &) {
 		return {};
 	}
-}
-
-bool StoresBare(const string &name) {
-	// a bracket, a quote, `$` or a backtick in a name: quoted, whatever the split would make of it beside other items
-	if (name.empty() || name.find_first_of(".[](){}'\"`$") != string::npos) {
-		return false;
-	}
-	bool open = false, comment = false;
-	auto items = SplitListItems(name, &open, &comment);
-	return !open && !comment && items.size() == 1 && !items[0].has_value && items[0].text == name;
 }
 
 } // namespace acl

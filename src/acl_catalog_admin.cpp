@@ -4448,7 +4448,7 @@ string ExposedColumnList(CatalogBackend &catalog, const ReadFn &read, const stri
 	}
 	vector<string> items;
 	for (auto &name : exposed) {
-		items.push_back(acl_detail::QuotedName(name));
+		items.push_back(SQLQuotedIdentifier::ToString(name));
 	}
 	return StringUtil::Join(items, ", ");
 }

@@ -10,6 +10,7 @@
 // catalog: the deciding level and the capabilities. Policy facts only: a stored body is parsed, never bound.
 //===----------------------------------------------------------------------===//
 
+#include "acl_list_items.hpp"
 #include "acl_platform.hpp"
 #include "acl_sql_text.hpp"
 #include "acl_door_common.hpp"
@@ -979,51 +980,27 @@ void StatementDatabases(SQLStatement &statement, case_insensitive_set_t &databas
 
 namespace {
 
-//! The end of the name written at `start` - `parts` identifiers joined by dots, each bare or double-quoted - or
-//! npos when the text there is not such a name (the table reference's span also covers its alias, sample, AT)
-idx_t WrittenNameEnd(const string &text, idx_t start, idx_t parts) {
-	idx_t at = start;
-	for (idx_t part = 0; part < parts; part++) {
+//! The end of the name written at `start` - `parts` identifiers joined by dots, read on duckdb's tokens of the text
+//! (spec 195) - or npos when the tokens there are not such a name (a comment between its parts, a string; the table
+//! reference's span also covers its alias, sample, AT)
+idx_t WrittenNameEnd(const vector<MatcherToken> &tokens, idx_t start, idx_t parts) {
+	auto at = std::lower_bound(tokens.begin(), tokens.end(), start,
+	                           [](const MatcherToken &token, idx_t offset) { return token.offset < offset; });
+	idx_t end = string::npos;
+	for (idx_t part = 0; part < parts; part++, at++) {
 		if (part > 0) {
-			while (at < text.size() && StringUtil::CharacterIsSpace(text[at])) {
-				at++;
-			}
-			if (at >= text.size() || text[at] != '.') {
+			if (at == tokens.end() || at->type != TokenType::OPERATOR || at->text != ".") {
 				return string::npos;
 			}
 			at++;
-			while (at < text.size() && StringUtil::CharacterIsSpace(text[at])) {
-				at++;
-			}
 		}
-		if (at < text.size() && text[at] == '"') {
-			at++;
-			while (true) {
-				if (at >= text.size()) {
-					return string::npos;
-				}
-				if (text[at] == '"') {
-					if (at + 1 < text.size() && text[at + 1] == '"') {
-						at += 2;
-						continue;
-					}
-					at++;
-					break;
-				}
-				at++;
-			}
-			continue;
-		}
-		auto begin = at;
-		while (at < text.size() && (StringUtil::CharacterIsAlphaNumeric(text[at]) || text[at] == '_' ||
-		                            text[at] == '$' || static_cast<unsigned char>(text[at]) >= 0x80)) {
-			at++;
-		}
-		if (at == begin) {
+		if (at == tokens.end() || (part == 0 && at->offset != start) ||
+		    (at->type != TokenType::IDENTIFIER && at->type != TokenType::KEYWORD)) {
 			return string::npos;
 		}
+		end = at->offset + at->length;
 	}
-	return at;
+	return end;
 }
 
 //! The replacements one parsed text needs: (offset, length, the name written whole), offsets into `text`
@@ -1040,6 +1017,7 @@ void QualifyParsed(ClientContext &context, const string &text, const string &par
 		}
 		walk.Node(*statement->Cast<SelectStatement>().node, case_insensitive_set_t());
 	}
+	auto tokens = SqlTokens(text);
 	for (idx_t i = 0; i < references.size() && i < locations.size(); i++) {
 		vector<string> entry;
 		try {
@@ -1057,7 +1035,7 @@ void QualifyParsed(ClientContext &context, const string &text, const string &par
 		idx_t offset = 0;
 		if (location.offset != QueryLocation::INVALID_OFFSET && location.offset >= shift) {
 			offset = idx_t(location.offset) - shift;
-			end = WrittenNameEnd(text, offset, references[i].size());
+			end = WrittenNameEnd(tokens, offset, references[i].size());
 		}
 		if (end == string::npos) {
 			unwritable.push_back(StringUtil::Join(entry, "."));
@@ -1100,6 +1078,7 @@ string QualifyWrittenNames(const string &text, const std::function<vector<string
 	ScopedReferences walk {references, &locations};
 	walk.Node(*parser.statements[0]->Cast<SelectStatement>().node, case_insensitive_set_t());
 	vector<std::tuple<idx_t, idx_t, string>> replacements;
+	auto tokens = SqlTokens(text);
 	for (idx_t i = 0; i < references.size() && i < locations.size(); i++) {
 		auto entry = resolve(references[i]);
 		if (entry.empty() || entry == references[i]) {
@@ -1110,7 +1089,7 @@ string QualifyWrittenNames(const string &text, const std::function<vector<string
 		idx_t offset = 0;
 		if (location.offset != QueryLocation::INVALID_OFFSET) {
 			offset = idx_t(location.offset);
-			end = WrittenNameEnd(text, offset, references[i].size());
+			end = WrittenNameEnd(tokens, offset, references[i].size());
 		}
 		if (end == string::npos) {
 			unwritable.push_back(StringUtil::Join(references[i], "."));

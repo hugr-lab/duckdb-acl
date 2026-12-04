@@ -280,7 +280,7 @@ service's own, behind its), so a pool of instances stays deterministic.
 A role may carry default claims of its own:
 
 ```sql
-ACL ADMIN CREATE ROLE analyst CLAIMS (tenant = 'acme');   -- or CLAIMS 'tenant=acme'
+ACL ADMIN CREATE ROLE analyst CLAIMS (tenant = 'acme');   -- or CLAIMS 'tenant = acme'
 ACL ADMIN ALTER ROLE analyst SET CLAIMS (tenant = 'globex');
 SELECT acl_define_role('analyst', 'tenant=acme');
 ```

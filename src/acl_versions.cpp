@@ -1,5 +1,7 @@
 #include "acl_versions.hpp"
 
+#include "acl_list_items.hpp"
+
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -23,10 +25,16 @@ const char *const WHAT_TO_WRITE =
 	throw BinderException("acl admin: %s - a grant's versions are %s", why, WHAT_TO_WRITE);
 }
 
-bool StartsWithWord(const string &text, const char *word) {
-	auto length = strlen(word);
-	return text.size() > length && StringUtil::CIEquals(text.substr(0, length), word) &&
-	       !StringUtil::CharacterIsAlphaNumeric(text[length]) && text[length] != '_';
+//! spec 195: the clause's first word as duckdb's tokenizer reads the text, upper-cased ('' when it starts with no
+//! word); `comment` set when the text holds one
+string FirstWord(const string &text, bool &comment) {
+	bool open = false;
+	auto tokens = SqlTokens(text, &open, &comment);
+	if (tokens.empty() || (tokens[0].type != TokenType::KEYWORD && tokens[0].type != TokenType::IDENTIFIER) ||
+	    tokens[0].text.empty() || tokens[0].text[0] == '"') {
+		return string();
+	}
+	return StringUtil::Upper(tokens[0].text);
 }
 
 //! The one SELECT node `sql` parses into, nullptr when it is anything else
@@ -139,13 +147,18 @@ VersionLimit ReadVersions(const string &stored) {
 		return limit;
 	}
 	// what is read is spliced into a principal's statement: only what a writer of ours stores - constants
-	if (StartsWithWord(text, "AT")) {
+	bool comment = false;
+	auto word = FirstWord(text, comment);
+	if (comment) {
+		word.clear();
+	}
+	if (word == "AT") {
 		limit.at = ParseAt(text);
 		if (limit.at && ConstantOnly(*limit.at->ExpressionMutable())) {
 			limit.kind = VersionLimit::Kind::AT;
 			return limit;
 		}
-	} else if (StartsWithWord(text, "BETWEEN")) {
+	} else if (word == "BETWEEN") {
 		auto between = ParseBetween(text);
 		if (between && ConstantOnly(*between->LowerBoundMutable()) && ConstantOnly(*between->UpperBoundMutable())) {
 			limit.kind = VersionLimit::Kind::BETWEEN;
@@ -163,6 +176,11 @@ string NormalizeVersions(const string &written, const std::function<string(const
 	StringUtil::Trim(text);
 	if (text.empty()) {
 		return string();
+	}
+	bool comment = false;
+	auto word = FirstWord(text, comment);
+	if (comment) {
+		Refuse("\"" + written + "\" holds a comment");
 	}
 	if (StringUtil::CIEquals(text, "ANY") || StringUtil::CIEquals(text, "CURRENT")) {
 		return StringUtil::Upper(text);
@@ -204,7 +222,7 @@ string NormalizeVersions(const string &written, const std::function<string(const
 		}
 		return result;
 	};
-	if (StartsWithWord(text, "AT")) {
+	if (word == "AT") {
 		auto at = ParseAt(text);
 		if (!at) {
 			Refuse("\"" + written + "\" does not read as AT (<unit> => <value>)");
@@ -218,7 +236,7 @@ string NormalizeVersions(const string &written, const std::function<string(const
 		}
 		Refuse("AT names a VERSION or a TIMESTAMP, not " + unit);
 	}
-	if (StartsWithWord(text, "BETWEEN")) {
+	if (word == "BETWEEN") {
 		auto between = ParseBetween(text);
 		if (!between) {
 			Refuse("\"" + written + "\" does not read as BETWEEN <t1> AND <t2>");

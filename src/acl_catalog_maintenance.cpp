@@ -11,7 +11,6 @@
 
 #include "acl_door_common.hpp"
 #include "acl_policy_catalog.hpp"
-#include "acl_field_paths.hpp"
 #include "acl_types.hpp"
 #include "acl_rewriter.hpp"
 #include "duckdb/common/exception.hpp"
@@ -33,20 +32,7 @@ using acl_detail::ColumnTest;
 using acl_detail::GrantMasks;
 using acl_detail::Ident;
 using acl_detail::Lit;
-using acl_detail::ParseColumnList;
 using acl_detail::RoleColumns;
-
-namespace {
-
-//! What a stored item's name is matched by: a path as written, a column by its name (a quoted one-part name without
-//! its quotes - spec 150 4e stores `"a,b"`, `"od'd"` so)
-string MatchKey(const string &name) {
-	bool is_path = false;
-	auto head = acl_detail::ItemHead(name, is_path);
-	return is_path ? name : head;
-}
-
-} // namespace
 
 namespace {
 
@@ -1582,13 +1568,13 @@ int64_t PolicyStore::CatalogRepairRelation(const string &vcat, const string &vna
 			                ReadMasks(Text(grants_rows.GetValue(4, row)))};
 			bool touched = false;
 			for (auto &mask : grant.masks) {
-				if (missing.count(MatchKey(mask.first))) {
+				if (missing.count(mask.first)) {
 					orphaned.push_back("\"" + mask.first + "\" (role \"" + grant.role + "\")");
 					touched = true;
 				}
 			}
 			for (auto &name : grant.test.names) {
-				touched = touched || missing.count(MatchKey(name)) > 0; // its COLUMNS lose the name too (re-review)
+				touched = touched || missing.count(name) > 0; // its COLUMNS lose the name too (re-review)
 			}
 			if (touched) {
 				affected.push_back(std::move(grant));
@@ -1620,7 +1606,7 @@ int64_t PolicyStore::CatalogRepairRelation(const string &vcat, const string &vna
 			GrantMasks other;
 			int64_t dropped = 0;
 			for (auto &mask : grant.masks) {
-				if (missing.count(MatchKey(mask.first))) {
+				if (missing.count(mask.first)) {
 					dropped++;
 					continue;
 				}
@@ -1629,7 +1615,7 @@ int64_t PolicyStore::CatalogRepairRelation(const string &vcat, const string &vna
 			auto test = grant.test;
 			vector<string> names;
 			for (auto &name : test.names) {
-				if (!missing.count(MatchKey(name))) {
+				if (!missing.count(name)) {
 					names.push_back(name);
 				}
 			}

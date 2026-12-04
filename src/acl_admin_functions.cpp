@@ -1607,7 +1607,7 @@ void AclAlterCatalogFunc(DataChunk &args, ExpressionState &state, Vector &result
 void AclAlterRoleFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto role = RoleArg(args, 0, row, "acl_alter_role");
-		StoreOf(state).CatalogAlterRole(role, ParseClaims(OptionalArg(args, 1, row, "")));
+		StoreOf(state).CatalogAlterRole(role, ReadClaims(OptionalArg(args, 1, row, "")));
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
@@ -2474,7 +2474,7 @@ void AclDefineTokenFunc(DataChunk &args, ExpressionState &state, Vector &result)
 		auto role = RoleArg(args, 1, row, "acl_define_token");
 		Principal principal;
 		principal.roles = {role};
-		principal.claims = ParseClaims(OptionalArg(args, 2, row, ""));
+		principal.claims = ReadClaims(OptionalArg(args, 2, row, ""));
 		auto &store = StoreOf(state);
 		lock_guard<mutex> guard(store.lock);
 		store.tokens[token] = std::move(principal);
@@ -2486,7 +2486,7 @@ void AclDefineTokenFunc(DataChunk &args, ExpressionState &state, Vector &result)
 void AclDefineRoleFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto role = RoleArg(args, 0, row, "acl_define_role");
-		auto claims = ParseClaims(OptionalArg(args, 1, row, ""));
+		auto claims = ReadClaims(OptionalArg(args, 1, row, ""));
 		auto &store = StoreOf(state);
 		if (store.CatalogEnabled()) {
 			if (!AllowWrite(store, "", role, "role", OptionalArg(args, 2, row, ""))) {

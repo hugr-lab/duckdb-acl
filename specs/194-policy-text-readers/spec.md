@@ -143,7 +143,7 @@ refuses it.
 
 What spec 193's inventory still lists:
 
-- **Found by spec 193:**
+- **Found by spec 193** (done in spec 195; `ReadMasks`' split and the profile's counts kept, with its reasons):
   - `ParseClaims`;
   - the VERSIONS dispatch by its first word;
   - the splitting in `SplitListItems` / `ReadMasks`;
