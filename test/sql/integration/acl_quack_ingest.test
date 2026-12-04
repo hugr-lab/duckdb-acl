@@ -76,6 +76,13 @@ SELECT count(*), count(*) FILTER (WHERE tenant = 'acme') FROM orders;
 ----
 5001	5001
 
+# the load's outcome is its own event, from the door's completion hook: the statement that completed is the text the
+# drain was decided in (spec 196: matched by its hash, never by its text holding the stream id)
+query TI
+SELECT verdict, rows FROM acl_audit_events() WHERE kind = 'ingest' ORDER BY seq DESC LIMIT 1;
+----
+allowed	5000
+
 # and the principal reads back what it wrote, through its own slice
 query I
 SELECT count(*) FROM remote.main.orders;

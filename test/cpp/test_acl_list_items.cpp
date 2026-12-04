@@ -77,6 +77,21 @@ void MaskRefusals() {
 	Check(ReadMasks("").empty() && ReadMasks(" , ").empty(), "no item, no mask");
 }
 
+//! spec 196: each mask's expression where it stands - its offset the split's, never looked for (a quoted column name
+//! may hold the expression's text)
+void MaskOffsets() {
+	std::string text = "\"(SELECT 1)\" AS (SELECT 1), b AS 2";
+	duckdb::vector<std::pair<duckdb::idx_t, std::string>> written;
+	ReadMasks(text, &written);
+	bool placed = written.size() == 2;
+	for (auto &item : written) {
+		placed = placed && text.compare(item.first, item.second.size(), item.second) == 0;
+	}
+	Check(placed && written[0].first == text.find(" AS (") + 4 && written[0].second == "(SELECT 1)",
+	      "a mask's expression at its own place, not inside the column's quoted name");
+	Check(placed && written[1].second == "2" && written[1].first == text.size() - 1, "the second item's expression");
+}
+
 void Tokens() {
 	bool open = false, comment = false;
 	auto tokens = SqlTokens("a, \"b,c\" -- note", &open, &comment);
@@ -145,6 +160,7 @@ void DeclaredColumns() {
 int main() {
 	MaskDifferential();
 	MaskRefusals();
+	MaskOffsets();
 	Tokens();
 	DeclaredColumns();
 	if (failures) {

@@ -76,13 +76,15 @@ int main() {
 				acl::WriteGuardRegistry guards;
 				guards.pool.Attach(*db.instance);
 				for (idx_t i = 0; i < 80; i++) {
-					guards.Note("key" + std::to_string(i), string(1024 * 1024, 'r'));
+					acl::GuardRead read;
+					read.sql = string(1024 * 1024, 'r');
+					guards.Note("key" + std::to_string(i), read);
 				}
 				auto held = guards.pool.Held();
 				Check(held > 32 * 1024 * 1024 && held <= 65 * 1024 * 1024,
 				      "80 MiB of reads, at most 64 MiB kept: " + std::to_string(held));
 				Check(ExtensionRow(con) - base >= held, "the pool's EXTENSION row counts them");
-				string read;
+				acl::GuardRead read;
 				Check(guards.Find("key79", read) && !guards.Find("key0", read),
 				      "the oldest forgotten, the newest kept");
 			}

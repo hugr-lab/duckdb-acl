@@ -24,6 +24,7 @@ class DatabaseInstance;
 namespace acl {
 class AuditPipeline;
 struct PolicyStore;
+struct GuardRead;
 struct LineageJob;
 struct PhysicalLineage;
 
@@ -128,14 +129,11 @@ private:
 
 //! The hash a note and an execution are matched by; never the text.
 uint64_t StatementTextHash(const string &text);
-//! spec 157 / 159: a read's key (128 bits of its SHA-256, hex); the marker a guarded text ends with
-//! (`\n/* acl:guard:<key>[,<key>…] */`, a line of its own); the keys a text ends with (empty when none)
-//! spec 164: the first line of a call's probe read - a guard that refuses only a name it cannot resolve
-static constexpr const char *WRITE_GUARD_NAMES_ONLY = "-- acl:names\n";
-//! spec 158 stage 2: the first line of an object's distinct-names read, `-- acl:distinct <object>` - a duplicate name
-//! refuses naming the object
-static constexpr const char *WRITE_GUARD_DISTINCT = "-- acl:distinct ";
-string WriteGuardKey(const string &read);
+//! spec 157 / 159 / 196: a read's key (128 bits of the SHA-256 of its kind, object and text, hex); the marker a guarded
+//! text ends with (`\n/* acl:guard:<key>[,<key>…] */`, a line of its own); the keys a text ends with (empty when none).
+//! The text is the one carrier duckdb hands every execution of a statement (spec 196 keeps it), and only the exact
+//! form the marker writes, at the very end, is read
+string WriteGuardKey(const GuardRead &read);
 string WriteGuardMarker(const string &keys);
 vector<string> WriteGuardKeys(const string &text);
 //! spec 157: before a marked write is optimized, bind the role's reads its decision noted - a read that does not bind,

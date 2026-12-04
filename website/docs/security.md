@@ -118,7 +118,8 @@ share sessions" (spec 040).
   no amount of DDL produces one".
 - A principal's `CREATE VIEW` is stored as its query, each relation it names qualified to its virtual
   catalog, and **read under the reader's grants** (spec 169): a reader reads through it exactly what the
-  reader may read directly - its own rows, columns and masks - and needs `select` on the view as well. The
+  reader may read directly - its own rows, columns and masks - and needs `select` on the view as well; the grants
+on the view (RLS, COLUMNS, MASK) apply over that read as over any view's output. The
   author's rights decide only whether the view may be created (the author must read and call everything it
   names; a virtual function call names its catalog; a session temp table cannot be named). An operator's
   `CREATE VIRTUAL VIEW` still reads with the SQL the operator wrote. A view only reads (a data-modifying CTE

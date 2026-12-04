@@ -200,9 +200,20 @@ void Attributes() {
 }
 
 void StoredShapes() {
-	Check(acl::ParseStoredList("a, b ,c") == vector<string> {"a", "b", "c"}, "a v16 csv list");
-	Check(acl::ParseStoredList(R"(["a,1","b"])") == vector<string> {"a,1", "b"}, "a JSON list keeps its commas");
-	Check(acl::ParseStoredList(acl::StoredList({"x\"y", "z"})) == vector<string> {"x\"y", "z"}, "round trip");
+	Check(acl::ReadStoredList(R"(["a,1","b"])") == vector<string> {"a,1", "b"}, "a JSON list keeps its commas");
+	Check(acl::ReadStoredList(acl::StoredList({"x\"y", "z"})) == vector<string> {"x\"y", "z"}, "round trip");
+	Check(acl::ReadStoredList(" ").empty(), "an empty stored list");
+	// spec 196: the policy's lists are JSON - a csv (what the v17 step once wrote) is refused, never cut at commas
+	bool refused = false;
+	try {
+		acl::ReadStoredList("a, b ,c");
+	} catch (std::exception &) {
+		refused = true;
+	}
+	Check(refused, "a stored csv list is refused");
+	// a secret's field is the service's string as a person writes it: values separated by commas, or a JSON array
+	Check(acl::SecretFieldList("RS256, ES256") == vector<string> {"RS256", "ES256"}, "a secret field's values");
+	Check(acl::SecretFieldList(R"(["a,1","b"])") == vector<string> {"a,1", "b"}, "a secret field's JSON array");
 	auto legacy = acl::ParseStoredAttributes(R"({"tid": "tenant", "oid": "user_id"})");
 	Check(legacy.size() == 2 && legacy[0].name == "tenant" && legacy[0].paths[0] == "tid", "a v16 claim map");
 	auto attributes = acl::ParseStoredAttributes(acl::StoredAttributes(legacy));

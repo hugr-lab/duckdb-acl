@@ -1,0 +1,134 @@
+# name: test/sql/acl_generated_sql_readers.test
+# description: spec 196 - our own generated SQL carried as data: a legacy view body known by its root CTEs (a literal
+#   holding the word is no such body), a grant's mask qualified where it stands, a client's stored lists read as JSON
+#   only, a script's failing statement located on duckdb's tokens.
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.people (id INTEGER, region VARCHAR);
+
+statement ok
+INSERT INTO phys.main.people VALUES (1, 'eu'), (2, 'us');
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE r; GRANT CATALOG c TO ROLE r MAIN;
+
+# --- a body an earlier build stored is known by its root CTEs, never by a word anywhere in its text ------------------
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW c.said AS SELECT '__acl_read_1' AS word, id FROM phys.main.people;
+
+query TI
+ACL ROLE "r" SELECT word, id FROM said ORDER BY id;
+----
+__acl_read_1	1
+__acl_read_1	2
+
+# a root CTE of that name is such a body (spec 169): refused where read
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW c.hoisted AS WITH __acl_read_1 AS (SELECT id FROM phys.main.people) SELECT id FROM __acl_read_1;
+
+statement error
+ACL ROLE "r" SELECT id FROM hoisted;
+----
+create it again
+
+# --- a grant's mask is qualified where it stands - not where its text first appears (a quoted column name) -----------
+
+statement ok
+CREATE TABLE ppl (id INTEGER);
+
+statement ok
+INSERT INTO ppl VALUES (1), (5);
+
+statement ok
+CREATE TABLE phys.main.odd (id INTEGER, "(SELECT max(id) FROM ppl)" INTEGER);
+
+statement ok
+INSERT INTO phys.main.odd VALUES (7, 70);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.odd AS phys.main.odd;
+
+statement ok
+ACL ADMIN GRANT TABLE c.odd TO ROLE r MASK ("(SELECT max(id) FROM ppl)" AS (SELECT max(id) FROM ppl));
+
+query T
+SELECT masks FROM store.acl.role_object_caps WHERE vname = 'odd';
+----
+"(SELECT max(id) FROM ppl)" AS CAST(((SELECT max(id) FROM memory.main.ppl)) AS INTEGER)
+
+query II
+ACL ROLE "r" SELECT * FROM odd;
+----
+7	5
+
+# --- a script's failing statement is located on duckdb's tokens: after a separator-only `;` (the script's first) whose
+# comment holds the statement's text - the text was looked for, and found in the comment ----------------------------
+
+query ITII
+SELECT pos, ok, line, "column" FROM acl_try_session_script('', 'r', '/*
+SELECT * FROM no_such_table */;
+SELECT * FROM no_such_table', 'continue') WHERE level = 'role';
+----
+1	false	3	1
+
+# --- a listing's scope is built with its qualifier: a catalog name holding `"vcat"` still narrows the broken mark ------
+
+statement ok
+CREATE TABLE phys.main.gone (id INTEGER, lost INTEGER);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG """vcat"""; CREATE ROLE v; GRANT CATALOG """vcat""" TO ROLE v MAIN;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE """vcat""".g AS phys.main.gone COLUMNS (id, lost);
+
+statement ok
+ALTER TABLE phys.main.gone DROP COLUMN lost;
+
+query TT
+ACL ROLE "v" SELECT table_name, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = '"vcat"';
+----
+g	acl: broken - declared column(s) lost no longer exist in the source
+
+# --- a client's stored lists are JSON arrays: another text is refused, and listed whole ------------------------------
+
+statement ok
+ACL ADMIN CREATE ROLE boss; GRANT ADMIN passthrough TO ROLE boss;
+
+statement ok
+ACL ADMIN CREATE ISSUER 'test/idp/a' AUDIENCES ('api://a', 'api://b') ROLE CLAIM 'roles';
+
+query T
+SELECT audiences FROM store.acl.clients WHERE name = 'test/idp/a';
+----
+["api://a","api://b"]
+
+statement ok
+UPDATE store.acl.clients SET audiences = 'api://a,api://b' WHERE name = 'test/idp/a';
+
+# the policy reads none of it: a write that reads the clients refuses (fail closed - never cut at the commas)
+statement error
+ACL ADMIN ALTER ISSUER 'test/idp/a' SET ROLE CLAIM 'groups';
+----
+a stored list is no JSON array of strings: api://a,api://b
+
+query T
+ACL ROLE "boss" SELECT audiences FROM platform.clients;
+----
+['api://a,api://b']

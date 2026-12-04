@@ -142,15 +142,16 @@ def seed_statements():
     re-run of the schema over a seeded catalog inserts nothing (what the operator removed stays
     removed), and stamped last."""
     categories, members, auto = read_seed()
-    guard = " WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE \"key\" = 'function_seed')"
+    guard = [("sql", " WHERE NOT EXISTS (SELECT 1 FROM "), ("table", "meta"), ("sql", " WHERE \"key\" = 'function_seed')")]
     out = []
 
     def insert(table, columns, rows):
         for start in range(0, len(rows), SEED_CHUNK):
             values = ", ".join("(" + ", ".join(cells) + ")" for cells in rows[start : start + SEED_CHUNK])
             out.append(
-                "INSERT INTO <%s> SELECT * FROM (VALUES %s) AS v(%s)%s"
-                % (table, values, ", ".join('"%s"' % c for c in columns), guard)
+                [("sql", "INSERT INTO "), ("table", table)]
+                + [("sql", " SELECT * FROM (VALUES %s) AS v(%s)" % (values, ", ".join('"%s"' % c for c in columns)))]
+                + guard
             )
 
     insert("function_categories", ("category", "comment", "builtin"),
@@ -159,7 +160,7 @@ def seed_statements():
            [tuple(sql_literal(x) for x in m) for m in members])
     insert("function_grants", ("role", "category", "database", "schema", "name", "kind", "allowed"),
            [("''", sql_literal(n), "''", "''", "''", "''", "true") for n in auto])
-    out.append("INSERT INTO <meta> SELECT 'function_seed', '1'" + guard)
+    out.append([("sql", "INSERT INTO "), ("table", "meta"), ("sql", " SELECT 'function_seed', '1'")] + guard)
     return out
 
 
@@ -173,14 +174,14 @@ def expand_seed(statements):
             for index, generated in enumerate(seed_statements()):
                 expanded.append((section, comments if index == 0 else [], generated))
             continue
-        expanded.append((section, comments, sql))
+        expanded.append((section, comments, parts_of(sql)))
     return expanded
 
 
 def schema_version(statements):
     """The version the schema stamps into `meta` - the one statement that says what this shape is."""
-    for _, _, sql in statements:
-        found = re.search(r"'schema_version', '(\d+)'", sql)
+    for _, _, parts in statements:
+        found = re.search(r"'schema_version', '(\d+)'", marked(parts))
         if found:
             return int(found.group(1))
     raise SystemExit("gen_schema: the schema does not stamp a schema_version")
@@ -188,6 +189,55 @@ def schema_version(statements):
 
 def cpp_literal(text):
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# spec 196: a statement is carried as parts - SQL as written, the schema, a table (by name), the key-column type - so
+# the extension joins them for the catalog it initialises and searches no text. The hand-written statements (the
+# source file, the migration steps) mark them with `<schema>`, `<table>` and ACL_KEY_TEXT; this is their one reader.
+PLACEHOLDER = re.compile(r"(<[a-z_]+>|ACL_KEY_TEXT)")
+
+
+def parts_of(sql):
+    """A hand-written statement's text as its parts."""
+    parts = []
+    for piece in PLACEHOLDER.split(sql):
+        if not piece:
+            continue
+        if piece == "ACL_KEY_TEXT":
+            parts.append(("key", ""))
+        elif PLACEHOLDER.fullmatch(piece):
+            name = piece[1:-1]
+            parts.append(("schema", "") if name == "schema" else ("table", name))
+        else:
+            parts.append(("sql", piece))
+    return parts
+
+
+def render(parts, schema, table, key):
+    """The parts as one text: `schema` / `table(name)` / `key` say how each placeholder part is spelled."""
+    return "".join(
+        text if kind == "sql" else schema if kind == "schema" else table(text) if kind == "table" else key
+        for kind, text in parts
+    )
+
+
+def marked(parts):
+    """The parts as the hand-written statements mark them - what the checks below read."""
+    return render(parts, "<schema>", lambda name: "<%s>" % name, "ACL_KEY_TEXT")
+
+
+def resolved(parts):
+    """The parts as a hand-applied file spells them: the schema `acl` of whatever database the file is run
+    against, a key column plain VARCHAR."""
+    return render(parts, "acl", lambda name: 'acl."%s"' % name, "VARCHAR")
+
+
+def cpp_parts(name, parts):
+    kinds = {"sql": "SQL", "schema": "SCHEMA", "table": "TABLE", "key": "KEY_TYPE"}
+    return "static const AclSchemaPart %s[] = {%s};" % (
+        name,
+        ", ".join("{AclSchemaPart::Kind::%s, %s}" % (kinds[kind], cpp_literal(text)) for kind, text in parts),
+    )
 
 
 def key_columns(sql):
@@ -226,7 +276,7 @@ def read_migrations():
             raise SystemExit("gen_schema: %s declares min_reader %d above its own version" % (name, min_reader))
         body = []
         for _, _, sql in read_statements(path):
-            body.append(key_columns(re.sub(r'acl\."([a-z_]+)"', r"<\1>", sql)))
+            body.append(parts_of(key_columns(re.sub(r'acl\."([a-z_]+)"', r"<\1>", sql))))
         steps.append((version, min_reader, body))
     return steps
 
@@ -238,20 +288,36 @@ def write_header(statements):
         "",
         "#pragma once",
         "",
+        "#include <cstdint>",
+        "",
         "namespace duckdb {",
         "namespace acl {",
         "",
-        "//! The managed schema, in the order it must be applied. `<schema>` and `<table>` are",
-        "//! substituted with the qualified names of the catalog being initialised, and ACL_KEY_TEXT",
-        "//! with the key-column type that catalog's kind needs (spec 033).",
-        # A DDL statement is one string and does not wrap: reflowing it would only make the
-        # generated file disagree with the .sql it came from, so the formatter is told to
-        # leave the table alone rather than the column limit relaxed for the whole file.
+        "//! spec 196: one part of a statement - SQL as written, or what the catalog being initialised names: its",
+        "//! schema, a table of it (`text` the table's name), the key-column type its kind needs (spec 033)",
+        "struct AclSchemaPart {",
+        "\tenum class Kind : uint8_t { SQL, SCHEMA, TABLE, KEY_TYPE };",
+        "\tKind kind;",
+        "\tconst char *text;",
+        "};",
+        "",
+        "//! A statement: its parts, in order",
+        "struct AclSchemaStatement {",
+        "\tconst AclSchemaPart *parts;",
+        "\tint count;",
+        "};",
+        "",
+        # A DDL statement does not wrap: reflowing it would only make the generated file disagree with
+        # the .sql it came from, so the formatter is told to leave the tables alone rather than the
+        # column limit relaxed for the whole file.
         "// clang-format off",
-        "static const char *const ACL_SCHEMA_SQL[] = {",
     ]
-    for _, _, sql in statements:
-        out.append("    " + cpp_literal(sql) + ",")
+    for index, (_, _, parts) in enumerate(statements):
+        out.append(cpp_parts("ACL_SCHEMA_SQL_%d" % index, parts))
+    out.append("//! The managed schema, in the order it must be applied.")
+    out.append("static const AclSchemaStatement ACL_SCHEMA_SQL[] = {")
+    for index, (_, _, parts) in enumerate(statements):
+        out.append("    {ACL_SCHEMA_SQL_%d, %d}," % (index, len(parts)))
     version = schema_version(statements)
     out += [
         "};",
@@ -263,7 +329,7 @@ def write_header(statements):
     steps = read_migrations()
     current = [m for v, m, _ in steps if v == version]
     min_reader = current[0] if current else version
-    declared = re.search(r"'min_reader_version', '(\d+)'", "\n".join(sql for _, _, sql in statements))
+    declared = re.search(r"'min_reader_version', '(\d+)'", "\n".join(marked(parts) for _, _, parts in statements))
     if not declared or int(declared.group(1)) != min_reader:
         raise SystemExit("gen_schema: policy_schema.sql stamps min_reader_version %s, the latest step declares %d"
                          % (declared.group(1) if declared else "nothing", min_reader))
@@ -273,19 +339,21 @@ def write_header(statements):
         "static constexpr int ACL_SCHEMA_MIN_READER = %d;" % min_reader,
         "",
         "//! spec 094: the migration steps, embedded, so a node of this build can take an older catalog to",
-        "//! its own version (acl_migrate_catalog). Placeholders as in ACL_SCHEMA_SQL.",
+        "//! its own version (acl_migrate_catalog). Parts as in ACL_SCHEMA_SQL.",
         "struct AclSchemaStep {",
         "\tint version;",
         "\tint min_reader;",
-        "\tconst char *const *statements;",
+        "\tconst AclSchemaStatement *statements;",
         "\tint count;",
         "};",
         "// clang-format off",
     ]
     for v, m, body in steps:
-        out.append("static const char *const ACL_SCHEMA_STEP_%d[] = {" % v)
-        for sql in body:
-            out.append("    " + cpp_literal(sql) + ",")
+        for index, parts in enumerate(body):
+            out.append(cpp_parts("ACL_SCHEMA_STEP_%d_%d" % (v, index), parts))
+        out.append("static const AclSchemaStatement ACL_SCHEMA_STEP_%d[] = {" % v)
+        for index, parts in enumerate(body):
+            out.append("    {ACL_SCHEMA_STEP_%d_%d, %d}," % (v, index, len(parts)))
         out.append("};")
     out.append("static const AclSchemaStep ACL_SCHEMA_STEPS[] = {")
     for v, m, body in steps:
@@ -298,12 +366,6 @@ def write_header(statements):
         "",
     ]
     open(HEADER, "w").write("\n".join(out))
-
-
-def resolve_names(sql):
-    """`<schema>` and `<table>` as a hand-applied file spells them: the schema `acl` of whatever
-    database the file is run against."""
-    return re.sub(r"<([a-z_]+)>", lambda m: "acl" if m.group(1) == "schema" else 'acl."%s"' % m.group(1), sql)
 
 
 def write_appliable(statements):
@@ -325,10 +387,10 @@ def write_appliable(statements):
         "--   * `IF NOT EXISTS` on CREATE TABLE / ADD COLUMN is not universal - T-SQL guards instead.",
         "",
     ]
-    for section, comments, sql in statements:
+    for section, comments, parts in statements:
         for comment in comments:
             lines.append("-- " + comment)
-        lines.append(resolve_names(sql).replace("ACL_KEY_TEXT", "VARCHAR") + ";")
+        lines.append(resolved(parts) + ";")
         lines.append("")
     open(APPLIABLE, "w").write("\n".join(lines))
 
@@ -392,7 +454,7 @@ def refresh_migration_seed(statements):
         end = text.find("-- @seed-end")
         if begin < 0 or end < 0:
             continue
-        body = "\n".join(resolve_names(sql).replace("ACL_KEY_TEXT", "VARCHAR") + ";" for sql in seed_statements())
+        body = "\n".join(resolved(parts) + ";" for parts in seed_statements())
         open(path, "w").write(text[: begin + len("-- @seed-begin\n")] + body + "\n" + text[end:])
 
 

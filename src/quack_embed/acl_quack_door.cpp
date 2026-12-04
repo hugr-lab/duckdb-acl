@@ -857,12 +857,13 @@ void AclQuackStatementCompleted(Connection &connection, const string &connection
 	if (!store || !store->SessionHandleFor(connection_id, handle)) {
 		return;
 	}
-	// what makes the statement a drain is the note the rewriter left on the session when it exempted
+	// what makes the statement a drain is the note the override left on the session when the rewrite exempted
 	// the call on the AST (spec 042) - never this text, which a client could dress up with a literal
-	// or an alias to have an ordinary statement recorded as a load. The note names the stream, and
-	// the statement that completed must carry it.
-	auto stream = store->TakeSessionDrain(handle);
-	if (stream.empty() || sql.find(stream) == string::npos) {
+	// or an alias to have an ordinary statement recorded as a load. spec 196: the note carries the hash of
+	// the text it was decided in, and the statement that completed must be that text - the server ran
+	// exactly what the override read
+	auto drain = store->TakeSessionDrain(handle);
+	if (drain.first.empty() || drain.second != StatementTextHash(sql)) {
 		return; // an ordinary statement: its decision is the override's event
 	}
 	if (result.HasError()) {

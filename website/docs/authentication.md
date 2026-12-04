@@ -98,6 +98,8 @@ CREATE PERSISTENT SECRET kc_conn IN corp (TYPE oidc_issuer,
 ACL ADMIN CREATE ISSUER kc FROM SECRET kc_conn [IN corp];
 ```
 
+- **A list in a secret** (`ALGS`, an `oidc_client`'s `AUDIENCES`) is a string: values separated by commas
+  (`ALGS 'RS256, ES256'`) or a JSON array (`AUDIENCES '["api://a", "api://b,c"]'` - for a value that holds a comma).
 - **HS256** only from pasted `KEYS` in a secret whose `ALGS` names it: a key fetched from a location
   is never a shared secret.
 - **One home per parameter**: the URL is on the issuer or in its secret, never both (refused where
@@ -246,7 +248,7 @@ list what is stored - a value kept in a secret is NULL there, beside the secret'
 them is a key or a credential. The memory store keeps the same model and reads discovery, documents
 and secrets through its instance like a catalog does; a function-driver source serves the three as
 the optional slots `issuers`, `clients` and `role_mappings` (no arguments, the tables' columns in
-order).
+order - a client's list is a JSON array of strings, as the table stores it; another text is refused).
 
 ## What a token must carry, and how it is judged
 

@@ -583,6 +583,20 @@ bool DrainsQuackClientStream(const string &query) {
 	       CallsFunctionNamed(query, STREAM_SCAN_LEGACY, strlen(STREAM_SCAN_LEGACY));
 }
 
+//! spec 196: a drain the rewrite exempted (its trail says so) is noted on its session with the hash of the text it was
+//! decided in - the text the door then runs, so its completion hook takes the note for that exact text only
+void NoteDrain(PolicyStore &store, const Principal &principal, const AuditTrail &trail, const string &query) {
+	if (principal.ingest_stream.empty()) {
+		return;
+	}
+	for (auto &statement : trail.statements) {
+		if (statement.detail == "drain") {
+			store.NoteSessionDrain(principal.session, principal.ingest_stream, StatementTextHash(query));
+			return;
+		}
+	}
+}
+
 //! Recover the principal a generated ingest statement belongs to and rewrite it as an ordinary
 //! insert (spec 042). quack builds the stream id as `connection_id + ":" + uuid`, and
 //! `acl_quack_authenticate` bound that connection id to a session - so the statement carries the key
@@ -635,6 +649,7 @@ ParserOverrideResult DrainStreamUnderPrincipal(PolicyStore &store, const string 
 	audit.proto.principal = principal;
 	audit.phase = Reason::POLICY_ERROR;
 	RewriteStatements(statements, principal, options, store, &audit.trail);
+	NoteDrain(store, principal, audit.trail, query);
 	return ParserOverrideResult(std::move(statements));
 }
 
@@ -705,7 +720,7 @@ bool OnlyViewAsCalls(vector<unique_ptr<SQLStatement>> &statements) {
 //! One prefixed batch, decided. Every refusal throws; the caller turns the outcome into the audit's
 //! events, so this only has to say what it is doing (`audit.phase`) and whom it is doing it for.
 ParserOverrideResult Prefixed(PolicyStore &store, const AclPrefix &prefix, ParserOptions &options,
-                              StatementAudit &audit, AclGrammarCache &grammar) {
+                              StatementAudit &audit, AclGrammarCache &grammar, const string &query) {
 	auto mode = prefix.mode;
 	bool anonymous = prefix.kind == AclPrefix::Kind::ADMIN;
 	bool principal_prefix = prefix.kind == AclPrefix::Kind::ROLE || prefix.kind == AclPrefix::Kind::TOKEN ||
@@ -1012,6 +1027,7 @@ ParserOverrideResult Prefixed(PolicyStore &store, const AclPrefix &prefix, Parse
 	audit.phase = Reason::POLICY_ERROR;                 // an unnoted failure under the rewrite is the policy's
 	audit.trail.origins = audit.proto.door == "flight"; // spec 143
 	RewriteStatements(statements, principal, options, store, &audit.trail, !viewing.empty());
+	NoteDrain(store, principal, audit.trail, query);
 	for (idx_t i = 0; i < audit.trail.statements.size() && i < lineage_jobs.size(); i++) {
 		audit.trail.statements[i].lineage = lineage_jobs[i];
 		if (lineage_jobs[i]) {
@@ -1072,7 +1088,7 @@ ParserOverrideResult AclParserOverride(ParserExtensionInfo *info, const string &
 		audit.OnSession(store, prefix.value); // known before anything is judged: a parse error names it too
 	}
 	try {
-		auto result = Prefixed(store, prefix, options, audit, *info->Cast<AclParserInfo>().grammar);
+		auto result = Prefixed(store, prefix, options, audit, *info->Cast<AclParserInfo>().grammar, query);
 		audit.Allowed();
 		return result;
 	} catch (std::exception &ex) {

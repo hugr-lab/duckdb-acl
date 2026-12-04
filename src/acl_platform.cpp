@@ -2017,17 +2017,11 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 	}
 }
 
-vector<string> BodyItemExpressions(const string &text, BodyShape shape) {
-	vector<string> out;
+vector<std::pair<idx_t, string>> BodyItemExpressions(const string &text, BodyShape shape) {
+	vector<std::pair<idx_t, string>> out;
 	try {
 		if (shape == BodyShape::COLUMNS) {
 			ReadMasks(text, &out); // spec 158: a grant's MASK items, as they stand in the text
-		} else if (shape == BodyShape::DECLARED_COLUMNS) {
-			for (auto &column : SplitDeclaredColumns(text, "the object's column list", true)) {
-				if (!column.expr.empty()) {
-					out.push_back(column.expr);
-				}
-			}
 		}
 	} catch (std::exception &) {
 		out.clear(); // a list that does not read is refused where it is written
@@ -3425,7 +3419,8 @@ void CapsFunc(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 //! acl_platform_list(text) -> VARCHAR[]: a client's stored list (audiences, flows, …) as the policy reads it
-//! (`ParseStoredList`)
+//! (`ReadStoredList`); a row that does not read (the policy refuses it) is one item, its text - a listing neither
+//! fails on it nor hides it
 void ListFunc(DataChunk &args, ExpressionState &, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto value = args.GetValue(0, row);
@@ -3434,8 +3429,12 @@ void ListFunc(DataChunk &args, ExpressionState &, Vector &result) {
 			continue;
 		}
 		vector<Value> items;
-		for (auto &item : ParseStoredList(value.ToString())) {
-			items.emplace_back(item);
+		try {
+			for (auto &item : ReadStoredList(value.ToString())) {
+				items.emplace_back(item);
+			}
+		} catch (std::exception &) {
+			items = {Value(value.ToString())};
 		}
 		result.SetValue(row, Value::LIST(LogicalType::VARCHAR, std::move(items)));
 	}

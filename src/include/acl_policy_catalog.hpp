@@ -26,6 +26,7 @@ namespace duckdb {
 namespace acl {
 
 class ResultRows;
+struct AclSchemaStatement; // acl_schema_sql.hpp, generated (spec 196)
 namespace acl_detail {
 
 inline string Ident(const string &value) {
@@ -874,10 +875,9 @@ struct CatalogBackend {
 	                                      const vector<std::pair<string, string>> &columns, bool derived,
 	                                      const case_insensitive_map_t<int8_t> &nullable_marks = {});
 
-	//! Substitute the schema file's placeholders: `<schema>` is the qualified schema of the catalog
-	//! being initialised and `<name>` one of its tables. Only `<lower_case_word>` counts, so the `<`
-	//! of a comparison in the file is left alone.
-	string ResolveSchemaNames(const string &sql);
+	//! spec 196: a statement of the schema or a migration step (acl_schema_sql.hpp) as this catalog runs it - its
+	//! parts joined, the schema / a table / the key-column type each as this catalog names it
+	string RenderSchemaStatement(const AclSchemaStatement &statement);
 
 	//! The catalog says which shape it is; this build knows one. A schema applied by hand (spec 034)
 	//! is the case that makes them differ, and the failure without this check is a missing column in
