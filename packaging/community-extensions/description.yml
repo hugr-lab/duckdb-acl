@@ -23,6 +23,8 @@ extension:
   maintainers:
     - vgsml
 
+# `ref` is the release tag's commit and `version` the tag's version, both set when the tag exists
+# (spec 197). community-extensions builds `ref` for the latest stable duckdb - v2.0.1, our pin.
 repo:
   github: hugr-lab/duckdb-acl
   ref: TBD

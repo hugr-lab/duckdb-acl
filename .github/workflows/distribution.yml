@@ -25,6 +25,14 @@ name: Distribution build
 # and the early warning about duckdb `main` drift arrives with the change that has to live with it.
 on:
   workflow_dispatch:
+    inputs:
+      # spec 197: a rehearsal of the release job without a tag - it collects the platforms' files and
+      # writes SHA256SUMS.txt exactly as a tag would, then uploads them as one artifact instead of
+      # attesting and publishing. What only a tag exercises is the two publishing steps.
+      rehearse_release:
+        description: 'Rehearse the release job (collect + checksums, no attestation, no GitHub release)'
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -74,18 +82,21 @@ jobs:
       VCPKG_CACHING_AWS_ENDPOINT_URL: ${{ secrets.VCPKG_CACHING_AWS_ENDPOINT_URL }}
       VCPKG_CACHING_AWS_DEFAULT_REGION: ${{ secrets.VCPKG_CACHING_AWS_DEFAULT_REGION }}
 
-  # Release mechanics (release plan 5.3): on a v* tag, the five artifacts the distribution built become
+  # Release mechanics (release plan 5.3, spec 197): on a v* tag, the files the distribution built become
   # a GitHub release - one file per platform, a SHA256SUMS.txt beside them, and a build-provenance
   # attestation for each, so a downloaded .duckdb_extension can be traced to the workflow run that
   # produced it. An extension that IS the authorization boundary is the one artifact a tampered copy
   # of would matter most; the attestation costs nothing and is verified with `gh attestation verify`.
-  # The first release follows duckdb 2.0 (community-extensions alongside); until then a tag publishes
-  # a pre-release for our own use - `prerelease` is automatic on a `-` in the tag (v0.1.0-rc1).
+  # `prerelease` is automatic on a `-` in the tag (v0.1.0-rc1). The signed way to install is
+  # community-extensions (`INSTALL acl FROM community`), built from the same commit by the same workflow.
   release:
     name: Publish the release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.rehearse_release
     runs-on: ubuntu-24.04
+    env:
+      # only a pushed tag publishes; a dispatch - on any ref, a tag's included - rehearses
+      PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     permissions:
       contents: write
       id-token: write
@@ -98,16 +109,31 @@ jobs:
 
       # the reusable workflow names an artifact acl-<duckdb_version>-extension-<platform> and puts the
       # extension file somewhere inside it; the release wants one flat file per platform, named by
-      # the tag's version so two releases never collide in a download directory
+      # the tag's version so two releases never collide in a download directory.
+      #
+      # The platforms are named, not counted (spec 197): the job used to want nine - the matrix before
+      # wasm and osx_amd64 were excluded - and would have failed the first tag on the five that are
+      # built. A platform missing from the build fails the release; one added to the matrix fails it
+      # too, until it is named here and in description.yml's exclusions on purpose.
       - name: Collect the extensions
+        env:
+          PLATFORMS: linux_amd64 linux_arm64 osx_arm64 windows_amd64 windows_amd64_mingw
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
+          if [ "$PUBLISH" = true ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.0.0-rehearsal.${GITHUB_RUN_NUMBER}"
+          fi
           mkdir -p release
-          found=0
-          for dir in artifacts/*/; do
+          built=""
+          for dir in artifacts/acl-*-extension-*/; do
             name="$(basename "$dir")"
             platform="${name##*-extension-}"
+            case " $PLATFORMS " in
+              *" $platform "*) ;;
+              *) echo "::error::artifact $name is a platform the release does not name"; exit 1 ;;
+            esac
             file="$(find "$dir" -name 'acl.duckdb_extension*' -type f | head -1)"
             if [ -z "$file" ]; then
               echo "::error::no extension file in artifact $name"
@@ -115,18 +141,34 @@ jobs:
             fi
             ext="${file##*/acl.duckdb_extension}"
             cp "$file" "release/acl-${version}-${platform}.duckdb_extension${ext}"
-            found=$((found + 1))
+            built="$built $platform"
           done
-          [ "$found" -ge 9 ] || { echo "::error::expected nine platforms, found $found"; exit 1; }
+          for platform in $PLATFORMS; do
+            case " $built " in
+              *" $platform "*) ;;
+              *) echo "::error::no artifact for $platform"; exit 1 ;;
+            esac
+          done
           (cd release && sha256sum *.duckdb_extension* > SHA256SUMS.txt)
           ls -la release
+          cat release/SHA256SUMS.txt
+
+      - name: Keep the rehearsal's files
+        if: env.PUBLISH != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-rehearsal
+          path: release/
+          retention-days: 7
 
       - name: Attest build provenance
+        if: env.PUBLISH == 'true'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: release/*.duckdb_extension*
 
       - name: Create the GitHub release
+        if: env.PUBLISH == 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -141,5 +183,7 @@ jobs:
             `sha256sum -c SHA256SUMS.txt` and its provenance with
             `gh attestation verify <file> --repo hugr-lab/duckdb-acl`.
 
-            Load it with `LOAD '<path>/acl-…-<platform>.duckdb_extension';` on a duckdb of the same
-            version (`-unsigned` until the extension is signed by community-extensions).
+            The signed way to install is community-extensions, which builds the same commit:
+            `INSTALL acl FROM community; LOAD acl;` once it has published this version. A file from
+            this page is unsigned: load it on a duckdb of the version it names, started with
+            `-unsigned` (or `allow_unsigned_extensions`), by `LOAD '<path>/acl-…-<platform>.duckdb_extension';`.

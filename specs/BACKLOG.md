@@ -15,11 +15,13 @@ needs it.
 
 ## Release (the owner's)
 
-- Licensing: BUSL Change Date and Licence, Additional Use Grant, CLA/DCO - with counsel.
+The steps are spec 197's: a rehearsal by dispatch, then the tag, then the submission.
+
+- The version of the first tag, and CLA/DCO for contributions.
 - An rc tag through the release job (`distribution.yml`: one file per platform, `SHA256SUMS.txt`,
   provenance attestations, pre-release on a `-`).
-- Re-pin duckdb to the `v2.0.0` tag when it is cut (and acl-otel, tresor the same day), then the
-  community-extensions submission (`packaging/community-extensions/description.yml`).
+- The community-extensions submission (`packaging/community-extensions/description.yml`, `ref` = the
+  tag's commit); acl-otel re-pins `ACL_BASE` to the tag and follows.
 
 ## Platform
 

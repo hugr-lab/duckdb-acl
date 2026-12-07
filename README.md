@@ -10,11 +10,19 @@ bind → optimize → execute path — so both `SELECT` and DML work naturally.
 are built from [`website/docs/`](website/docs/): getting started, concepts, the management SQL
 reference, serving clients, security, observability.
 
-> **Status: pre-release.** The first release follows duckdb 2.0; the extension tracks duckdb's
-> **2.0 release branch (`v2.0-cyanoptera`)** and pins its latest release, `v2.0.1` (it depends
-> on parser/AST APIs — the `Identifier` type, multi-level `QualifiedName`, `MergeQueryNode`, unified
-> DML query nodes — that land with 2.0). One spec per feature lives
-> under [specs/](specs/); [specs/001](specs/001-parser-override-ast-rewrite/spec.md) is the core model.
+```sql
+INSTALL acl FROM community;
+LOAD acl;
+```
+
+The extension is built for **DuckDB v2.0.1**, the 2.0 line's latest release, which is what
+community-extensions builds for. It depends on parser/AST APIs — the `Identifier` type, multi-level
+`QualifiedName`, `MergeQueryNode`, unified DML query nodes — that land with 2.0. Platforms: Linux
+amd64/arm64, macOS arm64, Windows (MSVC and MinGW); not WebAssembly (a browser tab has no boundary to
+enforce) nor Intel macOS (build from source). Each [GitHub release](https://github.com/hugr-lab/duckdb-acl/releases)
+carries the same builds, unsigned, with `SHA256SUMS.txt` and a provenance attestation per file — see
+[Getting started](https://hugr-lab.github.io/duckdb-acl/getting-started). One spec per feature lives
+under [specs/](specs/); [specs/001](specs/001-parser-override-ast-rewrite/spec.md) is the core model.
 
 ## How it works
 

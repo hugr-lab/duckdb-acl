@@ -17,7 +17,10 @@ behind them. Each statement is rewritten before DuckDB binds it:
 Real clients connect directly through two doors: the built-in **Arrow Flight SQL** server (ADBC,
 JDBC/DBeaver, Power BI) and the embedded **quack** server (another DuckDB).
 
-> **Status: pre-release.** The first release follows DuckDB 2.0.
+```sql
+INSTALL acl FROM community;   -- DuckDB v2.0.1: Linux, macOS arm64, Windows
+LOAD acl;
+```
 
 ## Where to start
 
