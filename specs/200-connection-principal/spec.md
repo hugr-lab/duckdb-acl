@@ -132,8 +132,10 @@ local): a probe function and a pre-optimize hook that records the keys it finds 
 
 ## Open questions (to settle in this spec)
 
-1. One role or a list: `ACL TOKEN` gives the union of the token's roles, `ACL ROLE` one role. A gateway may know a
-   user's several roles - proposed: a list in both forms, `ACL ROLE ("a", "b")` and `acl_bind_role(['a', 'b'], …)`.
+None left in the design; the build settles the rest.
+
+- **One role** (the owner, 2026-12-07): `ACL ROLE "r"` and `acl_bind_role('r', …)` name one role, as today. A user of
+  several roles comes with a token (`ACL TOKEN`, the union of its roles) or as a role made for that union.
 
 ## Consequences
 
