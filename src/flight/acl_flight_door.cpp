@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "acl_flight_door.hpp"
+#include "acl_binding.hpp"
 
 #include "acl_audit.hpp"
 #include "acl_lineage.hpp"
@@ -495,6 +496,8 @@ struct FlightDoorState {
 			if (!slot) {
 				slot = make_shared_ptr<SessionConn>();
 				slot->con = make_uniq<Connection>(db);
+				// spec 200: everything on it is the session's - no text names its principal
+				acl::BindSession(*slot->con->context, handle, "flight");
 			}
 			entry = slot;
 		}
@@ -1237,6 +1240,13 @@ private:
 
 class AclFlightSqlServer : public flightsql::FlightSqlServerBase {
 public:
+	//! spec 200: a client's text as the door runs it - as written, on the session's bound connection - and the call's
+	//! context the parse reads there (its trace and lineage: a header, else the session connection's settings)
+	struct ClientCall {
+		string text;
+		acl::BoundCall call;
+	};
+
 	explicit AclFlightSqlServer(shared_ptr<FlightDoorState> state_p) : state(std::move(state_p)) {
 		// SqlInfo (spec 047): the base class answers GetSqlInfo from this registry - and answers
 		// NOT_FOUND from an empty one, which a driver refuses outright while tolerating a server that
@@ -1329,7 +1339,7 @@ public:
 			return arrow::Status::OK();
 		}
 		if (verb == TransactionType::COMMIT) {
-			conn.con->Query("ROLLBACK");
+			DoorQuery(*conn.con, "ROLLBACK");
 			conn.moved_txn = false;
 			return arrow::Status::Invalid("acl: the session moved to another node and lost its open transaction - "
 			                              "nothing of it was committed (it is rolled back now)");
@@ -1364,7 +1374,7 @@ public:
 				                        "acl: a transaction is already open on this session - commit or roll it "
 				                        "back first (savepoints are a follow-up)");
 			                    }
-			                    auto begun = conn->con->Query("BEGIN TRANSACTION");
+			                    auto begun = DoorQuery(*conn->con, "BEGIN TRANSACTION");
 			                    if (begun->HasError()) {
 				                    return StatusFromDuck("acl", begun->GetError());
 			                    }
@@ -1387,7 +1397,7 @@ public:
 				// spec 135: the transaction it lost when it moved - its id was the other node's; it ends here, rolled
 				// back whichever way, and a commit is told so
 				conn->moved_txn = false;
-				conn->con->Query("ROLLBACK");
+				DoorQuery(*conn->con, "ROLLBACK");
 				if (request.action == flightsql::ActionEndTransactionRequest::kCommit) {
 					return arrow::Status::Invalid("acl: the session moved to another node and lost its open "
 					                              "transaction - nothing of it was committed");
@@ -1400,7 +1410,7 @@ public:
 			}
 			const char *verb =
 			    request.action == flightsql::ActionEndTransactionRequest::kCommit ? "COMMIT" : "ROLLBACK";
-			auto done = conn->con->Query(verb);
+			auto done = DoorQuery(*conn->con, verb);
 			conn->txn_id.clear();
 			if (done->HasError()) {
 				return StatusFromDuck("acl", done->GetError());
@@ -1439,7 +1449,7 @@ public:
 				TempScanScope temp_scan(reservation->conn->con->context.get());
 				{
 					LineagePrepareScope preparing(*reservation->conn->con->context);
-					reservation->stmt = reservation->conn->con->Prepare(prefixed);
+					reservation->stmt = PrepareCall(*reservation->conn->con, prefixed);
 				}
 				ProfileOfPrepare(*reservation);
 			}
@@ -1486,8 +1496,8 @@ public:
 	//! a single-use ticket for the DoGet. The ticket is held first: a full map refuses before anything runs
 	arrow::Result<std::unique_ptr<flight::FlightInfo>>
 	DdlTicketInfo(const string &handle, const string &owner, shared_ptr<FlightDoorState::SessionConn> conn,
-	              const string &query, const string &prefixed, const string &traceparent, const string &transaction_id,
-	              const flight::FlightDescriptor &descriptor) {
+	              const string &query, const ClientCall &prefixed, const string &traceparent,
+	              const string &transaction_id, const flight::FlightDescriptor &descriptor) {
 		auto reservation = make_shared_ptr<FlightDoorState::Reservation>();
 		reservation->conn = conn;
 		reservation->query = query;
@@ -1570,7 +1580,7 @@ public:
 			unique_ptr<PreparedStatement> stmt;
 			{
 				LineagePrepareScope preparing(*conn->con->context);
-				stmt = conn->con->Prepare(prefixed);
+				stmt = PrepareCall(*conn->con, prefixed);
 			}
 			if (stmt->HasError()) {
 				acl::ClearProfileNotes();
@@ -2057,10 +2067,15 @@ public:
 			ingest.pool_count = state->store->ingest_pool;
 			// spec 112 §4: an ingest is a write like any other - its run has the call's lineage
 			// context (the headers, else the session's SET), checked as spec 109 checks a statement's
-			string lineage_parent, lineage_root, lineage_job;
-			ARROW_RETURN_NOT_OK(LineageOfCall(context, *conn->con->context, lineage_parent, lineage_root, lineage_job));
-			auto prefixed = "ACL INGEST '" + StringUtil::Replace(handle, "'", "''") + "' " +
-			                LineageMarkers(lineage_parent, lineage_root, lineage_job) + sql;
+			// spec 200: the door's own load - its exemption the door's to set on the bound connection, never a text's
+			ClientCall prefixed;
+			prefixed.text = sql;
+			prefixed.call.ingest = true;
+			ARROW_RETURN_NOT_OK(LineageOfCall(context, *conn->con->context, prefixed.call.lineage_parent,
+			                                  prefixed.call.lineage_root, prefixed.call.lineage_job));
+			if (!state->store->SessionUse(handle)) {
+				return arrow::Status::Invalid("acl: this session is no longer usable - reconnect");
+			}
 			auto execution = state->LockForStatement(*conn);
 			ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*conn, string())); // a load is no ROLLBACK
 			TempScanScope temp_scan(conn->con->context.get());
@@ -2071,7 +2086,7 @@ public:
 			{
 				ArrowIngestScope ingest_scan(make_shared_ptr<IngestScanFactory>(stream));
 				LineagePrepareScope preparing(*con.context);
-				stmt = con.Prepare(prefixed);
+				stmt = PrepareCall(con, prefixed);
 				source_attached = ingest_scan.Taken();
 			}
 			if (stmt->HasError()) {
@@ -2101,7 +2116,7 @@ public:
 			// ends what the connection kept - so it is taken first and given back to the execution
 			ProfileNote note;
 			bool noted = TakeConnectionProfileNote(*con.context, note);
-			auto begun = con.Query("BEGIN TRANSACTION");
+			auto begun = DoorQuery(con, "BEGIN TRANSACTION");
 			if (begun->HasError()) {
 				return StatusFromDuck("acl", begun->GetError());
 			}
@@ -2112,7 +2127,7 @@ public:
 			// own refusals whole and reduces a source's error to its class (spec 069)
 			auto fail = [&](arrow::Status status, const string &audit_text,
 			                const char *reason_code = nullptr) -> arrow::Status {
-				con.Query("ROLLBACK");
+				DoorQuery(con, "ROLLBACK");
 				state->store->AuditIngest(handle, -1, audit_text, reason_code);
 				return status;
 			};
@@ -2175,7 +2190,7 @@ public:
 				ingest.error = "acl: the session ended during the ingest";
 				return fail(IngestEndedStatus(ingest, handle), ingest.error, "unavailable");
 			}
-			auto committed = con.Query("COMMIT");
+			auto committed = DoorQuery(con, "COMMIT");
 			if (committed->HasError()) {
 				state->store->AuditIngest(handle, -1, committed->GetError());
 				return StatusFromDuck("acl", committed->GetError());
@@ -2232,7 +2247,7 @@ public:
 				    ARROW_RETURN_NOT_OK(ValidateTxnLocked(*reservation->conn, request.transaction_id));
 				    TempScanScope temp_scan(reservation->conn->con->context.get());
 				    LineagePrepareScope preparing(*reservation->conn->con->context);
-				    reservation->stmt = reservation->conn->con->Prepare(prefixed);
+				    reservation->stmt = PrepareCall(*reservation->conn->con, prefixed);
 				    ProfileOfPrepare(*reservation);
 			    }
 			    if (reservation->stmt->HasError()) {
@@ -2444,7 +2459,7 @@ public:
 			    auto &con = *reservation->conn->con;
 			    bool owns_txn = !con.HasActiveTransaction();
 			    if (owns_txn) {
-				    auto begun = con.Query("BEGIN TRANSACTION");
+				    auto begun = DoorQuery(con, "BEGIN TRANSACTION");
 				    if (begun->HasError()) {
 					    return StatusFromDuck("acl", begun->GetError());
 				    }
@@ -2460,7 +2475,7 @@ public:
 				    if (result->HasError()) {
 					    batch.End();
 					    if (owns_txn) {
-						    con.Query("ROLLBACK");
+						    DoorQuery(con, "ROLLBACK");
 					    }
 					    return StatusFromDuck("acl", result->GetError());
 				    }
@@ -2468,7 +2483,7 @@ public:
 			    }
 			    batch.End();
 			    if (owns_txn) {
-				    auto committed = con.Query("COMMIT");
+				    auto committed = DoorQuery(con, "COMMIT");
 				    if (committed->HasError()) {
 					    return StatusFromDuck("acl", committed->GetError());
 				    }
@@ -2660,10 +2675,11 @@ public:
 	//! `exec` and has run the transaction guards. The parse decides it, as on a gateway; a DDL with a catalog record
 	//! (spec 151) is two statements, and its answer is the record's
 	arrow::Result<unique_ptr<QueryResult>> RunDdlText(const string &handle, FlightDoorState::SessionConn &conn,
-	                                                  const string &prefixed, const string &traceparent) {
+	                                                  const ClientCall &prefixed, const string &traceparent) {
 		TempScanScope temp_scan(conn.con->context.get());
 		ArmProfile(handle, conn, nullptr, traceparent);
-		auto result = conn.con->Query(prefixed);
+		acl::BoundCallScope call(*conn.con->context, prefixed.call);
+		auto result = conn.con->Query(prefixed.text);
 		if (result->HasError()) {
 			return StatusFromDuck("acl", result->GetError());
 		}
@@ -2704,19 +2720,32 @@ public:
 		return 0;
 	}
 
-	//! The call's composition of a client's text: its trace and lineage context, then the session's prefix ("" when
-	//! the session is gone)
-	arrow::Result<string> Composed(const flight::ServerCallContext &context, const string &handle,
-	                               FlightDoorState::SessionConn &conn, const string &query, string &traceparent) {
-		string correlation_id, lineage_parent, lineage_root, lineage_job;
-		TraceOfCall(context, *conn.con->context, correlation_id, traceparent);
-		ARROW_RETURN_NOT_OK(LineageOfCall(context, *conn.con->context, lineage_parent, lineage_root, lineage_job));
-		auto prefixed = state->store->SessionSql(handle, query, correlation_id, traceparent, lineage_parent,
-		                                         lineage_root, lineage_job);
-		if (prefixed.empty()) {
+	//! The call's context for a client's text, its session judged usable first
+	arrow::Result<ClientCall> Composed(const flight::ServerCallContext &context, const string &handle,
+	                                   FlightDoorState::SessionConn &conn, const string &query, string &traceparent) {
+		ClientCall result;
+		result.text = query;
+		TraceOfCall(context, *conn.con->context, result.call.correlation_id, traceparent);
+		result.call.traceparent = traceparent;
+		ARROW_RETURN_NOT_OK(LineageOfCall(context, *conn.con->context, result.call.lineage_parent,
+		                                  result.call.lineage_root, result.call.lineage_job));
+		if (!state->store->SessionUse(handle)) {
 			return arrow::Status::Invalid("acl: this session is no longer usable - reconnect");
 		}
-		return prefixed;
+		return result;
+	}
+
+	//! spec 200: the door's own statement on a session's bound connection - a protocol transaction, a session option -
+	//! runs as the node, as it always ran (never the principal's: the function gate denies it current_setting)
+	static unique_ptr<QueryResult> DoorQuery(Connection &con, const string &sql) {
+		acl::DoorInternalScope internal(*con.context);
+		return con.Query(sql);
+	}
+
+	//! A client's text prepared on its session's connection, the call's context read by its parse (caller holds `exec`)
+	static unique_ptr<PreparedStatement> PrepareCall(Connection &con, const ClientCall &client) {
+		acl::BoundCallScope call(*con.context, client.call);
+		return con.Prepare(client.text);
 	}
 
 	//! What a client's text is to the door: a management statement (the grammar, or a top-level platform.<op>(…)
@@ -3371,11 +3400,11 @@ private:
 		vector<string> restored, failed;
 		TempScanScope temp_scan(conn.con->context.get());
 		auto restore = [&](const string &what, const string &sql) {
-			auto prefixed = state->store->SessionSql(handle, sql, string(), string(), string(), string(), string());
-			bool ok = !prefixed.empty();
+			// through the client's own paths: the bound connection runs it as the session's principal (spec 200)
+			bool ok = state->store->SessionUse(handle);
 			if (ok) {
 				// a USE's record that wrote nothing is an error (spec 151)
-				ok = !conn.con->Query(prefixed)->HasError();
+				ok = !conn.con->Query(sql)->HasError();
 			}
 			(ok ? restored : failed).push_back(what);
 		};
@@ -3397,7 +3426,7 @@ private:
 		if (transaction) {
 			// begun here and aborted: duckdb refuses its statements until ROLLBACK, and the door's own guard
 			// (MovedTxnGuardLocked) answers a COMMIT - no part of it runs in autocommit
-			auto begun = conn.con->Query("BEGIN TRANSACTION");
+			auto begun = DoorQuery(*conn.con, "BEGIN TRANSACTION");
 			if (begun->HasError()) {
 				return refuse("session_pinned", "lost its open transaction"); // not done: the session ends
 			}
@@ -3705,7 +3734,7 @@ private:
 				}
 				auto sql = erase ? "RESET \"" + option.first + "\""
 				                 : "SET \"" + option.first + "\" = '" + StringUtil::Replace(*text, "'", "''") + "'";
-				auto applied = conn->con->Query(sql);
+				auto applied = DoorQuery(*conn->con, sql);
 				if (applied->HasError()) {
 					result.errors[option.first] = {flight::SetSessionOptionErrorValue::kInvalidValue};
 				}
@@ -3727,7 +3756,7 @@ private:
 			auto conn = state->ConnFor(handle);
 			auto execution = state->LockForStatement(*conn);
 			for (const char *name : {"TimeZone", "Calendar"}) {
-				auto value = conn->con->Query(string("SELECT current_setting('") + name + "')");
+				auto value = DoorQuery(*conn->con, string("SELECT current_setting('") + name + "')");
 				if (!value->HasError() && value->RowCount() == 1 && !value->Collection().GetValue(0, 0).IsNull()) {
 					result.session_options[name] = value->Collection().GetValue(0, 0).ToString();
 				}

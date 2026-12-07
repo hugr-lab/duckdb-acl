@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "acl_session_scripts.hpp"
+#include "acl_binding.hpp"
 #include "acl_policy_catalog.hpp"
 #include "acl_list_items.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -119,6 +120,8 @@ bool RunSessionScripts(PolicyStore &store, Connection &con, const string &handle
 	if (!store.SessionRefOf(handle, ref)) {
 		return false; // ended while it was being prepared
 	}
+	// spec 200: on the session's bound connection, the scripts are the node's - unbound while they run
+	DoorInternalScope internal(*con.context);
 	try {
 		auto set = con.Query(VariablesSql(ref.principal.roles, ref.limits.groups, store.SessionScriptGroup(ref.limits),
 		                                  ref.principal.subject));

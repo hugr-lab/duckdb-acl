@@ -78,6 +78,12 @@ struct MgmtParsed {
 	vector<TextArg> texts;
 };
 
+//! spec 200: a statement that names a principal (`ACL ROLE | TOKEN | SESSION | INGEST | ADMIN …`), as
+//! AclGrammarCache::ParseStatements reads it
+bool IsPrincipalPrefixStatement(const SQLStatement &statement);
+//! spec 200: the statement `ACL NATIVE` stands in front of, taken out with its own text - nullptr for any other
+unique_ptr<SQLStatement> TakeNativeStatement(SQLStatement &statement);
+
 //! A marker's words as a client writes them: `TRACE`, `LINEAGE JOB`, ...
 const char *MarkerWords(GrammarPrefix::MarkerKind kind);
 
@@ -181,6 +187,12 @@ public:
 	vector<StatementRoute> RouteStatements(const string &text, idx_t tokens = 8, bool *open = nullptr);
 	//! spec 193: the form a statement no rule reads is written in (its first statement's head)
 	StatementForm FormOf(const string &text);
+
+	//! spec 200: a bound connection's text, statement by statement as duckdb reads it - the connection's grammar
+	//! extensions, then our statements beside duckdb's: a principal prefix (IsPrincipalPrefixStatement), `ACL NATIVE
+	//! <statement>` (TakeNativeStatement) and the management statements, bare or after `ACL`
+	//! (ManagementStatementOf). Throws a ParserException for a text it does not read.
+	vector<unique_ptr<SQLStatement>> ParseStatements(const string &text, const ParserOptions &options);
 
 	//! The rules as a grammar extension, registered so a connection may switch them on for completion
 	//! (`SET active_grammar_extensions = ['acl']`); the override never depends on it being on

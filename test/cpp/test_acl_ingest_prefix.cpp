@@ -1,8 +1,9 @@
-// The ACL INGEST prefix (spec 049) is composed by the Flight door's own C++ with a session handle
-// minted at runtime, so - exactly as with ACL SESSION (spec 040) - its properties cannot be written
-// in sqllogictest: no test file can splice a handle into a prefix. Hence a standalone binary.
+// The Flight door's bulk load (spec 049 / 173): since spec 200 no text form - the door sets the load on its session's
+// bound connection (acl::BindSession + a BoundCall with `ingest`), which no SQL can do, so its properties cannot be
+// written in sqllogictest. Hence a standalone binary, which binds a connection as the door does.
 // Build + run via `GEN=ninja make test-cpp`.
 
+#include "acl_binding.hpp"
 #include "acl_test_util.hpp"
 
 using namespace duckdb;
@@ -74,54 +75,73 @@ int main(int argc, char *argv[]) {
 		if (!Check(!handle.empty(), "a defined token opens a session")) {
 			return;
 		}
+		// the door's connection for the session, and its load on it
+		Connection door(db);
+		acl::BindSession(*door.context, handle, "flight");
+		auto Ingest = [&](Connection &on, const std::string &sql) {
+			acl::BoundCall call;
+			call.ingest = true;
+			acl::BoundCallScope scope(*on.context, call);
+			return on.Query(sql);
+		};
+		auto ingest = [&](const std::string &sql) {
+			return Ingest(door, sql);
+		};
+
+		Scenario("the text form is gone (spec 200)", [&]() {
+			auto text = con.Query("ACL INGEST '" + handle + "' INSERT INTO orders (id) VALUES (1)");
+			ErrorContains(*text, "ACL INGEST is no text form", "a load written as text is refused");
+			auto bound = door.Query("ACL INGEST '" + handle + "' INSERT INTO orders (id) VALUES (1)");
+			ErrorContains(*bound, "bound to its principal", "...on the door's own connection too");
+		});
 
 		Scenario("the prefix carries exactly one INSERT", [&]() {
-			auto select = con.Query("ACL INGEST '" + handle + "' SELECT 1");
+			auto select = ingest("SELECT 1");
 			ErrorContains(*select, "exactly one INSERT", "a SELECT under INGEST is refused");
-			auto batch = con.Query("ACL INGEST '" + handle + "' INSERT INTO orders (id) VALUES (1); SELECT 1");
+			auto batch = ingest("INSERT INTO orders (id) VALUES (1); SELECT 1");
 			ErrorContains(*batch, "exactly one INSERT", "a batch under INGEST is refused");
-			auto update = con.Query("ACL INGEST '" + handle + "' UPDATE orders SET amount = 1");
+			auto update = ingest("UPDATE orders SET amount = 1");
 			ErrorContains(*update, "exactly one INSERT", "an UPDATE under INGEST is refused");
 		});
 
 		// spec 173: the door's MERGE / DELETE of a load by key, as it composes them
 		auto merge_into = [&](const std::string &target) {
-			return "ACL INGEST '" + handle + "' MERGE INTO " + target +
+			return "MERGE INTO " + target +
 			       " AS __acl_target USING (SELECT id, amount FROM arrow_scan() QUALIFY row_number() OVER "
 			       "(PARTITION BY acl_ingest_key() ORDER BY \"__acl_ingest_row\" DESC) = 1) AS __acl_ingest ON "
 			       "acl_ingest_key() WHEN MATCHED THEN UPDATE SET id = __acl_ingest.id, amount = __acl_ingest.amount "
 			       "WHEN NOT MATCHED THEN INSERT (id, amount) VALUES (__acl_ingest.id, __acl_ingest.amount)";
 		};
 		auto delete_from = [&](const std::string &target) {
-			return "ACL INGEST '" + handle + "' DELETE FROM " + target +
+			return "DELETE FROM " + target +
 			       " AS __acl_target USING (SELECT id FROM arrow_scan()) AS __acl_ingest WHERE acl_ingest_key()";
 		};
 
 		Scenario("a load by key merges or deletes by the declared key (spec 173)", [&]() {
 			// the gate passed both shapes and expanded the key: what comes back is duckdb's own check of the stream
-			ErrorContains(*con.Query(merge_into("keyed")), "ArrowScanFactory bind input",
+			ErrorContains(*ingest(merge_into("keyed")), "ArrowScanFactory bind input",
 			              "the MERGE of a load by key reaches duckdb's own check");
-			ErrorContains(*con.Query(delete_from("keyed")), "ArrowScanFactory bind input",
+			ErrorContains(*ingest(delete_from("keyed")), "ArrowScanFactory bind input",
 			              "the DELETE of a load by key reaches duckdb's own check");
-			ErrorContains(*con.Query(merge_into("orders")), "needs its declared key",
+			ErrorContains(*ingest(merge_into("orders")), "needs its declared key",
 			              "a target with no declared key refuses a load by key");
-			ErrorContains(*con.Query(delete_from("orders")), "needs its declared key", "...the DELETE too");
+			ErrorContains(*ingest(delete_from("orders")), "needs its declared key", "...the DELETE too");
 		});
 
 		Scenario("a load by key compares the key as stored (spec 173 review)", [&]() {
 			// a mask in the ON would match by the mask's value - a constant one, every row
-			ErrorContains(*con.Query(merge_into("masked")), "compares its key as stored",
+			ErrorContains(*ingest(merge_into("masked")), "compares its key as stored",
 			              "a merge over a masked key is refused");
-			ErrorContains(*con.Query(delete_from("masked")), "compares its key as stored",
+			ErrorContains(*ingest(delete_from("masked")), "compares its key as stored",
 			              "a remove over a masked key is refused");
 		});
 
 		Scenario("a bulk load is the ingest capability on top of the verb's (spec 173)", [&]() {
-			ErrorContains(*con.Query(merge_into("bulk")), "a bulk load needs the ingest capability",
+			ErrorContains(*ingest(merge_into("bulk")), "a bulk load needs the ingest capability",
 			              "a merge without ingest is refused");
-			ErrorContains(*con.Query(delete_from("bulk")), "a bulk load needs the ingest capability",
+			ErrorContains(*ingest(delete_from("bulk")), "a bulk load needs the ingest capability",
 			              "a remove without ingest is refused");
-			auto append = con.Query("ACL INGEST '" + handle + "' INSERT INTO bulk (id) SELECT id FROM arrow_scan()");
+			auto append = ingest("INSERT INTO bulk (id) SELECT id FROM arrow_scan()");
 			ErrorContains(*append, "a bulk load needs the ingest capability", "an append without ingest is refused");
 			// the same statements outside the door's prefix: the client's own, no stream, no bulk load
 			Exec(con, "ACL SESSION '" + handle + "' INSERT INTO bulk (id) VALUES (1)");
@@ -132,13 +152,14 @@ int main(int argc, char *argv[]) {
 			                            "' DELETE FROM keyed AS __acl_target USING (SELECT 1 AS id) AS __acl_ingest "
 			                            "WHERE acl_ingest_key()");
 			ErrorContains(*by_session, "not allowed", "acl_ingest_key under ACL SESSION is denied");
-			auto in_select = con.Query("ACL INGEST '" + handle +
-			                           "' INSERT INTO keyed (id) SELECT id FROM arrow_scan() WHERE acl_ingest_key()");
+			auto in_select = ingest("INSERT INTO keyed (id) SELECT id FROM arrow_scan() WHERE acl_ingest_key()");
 			Check(in_select->HasError(), "a marker where the door composes none is no condition");
 		});
 
 		Scenario("an unknown handle earns nothing", [&]() {
-			auto result = con.Query("ACL INGEST 'nope' INSERT INTO orders (id) VALUES (1)");
+			Connection stranger(db);
+			acl::BindSession(*stranger.context, "nope", "flight");
+			auto result = Ingest(stranger, "INSERT INTO orders (id) VALUES (1)");
 			ErrorContains(*result, "session", "an unknown handle is a session refusal");
 		});
 
@@ -153,44 +174,39 @@ int main(int argc, char *argv[]) {
 			// under the INGEST prefix the gate passes arrow_scan, so the refusal that comes back is
 			// duckdb's own binder error about the missing stream - bind input only the door attaches
 			// (duckdb #25726) - which is what proves the gate opened
-			auto composed = con.Query("ACL INGEST '" + handle +
-			                          "' INSERT INTO orders (id, tenant, amount)"
-			                          " SELECT id, tenant, amount FROM arrow_scan()");
+			auto composed = ingest("INSERT INTO orders (id, tenant, amount)"
+			                       " SELECT id, tenant, amount FROM arrow_scan()");
 			ErrorContains(*composed, "ArrowScanFactory bind input", "the gate passed arrow_scan to duckdb's own check");
 			// and only arrow_scan: its dumb sibling stays denied even here
-			auto dumb = con.Query("ACL INGEST '" + handle +
-			                      "' INSERT INTO orders (id) SELECT id FROM arrow_scan_dumb(NULL, NULL, NULL)");
+			auto dumb = ingest("INSERT INTO orders (id) SELECT id FROM arrow_scan_dumb(NULL, NULL, NULL)");
 			ErrorContains(*dumb, "not allowed", "arrow_scan_dumb stays denied under INGEST");
 		});
 
 		Scenario("an ingest creates a table only where no catalog record is kept for it (spec 151)", [&]() {
 			// the door checks a load by the count its statement answers: a CREATE with its record answers the
 			// record's Success, so the load would be reported failed after the record was written
-			auto recorded =
-			    con.Query("ACL INGEST '" + handle + "' CREATE TABLE vs.loaded AS SELECT * FROM arrow_scan()");
+			auto recorded = ingest("CREATE TABLE vs.loaded AS SELECT * FROM arrow_scan()");
 			ErrorContains(*recorded, "an ingest creates a table only where no catalog record is kept",
 			              "a create into an expansion is refused before anything runs");
 			Check(con.Query("SELECT * FROM memory.lake.loaded")->HasError(), "...and made nothing");
 			// VIRTUAL ONLY makes no table - the load was reported failed after the record of what exists was written
-			auto registered =
-			    con.Query("ACL INGEST '" + handle + "' CREATE TABLE reg.existing AS SELECT * FROM arrow_scan()");
+			auto registered = ingest("CREATE TABLE reg.existing AS SELECT * FROM arrow_scan()");
 			ErrorContains(*registered, "an ingest creates a table only where no catalog record is kept",
 			              "a create into a VIRTUAL ONLY schema is refused");
 			Check(con.Query("SELECT 1 FROM store.acl.relations WHERE vname = 'reg.existing'")->RowCount() == 0,
 			      "...and records nothing");
 			// a live alias keeps no record: the gate passes, and duckdb's own bind wants the door's stream
-			auto live = con.Query("ACL INGEST '" + handle + "' CREATE TABLE lv.loaded AS SELECT * FROM arrow_scan()");
+			auto live = ingest("CREATE TABLE lv.loaded AS SELECT * FROM arrow_scan()");
 			ErrorContains(*live, "ArrowScanFactory bind input", "a create into a live alias passes to duckdb's check");
 			// spec 173: the home's ingest beside its create
 			Exec(con, "ACL ADMIN GRANT SCHEMA c.lv TO ROLE r WITH (select, insert, create)");
-			auto no_ingest =
-			    con.Query("ACL INGEST '" + handle + "' CREATE TABLE lv.loaded AS SELECT * FROM arrow_scan()");
+			auto no_ingest = ingest("CREATE TABLE lv.loaded AS SELECT * FROM arrow_scan()");
 			ErrorContains(*no_ingest, "ingest on schema", "a create without the home's ingest is refused");
 		});
 
-		Scenario("no marker rides after the handle", [&]() {
-			auto native = con.Query("ACL INGEST '" + handle + "' ACL NATIVE SELECT 1");
-			Check(native->HasError(), "an embedded ACL marker after INGEST does not parse");
+		Scenario("a load is one statement of duckdb's", [&]() {
+			auto native = ingest("ACL NATIVE SELECT 1");
+			ErrorContains(*native, "exactly one INSERT", "a native statement is no load");
 		});
 	});
 }

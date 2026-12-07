@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "acl_quack_embed.hpp"
+#include "acl_binding.hpp"
 #include "acl_admin_functions.hpp"
 #include "acl_placement.hpp"
 #include "acl_pool_bytes.hpp"
@@ -326,15 +327,15 @@ void AclQuackAuthenticateFunc(DataChunk &args, ExpressionState &state, Vector &r
 }
 
 //! acl_quack_authorize(connection_id, query): the server's authorization callback (spec 041). A
-//! VARCHAR return replaces the SQL quack executes, so returning the prefixed statement is the whole
-//! of serving under the ACL; NULL is a refusal, which is what an unknown or expired session gets.
+//! VARCHAR return replaces the SQL quack executes; NULL is a refusal, which is what an unknown or expired
+//! session gets. Since spec 200 the answer is the client's text as written: quack runs it on the client's
+//! connection, which the door bound to the session when it was made (AclQuackSessionOpened) - so whatever
+//! runs there is the session's, and nothing in a text names a principal.
 //!
 //! One statement arrives here that quack does *not* execute: before a stream starts it asks about the
 //! write with `INSERT INTO <schema>.<table> VALUES (NULL)` and reads only whether the answer is NULL.
-//! It gets the same treatment as everything else - prefixed, not special-cased - for two reasons. The
-//! write itself is judged where the server generates it (spec 042), so refusing here would refuse
-//! every bulk load; and a prefixed answer is the safe one to hand back for a statement we are told is
-//! never run, because if quack ever does run it, it runs through the ACL rather than around it.
+//! It gets the same treatment as everything else: the write itself is judged where it runs (spec 042), so
+//! refusing here would refuse every bulk load.
 void AclQuackAuthorizeFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto &store = StoreOf(state);
@@ -350,29 +351,10 @@ void AclQuackAuthorizeFunc(DataChunk &args, ExpressionState &state, Vector &resu
 				result.SetValue(row, Value());
 				continue;
 			}
-			// SessionSql is the one place the prefix is composed, so every door spells it the same way;
-			// the trace is whatever the client SET on its connection (spec 069)
-			string correlation_id, traceparent, lineage_parent, lineage_root, lineage_job;
-			TraceFromContext(state.GetContext(), correlation_id, traceparent);
-			// spec 107: the lineage context of the connection (and, through SessionSql, of the session)
-			{
-				// the request's own headers first - an http secret's EXTRA_HTTP_HEADERS - then the connection's
-				lock_guard<mutex> guard(store.quack_lineage_lock);
-				auto noted = store.quack_lineage.find(connection_id);
-				if (noted != store.quack_lineage.end()) {
-					lineage_parent = noted->second[0];
-					lineage_root = noted->second[1];
-					lineage_job = noted->second[2];
-				}
-			}
-			string set_parent, set_root, set_job;
-			LineageFromContext(state.GetContext(), set_parent, set_root, set_job);
-			lineage_parent = lineage_parent.empty() ? set_parent : lineage_parent;
-			lineage_root = lineage_root.empty() ? set_root : lineage_root;
-			lineage_job = lineage_job.empty() ? set_job : lineage_job;
-			auto prefixed =
-			    store.SessionSql(handle, sql, correlation_id, traceparent, lineage_parent, lineage_root, lineage_job);
-			result.SetValue(row, prefixed.empty() ? Value() : Value(prefixed));
+			// spec 200: the client's text runs as written on its connection, which is bound to the session - the
+			// trace and lineage context is read there by the parse (the request's headers kept by connection id, the
+			// connection's settings, the session's record). The answer is the session's use: NULL when it is gone
+			result.SetValue(row, store.SessionUse(handle) ? Value(sql) : Value());
 		} catch (std::exception &ex) {
 			store.AuditDoor("quack", "authorize", false, "policy_error", ErrorData(ex).RawMessage());
 			result.SetValue(row, Value());
@@ -837,6 +819,8 @@ bool AclQuackSessionOpened(Connection &connection, const string &connection_id) 
 		if (!store || !store->SessionHandleFor(connection_id, handle)) {
 			return true; // no session: every statement of the connection is refused by the authorization
 		}
+		// spec 200: everything on it is the session's - no text names its principal
+		BindSession(*connection.context, handle, "quack", connection_id);
 		return PrepareSession(*store, connection, handle, "quack");
 	} catch (...) {
 		return false; // fail closed: a session whose scripts did not run as written is not served

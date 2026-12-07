@@ -34,6 +34,9 @@ unique_ptr<SQLStatement> MakeAdminCall(const string &function, const vector<Valu
 //! spec 150, stage 3: the batch is read by `grammar`'s management rules; a statement no rule reads is refused.
 vector<unique_ptr<SQLStatement>> ParseMgmtBatch(const string &text, const string &current_session,
                                                 AclGrammarCache &grammar, const ParserOptions &options);
+//! spec 200: one management statement a rule read (MgmtParsed, not unread) compiled into its admin-function call -
+//! what ParseMgmtBatch does to each statement of its batch
+unique_ptr<SQLStatement> CompileMgmtStatement(MgmtParsed entry, const string &current_session);
 
 //! spec 082: whether text opens with `GRANT SECRET` / `REVOKE SECRET` - the node's secrets service,
 //! not the ACL: judged by the `secrets` capability, never by an administration scope.
@@ -46,6 +49,8 @@ bool IsSecretsStart(const vector<StatementRoute> &routes);
 //! ParseMgmtBatch's).
 vector<unique_ptr<SQLStatement>> ParseSecretsBatch(const string &text, PolicyStore &store, AclGrammarCache &grammar,
                                                    const ParserOptions &options);
+//! spec 200: one GRANT / REVOKE SECRET statement a rule read compiled into the service catalog's call
+unique_ptr<SQLStatement> CompileSecretsCall(const MgmtParsed &entry, PolicyStore &store);
 
 //! spec 117: a statement after the first that starts with its own `ACL` prefix - refused with a message of its
 //! own (a second prefix inside a batch is text, never a prefix)

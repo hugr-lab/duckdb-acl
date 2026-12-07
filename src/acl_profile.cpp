@@ -494,7 +494,12 @@ public:
 	vector<shared_ptr<LineageJob>> held_runs;
 	vector<shared_ptr<PhysicalLineage>> held_physical;
 
+	//! spec 200: a query runs on the connection - what duckdb parses now is its own (a type, a column list, a pragma's
+	//! expansion), never a statement of the client's
+	std::atomic<bool> query_active {false};
+
 	void QueryBegin(ClientContext &context) override {
+		query_active = true;
 		aborted = false;
 		if (pending_notes && !pending_notes->empty()) {
 			// a new parse on this thread, and this statement is its first: what an earlier batch
@@ -594,6 +599,7 @@ public:
 	}
 
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
+		query_active = false;
 		guard_keys.clear();
 		if (published_session) {
 			// spec 078: whatever ended the statement - done, failed, interrupted - its session comes off
@@ -983,6 +989,16 @@ bool StatementDecidedVirtual(ClientContext &context, Principal &principal, strin
 	principal = state->note.proto.principal;
 	door = state->note.proto.door;
 	return false;
+}
+
+bool QueryActive(ClientContext &context) {
+	auto state = context.registered_state->Get<AclProfileState>(STATE_KEY);
+	return state && state->query_active;
+}
+
+bool StatementDecided(ClientContext &context) {
+	auto state = context.registered_state->Get<AclProfileState>(STATE_KEY);
+	return state && state->has_note;
 }
 
 bool StatementPrincipal(ClientContext &context, Principal &out) {

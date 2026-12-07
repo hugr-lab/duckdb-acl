@@ -1,6 +1,6 @@
 # Spec 200: the principal on the connection; a prefix in the text is one statement
 
-- **Status**: draft (after the first release)
+- **Status**: in progress - stage 1 implemented (the owner, 2026-12-07: "let's try to make it before the release")
 - **Date**: 2026-12-07
 - **Author**: hugr-lab (the owner, 2026-12-07: "look at how the connection was opened: through our doors - ACL ROLE,
   ACL TOKEN, ACL SESSION … in a statement are refused; through duckdb's general mechanism - one statement per prefix,
@@ -129,6 +129,53 @@ local): a probe function and a pre-optimize hook that records the keys it finds 
   transaction, so the client's COMMIT refuses with the reason and nothing is committed. A view's record is already the
   only statement. quack's `sync.py` hunk that skips record statements goes.
 - **The guards' carrier** - the marker above.
+
+## Stages
+
+Each stage is a PR of its own, mergeable alone; the release can be cut after any of them.
+
+1. **A bound connection** (implemented). The override stays the one entry, and reads the connection first:
+   - `AclBinding` (acl_binding.hpp, a ClientContextState) - a door's session (`BindSession`: Flight in `ConnFor`, quack
+     in `AclQuackSessionOpened`) or a role (`acl_bind_role(role[, claims])`, claims a constant STRUCT or MAP: a
+     string, a number or a boolean each, named once; an unknown role refused where it is bound). `BoundCall` is the
+     door's context for the statement it runs (a header's trace and lineage; the Flight load's `ingest`), set around
+     its parse by `BoundCallScope`; `DoorInternalScope` runs the door's own statements as the node (spec 181's scripts).
+   - The doors compose nothing: Flight prepares / runs the client's text on the session's connection
+     (`Composed` -> `ClientCall`, `PrepareCall`, `RunDdlText`; the catalog RPCs, a takeover's restore), quack's
+     authorization answers the client's text as written; both judge the session first (`PolicyStore::SessionUse`,
+     what `SessionSql` judged).
+   - On a bound connection the override hands the text to duckdb's parser with our statements among its own
+     (`AclGrammarCache::ParseStatements`: the prefix rule, `AclNativeStatement <- 'ACL' 'NATIVE' Statement`, the
+     management rules as choices of `Statement`, bare or after `ACL` - `MakeMgmtStatementsGrammar`, each read and
+     finished at its transform, `FinishMgmtStatement`) and decides each statement by its type (the owner, 2026-12-07:
+     "trust duckdb with the grammar, check the parsed statement's type in the rewriter"): a principal prefix refused,
+     `ACL NATIVE` one statement (passthrough), management compiled and authorized together, `platform.<op>` calls,
+     GRANT / REVOKE SECRET in a batch of their own, queries rewritten in runs (a USE applies to the rest of its run);
+     a batch mixing management and queries is refused as before. A management statement no rule reads is refused in
+     its form's words (the routing rules find it).
+   - The override decides only what the client sent: a parse while a query runs on the connection is duckdb's own (a
+     type string, a column list, a pragma's expansion - `QueryActive`) and is left to duckdb, as a text that is no ACL
+     statement always was; the decision's own parses run under `AclParseGuard`. Found by the Flight e2e: an ENUM read
+     as VARCHAR was listed as ENUM - `acl_exposed_type` parses the type string on the caller's connection. A client's
+     text is never parsed while a query runs on its connection: `Query`, `Prepare` and `PendingQuery` end the previous
+     one first (`InitialCleanup`), and both doors go through them. The one path that does not is an embedding's own
+     `Connection::ExtractStatements` with a result still open - its text is then read as duckdb's; an embedding sends
+     a client's text through `Query` / `Prepare`. Stage 4 has the same question to answer (a grammar rule sees duckdb's
+     own parses too). One parse of duckdb's comes before its query begins - a query pragma's expansion
+     (`StatementPreprocessor`): a passthrough principal's `ACL NATIVE PRAGMA <query pragma>` on a bound connection has
+     its expansion read as the principal's statement (it fails closed; a principal's own PRAGMA is rewritten to a
+     SELECT before, so has none) - the operator runs such a pragma on a connection of its own.
+   - The door's own statements on the session's connection - the protocol's transactions, the load's, a session
+     option's SET, `current_setting` for GetSessionOptions - run as the node (`DoorQuery`, a `DoorInternalScope`);
+     found by the ADBC e2e.
+   - `ACL INGEST` is no text form anywhere (refused on an ordinary connection, a prefix on a bound one).
+   - Left for stage 4: `USE SCHEMA` / `USE a.b.c` still become `SET` by the routing rules before the parse
+     (`UseSchemaAsSet`); a client's own `TRACE` / `LINEAGE` markers are no statement of the bound grammar (the doors
+     carry them from headers and settings); `ACL ROLE "r" CLAIMS (…)` on an ordinary connection.
+2. **The guards' carrier**: the marker `acl_guard('<keys>')` below, in place of the comment at a text's end.
+3. **A DDL's record in C++** at the statement's end, in place of the `PRAGMA acl_register_*` statement after it.
+4. **The grammar, no override**: `acl` (a prefix covers one statement, the last of its text) on an ordinary
+   connection, `acl_bound` on a bound one; the decision found by its statement's text as duckdb slices it.
 
 ## Open questions (to settle in this spec)
 

@@ -288,6 +288,28 @@ bool BatchIsAllMgmt(const vector<StatementRoute> &routes) {
 	return !routes.empty();
 }
 
+unique_ptr<SQLStatement> CompileMgmtStatement(MgmtParsed entry, const string &current_session) {
+	for (auto &list : entry.texts) {
+		string read;
+		switch (list.kind) {
+		case MgmtParsed::TextKind::GRANT_COLUMNS: // spec 158: the writer reads the list (`ReadSelectList`)
+		case MgmtParsed::TextKind::TEXT:
+			read = list.text;
+			break;
+		}
+		entry.args[list.arg] = Value(read);
+	}
+	if (entry.current_session) {
+		if (current_session.empty()) {
+			throw BinderException("acl admin: PROFILE SESSION CURRENT needs a session - the statement runs under no "
+			                      "ACL SESSION prefix");
+		}
+		entry.args[0] = Value(current_session);
+	}
+	return entry.table_call ? MakeAdminTableCall(entry.function, entry.args)
+	                        : MakeAdminCall(entry.function, entry.args);
+}
+
 vector<unique_ptr<SQLStatement>> ParseMgmtBatch(const string &text, const string &current_session,
                                                 AclGrammarCache &grammar, const ParserOptions &options) {
 	auto routes = grammar.RouteStatements(text);
@@ -366,26 +388,7 @@ vector<unique_ptr<SQLStatement>> ParseMgmtBatch(const string &text, const string
 			}
 			continue;
 		}
-		for (auto &list : entry.texts) {
-			string read;
-			switch (list.kind) {
-			case MgmtParsed::TextKind::GRANT_COLUMNS: // spec 158: the writer reads the list (`ReadSelectList`)
-			case MgmtParsed::TextKind::TEXT:
-				read = list.text;
-				break;
-			}
-			entry.args[list.arg] = Value(read);
-		}
-		if (entry.current_session) {
-			if (current_session.empty()) {
-				throw BinderException(
-				    "acl admin: PROFILE SESSION CURRENT needs a session - the statement runs under no "
-				    "ACL SESSION prefix");
-			}
-			entry.args[0] = Value(current_session);
-		}
-		statements.push_back(entry.table_call ? MakeAdminTableCall(entry.function, entry.args)
-		                                      : MakeAdminCall(entry.function, entry.args));
+		statements.push_back(CompileMgmtStatement(entry, current_session));
 	}
 	if (statements.empty()) {
 		throw BinderException("acl admin: empty management batch");
@@ -487,6 +490,15 @@ struct SecretsStatement {
 	string named; // the catalog the statement names ('' = none)
 };
 
+SecretsStatement SecretsStatementOf(const MgmtParsed &entry) {
+	SecretsStatement statement;
+	statement.grant = entry.function == "grant_secret";
+	statement.name = entry.args[0].ToString();
+	statement.principal = entry.args[1].ToString();
+	statement.named = entry.args[2].ToString();
+	return statement;
+}
+
 unique_ptr<SQLStatement> CompileSecretsStatement(const SecretsStatement &parsed, PolicyStore &store) {
 	auto service = store.SecretService(parsed.named);
 	bool grant = parsed.grant;
@@ -514,6 +526,10 @@ unique_ptr<SQLStatement> CompileSecretsStatement(const SecretsStatement &parsed,
 
 } // namespace
 
+unique_ptr<SQLStatement> CompileSecretsCall(const MgmtParsed &entry, PolicyStore &store) {
+	return CompileSecretsStatement(SecretsStatementOf(entry), store);
+}
+
 vector<unique_ptr<SQLStatement>> ParseSecretsBatch(const string &text, PolicyStore &store, AclGrammarCache &grammar,
                                                    const ParserOptions &options) {
 	// the whole batch is read by its rules before any service is chosen: a malformed batch says so first
@@ -528,12 +544,7 @@ vector<unique_ptr<SQLStatement>> ParseSecretsBatch(const string &text, PolicySto
 			throw BinderException(
 			    "acl admin: a GRANT / REVOKE SECRET batch holds GRANT / REVOKE SECRET statements only");
 		}
-		SecretsStatement statement;
-		statement.grant = entry.function == "grant_secret";
-		statement.name = entry.args[0].ToString();
-		statement.principal = entry.args[1].ToString();
-		statement.named = entry.args[2].ToString();
-		parsed.push_back(std::move(statement));
+		parsed.push_back(SecretsStatementOf(entry));
 	}
 	vector<unique_ptr<SQLStatement>> statements;
 	for (auto &statement : parsed) {
