@@ -4,11 +4,34 @@ This page takes a fresh DuckDB from nothing to a principal reading a row-filtere
 through a trusted gateway's prefix and then through a door a real client connects to. Each step links
 to the page that covers it in full.
 
-> **Status: pre-release.** The first release follows DuckDB 2.0. Until then the extension tracks
-> DuckDB's 2.0 release branch (`v2.0-cyanoptera`), so you build it from source (below) against that
-> branch.
+## 1. Install and load
 
-## 1. Build and load
+The extension is built for DuckDB **v2.0.1**. community-extensions signs and serves it for Linux
+amd64/arm64, macOS arm64 and Windows (MSVC and MinGW):
+
+```sql
+INSTALL acl FROM community;
+LOAD acl;
+```
+
+There is no WebAssembly build: the model needs a boundary the query's author cannot cross (a gateway
+or a door), and a browser tab has none. There is no Intel macOS build either; build from source there.
+
+Each [GitHub release](https://github.com/hugr-lab/duckdb-acl/releases) carries the same builds, one
+file per platform, with `SHA256SUMS.txt` and a build-provenance attestation per file. These files are
+unsigned, so DuckDB loads them only when started with `-unsigned`:
+
+```sh
+sha256sum -c SHA256SUMS.txt --ignore-missing
+gh attestation verify acl.<version>.linux_amd64.duckdb_extension --repo hugr-lab/duckdb-acl
+duckdb -unsigned -c "INSTALL '/path/to/acl.<version>.linux_amd64.duckdb_extension'"
+duckdb -unsigned          # and then: LOAD acl;
+```
+
+Keep the file name starting with `acl.`: DuckDB takes the extension's name from the file name, up to the
+first dot. Give the path whole; macOS refuses a relative one.
+
+To build from source instead:
 
 ```sh
 git clone --recursive https://github.com/hugr-lab/duckdb-acl
@@ -17,8 +40,8 @@ GEN=ninja make            # duckdb + the extension, release build
 build/release/duckdb      # a CLI with acl built in
 ```
 
-`LOAD acl` (implicit in the CLI above) switches DuckDB's parser override to `STRICT`. From then on
-every `ACL …` statement is the extension's. A setting you made before loading is left alone.
+`LOAD acl` (implicit in the source-built CLI) switches DuckDB's parser override to `STRICT`. From then
+on every `ACL …` statement is the extension's. A setting you made before loading is left alone.
 
 ## 2. A policy catalog
 
