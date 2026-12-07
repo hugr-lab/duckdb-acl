@@ -1,0 +1,106 @@
+# Spec 200: the principal on the connection; a prefix in the text is one statement
+
+- **Status**: draft (after the first release)
+- **Date**: 2026-12-07
+- **Author**: hugr-lab (the owner, 2026-12-07: "look at how the connection was opened: through our doors - ACL ROLE,
+  ACL TOKEN, ACL SESSION … in a statement are refused; through duckdb's general mechanism - one statement per prefix,
+  as EXPLAIN"; "ACL ADMIN and ACL NATIVE as DESCRIBE / EXPLAIN - not multi-statement"; "the door must not cut the
+  text"; "so ACL can be a PEG statement like EXPLAIN")
+
+## Summary
+
+Today the principal is always in the text: a door composes `ACL SESSION '<h>' <client text>`, a gateway
+`ACL ROLE "r" <text>`, and one prefix at the start covers every statement of the text. This spec splits the two ways
+a statement reaches the node:
+
+- **A connection bound to a principal** - a door's, or a gateway's that bound it: everything on it is the principal's,
+  rewritten, batches included. No principal is ever read from its text.
+- **An ordinary connection** - the CLI, a script, an embedding, a gateway that shares a connection: a prefix covers
+  exactly one statement, as `EXPLAIN` does, and the prefix becomes a statement of duckdb's PEG grammar.
+
+## Today (what changes)
+
+- One prefix at the start covers the whole text; a second prefix in it is refused (`one ACL prefix per batch`); every
+  statement of the text is decided at parse, before the first runs - so a batch cannot read what it creates
+  (`CREATE VIEW w …; SELECT * FROM w` is refused whole).
+- `ACL` after a statement without one is a syntax error (`parser_override` is offered the whole text once; a text that
+  does not start with `ACL` is parsed by duckdb statement by statement).
+- A door's client text is glued after the door's prefix; the protection against a client's own `ACL ROLE "admin" …`
+  inside it is the one-prefix rule.
+
+## Design
+
+### 1. A bound connection
+
+- **Which.** A door's connections - a Flight session's (spec 050), a quack client's (made at CONNECT) - are bound by
+  C++ when the door makes them; SQL cannot set or clear it. A gateway that keeps one connection per client session
+  binds its own: `SELECT acl_session_bind('<handle>')` on its native connection, the handle from
+  `acl_session_open(token)` (spec 040); a role the gateway resolved itself binds by a role form (to settle here).
+  There is no unbind in SQL: on a bound connection every statement is the principal's and `acl_*` is in the never
+  set. The gateway closes the connection when the session ends, as the doors do.
+- **Everything is rewritten.** Every statement on it, batches included, is decided under the bound principal. The
+  door no longer composes text: the client's text reaches the parser as written.
+- **Refused in its text:** every principal kind - `ACL ROLE | TOKEN | SESSION | INGEST | ADMIN`.
+- **Kept:** the client's own markers at a statement's start - `ACL NATIVE <statement>` (passthrough) and
+  `ACL <management statement>` - each covering one statement (bare management statements need no marker, spec 117).
+- **The door's context moves to the connection:** `TRACE` / `PARENT`, `LINEAGE …` (from headers and settings), and
+  the ingest the Flight door composes (`ACL INGEST` today) become state the door sets on the connection around its
+  own statement.
+- **The door's own statements** on that connection run in an explicit internal scope, not as the principal: the
+  session's scripts (spec 181, as the node), a takeover's restore (spec 135), quack's server-side drain (spec 042).
+
+### 2. An ordinary connection
+
+- **One prefix, one statement:** `AclPrefixedStatement <- 'ACL' AclPrincipal AclMarker* AclMode? Statement`, a choice
+  of `TopLevelStatement` (not of `Statement`: never inside `PREPARE … AS`, `CREATE TABLE … AS`, `EXPLAIN`). `ACL ADMIN`
+  and `ACL NATIVE` likewise cover one statement.
+- **The prefixed statement is the last of its text.** Statements before it are the sender's own (only someone with
+  native access sends a text that does not start with a prefix). A statement after it refuses it, checked on duckdb's
+  tokens before anything of it runs: otherwise a client's second statement behind a gateway would run with the node's
+  rights, or under an `ACL ROLE "admin"` it wrote itself.
+- **Decided when duckdb reaches it**, after the statements before it ran: `ATTACH …; SELECT acl_use_db(…);
+  ACL ADMIN …` in one text works.
+- The rule is active on every connection: duckdb's `active_grammar_extensions` is per connection, so acl adds its rule
+  to each connection it opens and to those open at load. Enforcement off (`allow_parser_override_extension =
+  DEFAULT`) refuses it.
+
+## Open questions (to settle in this spec)
+
+1. **A principal's DDL and its record** (spec 151) are two statements; a grammar statement yields one. Options: a
+   `MultiStatement` (built and dropped by spec 151 - the profile kept the last plan, a deferred Prepare fired no
+   QueryBegin, the record probed before the CREATE committed), the record written by the DDL's commit, or the record
+   moved into the rewritten DDL.
+2. **Statements without a prefix on a bound connection** must be rewritten: the override, offered the whole text, does
+   it at once as today; or a wrap of `TopLevelStatement`'s transform decides each statement when duckdb reaches it -
+   then a batch can read what it creates.
+3. The role form of a gateway's binding.
+
+## Consequences
+
+- A gateway that shares a connection sends one statement per call; one that binds a connection per session keeps its
+  batches.
+- Tests: about 240 lines in 39 files write `ACL ADMIN a; b; c` - one statement per prefix after this.
+- The doors (both), hugr-node (its doors are acl's), the docs. Clients over the doors (acl-clients' JDBC driver, the
+  DBeaver plugin, the console) send what they send today.
+
+## Enforcement & security
+
+- A bound connection takes no principal from its text: the class of a forged prefix is gone, not guarded.
+- An ordinary connection: a prefix covers one statement, the last of its text; nothing after it runs.
+
+## Testing
+
+To write with the design settled: per form, the positive case and the negatives above (a principal kind on a bound
+connection, a statement after a prefixed one, a prefix inside `PREPARE` / `CREATE TABLE AS` / `EXPLAIN`, a string or
+comment holding `ACL ROLE`, enforcement off), the door's internal scope (a session script still runs as the node), and
+a gateway's binding (no unbind from the principal's side).
+
+## Alternatives considered
+
+- **The door splits the client's text** and prefixes each statement: the split becomes the security boundary (a `;` in
+  a string, a comment, `$$…$$` read differently from duckdb's parser = a statement with the node's rights). Refused by
+  the owner: the door does not cut the text.
+- **`ACL BATCH … BEGIN; …; ACL BATCH END`:** the end marker is in the same text as the client's, so the client can
+  write it; only the end of the text is a boundary a client cannot forge.
+- **One prefix covering the rest of the text, wherever it starts:** the override decides the whole text at once, before
+  the statements in front of the prefix run - `ATTACH …; acl_use_db(…); ACL ADMIN …` would still fail.
