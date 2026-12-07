@@ -1,0 +1,27 @@
+# name: test/sql/acl_wait_term.test
+# description: spec 199 - PRAGMA acl_wait_term is the node's own: registered, and refused under a principal as every PRAGMA but table_info / show_tables (the waits themselves are test_acl_wait_term.cpp's)
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+query I
+SELECT count(*) FROM duckdb_functions() WHERE function_name = 'acl_wait_term' AND function_type = 'pragma';
+----
+1
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE r; GRANT CATALOG c TO ROLE r MAIN;
+
+statement error
+ACL ROLE "r" PRAGMA acl_wait_term;
+----
+PRAGMA "acl_wait_term" is not permitted under ACL
