@@ -28,6 +28,7 @@ set(EXTENSION_SOURCES
     ${ACL_ROOT}/src/acl_session_scripts.cpp
     ${ACL_ROOT}/src/acl_session_state.cpp
     ${ACL_ROOT}/src/acl_node_load.cpp
+    ${ACL_ROOT}/src/acl_wait_term.cpp
     ${ACL_ROOT}/src/acl_catalog_rpc.cpp
     ${ACL_ROOT}/src/acl_extension.cpp
     ${ACL_ROOT}/src/acl_introspection.cpp

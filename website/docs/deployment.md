@@ -26,6 +26,49 @@ SELECT acl_quack_serve('quack:localhost:31700', server_token); -- quack door (cl
 - A ready-made demo node with seeded policy and tokens: `test/live/serve.sh [flight|quack|all]
   [--tls]` and the walk-through in `test/live/RUNBOOK.md`.
 
+## A node from one file
+
+A node is a DuckDB CLI that reads one file and then waits (spec 199):
+
+```sh
+duckdb -init node.sql          # in memory; the file attaches what the node serves
+```
+
+```sql
+-- node.sql
+INSTALL acl FROM community;
+LOAD acl;
+ATTACH 'policy.duckdb' AS store;
+SELECT acl_use_db('store', 'acl', true);
+ATTACH 'warehouse.duckdb' AS phys;
+SET GLOBAL acl_allow_anonymous_admin = true;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+ACL ADMIN CREATE VIRTUAL TABLE c.orders AS phys.main.orders;
+ACL ADMIN CREATE ISSUER 'https://login.example.com/realm' AUDIENCES ('duckdb') ROLE CLAIM 'roles';
+SET GLOBAL acl_allow_anonymous_admin = false;
+SELECT acl_flight_serve('grpc+tls://0.0.0.0:31337', '/certs/tls.crt', '/certs/tls.key');
+PRAGMA acl_wait_term;                                 -- until SIGTERM or Ctrl-C
+SELECT acl_drain();                                   -- then whatever the file says: seat no one new,
+SELECT acl_flight_stop('grpc+tls://0.0.0.0:31337');   -- end the sessions, release the port
+```
+
+- **Each `ACL …` statement starts its own line.** The CLI sends a line's statements together, and a prefix is read
+  only at the start of what it sends: `SET x = 1; ACL ADMIN …` on one line is a syntax error. `ACL ADMIN a; b; c` on
+  one line is one prefixed batch.
+- **`PRAGMA acl_wait_term`** blocks until the process gets SIGTERM (it answers `sigterm`) or Ctrl-C (it ends as an
+  interrupted statement). It does nothing else; the lines after it run, and the CLI exits. A door still serving then
+  stops at exit (spec 084). The SIGTERM handler is the wait's alone - outside it SIGTERM terminates as before - and one
+  statement waits at a time. On Windows the console's Ctrl-C and Ctrl-Break end it (`console`).
+- **Start in memory and attach.** The wait holds the transaction DuckDB opens for it, and only on the default
+  database. With the databases attached, their commits checkpoint and their old row versions are cleaned up as
+  always. A file as the default database (`duckdb node.duckdb -init node.sql`) is held: there a commit that updated
+  or deleted does not checkpoint by itself until the wait ends.
+- **In a container** the CLI's input is closed: without the wait it would read the end of its input after the file
+  and exit. With it, the pod's SIGTERM ends the wait, the file's last lines drain and stop, and the process exits
+  inside the grace period - or is killed at its end, which loses nothing committed (the WAL replays).
+- A build from a GitHub release instead of community-extensions is unsigned: `duckdb -unsigned -init node.sql`, and
+  `LOAD '/path/to/acl.<version>.<platform>.duckdb_extension'` in place of the first two lines.
+
 **The fleet** (many nodes behind a front that routes, reconciles configuration, and can terminate
 authentication) is a separate product; nodes are identical either way, which is the point.
 

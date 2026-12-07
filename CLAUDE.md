@@ -434,6 +434,11 @@ epoch counter (ids only).
 **Spec 198**: a node's writes to the policy catalog (`CatalogBackend::Write` / `WriteWithReads` / the migration) hold
 `write_lock` (recursive) for the whole transaction - an `acl_*` writer a statement runs on several threads conflicted on
 the version row after some calls committed. Test `acl_parallel_writes.test`.
+**Spec 199 - a node from one file**: `PRAGMA acl_wait_term` (acl_wait_term.cpp, a query pragma: it runs where duckdb
+expands statements, on the connection's own thread) blocks until SIGTERM (answers `sigterm`) or the statement's
+interrupt (Ctrl-C), then the rest of the node's file runs; the SIGTERM handler is installed for the wait only (Windows:
+the console's Ctrl-C / Ctrl-Break, `console`); one wait per process. The wait's transaction touches only the default
+database: a node starts in memory and attaches what it serves. Tests `test_acl_wait_term.cpp`, `acl_wait_term.test`.
 **Spec 192 - native users**: a user the node checks itself - a secret of type `acl_user` (`acl_users.{hpp,cpp}`: the
 login, an argon2id verifier - OpenSSL's, never the password -, a random key, the roles and claims a token would carry)
 in the secrets service, or a standalone node's `local_file`. `CREATE USER <login> PASSWORD | VERIFIER '…' [ROLES (…)]

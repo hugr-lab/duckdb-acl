@@ -1,13 +1,14 @@
 # Spec 199: a node from one file - `PRAGMA acl_wait_term`
 
-- **Status**: draft
+- **Status**: implemented
 - **Date**: 2026-12-07
 - **Author**: hugr-lab (the owner, 2026-12-07: "PRAGMA wait_term - we start as now, and it only waits")
 
 ## Summary
 
-An open node is a DuckDB CLI reading one file: `duckdb -unsigned -init node.sql`. It starts in memory; the file
-attaches the databases (the policy catalog, the sources), writes the policy, serves the doors - and its last statement, `PRAGMA acl_wait_term`, waits until the
+An open node is a DuckDB CLI reading one file: `duckdb -init node.sql`. It starts in memory; the file installs and
+loads acl from community-extensions (`INSTALL acl FROM community; LOAD acl;` - signed, so no `-unsigned`; that flag is
+for a GitHub release's file only), attaches the databases (the policy catalog, the sources), writes the policy, serves the doors - and its last statement, `PRAGMA acl_wait_term`, waits until the
 process is asked to stop. Then the rest of the file runs (a drain, the doors' stop, if the operator wrote them) and the
 CLI exits. One command, in a container too, where the CLI's input is closed.
 
@@ -28,8 +29,9 @@ CLI exits. One command, in a container too, where the CLI's input is closed.
 - **Ctrl-C** - the CLI interrupts the running statement. It ends as an interrupted statement does
   (`INTERRUPT Error`), and the CLI goes on with the file too; with a terminal, the prompt comes back and the doors keep
   serving.
-- **Windows:** the OS sends no SIGTERM. The wait ends on the console's Ctrl-C, Ctrl-Break, close and shutdown events
-  (`SetConsoleCtrlHandler`), `ended = 'console'`.
+- **Windows:** the OS sends no SIGTERM. The wait ends on the console's Ctrl-C and Ctrl-Break
+  (`SetConsoleCtrlHandler`), `ended = 'console'`; a console close or a shutdown terminates the process as before (a
+  handler could only delay it).
 
 It does nothing else: no drain, no stop. What follows it in the file is the operator's:
 
@@ -48,9 +50,10 @@ Without them, the CLI exits after the wait, and the doors stop at exit (spec 084
   when it ends, so SIGTERM outside the wait does what it did. The handler sets a flag; the wait looks at it and at the
   statement's interrupt every 100 ms.
 - **One wait at a time per process.** A second is refused while one waits: one signal cannot end two.
-- **The node's own connection only.** Refused on a connection a session runs on (a door's, or `ACL NATIVE` of a
-  passthrough principal): a principal must not take over the process's SIGTERM. Under any other prefix every PRAGMA
-  but `table_info` / `show_tables` is refused already.
+- **A principal cannot reach it**: under a prefix every PRAGMA but `table_info` / `show_tables` is refused. `ACL
+  NATIVE` stays the break-glass it is (the owner, 2026-10-15: nothing is refused there): a passthrough principal can
+  call it as it can any SQL. The node's own wait - the last line of its file, before any session exists - holds the
+  one wait of the process, so a later one is refused.
 - **What the wait holds.** A PRAGMA that answers a query runs where duckdb expands statements, on the connection's
   own thread (never a scheduler worker - `SET threads` joins those, hugr-node #6), inside the auto-commit transaction
   duckdb opens for the expansion. Transactions are per database and lazy: the statement holds one only on the
@@ -61,26 +64,30 @@ Without them, the CLI exits after the wait, and the doors stop at exit (spec 084
   dropped something while another transaction is open on THAT database. So the one layout that is held is a file as
   the default database (`duckdb node.duckdb`, or `USE` of a file before the wait): there such commits skip their
   automatic checkpoint until the wait ends. The docs say to start in memory.
-- The name starts with `acl_` (our functions' prefix); it is in the never set by that prefix.
+- The name starts with `acl_`, our functions' prefix.
 
 ## Enforcement & security
 
-Nothing a principal can reach: refused under every prefix and on every session's connection. The handler is
-installed only while the operator's own statement waits.
+Nothing a principal can reach but through `ACL NATIVE`, the break-glass: refused under every other prefix. The
+handler is installed only while a statement waits, and one statement waits at a time.
 
 ## Testing
 
-- C++ test, a child process: serve, `PRAGMA acl_wait_term`, then a marker statement; the parent sends SIGTERM and
-  checks the child printed `sigterm`, ran the marker and exited 0. Then SIGTERM to a child NOT waiting: it is
-  terminated by the signal (the handler was put back).
-- What the wait holds: while the node's connection waits, another connection updates a table of an attached file
-  database past `checkpoint_threshold`; that database is checkpointed (its WAL is emptied).
-- Negative tests: under `ACL ROLE …` (refused as every PRAGMA), under `ACL NATIVE` of a passthrough session (refused:
-  a session's connection), a second wait while one waits (refused).
-- Windows: built, not driven (no console in CI).
-- Docs: deployment.md, "A node from one file" - the file, the command (in memory, the databases attached), the rule
-  that a statement with a prefix starts its own line, the container (`docker run` without `-i`, a pod's SIGTERM and
-  grace period), and the one held layout (a file as the default database).
+- `test/cpp/test_acl_wait_term.cpp`:
+  - a child process loads acl and waits; SIGTERM ends the wait - it answers `sigterm`, the statement after it runs,
+    the process exits 0;
+  - a child that sleeps after its wait: a second SIGTERM terminates it by the signal - the handler was put back;
+  - `Interrupt()` (the CLI's Ctrl-C) ends the wait with `INTERRUPT Error: Interrupted!`;
+  - a second wait while one waits is refused (the other connection runs with `max_execution_time`, so a wait it
+    should not have got cannot hang the test);
+  - what the wait holds: an attached file database, `checkpoint_threshold = '1KB'`. Control - a transaction open on
+    it keeps an updating commit's WAL. Subject - with only the wait open, the updating commit checkpoints it (WAL 0
+    bytes).
+- `test/sql/acl_wait_term.test`: registered as a pragma; `ACL ROLE "r" PRAGMA acl_wait_term` refused.
+- By hand: `duckdb -init node.sql < /dev/null` serves the Flight door, waits, and on SIGTERM answers `sigterm`, runs
+  the file's last lines (the door's stop) and exits 0.
+- Windows: built by the distribution workflow, not driven (no console in CI).
+- Docs: deployment.md, "A node from one file".
 
 ## Alternatives considered
 
@@ -93,3 +100,5 @@ installed only while the operator's own statement waits.
 
 - hugr-node's `hugr_node_run` waits the same way, inside the expansion's transaction, for the node's life - check
   that its default database is in memory (then nothing is held).
+- hugr-node builds this acl in and has its own SIGTERM handling: an `acl_wait_term` there (only through `ACL NATIVE`)
+  would take SIGTERM for its wait. The platform part may refuse it on a cluster node.
