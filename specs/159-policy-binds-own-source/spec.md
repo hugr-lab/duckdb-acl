@@ -41,7 +41,8 @@ Spec 157's mechanism, keyed by content:
   The same read is one entry whoever reads it. A table function's constants are part of its read, so distinct
   constants are distinct entries: the registry is bounded by count (65536) and by bytes (64 MiB), least recently
   used first.
-- The keys go at the end of the statement's text: `/* acl:guard:<key>,… */`, on a line of its own, and on each part
+- (Since spec 200 stage 2 the keys ride in a marker in the statement, `acl_guard('<key>,…')`, which the pre-optimize
+  hook takes off the bound plan.) The keys go at the end of the statement's text: `/* acl:guard:<key>,… */`, on a line of its own, and on each part
   of a `MultiStatement`. Every execution of a prepared statement carries them.
 - `QueryBegin` takes the keys off the running text. `WriteGuardPreOptimize` binds each read with a binder of its own,
   in the statement's context and transaction.

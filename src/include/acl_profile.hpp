@@ -20,6 +20,8 @@ namespace duckdb {
 class ClientContext;
 class ExtensionLoader;
 class DatabaseInstance;
+class SQLStatement;
+class ParsedExpression;
 
 namespace acl {
 class AuditPipeline;
@@ -135,13 +137,18 @@ private:
 
 //! The hash a note and an execution are matched by; never the text.
 uint64_t StatementTextHash(const string &text);
-//! spec 157 / 159 / 196: a read's key (128 bits of the SHA-256 of its kind, object and text, hex); the marker a guarded
-//! text ends with (`\n/* acl:guard:<key>[,<key>…] */`, a line of its own); the keys a text ends with (empty when none).
-//! The text is the one carrier duckdb hands every execution of a statement (spec 196 keeps it), and only the exact
-//! form the marker writes, at the very end, is read
+//! spec 157 / 159 / 196: a read's key (128 bits of the SHA-256 of its kind, object and text, hex)
 string WriteGuardKey(const GuardRead &read);
-string WriteGuardMarker(const string &keys);
-vector<string> WriteGuardKeys(const string &text);
+//! spec 200: the guards' carrier is a marker in the statement itself - `system.main.acl_guard('<key>[,<key>…]')`, a
+//! conjunct where the statement's node filters what it reads (a SELECT's WHERE - a set operation's first branch, a
+//! CTE's body -, an UPDATE / DELETE's condition, a MERGE's ON, an INSERT's or a CTAS's / COPY's query, EXPLAIN's
+//! statement, each part of a MultiStatement). duckdb rebinds a prepared statement at each execution, so every
+//! execution's plan carries it; the pre-optimize hook takes it (TRUE in its place) and binds the reads. A view is no
+//! carrier (its SQL is stored): its record carries the keys (`guards :=`). False when the statement has no such place.
+unique_ptr<ParsedExpression> GuardMarker(const string &keys);
+bool AttachGuardMarker(SQLStatement &statement, const string &keys);
+//! spec 157 / 159: each read the keys name bound alone - a read that does not bind, or a key no longer known, refuses
+void BindGuardReads(ClientContext &context, optional_ptr<PolicyStore> store, const vector<string> &keys);
 //! spec 157: before a marked write is optimized, bind the role's reads its decision noted - a read that does not bind,
 //! or a token no longer known, refuses the write, which is never changed for it
 void RegisterWriteGuardOptimizer(DatabaseInstance &db, const shared_ptr<PolicyStore> &store);

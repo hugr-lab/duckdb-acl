@@ -1,0 +1,46 @@
+# name: test/sql/acl_guard_marker.test
+# description: spec 200 stage 2 - the guards' carrier is a marker in the statement (system.main.acl_guard('<keys>')),
+#   taken from the bound plan by the pre-optimize hook: a principal cannot write one, a marker naming a read nobody
+#   decided refuses, and the statement's own text carries no keys any more
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.orders_physical(id INT, tenant VARCHAR, amount INT);
+
+statement ok
+INSERT INTO phys.main.orders_physical VALUES (1, 'acme', 100), (2, 'globex', 200), (3, 'acme', 300);
+
+statement ok
+SELECT acl_grant_table('analyst', 'orders', 'phys.main.orders_physical', 'id,amount', 'tenant = acl_claim(''tenant'')', 'select');
+
+statement ok
+SELECT acl_define_token('tok', 'analyst', 'tenant=acme');
+
+# a principal reaches no acl_* function - the marker included
+statement error
+ACL TOKEN 'tok' SELECT count(*) FROM orders WHERE acl_guard('00000000000000000000000000000000');
+----
+<REGEX>:.*acl_guard.*not allowed.*
+
+# a marker whose keys name no decided read refuses where the hook takes it - whoever wrote it
+statement error
+SELECT 1 WHERE acl_guard('00000000000000000000000000000000');
+----
+<REGEX>:.*this statement's decision is no longer known.*
+
+statement error
+SELECT 1 WHERE acl_guard(NULL);
+----
+<REGEX>:.*a guard marker that is not the rewriter's.*
+
+# a principal's guarded statements run as before (a write's read of its target is acl_no_column_at_query.test's, a
+# prepared execution test_acl_params_passthrough's: Connection::Prepare)
+query II
+ACL TOKEN 'tok' SELECT count(*), sum(amount) FROM orders;
+----
+2	400
