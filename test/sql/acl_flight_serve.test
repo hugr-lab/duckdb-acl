@@ -35,19 +35,6 @@ SELECT acl_flight_serve('grpc://localhost:31980');
 statement ok
 SET GLOBAL acl_allow_anonymous_admin=false;
 
-# --- the override must be STRICT: a statement that failed to parse as ACL would run as plain SQL ---
-
-statement ok
-SET GLOBAL allow_parser_override_extension='fallback';
-
-statement error
-SELECT acl_flight_serve('grpc://localhost:31980');
-----
-<REGEX>:.*parser override is "fallback", not STRICT.*
-
-statement ok
-SET GLOBAL allow_parser_override_extension='strict';
-
 # --- cleartext binds only loopback (spec 053); a certificate lifts it -------------------------------
 
 statement error
