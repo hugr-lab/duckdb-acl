@@ -10,7 +10,7 @@ model: how a statement reaches the rewrite, and what the rewrite does to it.
 flowchart LR
   G[trusted gateway] -- "ACL ROLE / ACL TOKEN &lt;sql&gt;" --> R
   C[client: ADBC, JDBC, DuckDB] -- token once --> D[door: Flight SQL / quack]
-  D -- "ACL SESSION '&lt;handle&gt;' &lt;sql&gt;" --> R
+  D -- "&lt;sql&gt; on a connection bound to its session" --> R
   R[parser override: verify, resolve, rewrite] --> E[bind → optimize → execute]
 ```
 
@@ -18,12 +18,18 @@ flowchart LR
   - `ACL ROLE "<role>"` when the gateway already resolved the role;
   - `ACL TOKEN '<jwt>'` when the extension should verify the token offline;
   - `ACL ADMIN` for the gateway's own management statements.
+
+  A gateway - or an application that embeds DuckDB with acl, in any language - that holds a
+  connection per user binds it instead: `SELECT acl_bind_role('<role>'[, {'claim': value, …}])`. Every
+  statement on that connection is then the role's, batches included, and a principal written in its
+  text is refused. Nothing unbinds it: a new user is a new connection (spec 200).
 - **A door** serves a client that connects for itself. The built-in Arrow Flight SQL server and the
   embedded quack server are doors. A door verifies the client's token once, opens a **session**, and
-  prefixes every later statement with `ACL SESSION '<handle>'`.
+  binds the connection it serves that client on to the session: the client's text runs there as
+  written, every statement of it is the session's, and a principal written in it is refused (spec 200).
 
-A statement with no prefix is DuckDB's own. The deployment invariant is that only a gateway or a
-door connects to DuckDB.
+A statement with no prefix on a connection nobody bound is DuckDB's own. The deployment invariant
+is that only a gateway or a door connects to DuckDB.
 
 ## Virtual catalogs
 

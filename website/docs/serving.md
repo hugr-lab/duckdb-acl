@@ -14,8 +14,11 @@ There are two ways a principal reaches the ACL:
   `ACL ROLE "r"` or `ACL TOKEN '<jwt>'` to every statement. The node keeps no state per client; only
   the gateway connects to DuckDB.
 - **The doors** (specs 040 onward). A client with an ordinary driver connects to the node itself. It
-  cannot prefix its own statements, so the node turns its token into a **session** once, and a door
-  puts `ACL SESSION '<handle>'` in front of every statement that connection sends afterwards.
+  cannot prefix its own statements, so the node turns its token into a **session** once, and the door
+  binds the connection it serves that client on to the session (spec 200): every statement on it is
+  the session's - the client's text runs as written, batches included, and a principal written in it
+  (`ACL ROLE | TOKEN | SESSION | INGEST | ADMIN …`) is refused. The client's own markers stay, each
+  before one statement: `ACL NATIVE <statement>` and `ACL <management statement>`.
 
 Both doors stand on the same three-function contract (spec 040):
 
@@ -25,8 +28,8 @@ acl_session_sql(handle, sql)   -- 'ACL SESSION ''<handle>'' ' || sql for a live 
 acl_session_close(handle)      -- ends it; idempotent
 ```
 
-A door's whole job is "call `acl_session_sql`, run what it returns, refuse if it is NULL". The door
-decides nothing about policy: rights are resolved per statement in the rewriter, exactly as for a
+`acl_session_sql` is a gateway's way to use a session. A door binds its connection instead and runs the
+client's text as written, refusing once the session is no longer usable. The door decides nothing about policy: rights are resolved per statement in the rewriter, exactly as for a
 gateway-prefixed statement, and only identity is cached in the handle. The handle is minted from the
 OS CSPRNG, never derived from the token, never handed to a client (a Flight client sees a cookie, a
 quack client its connection id), and useless outside this instance.
@@ -153,13 +156,13 @@ What the door serves, every RPC authenticated per call from the `authorization: 
 - **The catalog RPCs** (spec 046): `GetCatalogs`, `GetDbSchemas`, `GetTables` (with
   `include_schema`), `GetTableTypes`, `GetPrimaryKeys` (declared virtual keys, spec 048),
   `GetImportedKeys`/`GetExportedKeys`/`GetCrossReference` (declared references, spec 022). Every one
-  is a `SELECT` over the principal's own `information_schema`, run under the same prefix as a
-  statement - there is no second path from the door to the physical catalog. A hidden column is absent
+  is a `SELECT` over the principal's own `information_schema`, run on the session's own connection as
+  its statements are - there is no second path from the door to the physical catalog. A hidden column is absent
   from the promised schema; a masked column carries the mask's type. `GetSqlInfo` answers build-time
   constants only (`duckdb-acl`, the version, transactions supported, bulk ingestion supported).
 - **Bulk ingest** (specs 049/051): `DoPut(CommandStatementIngest)` - ADBC `adbc_ingest`. The stream
-  becomes a server-composed `INSERT <named columns> SELECT ... FROM arrow_scan(...)` under an
-  `ACL INGEST` prefix only the door writes, so capabilities, the grant's predicate and injected
+  becomes a server-composed `INSERT <named columns> SELECT ... FROM arrow_scan(...)`, run as the door's
+  own load - set on the session's bound connection by the door's C++, never a text form (spec 200) - so capabilities, the grant's predicate and injected
   columns apply row by row; a refusal anywhere fails the whole statement and nothing lands. Modes:
   `append` (into an existing writable virtual table), `create` (`CREATE TABLE ... AS`, needs `create`
   on a granted schema with a physical home), `replace` (`CREATE OR REPLACE`, priced at
@@ -423,8 +426,9 @@ reads the policy and the node through the Flight door.
 How it enforces: quack calls `acl_quack_authenticate(session_id, client_token, server_token)` once
 per connection (it opens a session with the client's JWT and binds it to quack's connection id; a
 NULL or false answer is quack's own authentication refusal) and `acl_quack_authorize(connection_id,
-query)` per statement, whose VARCHAR return **replaces the executed SQL** - the prefixed statement, or
-NULL, which quack turns into its refusal. Both are the defaults of `acl_quack_authentication_function`
+query)` per statement, whose VARCHAR return **replaces the executed SQL** - the client's own text, run
+on the client's connection, which the door bound to the session when it was made (spec 200) - or NULL,
+which quack turns into its refusal. Both are the defaults of `acl_quack_authentication_function`
 / `acl_quack_authorization_function`, so a plain serve needs no `SET`. quack's own functions
 (`quack_serve`, `quack_query`, `quack_active_connections`, `scan_data_from_quack_client`,
 `acl_quack_scan_data`, ...) are in the function gate's never set (spec 072): refused under a principal
@@ -666,8 +670,9 @@ SELECT acl_session_reason('<handle>');  -- 'live' | 'expired' | 'idle' | 'unknow
 - Every one of these, the contract functions and the serve/stop functions are **denied to a
   principal** (`function "acl_session_open" is not allowed`, and likewise for each): a client can
   neither mint a session, compose a prefix, read who else is connected, nor drain the node. A
-  client writing `ACL SESSION '...'` into its own query text does not become another principal; a
-  dead handle in the prefix is refused as `acl_rewrite: session unknown|expired|idle`.
+  client writing `ACL SESSION '...'` into its own query text does not become another principal - a
+  principal written on a bound connection is refused (spec 200); a dead handle in a gateway's prefix
+  is refused as `acl_rewrite: session unknown|expired|idle`.
 
 Settings (all GLOBAL - the store reads them through the instance, so a session-scoped `SET` would
 report success and change nothing):
@@ -886,13 +891,12 @@ script refused the session, or failed under `CONTINUE` - spec 181), `source_erro
   `SET GLOBAL acl_metrics_endpoint = true` adds `GET /metrics` (Prometheus text) to the quack door's
   listener, for a bearer token holding `observe` (spec 097; see the load report above); 404 while off.
   A node running `acl_otel` exports the same counters and gauges over OTLP and needs neither.
-- **Tracing** - a statement's trace rides in the prefix as `TRACE '<correlation id>'` and
-  `PARENT '<W3C traceparent>'`, written by whoever composes it: a gateway calling `acl_session_sql`
-  sets `acl_correlation_id` / `acl_traceparent` on its connection first; a quack client SETs the same
-  two on its own session (spec 068's allowlist - the value lands on the session's record, since the
-  server composes on a connection of its own); a Flight client sends the `x-correlation-id` and
-  `traceparent` headers, or sets them through `SetSessionOptions`. Every event of that statement
-  carries both.
+- **Tracing** - a statement's trace is `TRACE '<correlation id>'` and `PARENT '<W3C traceparent>'`:
+  in a gateway's prefix (a gateway calling `acl_session_sql` sets `acl_correlation_id` /
+  `acl_traceparent` on its connection first), and on a door's bound connection the door's call
+  context - a Flight client's `x-correlation-id` and `traceparent` headers, else what the client set on
+  its session (`SetSessionOptions`, a quack client's `SET` - spec 068's allowlist), else the session's
+  record (spec 200). Every event of that statement carries both.
 - **Node identity** - `acl_node_id` (default `<hostname>:<pid>`) is on every event and metric row, so
   a fleet's streams merge without ambiguity. Nodes never share audit state; a central view is the
   collector's job (spec 069, "In a fleet"). The routing name a front reads, `acl_node_label`, is a
@@ -908,8 +912,9 @@ script refused the session, or failed under `CONTINUE` - spec 181), `source_erro
   refusals per second per source (a session, else a principal, else a door) are recorded; the rest
   are counted exactly like the recorded ones (`acl.denials` stays true) and show as
   `acl.audit.dropped{where=rate_limit}`. Allowed decisions are not limited. `0` disables the limit.
-- **Each trace marker once** - a second `TRACE` or `PARENT` written in the SQL text behind a door's
-  prefix is a parse refusal, not a replacement of the one the door composed.
+- **Each trace marker once** - a second `TRACE` or `PARENT` written in the SQL text behind a gateway's
+  prefix is a parse refusal, not a replacement of the one the gateway composed; on a bound connection the
+  markers are the door's call context and no statement of the client's text.
 
 The whole surface - `acl_audit_events()`, `acl_metrics()`, `acl_session_audit_level`,
 `acl_session_profile`, `acl_audit_flush`, `acl_audit_dropped`, the settings - is the operator's:
@@ -918,8 +923,8 @@ denied to a principal.
 ## Deployment invariants and hardening checklist
 
 - **One of two shapes: gateway-only, or doors.** In the gateway deployment only the gateway connects
-  to DuckDB. With doors, clients connect to the node and every door composes the prefix itself; a
-  client never writes one.
+  to DuckDB. With doors, clients connect to the node and every door binds the connection it serves a
+  client on to that client's session (spec 200); a client never names a principal.
 - **STRICT stays on.** The extension sets `allow_parser_override_extension='STRICT'` on load; a
   served instance refuses to start under anything else, because under `DEFAULT`/`FALLBACK` a
   statement that fails to parse as ACL runs as plain SQL with the operator's rights.

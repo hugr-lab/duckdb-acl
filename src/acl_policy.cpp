@@ -1399,13 +1399,9 @@ string PolicyStore::SessionSql(const string &handle, const string &sql, const st
 	return SessionSql(handle, sql, correlation_id, traceparent, string(), string(), string());
 }
 
-string PolicyStore::SessionSql(const string &handle, const string &sql, const string &correlation_id,
-                               const string &traceparent, const string &lineage_parent,
-                               const string &lineage_root_parent, const string &lineage_job) {
-	// Judge here rather than through SessionPrincipal, for one reason: SessionPrincipal *erases* a
-	// dead session on read, which would leave a follow-up SessionReason nothing to report but
-	// "unknown" (spec 054). This bumps the live session (using it keeps it alive - the idle rule of
-	// spec 044) and leaves a dead one in place for SessionReason and the sweep; it never erases.
+bool PolicyStore::SessionUse(const string &handle, SessionContext *context) {
+	// as SessionSql judges (spec 054): a dead session is left in place for SessionReason and the sweep, never erased;
+	// a live one is bumped - using it keeps it alive (spec 044)
 	auto now = NowSeconds();
 	auto skew = JwtClockSkew();
 	auto idle = SessionIdleTimeout();
@@ -1413,22 +1409,39 @@ string PolicyStore::SessionSql(const string &handle, const string &sql, const st
 	lock_guard<mutex> guard(lock);
 	auto entry = sessions.find(handle);
 	if (entry == sessions.end()) {
-		return string();
+		return false;
 	}
 	if (exp_binds && entry->second.expires_at > 0 && entry->second.expires_at + skew < now) {
-		return string();
+		return false;
 	}
 	if (idle > 0 && entry->second.last_used + idle < now) {
-		return string();
+		return false;
 	}
 	entry->second.last_used = now;
+	if (context) {
+		context->correlation_id = entry->second.correlation_id;
+		context->traceparent = entry->second.traceparent;
+		context->lineage_parent = entry->second.lineage_parent;
+		context->lineage_root_parent = entry->second.lineage_root_parent;
+		context->lineage_job = entry->second.lineage_job;
+	}
+	return true;
+}
+
+string PolicyStore::SessionSql(const string &handle, const string &sql, const string &correlation_id,
+                               const string &traceparent, const string &lineage_parent,
+                               const string &lineage_root_parent, const string &lineage_job) {
+	SessionContext record;
+	if (!SessionUse(handle, &record)) {
+		return string();
+	}
 	// what the caller carries (a header, the composing connection's settings) wins; else what the
 	// client SET on the session itself, wherever the composition is evaluated
-	auto &cid = correlation_id.empty() ? entry->second.correlation_id : correlation_id;
-	auto &tp = traceparent.empty() ? entry->second.traceparent : traceparent;
-	auto &lp = lineage_parent.empty() ? entry->second.lineage_parent : lineage_parent;
-	auto &lr = lineage_root_parent.empty() ? entry->second.lineage_root_parent : lineage_root_parent;
-	auto &lj = lineage_job.empty() ? entry->second.lineage_job : lineage_job;
+	auto &cid = correlation_id.empty() ? record.correlation_id : correlation_id;
+	auto &tp = traceparent.empty() ? record.traceparent : traceparent;
+	auto &lp = lineage_parent.empty() ? record.lineage_parent : lineage_parent;
+	auto &lr = lineage_root_parent.empty() ? record.lineage_root_parent : lineage_root_parent;
+	auto &lj = lineage_job.empty() ? record.lineage_job : lineage_job;
 	return "ACL SESSION '" + StringUtil::Replace(handle, "'", "''") + "' " + TraceMarkers(cid, tp) +
 	       LineageMarkers(lp, lr, lj) + sql;
 }

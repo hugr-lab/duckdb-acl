@@ -82,6 +82,12 @@ bool StatementDecidedVirtual(ClientContext &context, Principal &principal, strin
 //! for a token, the role for a gateway's ACL ROLE; empty for the anonymous gateway and for a statement nobody decided
 //! (the operator's own SQL)
 string StatementAuthor(ClientContext &context);
+//! spec 200: whether a query runs on the connection now - a parse then is duckdb's own, during a statement's bind or
+//! execution (a type, a column list, a pragma's expansion), not a statement the client sent
+bool QueryActive(ClientContext &context);
+//! spec 200: whether the running statement was decided under an ACL prefix or a binding - any, the anonymous gateway's
+//! included (false: the connection owner's own SQL)
+bool StatementDecided(ClientContext &context);
 //! spec 120.5: the principal the running statement was decided for (false: none - the operator, the anonymous gateway)
 bool StatementPrincipal(ClientContext &context, Principal &out);
 //! spec 107: the running statement's physical lineage, emitted by QueryEnd with its outcome.

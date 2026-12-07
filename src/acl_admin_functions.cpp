@@ -1,4 +1,6 @@
 #include "acl_admin_functions.hpp"
+#include "acl_binding.hpp"
+#include "acl_profile.hpp"
 #include "acl_mgmt_answer.hpp"
 #include "acl_platform.hpp"
 #include "acl_door_common.hpp"
@@ -2466,6 +2468,79 @@ void AclSessionCloseFunc(DataChunk &args, ExpressionState &state, Vector &result
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
 
+//! spec 200: a claim's value a binding carries - a string, a number or a boolean as written; never NULL nor nested
+string BindClaimValue(const string &name, const Value &value) {
+	if (value.IsNull()) {
+		throw InvalidInputException("acl_bind_role: the claim \"%s\" is NULL - leave it out instead", name);
+	}
+	if (value.type().IsNested()) {
+		throw InvalidInputException("acl_bind_role: the claim \"%s\" is a %s - a claim is a string, a number or a "
+		                            "boolean",
+		                            name, value.type().ToString());
+	}
+	return value.ToString();
+}
+
+//! spec 200: the claims a binding carries, from a constant STRUCT (`{'tenant': 'a'}`) or MAP - each named once
+case_insensitive_map_t<string> BindClaims(const Value &claims) {
+	case_insensitive_map_t<string> result;
+	if (claims.IsNull()) {
+		return result;
+	}
+	auto add = [&](const string &name, const Value &value) {
+		if (name.empty()) {
+			throw InvalidInputException("acl_bind_role: a claim needs a name");
+		}
+		if (!result.emplace(name, BindClaimValue(name, value)).second) {
+			throw InvalidInputException("acl_bind_role: the claim \"%s\" is named twice", name);
+		}
+	};
+	auto &type = claims.type();
+	if (type.id() == LogicalTypeId::STRUCT) {
+		auto &children = StructValue::GetChildren(claims);
+		for (idx_t i = 0; i < children.size(); i++) {
+			add(StructType::GetChildName(type, i).GetIdentifierName(), children[i]);
+		}
+		return result;
+	}
+	if (type.id() == LogicalTypeId::MAP) {
+		for (auto &entry : MapValue::GetChildren(claims)) {
+			auto &pair = StructValue::GetChildren(entry);
+			if (pair[0].IsNull()) {
+				throw InvalidInputException("acl_bind_role: a claim needs a name");
+			}
+			add(pair[0].ToString(), pair[1]);
+		}
+		return result;
+	}
+	throw InvalidInputException("acl_bind_role: the claims are a STRUCT ({'name': value, ...}) or a MAP, not a %s",
+	                            type.ToString());
+}
+
+//! spec 200: acl_bind_role(role[, claims]) - binds the caller's own connection to the role: every statement on it is
+//! then that role's, as `ACL ROLE` would make it, batches included. A trusted gateway's or an embedding's - never under
+//! a prefix (a principal cannot reach acl_*; ACL ADMIN / ACL NATIVE would bind a connection the gateway shares), never
+//! twice, and nothing unbinds: a new user is a new connection.
+void AclBindRoleFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto role = RoleArg(args, 0, row, "acl_bind_role");
+		auto claims =
+		    args.ColumnCount() > 1 ? BindClaims(args.data[1].GetValue(row)) : case_insensitive_map_t<string>();
+		if (StatementDecided(context)) {
+			throw InvalidInputException("acl_bind_role binds the gateway's own connection - it is refused under an ACL "
+			                            "prefix");
+		}
+		Principal principal;
+		if (!StoreOf(state).RoleKnown(role) || !StoreOf(state).VerifyPrincipal(false, role, principal)) {
+			// a gateway's typo would bind a connection that reads nothing: said where it is made
+			throw InvalidInputException("acl_bind_role: the role \"%s\" is not known to the policy", role);
+		}
+		BindRole(context, role, std::move(claims));
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+
 //! acl_define_token(token, role, claims_csv): bind a non-JWT token to a principal - the dev stub
 //! (a JWT-shaped token always takes the real verification path, spec 007).
 void AclDefineTokenFunc(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -2677,6 +2752,18 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	register_session_text("acl_session_sql", {v, v}, AclSessionSqlFunc);
 	register_session_text("acl_session_reason", {v}, AclSessionReasonFunc); // spec 054: why a NULL
 	register_admin("acl_session_close", {v}, AclSessionCloseFunc);
+	{
+		// spec 200: a gateway's / an embedding's connection bound to a role, with or without the claims it carries
+		ScalarFunctionSet bind((Identifier("acl_bind_role")));
+		ScalarFunction bare(Identifier("acl_bind_role"), {v}, LogicalType::BOOLEAN, AclBindRoleFunc);
+		MarkAclScalar(bare, store);
+		bind.AddFunction(bare);
+		ScalarFunction with_claims(Identifier("acl_bind_role"), {v, LogicalType::ANY}, LogicalType::BOOLEAN,
+		                           AclBindRoleFunc);
+		MarkAclScalar(with_claims, store);
+		bind.AddFunction(with_claims);
+		loader.RegisterFunction(bind);
+	}
 	// the bound on all of the above (spec 044): sweeping and counting, both the door's, never a client's
 	auto register_session_bigint = [&](const string &name, const scalar_function_t &fn) {
 		ScalarFunction function(Identifier(name), {}, LogicalType::BIGINT, fn);

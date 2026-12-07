@@ -10,7 +10,7 @@ by running it, the section says so. Specs are cited as `spec NNN` and live in [`
 prefixed: "an unprefixed query runs natively and unrestricted in every mode, which is why only the
 gateway may connect" (spec 017). The deployment invariant from `CLAUDE.md` is therefore the whole
 perimeter: **only the gateway connects to DuckDB** - or, when clients are served directly, only the
-doors (section 5), which prefix every statement themselves.
+doors (section 5), which bind every connection they serve to its client's session.
 
 **The prefix is the principal.** A statement arrives as `ACL ROLE "<role>" <sql>`,
 `ACL TOKEN '<jwt>' <sql>`, `ACL SESSION '<handle>' <sql>`, `ACL INGEST '<handle>' <insert>` (a door's
@@ -21,6 +21,16 @@ already exchanged a token for. A second `ACL …` inside the text is text: "Exac
 stripped (spec 001) and the inner parse runs with the override disabled, so `ACL ROLE "r" ACL NATIVE
 ACL ADMIN CREATE VIRTUAL CATALOG x` reaches duckdb's own parser as `ACL ADMIN CREATE …` and fails
 there - no re-entry, no mode laundering" (spec 009).
+
+**A bound connection takes no principal from its text (spec 200).** A door binds the connection it
+makes for a client to the client's session, and a gateway or an embedding binds a connection of its own
+to a role (`acl_bind_role`), in C++ or by that one SQL call, never by a text a client wrote: everything
+on it is that principal's, a batch included. Its text is read by DuckDB's parser with our statements
+among its own, and each statement is decided by its type - a principal prefix (`ACL ROLE | TOKEN |
+SESSION | INGEST | ADMIN …`) anywhere in it is refused, `ACL NATIVE` and a management statement stand
+for one statement each. A binding is never changed nor cleared (`acl_bind_role` is in the never set, and
+refused under any prefix), so the class of a forged prefix on such a connection is gone, not guarded.
+What DuckDB parses while a statement runs (a type string, a column list) is its own, never a statement.
 
 **The prefix is read by a grammar rule (spec 150).** The prefix's head - the principal, the markers (`TRACE`, `PARENT`,
 `LINEAGE …`) and the client's `ACL` / `ACL NATIVE` - is read by a rule of DuckDB's own PEG parser, with DuckDB's
@@ -171,8 +181,8 @@ Evaluated in this order:
 
 1. the **never set**, in code: `acl_*` ("otherwise one statement `SELECT
    acl_grant_admin('me','passthrough')` defeats the whole model"), `ducklake_*`, `quack_*`, `uc_*`,
-   `arrow_scan` / `arrow_scan_dumb` / `seq_scan` (pointers, spec 049; the one exemption is the door's
-   own `ACL INGEST` statement), `query` / `query_table` / `json_execute_serialized_sql` (SQL past the
+   `arrow_scan` / `arrow_scan_dumb` / `seq_scan` (pointers, spec 049; the one exemption is the Flight
+   door's own load, set on its session's bound connection - spec 200), `query` / `query_table` / `json_execute_serialized_sql` (SQL past the
    rewriter), a scanner's `*_query` / `*_execute` / `*_attach` (SQL under the node's credentials on
    another server), the engine's `__internal_*` helpers. No grant re-opens one: the write refuses
    the name;
@@ -640,10 +650,11 @@ a stock quack's own ingest "is its own business".
 
 **The Flight ingest** (spec 049): the door composes `INSERT … SELECT … FROM arrow_scan()` - the
 client's stream attached to that ref as process-local bind input (duckdb #25726), never as SQL text -
-under `ACL INGEST '<handle>'`, a prefix "composed only by the door's own C++"; it admits "exactly one
-INSERT or CREATE TABLE statement" (the CREATE form is spec 050/051's staging and create/replace). A
-client cannot author it: "every door wraps client text as `ACL SESSION '<handle>' <text>`, so an
-embedded `ACL INGEST …` is mid-statement garbage". The load is one statement, so a refusal on row N
+as the door's own load, which its C++ sets on the session's bound connection around the one statement
+it composes - no text form exists (spec 200: `ACL INGEST` written anywhere is refused); it admits
+"exactly one INSERT, MERGE, DELETE or CREATE TABLE statement" (the CREATE form is spec 050/051's
+staging and create/replace, MERGE / DELETE a load by key, spec 173). A client cannot author it: nothing
+in SQL sets the load, and a principal written on a bound connection is refused. The load is one statement, so a refusal on row N
 stores nothing, and the row count is cross-checked against the rows the stream delivered.
 
 **Instance identity** (spec 045 addendum): a door holds a `weak_ptr<DatabaseInstance>` to its

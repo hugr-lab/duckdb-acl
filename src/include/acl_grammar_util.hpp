@@ -140,6 +140,10 @@ inline bool WrittenPlainly(const string &query, const MatcherToken &token, const
 //! spec 150, stage 3 (acl_mgmt_grammar.cpp): the management statements' rules, compiled by AclGrammarCache, and a
 //! batch read with them
 shared_ptr<GrammarExtension> MakeMgmtGrammar();
+//! spec 200: the same rules as choices of duckdb's `Statement`, beside duckdb's own statements - bare or after `ACL`
+shared_ptr<GrammarExtension> MakeMgmtStatementsGrammar();
+//! spec 200: a statement MakeMgmtStatementsGrammar's rules read - what the batch reader makes of it - or nullptr
+optional_ptr<const MgmtParsed> ManagementStatementOf(SQLStatement &statement);
 //! spec 193: the routing rules (`Statement <- AclRoute`) - or, with `forms`, the forms a statement is written in
 //! (`Statement <- AclFormStatement`) - and a batch / a statement read by them
 shared_ptr<GrammarExtension> MakeRouteGrammar(bool forms);

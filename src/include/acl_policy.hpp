@@ -1322,6 +1322,17 @@ struct PolicyStore {
 	//! quack request's); each part the caller leaves empty falls back to what the client SET on the session
 	string SessionSql(const string &handle, const string &sql, const string &correlation_id, const string &traceparent,
 	                  const string &lineage_parent, const string &lineage_root_parent, const string &lineage_job);
+	//! spec 200: what a session's record carries for its statements - the trace and lineage context the client SET
+	struct SessionContext {
+		string correlation_id;
+		string traceparent;
+		string lineage_parent;
+		string lineage_root_parent;
+		string lineage_job;
+	};
+	//! spec 200: a door's use of its session, judged as SessionSql judges it (a dead one left in place, a live one
+	//! bumped) - false when it is not usable; `context`, when given, gets what its record carries
+	bool SessionUse(const string &handle, SessionContext *context = nullptr);
 	//! What the audit says about a session (spec 069): its ops id, the door that opened it and its
 	//! own level. A lookup with no side effect - no idle bump, no erase - so an event can name a
 	//! session without keeping it alive.

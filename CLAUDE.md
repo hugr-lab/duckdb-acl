@@ -439,6 +439,19 @@ expands statements, on the connection's own thread) blocks until SIGTERM (answer
 interrupt (Ctrl-C), then the rest of the node's file runs; the SIGTERM handler is installed for the wait only (Windows:
 the console's Ctrl-C / Ctrl-Break, `console`); one wait per process. The wait's transaction touches only the default
 database: a node starts in memory and attaches what it serves. Tests `test_acl_wait_term.cpp`, `acl_wait_term.test`.
+**Spec 200 - the principal on the connection** (stage 1 of 4 built): a door binds the connection it makes for a client
+to its session (`acl_binding.{hpp,cpp}`: `AclBinding` state, `BindSession` - Flight `ConnFor`, quack
+`AclQuackSessionOpened`), a gateway / an embedding a connection of its own to a role (`acl_bind_role(role[, claims])`,
+claims a STRUCT / MAP; refused under a prefix - `StatementDecided` - and nothing unbinds). The doors compose nothing:
+the client's text runs as written (Flight `ClientCall` / `PrepareCall`, quack's authorize answers the text), the
+session judged by `PolicyStore::SessionUse`, the call's trace / lineage / load (`BoundCall`, `ingest`) set around the
+parse (`BoundCallScope`), the door's own statements unbound (`DoorInternalScope` - spec 181's scripts). On a bound
+connection the override hands the text to duckdb's parser with our statements among its own
+(`AclGrammarCache::ParseStatements`: the prefix, `ACL NATIVE <statement>`, the management rules as `Statement` choices
+- `MakeMgmtStatementsGrammar`, finished at their transform by `FinishMgmtStatement`) and decides each by its type
+(`Bound` in acl_parser_override.cpp); a parse while a query runs is duckdb's own (`QueryActive`) and left alone.
+`ACL INGEST` is no text form. Stages 2-4 (the guard marker, a DDL's record in C++, the grammar with no override) are
+the spec's. Tests `acl_bind_role.test`, `test_acl_ingest_prefix.cpp`, the door e2e.
 **Spec 192 - native users**: a user the node checks itself - a secret of type `acl_user` (`acl_users.{hpp,cpp}`: the
 login, an argon2id verifier - OpenSSL's, never the password -, a random key, the roles and claims a token would carry)
 in the secrets service, or a standalone node's `local_file`. `CREATE USER <login> PASSWORD | VERIFIER '…' [ROLES (…)]
@@ -524,8 +537,8 @@ through specs 016/042/051 is the pattern instead.
 serve the
 protocol ADBC and JDBC drivers speak. A statement is a single-use **reservation** (spec 047): parsed,
 rewritten and bound once at GetFlightInfo, redeemable at DoGet only by the principal fingerprint that
-made it. The catalog RPCs answer the principal's catalog (spec 046), bulk ingest appends under an
-`ACL INGEST` prefix only the door composes (spec 049). **Spec 050**: a session IS a duckdb
+made it. The catalog RPCs answer the principal's catalog (spec 046), bulk ingest appends as the door's
+own load, set on the session's bound connection (spec 049; spec 200: no text form). **Spec 050**: a session IS a duckdb
 connection — identified by the door's own CSPRNG cookie (a cookie-less call gets a per-call session;
 a client has a durable one from its second call on), held as a `Connection` per session and executed
 on under a per-session lock. On it, **session temp tables**: `CREATE TEMP TABLE` under the explicit
@@ -1033,8 +1046,8 @@ ingest reads its stream through `arrow_scan_dumb` (the door's factory pushes no 
 (any other `acl.` option refused; the protocol's mode must be append, not temporary) composes `MERGE INTO t AS
 __acl_target USING (SELECT … FROM arrow_scan() QUALIFY row_number() OVER (PARTITION BY acl_ingest_key() ORDER BY
 "__acl_ingest_row" DESC) = 1) AS __acl_ingest ON acl_ingest_key() …` / `DELETE FROM t AS __acl_target USING (…) AS
-__acl_ingest WHERE acl_ingest_key()`; the `ACL INGEST` prefix admits INSERT / CREATE TABLE / MERGE / DELETE. The
-door numbers the stream's rows (`__acl_ingest_row`, appended to each batch; a stream naming it refused) so the last
+__acl_ingest WHERE acl_ingest_key()`; the door's load (spec 200: set on its bound connection) admits INSERT /
+CREATE TABLE / MERGE / DELETE. The door numbers the stream's rows (`__acl_ingest_row`, appended to each batch; a stream naming it refused) so the last
 row of a key wins; the rewriter expands the marker (`ExpandIngestKey`, under `arrow_ingest` only) from the target's
 declared PRIMARY KEY (`PolicyStore::DeclaredRelationKey`; none refuses), drops the key's columns from the SET (all
 key = DO NOTHING), refuses a key column the role reads masked or not at all (`RequirePlainKey`: a mask in the ON

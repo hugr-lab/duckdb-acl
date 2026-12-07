@@ -127,15 +127,14 @@ struct ColumnBuilder {
 
 } // namespace
 
-//! One statement, composed and run under the caller's session. The session is judged on every use
-//! (spec 040), so an expired one refuses here rather than returning a stale answer.
+//! One statement run under the caller's session - on its connection, bound to it (spec 200). The session is judged
+//! on every use (spec 040), so an expired one refuses here rather than returning a stale answer.
 arrow::Result<unique_ptr<QueryResult>> RunCatalogQuery(PolicyStore &store, Connection &con, const string &handle,
                                                        const CatalogQuery &query) {
-	auto prefixed = store.SessionSql(handle, query.sql);
-	if (prefixed.empty()) {
+	if (!store.SessionUse(handle)) {
 		return arrow::Status::Invalid("acl: this session is no longer usable - reconnect");
 	}
-	auto prepared = con.Prepare(prefixed);
+	auto prepared = con.Prepare(query.sql);
 	if (prepared->HasError()) {
 		return arrow::Status::Invalid("acl: " + prepared->GetError());
 	}

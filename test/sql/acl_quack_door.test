@@ -67,12 +67,13 @@ SELECT acl_quack_authenticate('conn-evil',
 false
 
 # --- authorization: the statement quack executes instead of the client's ------------------------------
+# spec 200: the client's own text, as written - quack runs it on the client's connection, which the door bound to the
+# session when it was made; no prefix is composed
 
-query II
-SELECT acl_quack_authorize('conn-1', 'SELECT * FROM orders') LIKE 'ACL SESSION ''%',
-       acl_quack_authorize('conn-1', 'SELECT * FROM orders') LIKE '%'' SELECT * FROM orders';
+query I
+SELECT acl_quack_authorize('conn-1', 'SELECT * FROM orders') = 'SELECT * FROM orders';
 ----
-true	true
+true
 
 # a connection nobody authenticated composes nothing, which quack turns into "Authorization failed"
 query I

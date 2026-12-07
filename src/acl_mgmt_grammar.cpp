@@ -82,6 +82,10 @@ struct MgmtParseData : ParserExtensionParseData {
 		bool judge = false;
 	};
 	vector<Span> spans;
+	//! spec 200: read as a statement of duckdb's grammar - what the batch reader makes of it, made at its transform
+	//! (where its tokens are), and whether the client's `ACL` marker stood in front of it
+	shared_ptr<MgmtParsed> finished;
+	bool marked = false;
 
 	unique_ptr<ParserExtensionParseData> Copy() const override {
 		return make_uniq<MgmtParseData>(*this);
@@ -2872,7 +2876,7 @@ optional_ptr<MgmtParseData> MgmtDataOf(SQLStatement &statement) {
 }
 
 // Statement <- AclMgmtStatement: the alternative taken, transformed by its own rule
-arena_ptr<TransformResultValue> FinalizeStatement(PEGTransformer &transformer, ParseResult &parse_result) {
+unique_ptr<SQLStatement> MgmtStatementOf(PEGTransformer &transformer, ParseResult &parse_result) {
 	// through Statement's one part and AclMgmtStatement's choice - never into the rule taken, which has its transform
 	reference<ParseResult> node = parse_result;
 	while (true) {
@@ -2908,15 +2912,26 @@ arena_ptr<TransformResultValue> FinalizeStatement(PEGTransformer &transformer, P
 		}
 		data->module_keyword = keyword;
 	}
-	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(statement));
+	return statement;
 }
+
+arena_ptr<TransformResultValue> FinalizeStatement(PEGTransformer &transformer, ParseResult &parse_result) {
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(MgmtStatementOf(transformer, parse_result));
+}
+
+//! spec 200: `AclMgmtStatement` as a choice of duckdb's `Statement` - the rule taken, finished on the statement's
+//! tokens
+arena_ptr<TransformResultValue> FinalizeMgmtInStatement(PEGTransformer &transformer, ParseResult &parse_result);
+//! spec 200: `ACL <management statement>` - the client's marker in front of it
+arena_ptr<TransformResultValue> FinalizeMarkedMgmt(PEGTransformer &transformer, ParseResult &parse_result);
 
 class AclMgmtGrammar final : public GrammarExtension {
 public:
 	//! `candidate`: a module's registration compiled beside the registered ones, before it is registered
-	explicit AclMgmtGrammar(vector<MgmtRulesEntry> candidate_p = {})
-	    : GrammarExtension("acl_management", "acl: the management statements (spec 150)"),
-	      candidate(std::move(candidate_p)) {
+	explicit AclMgmtGrammar(vector<MgmtRulesEntry> candidate_p = {}, bool in_statement_p = false)
+	    : GrammarExtension(in_statement_p ? "acl_management_statements" : "acl_management",
+	                       "acl: the management statements (spec 150)"),
+	      candidate(std::move(candidate_p)), in_statement(in_statement_p) {
 	}
 
 	vector<GrammarChange> GetChanges() const override {
@@ -3498,7 +3513,17 @@ public:
 		    "AclCreateResourceGroup / AclAlterResourceGroup / AclAlterGroupScript / AclDropResourceGroup / "
 		    "AclGrantResourceGroup / "
 		    "AclRevokeResourceGroup / AclGrantSecret / AclRevokeSecret / AclCreateUser / AclAlterUser / AclDropUser" +
-		    (modules.empty() ? string() : " / " + modules.substr(0, modules.size() - 3))));
+		        (modules.empty() ? string() : " / " + modules.substr(0, modules.size() - 3)),
+		    in_statement ? grammar_transform_process_function_t(Start<FinalizeMgmtInStatement>) : nullptr));
+		if (in_statement) {
+			// spec 200: statements of duckdb's grammar - each read by its own rule where duckdb reads its statements,
+			// bare or after the client's `ACL` marker; ours are tried first
+			changes.push_back(
+			    GrammarChange::AddRule("AclMarkedMgmtStatement <- 'ACL' AclMgmtStatement", Start<FinalizeMarkedMgmt>));
+			changes.push_back(GrammarChange::PrependChoice("Statement", "AclMgmtStatement"));
+			changes.push_back(GrammarChange::PrependChoice("Statement", "AclMarkedMgmtStatement"));
+			return changes;
+		}
 		// the batch holds management statements only: duckdb's own are not ours to read here
 		changes.push_back(GrammarChange::ReplaceRule("Statement <- AclMgmtStatement", Start<FinalizeStatement>));
 		return changes;
@@ -3506,6 +3531,7 @@ public:
 
 private:
 	vector<MgmtRulesEntry> candidate;
+	bool in_statement;
 };
 
 const char *const TILING_REFUSAL = "acl admin: a list or a body does not read as written - its tokens do not tile it";
@@ -4733,6 +4759,10 @@ shared_ptr<GrammarExtension> MakeMgmtGrammar() {
 	return make_shared_ptr<AclMgmtGrammar>();
 }
 
+shared_ptr<GrammarExtension> MakeMgmtStatementsGrammar() {
+	return make_shared_ptr<AclMgmtGrammar>(vector<MgmtRulesEntry>(), true);
+}
+
 shared_ptr<GrammarExtension> MakeRouteGrammar(bool forms) {
 	return make_shared_ptr<AclRouteGrammar>(forms);
 }
@@ -4842,6 +4872,132 @@ vector<StatementRoute> RouteMgmtStatements(shared_ptr<CompiledGrammar> compiled,
 	return routes;
 }
 
+namespace {
+
+//! What a rule left to the statement's own tokens, done on them (spec 150 stage 3): a module reads only the statements
+//! headed by its keyword, and one; values written plainly, words bare, lists and bodies as text. `start` is the
+//! statement's first token, `end` past its terminators
+MgmtParsed FinishMgmtStatement(const string &text, const TokenIterator &tokens, idx_t start, idx_t end,
+                               MgmtParseData &data, const ParserOptions &options,
+                               shared_ptr<CompiledGrammar> compiled) {
+	if (!data.module_keyword.empty()) {
+		// a module reads only the statements headed by its keyword - never one of acl's or duckdb's
+		auto head = start;
+		while (head < tokens.Size() && tokens.GetToken(head).type == TokenType::TERMINATOR) {
+			head++;
+		}
+		if (head >= tokens.Size() || !StringUtil::CIEquals(tokens.GetToken(head).text, data.module_keyword)) {
+			throw BinderException("acl admin: the \"%s\" module reads only statements headed by %s",
+			                      data.module_keyword, StringUtil::Upper(data.module_keyword));
+		}
+		// ... and only one: its rules never read past a `;` (a terminal override of its own could)
+		auto tail = end;
+		while (tail > head && (tokens.GetToken(tail - 1).type == TokenType::TERMINATOR ||
+		                       tokens.GetToken(tail - 1).type == TokenType::END_OF_INPUT)) {
+			tail--;
+		}
+		for (auto index = head; index < tail; index++) {
+			if (tokens.GetToken(index).type == TokenType::TERMINATOR) {
+				throw BinderException("acl admin: the \"%s\" module's statement reads past a ';' - its rules read "
+				                      "one statement",
+				                      data.module_keyword);
+			}
+		}
+	}
+	for (auto &quoted : data.quoted) {
+		auto index = quoted.offset.IsValid() ? TokenIndexAt(tokens, quoted.offset.GetIndex()) : optional_idx();
+		if (!index.IsValid() || !WrittenPlainlyOrBackticked(text, tokens.GetToken(index.GetIndex()), quoted.value)) {
+			throw BinderException("acl admin: expected %s, quoted ('...', \"...\" or `...`) as one plain literal",
+			                      quoted.what);
+		}
+	}
+	for (auto &bare : data.bare) {
+		auto index = bare.offset.IsValid() ? TokenIndexAt(tokens, bare.offset.GetIndex()) : optional_idx();
+		auto written = index.IsValid() ? tokens.GetToken(index.GetIndex()).text : string();
+		if (written.empty() || written[0] == '"' || written[0] == '`') {
+			throw BinderException("acl admin: expected %s written as a word, not a quoted name", bare.what);
+		}
+	}
+	MgmtParsed parsed;
+	{ // a rule's call
+		parsed.function = data.function;
+		parsed.args = data.args;
+		parsed.table_call = data.table_call;
+		parsed.current_session = data.current_session;
+		parsed.secrets = data.secrets;
+		for (auto &span : data.spans) {
+			string value;
+			if (span.resolved) {
+				value = span.text;
+				if (span.judge) {
+					// a quoted list is split by a reader of ours, which knows no comment
+					auto why = JudgeListText(compiled, value);
+					if (!why.empty()) {
+						throw BinderException("acl admin: %s in a quoted %s - its reader would read it otherwise "
+						                      "than written; write the list in parentheses",
+						                      why, span.what);
+					}
+				}
+			} else if (span.body) {
+				value = BodyText(text, tokens, span.start, span.end, span.what);
+				JudgeBody(value, span.what, span.expression, options);
+			} else {
+				value = ListText(text, tokens, span.start, span.end, span.sql);
+			}
+			parsed.texts.push_back(MgmtParsed::TextArg {span.arg, std::move(value), span.kind});
+		}
+	}
+	return parsed;
+}
+
+arena_ptr<TransformResultValue> FinalizeMgmtInStatement(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto statement = MgmtStatementOf(transformer, parse_result);
+	auto data = statement ? MgmtDataOf(*statement) : nullptr;
+	if (!data) {
+		throw BinderException("acl admin: a management rule answered no management call");
+	}
+	// the statement's own tokens: the transform runs once its statement and its `;` are read
+	auto &tokens = transformer.token_iterator;
+	auto source = tokens.Source();
+	auto offset = parse_result.GetOffset();
+	if (!source || !offset.IsValid()) {
+		throw BinderException("acl admin: a management statement read with no position");
+	}
+	auto start = grammar::FirstTokenFrom(tokens, offset.GetIndex());
+	auto end = tokens.Position();
+	for (auto index = start; index < end && index < tokens.Size(); index++) {
+		// as the batch reader refuses it: a dollar-quoted string nobody closed takes what follows into the statement
+		if (tokens.GetToken(index).unterminated) {
+			throw BinderException("acl admin: an unterminated quoted string - the batch is refused");
+		}
+	}
+	data->finished = make_shared_ptr<MgmtParsed>(FinishMgmtStatement(
+	    *source, tokens, start, end, *data, transformer.options, CompiledGrammar::DefaultGrammar()));
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(statement));
+}
+
+// AclMarkedMgmtStatement <- 'ACL' AclMgmtStatement
+arena_ptr<TransformResultValue> FinalizeMarkedMgmt(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto statement = transformer.Transform<unique_ptr<SQLStatement>>(list.GetChild(1));
+	auto data = statement ? MgmtDataOf(*statement) : nullptr;
+	if (!data) {
+		throw BinderException("acl admin: a management rule answered no management call");
+	}
+	data->marked = true;
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(statement));
+}
+
+} // namespace
+
+optional_ptr<const MgmtParsed> ManagementStatementOf(SQLStatement &statement) {
+	auto data = MgmtDataOf(statement);
+	if (!data || !data->finished) {
+		return nullptr;
+	}
+	return data->finished.get();
+}
+
 vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, const string &text,
                                       const ParserOptions &options) {
 	ParserOptions inner = options;
@@ -4895,76 +5051,7 @@ vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, cons
 		if (!data_ptr) {
 			throw BinderException("acl admin: a management rule answered no management call");
 		}
-		auto &data = *data_ptr;
-		if (!data.module_keyword.empty()) {
-			// a module reads only the statements headed by its keyword - never one of acl's or duckdb's
-			auto head = start;
-			while (head < tokens.Size() && tokens.GetToken(head).type == TokenType::TERMINATOR) {
-				head++;
-			}
-			if (head >= tokens.Size() || !StringUtil::CIEquals(tokens.GetToken(head).text, data.module_keyword)) {
-				throw BinderException("acl admin: the \"%s\" module reads only statements headed by %s",
-				                      data.module_keyword, StringUtil::Upper(data.module_keyword));
-			}
-			// ... and only one: its rules never read past a `;` (a terminal override of its own could)
-			auto tail = cursor.Position();
-			while (tail > head && (tokens.GetToken(tail - 1).type == TokenType::TERMINATOR ||
-			                       tokens.GetToken(tail - 1).type == TokenType::END_OF_INPUT)) {
-				tail--;
-			}
-			for (auto index = head; index < tail; index++) {
-				if (tokens.GetToken(index).type == TokenType::TERMINATOR) {
-					throw BinderException("acl admin: the \"%s\" module's statement reads past a ';' - its rules read "
-					                      "one statement",
-					                      data.module_keyword);
-				}
-			}
-		}
-		for (auto &quoted : data.quoted) {
-			auto index = quoted.offset.IsValid() ? TokenIndexAt(tokens, quoted.offset.GetIndex()) : optional_idx();
-			if (!index.IsValid() ||
-			    !WrittenPlainlyOrBackticked(text, tokens.GetToken(index.GetIndex()), quoted.value)) {
-				throw BinderException("acl admin: expected %s, quoted ('...', \"...\" or `...`) as one plain literal",
-				                      quoted.what);
-			}
-		}
-		for (auto &bare : data.bare) {
-			auto index = bare.offset.IsValid() ? TokenIndexAt(tokens, bare.offset.GetIndex()) : optional_idx();
-			auto written = index.IsValid() ? tokens.GetToken(index.GetIndex()).text : string();
-			if (written.empty() || written[0] == '"' || written[0] == '`') {
-				throw BinderException("acl admin: expected %s written as a word, not a quoted name", bare.what);
-			}
-		}
-		MgmtParsed parsed;
-		{ // a rule's call
-			parsed.function = data.function;
-			parsed.args = data.args;
-			parsed.table_call = data.table_call;
-			parsed.current_session = data.current_session;
-			parsed.secrets = data.secrets;
-			for (auto &span : data.spans) {
-				string value;
-				if (span.resolved) {
-					value = span.text;
-					if (span.judge) {
-						// a quoted list is split by a reader of ours, which knows no comment
-						auto why = JudgeListText(compiled, value);
-						if (!why.empty()) {
-							throw BinderException("acl admin: %s in a quoted %s - its reader would read it otherwise "
-							                      "than written; write the list in parentheses",
-							                      why, span.what);
-						}
-					}
-				} else if (span.body) {
-					value = BodyText(text, tokens, span.start, span.end, span.what);
-					JudgeBody(value, span.what, span.expression, options);
-				} else {
-					value = ListText(text, tokens, span.start, span.end, span.sql);
-				}
-				parsed.texts.push_back(MgmtParsed::TextArg {span.arg, std::move(value), span.kind});
-			}
-		}
-		result.push_back(std::move(parsed));
+		result.push_back(FinishMgmtStatement(text, tokens, start, cursor.Position(), *data_ptr, options, compiled));
 	}
 	return result;
 }

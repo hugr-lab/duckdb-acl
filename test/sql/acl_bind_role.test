@@ -1,0 +1,238 @@
+# name: test/sql/acl_bind_role.test
+# description: spec 200 - a connection bound to a role (acl_bind_role): every statement on it is the role's, batches
+#   included, read by duckdb with our statements among its own and decided by their types; a principal named in its
+#   text is refused; ACL NATIVE stands before one statement; nothing unbinds, and the connection beside it stays the
+#   gateway's own
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.orders_physical(id INT, tenant VARCHAR, amount INT);
+
+statement ok
+INSERT INTO phys.main.orders_physical VALUES (1, 'acme', 100), (2, 'globex', 200), (3, 'acme', 300);
+
+statement ok
+ATTACH ':memory:' AS aclcat;
+
+statement ok
+SELECT acl_use_db('aclcat', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG sales;
+
+statement ok
+ACL ADMIN CREATE ROLE analyst CLAIMS 'tenant=globex';
+
+statement ok
+ACL ADMIN ADD TABLE phys.main.orders_physical AS sales.orders COLUMNS 'id,amount' RLS 'tenant = acl_claim(''tenant'')';
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE analyst WITH (select) MAIN;
+
+statement ok
+ACL ADMIN CREATE ROLE operator;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE operator;
+
+# --- what the binding takes -------------------------------------------------------------------------
+
+statement error con1
+SELECT acl_bind_role('nobody');
+----
+<REGEX>:.*the role "nobody" is not known to the policy.*
+
+statement error con1
+SELECT acl_bind_role('analyst', {'tenant': NULL});
+----
+<REGEX>:.*the claim "tenant" is NULL.*
+
+statement error con1
+SELECT acl_bind_role('analyst', {'tenant': [1, 2]});
+----
+<REGEX>:.*a claim is a string, a number or a boolean.*
+
+statement error con1
+SELECT acl_bind_role('analyst', 42);
+----
+<REGEX>:.*the claims are a STRUCT.*
+
+statement error con1
+SELECT acl_bind_role('analyst', MAP {'tenant': 'acme', 'TENANT': 'globex'});
+----
+<REGEX>:.*the claim "TENANT" is named twice.*
+
+# never under a prefix: the anonymous hatch would bind a connection the gateway shares, a principal reaches no acl_*
+
+statement error con1
+ACL ADMIN SELECT acl_bind_role('analyst');
+----
+<REGEX>:.*refused under an ACL prefix.*
+
+statement error con1
+ACL ROLE "analyst" SELECT acl_bind_role('analyst');
+----
+<REGEX>:.*acl_bind_role.*not allowed.*
+
+# a failed binding left the connection unbound: the gateway's own SQL still reads what it reads
+
+query I con1
+SELECT count(*) FROM phys.main.orders_physical;
+----
+3
+
+statement ok con1
+SELECT acl_bind_role('analyst', {'tenant': 'acme'});
+
+# --- everything on it is the role's ------------------------------------------------------------------
+
+# the claims the binding carries replace the role's default of the same name (globex)
+query II con1
+SELECT count(*), sum(amount) FROM orders;
+----
+2	400
+
+# a batch: each statement rewritten - natively there is no table `orders`
+statement ok con1
+SELECT 1 FROM orders LIMIT 0; SELECT count(*) FROM orders;
+
+# ... and decided whole: a refusal anywhere in it refuses it
+statement error con1
+SELECT count(*) FROM orders; SELECT * FROM phys.main.orders_physical;
+----
+<REGEX>:.*no access to object.*
+
+statement error con1
+SELECT * FROM phys.main.orders_physical;
+----
+<REGEX>:.*no access to object.*
+
+# --- a principal named in its text is refused, every kind, and wherever in a batch --------------------
+
+statement error con1
+ACL ROLE "analyst" SELECT 1;
+----
+<REGEX>:.*bound to its principal.*
+
+statement error con1
+ACL TOKEN 'tok' SELECT 1;
+----
+<REGEX>:.*bound to its principal.*
+
+statement error con1
+ACL SESSION 'h' SELECT 1;
+----
+<REGEX>:.*bound to its principal.*
+
+statement error con1
+ACL INGEST 'h' INSERT INTO orders (id) VALUES (1);
+----
+<REGEX>:.*bound to its principal.*
+
+statement error con1
+ACL ADMIN SELECT 1;
+----
+<REGEX>:.*bound to its principal.*
+
+statement error con1
+SELECT 1; ACL ROLE "operator" ACL NATIVE SELECT 1;
+----
+<REGEX>:.*bound to its principal.*
+
+# a prefix in a string or a comment is no prefix
+query I con1
+SELECT 'ACL ROLE "operator" ACL NATIVE SELECT 1' AS s -- ACL ROLE "operator"
+;
+----
+ACL ROLE "operator" ACL NATIVE SELECT 1
+
+# --- the role's own markers: management and NATIVE need its scopes ------------------------------------
+
+statement error con1
+ACL NATIVE SELECT 41;
+----
+<REGEX>:.*no ACL administration scope.*
+
+statement error con1
+CREATE ROLE intruder;
+----
+<REGEX>:.*no ACL administration scope.*
+
+# nothing rebinds it, nothing unbinds it
+statement error con1
+SELECT acl_bind_role('operator');
+----
+<REGEX>:.*acl_bind_role.*not allowed.*
+
+# --- a passthrough role: ACL NATIVE stands before one statement ---------------------------------------
+
+statement ok con2
+SELECT acl_bind_role('operator');
+
+query I con2
+ACL NATIVE SELECT count(*) FROM phys.main.orders_physical;
+----
+3
+
+# the statement after it is the role's again - the virtual catalog, where operator holds no grant
+statement error con2
+ACL NATIVE SELECT 1; SELECT count(*) FROM phys.main.orders_physical;
+----
+<REGEX>:.*no access to object.*
+
+statement error con2
+ACL NATIVE ACL NATIVE SELECT 1;
+----
+<REGEX>:.*ACL NATIVE stands before one statement of duckdb's.*
+
+# management statements, bare or marked, one statement each; a batch of them is judged together
+statement ok con2
+CREATE ROLE helper; ACL GRANT CATALOG sales TO ROLE helper WITH (select) MAIN;
+
+statement error con2
+CREATE ROLE mixed; SELECT 1;
+----
+<REGEX>:.*a batch mixing management statements and queries is refused.*
+
+# --- what duckdb parses while a statement runs is its own ---------------------------------------------
+# acl_exposed_type parses a type's text on the caller's connection: read as the role's, an ENUM a table exposes as
+# VARCHAR was listed as ENUM (found by the Flight e2e)
+
+statement ok
+CREATE TYPE tier AS ENUM ('gold', 'silver');
+
+statement ok
+CREATE TABLE typed AS SELECT 1 AS id, 'gold'::tier AS tier;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.typed_v AS memory.main.typed;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE sales.typed_v SET TYPES (enums = varchar);
+
+query II con1
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'typed_v' ORDER BY column_name;
+----
+id	INTEGER
+tier	VARCHAR
+
+# --- no session: nothing to list, kill or drain ------------------------------------------------------
+
+query I
+SELECT acl_sessions();
+----
+[]
+
+# the gateway's own connection stays its own
+query I
+SELECT count(*) FROM phys.main.orders_physical;
+----
+3
