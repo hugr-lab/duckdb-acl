@@ -15,6 +15,8 @@
 #include "duckdb/main/client_context_state.hpp"
 
 #include <atomic>
+#include <deque>
+#include <unordered_set>
 
 namespace duckdb {
 class ClientContext;
@@ -70,10 +72,22 @@ public:
 	//! The connection's binding, if it has one
 	static shared_ptr<AclBinding> Get(ClientContext &context);
 
+	//! spec 200 stage 4: the texts acl decided on this connection (by StatementTextHash) - what may run on it besides
+	//! the statement whose decision is the connection's note (a prepared statement's later execution)
+	void NoteDecided(uint64_t text_hash);
+	bool Decided(uint64_t text_hash) const;
+
+	//! The grammar extension a bound connection parses with: duckdb's grammar, ours around each statement
+	static constexpr const char *GRAMMAR = "acl_bound";
+
 private:
 	mutable mutex lock;
 	BoundCall call;
 	std::atomic<idx_t> internal {0};
+	//! bounded: the oldest decided text goes first
+	static constexpr idx_t MAX_DECIDED = 4096;
+	unordered_set<uint64_t> decided;
+	std::deque<uint64_t> decided_order;
 };
 
 //! Binds `context`'s connection to a door's session. Throws if the connection is bound already.

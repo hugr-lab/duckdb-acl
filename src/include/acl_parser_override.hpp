@@ -10,6 +10,8 @@
 
 namespace duckdb {
 class DBConfig;
+class SQLStatement;
+struct ParserOptions;
 
 namespace acl {
 
@@ -22,6 +24,13 @@ void RegisterAclParser(DBConfig &config, shared_ptr<PolicyStore> store);
 //! grammar has it), `USE <catalog>.<schema path>` of three parts or more -> `SET schema = '…'`; any other text
 //! unchanged. Read by the routing rules (spec 193). The override and the Flight door read it alike.
 string UseSchemaAsSet(AclGrammarCache &grammar, const string &text);
+
+//! spec 200 stage 4: a top-level statement of a bound connection, decided when duckdb reaches it (the bound grammar's
+//! transform calls this) - `text` is what duckdb gives the statement, which its decision's note is found by. A
+//! statement duckdb parses while a query runs (a type, a column list), one of the door's own, or one on no bound
+//! connection comes back as it is.
+unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr<SQLStatement> statement,
+                                              const string &text);
 
 } // namespace acl
 } // namespace duckdb

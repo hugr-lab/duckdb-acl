@@ -1,7 +1,10 @@
 #include "acl_binding.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/parser/peg/compiled_grammar.hpp"
 
 namespace duckdb {
 namespace acl {
@@ -26,6 +29,23 @@ shared_ptr<AclBinding> AclBinding::Get(ClientContext &context) {
 	return context.registered_state->Get<AclBinding>(KEY);
 }
 
+void AclBinding::NoteDecided(uint64_t text_hash) {
+	lock_guard<mutex> guard(lock);
+	if (!decided.insert(text_hash).second) {
+		return;
+	}
+	decided_order.push_back(text_hash);
+	if (decided_order.size() > MAX_DECIDED) {
+		decided.erase(decided_order.front());
+		decided_order.pop_front();
+	}
+}
+
+bool AclBinding::Decided(uint64_t text_hash) const {
+	lock_guard<mutex> guard(lock);
+	return decided.count(text_hash) > 0;
+}
+
 namespace {
 
 void Bind(ClientContext &context, shared_ptr<AclBinding> binding) {
@@ -34,6 +54,19 @@ void Bind(ClientContext &context, shared_ptr<AclBinding> binding) {
 		                      "open a new connection for another principal");
 	}
 	context.registered_state->Insert(AclBinding::KEY, std::move(binding));
+	// spec 200 stage 4: the connection parses with our rule around each statement from now on - every statement is
+	// decided when duckdb reaches it, a batch's next one after the one before it ran. The completion grammar (`acl`)
+	// goes: its prefix rules are in ours
+	auto &config = ClientConfig::GetConfig(context);
+	vector<string> names;
+	for (auto &name : config.active_grammar_extensions) {
+		if (!StringUtil::CIEquals(name, "acl") && !StringUtil::CIEquals(name, AclBinding::GRAMMAR)) {
+			names.push_back(name);
+		}
+	}
+	names.push_back(AclBinding::GRAMMAR);
+	config.cached_grammar = CompiledGrammar::Create(context, names);
+	config.active_grammar_extensions = std::move(names);
 }
 
 } // namespace

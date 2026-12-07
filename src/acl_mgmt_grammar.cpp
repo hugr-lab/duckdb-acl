@@ -2919,6 +2919,9 @@ arena_ptr<TransformResultValue> FinalizeStatement(PEGTransformer &transformer, P
 	return transformer.MakeResult<unique_ptr<SQLStatement>>(MgmtStatementOf(transformer, parse_result));
 }
 
+//! spec 200 stage 4: `USE SCHEMA <path>` / `USE <catalog>.<schema path>` as statements of the bound grammar
+void AddUseStatementRules(vector<GrammarChange> &changes);
+
 //! spec 200: `AclMgmtStatement` as a choice of duckdb's `Statement` - the rule taken, finished on the statement's
 //! tokens
 arena_ptr<TransformResultValue> FinalizeMgmtInStatement(PEGTransformer &transformer, ParseResult &parse_result);
@@ -3516,12 +3519,11 @@ public:
 		        (modules.empty() ? string() : " / " + modules.substr(0, modules.size() - 3)),
 		    in_statement ? grammar_transform_process_function_t(Start<FinalizeMgmtInStatement>) : nullptr));
 		if (in_statement) {
-			// spec 200: statements of duckdb's grammar - each read by its own rule where duckdb reads its statements,
-			// bare or after the client's `ACL` marker; ours are tried first
+			// spec 200: statements of their own, read where the bound grammar reads a statement (AclBoundStatement),
+			// bare or after the client's `ACL` marker - and the forms of USE duckdb's grammar lacks (spec 114)
 			changes.push_back(
 			    GrammarChange::AddRule("AclMarkedMgmtStatement <- 'ACL' AclMgmtStatement", Start<FinalizeMarkedMgmt>));
-			changes.push_back(GrammarChange::PrependChoice("Statement", "AclMgmtStatement"));
-			changes.push_back(GrammarChange::PrependChoice("Statement", "AclMarkedMgmtStatement"));
+			AddUseStatementRules(changes);
 			return changes;
 		}
 		// the batch holds management statements only: duckdb's own are not ours to read here
@@ -4533,6 +4535,46 @@ public:
 private:
 	idx_t min_parts;
 };
+
+namespace {
+
+//! spec 114 / 200: what a USE form duckdb's grammar lacks is - the SET the session's schema is read by
+unique_ptr<SQLStatement> UseAsSet(const string &setting, const string &path) {
+	Parser parser(ParserOptions::Builtin());
+	parser.ParseQuery("SET " + setting + " = '" + StringUtil::Replace(path, "'", "''") + "'");
+	return std::move(parser.statements[0]);
+}
+
+// AclUseSchemaStatement <- 'USE' 'SCHEMA' AclBoundUsePathAny
+arena_ptr<TransformResultValue> FinalizeUseSchema(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto &path = Strip(list.GetChild(2)).Cast<TokenParseResult>();
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(UseAsSet("acl_use_schema", path.text));
+}
+
+// AclUseLongStatement <- 'USE' AclBoundUsePathLong
+arena_ptr<TransformResultValue> FinalizeUseLong(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto &path = Strip(list.GetChild(1)).Cast<TokenParseResult>();
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(UseAsSet("schema", path.text));
+}
+
+void AddUseStatementRules(vector<GrammarChange> &changes) {
+	changes.push_back(GrammarChange::AddRule("AclBoundUsePathAny <- Identifier"));
+	changes.push_back(GrammarChange::AddTerminalRuleOverride(
+	    "AclBoundUsePathAny",
+	    [](const PEGKeywordHelper &) -> unique_ptr<Matcher> { return make_uniq<AclUsePathMatcher>(1); }));
+	changes.push_back(GrammarChange::AddRule("AclBoundUsePathLong <- Identifier"));
+	changes.push_back(GrammarChange::AddTerminalRuleOverride(
+	    "AclBoundUsePathLong",
+	    [](const PEGKeywordHelper &) -> unique_ptr<Matcher> { return make_uniq<AclUsePathMatcher>(3); }));
+	changes.push_back(
+	    GrammarChange::AddRule("AclUseSchemaStatement <- 'USE' 'SCHEMA' AclBoundUsePathAny", Start<FinalizeUseSchema>));
+	changes.push_back(
+	    GrammarChange::AddRule("AclUseLongStatement <- 'USE' AclBoundUsePathLong", Start<FinalizeUseLong>));
+}
+
+} // namespace
 
 //! The routing rules: which statements are the management grammar's, by their heads (spec 150 3g-1's table of words,
 //! as rules). duckdb has no statement for most of the words; its own verbs are ours only with the marker or the noun

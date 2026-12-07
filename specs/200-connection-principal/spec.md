@@ -204,8 +204,32 @@ Each stage is a PR of its own, mergeable alone; the release can be cut after any
      statements). Tests: `acl_ddl_records.test` / `test_acl_ddl_records.cpp` (a prepared CREATE TABLE writes its record
      when it runs, a CREATE inside a client's transaction writes it there), spec 154's `acl_record_rollback.test`
      unchanged, the Flight e2e's CTAS over Flight.
-4. **The grammar, no override**: `acl` (a prefix covers one statement, the last of its text) on an ordinary
-   connection, `acl_bound` on a bound one; the decision found by its statement's text as duckdb slices it.
+4. **The grammar, no override**, in two parts:
+   - **4a - a bound connection on its grammar** (implemented). `acl_bound` (`AclBoundGrammar`, registered at load) is
+     switched on by the binding (`BindSession` / `BindRole` put it in the connection's `active_grammar_extensions`,
+     the completion grammar out): `TopLevelStatement <- AclBoundStatement? (';'+ / EndOfInput)`, `AclBoundStatement`
+     the prefix (refused by its type), `ACL NATIVE <statement>`, the management statements bare or after `ACL`,
+     `USE SCHEMA <path>` / `USE <c>.<s>.<…>` (`AclUseSchemaStatement` / `AclUseLongStatement`, the SET the override
+     made of them), then duckdb's `Statement`. Its transform (`FinalizeBoundStatement`) builds an implicit PIVOT's
+     steps before the decision (duckdb adds them after a transform - they would read the source as written), carries
+     the named parameters, and hands the statement to `DecideBoundStatement` with the text duckdb will give it
+     (`StatementSlice`: from the end of the token before it to past its terminators, the last to the text's end) -
+     the decision (`Bound`, one statement) and its note are found by that text, and the binding keeps it
+     (`NoteDecided`). Back as read: a statement on no binding, the door's own (`Internal`), duckdb's own parse while
+     a query runs, the decision's own parses (`AclParseGuard`). The override declines on a bound connection.
+     A refusal is never a ParserException there (duckdb would offer the text to another extension's parser).
+     **The gate:** `AclProfileState::StatementBegin` - on a bound connection what runs is this statement's decision
+     (its note) or a text decided on it before (a prepared statement's execution); anything else is refused before it
+     is planned: a text another extension's parser took after ours refused it, a statement parsed before the binding,
+     one parsed while a result was open (so stage 1's `ExtractStatements` limit is closed - it fails closed now).
+     What changes for a client of a door / a bound gateway: a batch's statements are decided one by one, each when
+     duckdb reaches it - `CREATE TABLE t …; INSERT INTO t …` works, and a management statement beside a query runs
+     as management (spec 117's mix refusal is the prefix's alone); `ACL NATIVE ACL NATIVE …` is duckdb's syntax error
+     (a marker of ours stands before one statement of duckdb's); a management statement no rule reads is duckdb's
+     syntax error there. Tests: `acl_bind_role.test` (the batch, the mix), the door e2e and the Flight e2e.
+   - **4b - an ordinary connection on its grammar, the override gone**: `acl` (a prefix covers one statement, the
+     last of its text); `ATTACH … LINEAGE`, `ACL ROLE … CLAIMS` as rules; the stock-quack drain fence in the
+     pre-optimize hook; the tests that write `ACL ADMIN a; b; c`.
 
 ## Open questions (to settle in this spec)
 
