@@ -64,6 +64,43 @@ a statement reaches the node:
   to each connection it opens and to those open at load. Enforcement off (`allow_parser_override_extension =
   DEFAULT`) refuses it.
 
+## The guards' carrier (settled by experiment, 2026-12-07)
+
+Specs 157 / 159 / 164 bind every policy read (RLS, masks, a view's body, a template, a role's read of a write's target)
+ALONE right before the statement is optimized, so a name its source lost refuses instead of binding to an outer
+scope of the principal's query (an earlier FROM relation, a correlated query, the write's target). The keys ride today
+at the end of the statement's text (`/* acl:guard:<key>,… */`), read at `QueryBegin`. That cannot stay: after a
+grammar transform duckdb sets `statement->query` to the client's own slice of the text (`parser.cpp`,
+`parse_iterator.cpp`), so the keys would be lost - only the override's statements escape that today.
+
+**The carrier is a marker in the statement itself:** `acl_guard('<keys>')`, a conjunct of the policy read's own WHERE
+(the write's WHERE for a DELETE / UPDATE target, a MERGE's source or WHEN condition). Constants only, so it names
+nothing and correlates with nothing. The pre-optimize hook (today's `WriteGuardPreOptimize`) finds it in the bound
+plan, binds the reads its keys name, and replaces it with `TRUE`; the optimizer never sees it. If the hook did not
+run, executing it refuses. The function is CONSISTENT and FALLIBLE (a fallible function is not folded before the
+hook); never VOLATILE.
+
+Checked with a standalone program against libduckdb at our pin (`design/spec200-guard-marker/guard_marker.cpp`,
+local): a probe function and a pre-optimize hook that records the keys it finds and replaces the marker.
+
+- **Found in every shape:** SELECT, two reads in one statement, a correlated subquery, an implicit LATERAL, EXISTS, a
+  CTE, INSERT … SELECT, UPDATE, DELETE, MERGE (in USING, in ON, in a WHEN condition), CREATE TABLE AS, COPY,
+  EXPLAIN.
+- **Every execution:** a prepared statement - `EXECUTE p(…)` and the C++ `PreparedStatement::Execute` - reaches the
+  hook with its marker each time (duckdb rebinds it).
+- **The plan is unchanged** (EXPLAIN with and without the marker): the filters reach the Seq Scan and the Parquet
+  reader, a CTE read once is inlined and one read twice materialized the same way, a correlated subquery
+  decorrelates the same way.
+- **Fails closed:** with the hook off, the statement refuses at execution with the marker's own error.
+- What did NOT work, and why the stability matters:
+  - VOLATILE: a correlated subquery holding it is decorrelated differently (a `delim_dedup` CTE) - the planner runs
+    before the hook;
+  - CONSISTENT without FALLIBLE: a MERGE folded the constant call while binding, before the hook - the marker ran and
+    refused.
+- To do in the build: the markers must never reach a stored text (a principal's view body is the rewritten query's
+  `ToString()` - strip or do not add them there); the keys' registry (`write_guards`) and its refusal of a key gone
+  stay as they are.
+
 ## Open questions (to settle in this spec)
 
 1. **A principal's DDL and its record** (spec 151) are two statements; a grammar statement yields one. Options: a
