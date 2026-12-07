@@ -431,6 +431,9 @@ device flow's alone, `KeepsChain`: a password / client secret is granted every t
 entries of the instance's `ObjectCache`. What stays process-wide is code and ports: the registrations of linked modules
 (platform views / functions, management rules, never-callable prefixes, admin scopes), the doors' registry by URI, the
 epoch counter (ids only).
+**Spec 198**: a node's writes to the policy catalog (`CatalogBackend::Write` / `WriteWithReads` / the migration) hold
+`write_lock` (recursive) for the whole transaction - an `acl_*` writer a statement runs on several threads conflicted on
+the version row after some calls committed. Test `acl_parallel_writes.test`.
 **Spec 192 - native users**: a user the node checks itself - a secret of type `acl_user` (`acl_users.{hpp,cpp}`: the
 login, an argon2id verifier - OpenSSL's, never the password -, a random key, the roles and claims a token would carry)
 in the secrets service, or a standalone node's `local_file`. `CREATE USER <login> PASSWORD | VERIFIER '…' [ROLES (…)]
