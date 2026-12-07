@@ -157,7 +157,10 @@ grows again. A stream without a window is left alone.
 **The door:** 4 clients each read 2M rows through `acl_node_stream_budget` = 1 MiB with 256 KiB batches.
 
 - Every client gets the whole result (count and sum).
-- `parked` > 0.
+- `parked` > 0 or `forced` > 0: the budget had no room at some point. (It said `parked` > 0 until 2026-12-07. On a
+  4-core CI runner the streams are admitted one at a time - each promises 1.25 MiB against the 1 MiB budget - and
+  the clients keep up, so a run could park nothing and force a few heads: `parked` 0, `forced` 3 and 5 on main's
+  and #339's runs. Which of the two happens is timing; parking itself is judged by the scenarios above.)
 - `held_bytes` is 0 afterwards, and `duckdb_memory()`'s `EXTENSION` row is 0: every byte went back.
 
 **`test/cpp/test_acl_stream_budget.cpp`:** the line, rewritten for `room()`. A room that frees without a release
