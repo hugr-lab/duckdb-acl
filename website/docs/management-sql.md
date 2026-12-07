@@ -738,10 +738,11 @@ decision: `INTO <phys schema>` names the physical schema (checked to exist); `VI
 role only register objects that already exist physically; neither follows the schema declaration (an
 alias creates in what it aliases, an expansion in its origin). A principal's own DDL then records the
 object through `acl_register_created` / `acl_register_existing` / `acl_register_view`, which a
-principal cannot call directly. The record runs as a `PRAGMA acl_register_…(…)` right after the DDL
-(spec 151). The DDL answers `Success` and no row - nothing of the physical name or of a view's rewritten
-body; a `CREATE TABLE … AS` answers so too, not with a count. In a quack batch (`CREATE TABLE …; SELECT
-…`) the `SELECT` answers. Over Flight the door runs a DDL as text (spec 153), so a `CREATE TABLE`,
+principal cannot call directly. The record is written at the DDL's end - in its transaction, or after
+its autocommit's commit (spec 200) - and is no statement of the batch: the DDL answers as DuckDB answers it
+(a `CREATE TABLE … AS` its row count), nothing of the physical name or of a view's rewritten body. A
+principal's view is its record alone, a `PRAGMA acl_register_view(…)` answering `Success` and no row. In a
+quack batch (`CREATE TABLE …; SELECT …`) the `SELECT` answers. Over Flight the door runs a DDL as text (spec 153), so a `CREATE TABLE`,
 `DROP TABLE` or table `RENAME` in an expansion - the DDL and its record - works there too. With `drop`
 on an expansion, a `DROP` or `CREATE OR REPLACE` acts on the physical table, one the expansion does not
 show included (the owner, 2026-11-05). In an expansion, `CREATE TABLE IF NOT EXISTS` of a name with

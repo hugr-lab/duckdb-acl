@@ -1,6 +1,8 @@
 # Spec 151: the record a principal's DDL writes answers nothing
 
 - **Status**: implemented
+- **Superseded in part by spec 200 stage 3**: a DDL's record is no statement after it any more - it rides on the
+  decision's note and is written at the statement's end; the DDL answers as duckdb does (a view is still its record).
 - **Date**: 2026-11-05
 - **Author**: hugr lab (found while checking spec 150's quack batches, 2026-10-23; the owner placed it between spec
   150's stages 3 and 4; items 4-6 found by this spec's reviews)

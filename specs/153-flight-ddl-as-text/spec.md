@@ -1,6 +1,8 @@
 # Spec 153: a client's DDL over Flight runs as text
 
 - **Status**: implemented
+- **Superseded in part by spec 200 stage 3**: a DDL's record is no statement after it any more - it rides on the
+  decision's note and is written at the statement's end; the DDL answers as duckdb does (a view is still its record).
 - **Date**: 2026-11-05
 - **Author**: hugr lab (the owner chose the way, 2026-11-05, after spec 151)
 

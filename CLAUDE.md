@@ -453,7 +453,10 @@ connection the override hands the text to duckdb's parser with our statements am
 `ACL INGEST` is no text form. Stage 2 (built): the guards ride in the statement - `system.main.acl_guard('<keys>')`, a
 conjunct where its node filters what it reads (`AttachGuardMarker`; CONSISTENT + FALLIBLE + SPECIAL null handling - a
 marker that ran refuses), taken off the bound plan by `WriteGuardPreOptimize`; a view's record carries them as
-`guards :=` and `RunRecord` binds them first. Stages 3-4 (a DDL's record in C++, the grammar with no override) are the
+`guards :=` and `RunRecord` binds them first. Stage 3 (built): a DDL's record rides on its decision's note
+(`RecordCall`) and is written at the statement's end - `AclProfileState::StatementEnd` in a client's transaction (a
+failure invalidates it), `TransactionCommit` on a connection of its own after an autocommit (a failure is the
+statement's error); a view / VIRTUAL ONLY is still its record alone. Stage 4 (the grammar with no override) is the
 spec's. Tests `acl_bind_role.test`, `test_acl_ingest_prefix.cpp`, the door e2e.
 **Spec 192 - native users**: a user the node checks itself - a secret of type `acl_user` (`acl_users.{hpp,cpp}`: the
 login, an argon2id verifier - OpenSSL's, never the password -, a random key, the roles and claims a token would carry)
@@ -880,7 +883,10 @@ a passthrough mapping and became passthrough), and judges a batch with its own `
 names a property once and the attributes in one spelling. Judged when decided (a prepared statement executes as
 decided - a known limit). Test `platform_review.test`.
 
-**Spec 151 — a DDL's record answers nothing**: the record the rewriter appends after a principal's DDL / USE
+**Spec 151 — a DDL's record answers nothing** (since spec 200 stage 3 a DDL's record is no statement: it rides on the
+decision's note and is written at the statement's end - `StatementEnd` in a client's transaction, `TransactionCommit`
+after an autocommit, `RunRecordCall`; the DDL answers as duckdb does; a view / VIRTUAL ONLY stays its record alone, the
+statement below): the record the rewriter appends after a principal's DDL / USE
 (`acl_register_created|existing|view`, `acl_rename_relation`, `acl_drop_relation`, `acl_session_use`) is `PRAGMA
 <record>(…)`, a statement of its own after the DDL (`AclRecord`; `RunRecord` in acl_admin_functions.cpp binds the
 SYSTEM catalog's scalar of that name; a false answer - a USE for a session gone - is an error). It answers `Success`, no
@@ -899,7 +905,7 @@ ROLLBACK since spec 154; the binder's "Did you mean" is cut from a principal's e
 `ClientTextIsMgmt`: past the client's markers, ONE CREATE - not a SECRET, which answers a row -, DROP or ALTER, no
 placeholder) -> `RunDdlText`: `Connection::Query` on the session's connection under its lock and guards (the parse
 decides it once, as on a gateway). A reservation `ddl_text` (no `stmt`): ad hoc GetFlightInfo runs it
-(`DdlTicketInfo`), DoPut update runs it (0 for a DDL with a record), a prepared one keeps its text and is decided at
+(`DdlTicketInfo`), DoPut update runs it (duckdb's own count), a prepared one keeps its text and is decided at
 each execution on the CALLING session (`RunPreparedDdl`: `ConnFor(caller)`, the old answer reset first), a bound
 parameter refused; `FindReservation` skips a single-use ticket. So a table's CREATE / DROP / RENAME in an expansion
 (DDL + record = two statements, which Prepare refused) works over Flight. Tests `test_acl_client_mgmt.cpp`, e2e

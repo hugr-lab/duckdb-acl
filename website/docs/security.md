@@ -139,8 +139,10 @@ on the view (RLS, COLUMNS, MASK) apply over that read as over any view's output.
 - A CTE name is in scope where duckdb's binder sees it - after its own definition, never in it nor in an
   earlier sibling's (a recursive CTE's right side excepted); any other reading is a catalog name the gate
   resolves (spec 169's review: a self or forward reference read the default database's table or a file).
-- The record runs as a `PRAGMA` after the DDL and answers `Success` with no row: nothing of its
-  arguments (the physical name, a view's rewritten body) reaches the client (spec 151). An `EXPLAIN`
+- The record is written at the DDL's end, in C++ (spec 200): in a client's transaction inside it (a
+  failure aborts the transaction, so its COMMIT refuses), in autocommit after the commit (a failure is the
+  statement's error). Nothing of its arguments (the physical name, a view's rewritten body) reaches the
+  client; a view is its record alone, a `PRAGMA` answering `Success` with no row (spec 151). An `EXPLAIN`
   of a DDL that writes a record is refused.
 - In an expansion, `CREATE TABLE IF NOT EXISTS` never adopts a physical table with no record: the
   name is free only if nothing physical holds it (spec 151).

@@ -6068,9 +6068,24 @@ void RewriteStatements(vector<unique_ptr<SQLStatement>> &statements, const Princ
 		} else if (!rewriter.drop_statement) {
 			rewritten.push_back(std::move(stmt));
 		}
-		// a DDL statement's catalog record is appended right after it, so the batch stays in order
-		for (auto &follow_up : rewriter.follow_ups) {
-			rewritten.push_back(std::move(follow_up));
+		if (rewriter.drop_statement || !trail) {
+			// the record is the statement (a principal's view, a VIRTUAL ONLY registration)
+			for (auto &follow_up : rewriter.follow_ups) {
+				rewritten.push_back(std::move(follow_up));
+			}
+		} else {
+			// spec 200 stage 3: a DDL's catalog record runs at the statement's end, in C++ - its decision's note
+			// carries it there; the statement stays one
+			auto &entry = trail->statements.back();
+			for (auto &follow_up : rewriter.follow_ups) {
+				auto &info = *follow_up->Cast<PragmaStatement>().info;
+				RecordCall record;
+				record.function = info.name.GetIdentifierName();
+				for (auto &parameter : info.parameters) {
+					record.args.push_back(parameter->Cast<ConstantExpression>().GetLiteral().ToValue());
+				}
+				entry.records.push_back(std::move(record));
+			}
 		}
 	}
 	if (rewritten.empty() && !statements.empty()) {
