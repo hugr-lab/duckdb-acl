@@ -150,7 +150,8 @@ What the door serves, every RPC authenticated per call from the `authorization: 
     - A prepared one keeps its text and is decided at each execution, on the session that executes it.
     - A parameter bound to it is refused: "a DDL statement takes no parameters". A DDL whose text has a
       placeholder (`AS SELECT ?`) stays prepared - in a schema that records its objects it still fails.
-    - `executeUpdate` of a DDL with a record answers 0 (its answer is the record's).
+    - `executeUpdate` of a DDL answers DuckDB's own count (a `CREATE TABLE … AS` its rows): its record is
+      written at its end, no statement after it (spec 200).
     - Inside a client's transaction (`BeginTransaction`), a `ROLLBACK` takes back the catalog records its DDL
       wrote, as on every door ([management SQL](management-sql.md), spec 154).
 - **The catalog RPCs** (spec 046): `GetCatalogs`, `GetDbSchemas`, `GetTables` (with

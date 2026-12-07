@@ -74,6 +74,8 @@ struct AuditTrail {
 		uint64_t text_hash = 0;
 		//! spec 107: the statement's lineage job, captured before the rewrite (null when out of scope)
 		shared_ptr<LineageJob> lineage;
+		//! spec 200 stage 3: the catalog records the statement writes at its end (no statement after it)
+		vector<RecordCall> records;
 		//! spec 114: the session's catalog / schema the statement was read under (a USE earlier in the
 		//! batch included); empty = none in force
 		string use_catalog;

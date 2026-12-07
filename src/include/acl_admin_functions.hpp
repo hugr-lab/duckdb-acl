@@ -18,6 +18,10 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 //! spec 151: whether `name` is one of the records the rewriter emits after a principal's DDL / USE as
 //! `PRAGMA <name>(…)` (acl_register_created, …, acl_session_use)
 bool IsAclRecordPragma(const string &name);
+struct RecordCall;
+//! spec 200 stage 3: a record a principal's DDL / USE writes, run on `context` in its transaction - the system scalar
+//! of its name, as the record statement ran it (RunRecord)
+void RunRecordCall(ClientContext &context, const RecordCall &record);
 
 } // namespace acl
 } // namespace duckdb

@@ -15,6 +15,7 @@
 #pragma once
 
 #include "acl_audit.hpp"
+#include "duckdb/common/types/value.hpp"
 
 namespace duckdb {
 class ClientContext;
@@ -29,6 +30,13 @@ struct PolicyStore;
 struct GuardRead;
 struct LineageJob;
 struct PhysicalLineage;
+
+//! spec 151 / 200: a record a principal's DDL / USE writes into the virtual catalog - the system scalar of that name
+//! with its constants - run in C++ at the statement's end (its transaction's, or after its autocommit's commit)
+struct RecordCall {
+	string function;
+	vector<Value> args;
+};
 
 //! spec 143: where a result column comes from, read off the statement as the client wrote it - a column of one
 //! virtual object, the columns a star expands to (one span, its length the result's to say), or nothing. Names
@@ -72,6 +80,8 @@ struct ProfileNote {
 	vector<string> lazy_sources;
 	//! spec 107: the statement's lineage job; each execution of it is a run (QueryEnd)
 	shared_ptr<LineageJob> lineage;
+	//! spec 200 stage 3: the catalog records the statement writes when it has run (RecordCall)
+	vector<RecordCall> records;
 	//! spec 143: the origin of each result column (a Flight session's top-level SELECT only; empty otherwise)
 	vector<ResultOrigin> origins;
 };

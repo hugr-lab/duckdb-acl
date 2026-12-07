@@ -183,7 +183,27 @@ Each stage is a PR of its own, mergeable alone; the release can be cut after any
    call), refuses; one the hook did not take refuses when it runs. CONSISTENT + FALLIBLE, as the experiment settled; the
    one acl_* scalar that is not VOLATILE (`acl_scalar_stability.test`). A principal cannot write it (`acl_*`). Test
    `acl_guard_marker.test`; the guards' own tests (specs 157 / 159 / 164 / 169) unchanged.
-3. **A DDL's record in C++** at the statement's end, in place of the `PRAGMA acl_register_*` statement after it.
+3. **A DDL's record in C++** at the statement's end, in place of the `PRAGMA acl_register_*` statement after it
+   (implemented). The rewrite keeps the records on the statement's trail entry; the decision's note carries them to
+   the execution (QueryBegin takes it by the statement's text, as it takes the profile). Where they run, read off
+   duckdb at the pin:
+   - in a client's transaction - at the last statement's `StatementEnd` (inside `EndQueryInternal`, before any commit),
+     through `RunRecord` in that transaction, as the record statement ran there (spec 154's undo and the commit-time
+     probe unchanged); a failure invalidates the transaction (`ValidChecker`), so its next statement and its COMMIT
+     refuse with the reason;
+   - in autocommit - in the `TransactionCommit` hook, after the commit (the new object visible to the store's
+     connection), on a connection of its own (the caller's has no transaction there any more); a failure is the
+     statement's error, the DDL committed, as with the record statement today. duckdb has no hook before an
+     autocommit's commit: `StatementEnd` may not throw (CleanupInternal), and an invalidated transaction still commits
+     there (`MetaTransaction::Commit` checks the database, not the transaction);
+   - a principal's view and a VIRTUAL ONLY registration stay their record alone (the record is the statement), so
+     quack's sync.py hunk that skips a record statement stays for them (`CREATE VIEW …; SELECT …` answers the SELECT);
+     EXPLAIN of a statement with a record stays refused.
+   - What changes for a client: the DDL answers as duckdb answers it (a CTAS its row count, where the record's
+     `Success` answered before - over Flight `executeUpdate` the same); a DDL with a record prepares (it was two
+     statements). Tests: `acl_ddl_records.test` / `test_acl_ddl_records.cpp` (a prepared CREATE TABLE writes its record
+     when it runs, a CREATE inside a client's transaction writes it there), spec 154's `acl_record_rollback.test`
+     unchanged, the Flight e2e's CTAS over Flight.
 4. **The grammar, no override**: `acl` (a prefix covers one statement, the last of its text) on an ordinary
    connection, `acl_bound` on a bound one; the decision found by its statement's text as duckdb slices it.
 

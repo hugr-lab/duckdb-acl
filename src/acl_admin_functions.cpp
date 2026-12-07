@@ -2584,6 +2584,14 @@ void AclDefineRoleFunc(DataChunk &args, ExpressionState &state, Vector &result) 
 
 } // namespace
 
+void RunRecordCall(ClientContext &context, const RecordCall &record) {
+	FunctionParameters parameters;
+	parameters.values = record.args;
+	auto nothing_written =
+	    record.function == "acl_session_use" ? "USE: the session is no longer open - nothing was recorded" : nullptr;
+	RunRecord(context, parameters, record.function.c_str(), nothing_written);
+}
+
 bool IsAclRecordPragma(const string &name) {
 	for (auto &record : RECORD_PRAGMAS) {
 		if (StringUtil::CIEquals(name, record.first)) {

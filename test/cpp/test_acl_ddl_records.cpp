@@ -1,7 +1,8 @@
 // spec 151: the record a principal's DDL writes answers nothing. A CREATE / DROP / RENAME of a principal in a schema
-// that records its objects is followed by the catalog record (`acl_register_created`, `acl_register_view`, ...), a
-// `PRAGMA acl_…(…)` now: the client is answered `Success` with no row - never the record's arguments (the physical
-// name, a view's rewritten body), which a `SELECT acl_…(…)` answered as its column's name.
+// that records its objects writes the catalog record (`acl_register_created`, `acl_register_view`, ...) - since spec
+// 200 stage 3 at the statement's end, in C++, the DDL answering as duckdb answers it; a view is its record alone, a
+// `PRAGMA acl_…(…)`: the client is answered `Success` with no row - never the record's arguments (the physical name, a
+// view's rewritten body), which a `SELECT acl_…(…)` answered as its column's name.
 // Names are what sqllogictest cannot see, so they are checked here. Build + run via `GEN=ninja make test-cpp`.
 
 #include "acl_test_util.hpp"
@@ -31,15 +32,18 @@ void Setup(Connection &con, const std::string &extension) {
 }
 
 //! What a client is answered: `Success`, no rows, nothing of the record's arguments
+//! What a DDL answers: duckdb's own answer - `Success` and no row, or a CREATE TABLE's `Count` (spec 200 stage 3: the
+//! record is no statement after it) - never the record's call, its arguments (a physical name, a view's body)
 bool AnswersNothing(QueryResult &result, const std::string &what) {
 	if (!CheckOk(result, what)) {
 		return false;
 	}
 	auto names = result.GetNames();
-	bool ok = Check(names.size() == 1 && names[0].GetIdentifierName() == "Success",
-	                what + ": the one column is Success, not the record's call (" +
-	                    (names.empty() ? std::string("none") : names[0].GetIdentifierName()) + ")");
-	return Check(result.RowCount() == 0, what + ": no row") && ok;
+	auto name = names.size() == 1 ? names[0].GetIdentifierName() : std::string("none");
+	bool ok = Check(name == "Success" || name == "Count",
+	                what + ": the one column is duckdb's answer, not the record's call (" + name + ")");
+	return Check(name == "Count" ? result.RowCount() <= 1 : result.RowCount() == 0, what + ": no row of the record") &&
+	       ok;
 }
 
 std::string One(Connection &con, const std::string &sql) {
@@ -82,8 +86,19 @@ int main(int argc, char *argv[]) {
 
 		Scenario("a batch answers the DDL, then the query", [&]() {
 			auto result = con.Query(wide + "CREATE TABLE vs.b1(i INTEGER); SELECT 42 AS answer");
-			if (AnswersNothing(*result, "the CREATE of the batch") && Check(result->next != nullptr, "two results")) {
-				Check(result->next->Collection().GetValue(0, 0).ToString() == "42", "...the second is the query's");
+			// the record is no statement of the batch (spec 200 stage 3): what comes back is duckdb's, the query's last
+			if (CheckOk(*result, "the batch")) {
+				optional_ptr<QueryResult> last = result.get();
+				bool no_record = true;
+				for (optional_ptr<QueryResult> at = result.get(); at; at = at->next.get()) {
+					for (auto &name : at->GetNames()) {
+						no_record = no_record && name.GetIdentifierName().find("acl_") == std::string::npos;
+					}
+					last = at;
+				}
+				Check(no_record, "no result of the batch is the record's");
+				Check(last->RowCount() == 1 && last->Collection().GetValue(0, 0).ToString() == "42",
+				      "...the last is the query's");
 			}
 			AnswersNothing(*con.Query(wide + "DROP TABLE vs.b1"), "cleanup");
 		});
@@ -99,6 +114,30 @@ int main(int argc, char *argv[]) {
 			}
 			Check(One(con, wide + "SELECT count(*) FROM vs.pv") == "1", "the view reads the author's slice");
 			AnswersNothing(*con.Query(wide + "DROP VIEW vs.pv"), "cleanup");
+		});
+
+		Scenario("a prepared CREATE TABLE writes its record when it runs (spec 200 stage 3)", [&]() {
+			// the DDL is one statement now - its record rides on its decision and is written at its end - so it
+			// prepares; before, a DDL and its record were two statements, which Prepare refused
+			auto create = con.Prepare(wide + "CREATE TABLE vs.prepared_t(i INTEGER)");
+			if (CheckOk(*create, "a CREATE TABLE in an expansion prepares")) {
+				auto ran = create->Execute();
+				Check(!ran->HasError(), "...and executes: " + (ran->HasError() ? ran->GetError() : std::string()));
+			}
+			Check(One(con, wide + "SELECT count(*) FROM vs.prepared_t") == "0",
+			      "the record was written: the new table reads under the role");
+			AnswersNothing(*con.Query(wide + "DROP TABLE vs.prepared_t"), "cleanup");
+		});
+
+		Scenario("a CREATE in a client's transaction writes its record in it (spec 200 stage 3)", [&]() {
+			// inside a client's transaction the record is written at the statement's end, in that transaction (a
+			// failure there aborts it, so its COMMIT refuses with the reason)
+			Exec(con, "BEGIN");
+			auto created = con.Query(wide + "CREATE TABLE vs.in_txn(i INTEGER)");
+			Check(!created->HasError(), "the CREATE runs: " + (created->HasError() ? created->GetError() : ""));
+			Exec(con, "COMMIT");
+			Check(One(con, wide + "SELECT count(*) FROM vs.in_txn") == "0", "committed with its record");
+			AnswersNothing(*con.Query(wide + "DROP TABLE vs.in_txn"), "cleanup");
 		});
 
 		Scenario("a principal cannot run a record itself", [&]() {

@@ -266,11 +266,12 @@ with connect(acme_token) as conn:
     names = [d[0] for d in cur.description or []]
     shown = (names, cur.fetchall())
     check("its DROP answers the same", shown[1] == [] and not any("acl_" in n for n in names), shown)
-    # spec 153: a TABLE's DDL in an expansion is the DDL and its record - two statements, which the door prepared and
-    # duckdb refused ("Cannot prepare multiple statements"); it runs as text now, on each Flight path
+    # spec 153: a TABLE's DDL in an expansion was the DDL and its record - two statements, which the door prepared and
+    # duckdb refused ("Cannot prepare multiple statements"); it runs as text on each Flight path, and since spec 200
+    # stage 3 its record is written at its end - it answers as duckdb answers a CTAS: its row count
     cur.execute("CREATE TABLE made.t AS SELECT 7 AS v")
     shown = cur.fetchall()
-    check("a CREATE TABLE in an expansion runs over Flight", shown == [], shown)
+    check("a CREATE TABLE in an expansion runs over Flight", shown == [(1,)], shown)
     cur.execute("ALTER TABLE made.t RENAME TO t2")
     cur.execute("SELECT v FROM made.t2")
     shown = cur.fetchall()

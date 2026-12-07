@@ -73,7 +73,7 @@ ACL ADMIN GRANT SCHEMA sales.reg TO ROLE wide WITH (select, create) VIRTUAL ONLY
 statement ok
 ACL ADMIN GRANT TABLE sales.vs.orders TO ROLE wide WITH (select) COLUMNS (id, amount) RLS (tenant = acl_claim('tenant'));
 
-# --- a DDL answers no row --------------------------------------------------------------------------------------
+# --- a DDL answers as duckdb answers it: its record is written at its end (spec 200 stage 3), no statement after it --
 
 query I
 ACL ROLE "wide" CREATE TABLE vs.t1(i INTEGER);
@@ -82,6 +82,7 @@ ACL ROLE "wide" CREATE TABLE vs.t1(i INTEGER);
 query I
 ACL ROLE "wide" CREATE TABLE vs.t2 AS SELECT 1 AS x;
 ----
+1
 
 query I
 ACL ROLE "wide" CREATE VIEW vs.v1 AS SELECT id, amount FROM vs.orders;
@@ -245,6 +246,7 @@ ACL ROLE "wide" DROP TABLE vs.fresh;
 query I
 ACL ROLE "wide" CREATE TABLE vs.e1 AS SELECT 'a'::ENUM('a', 'b') AS x;
 ----
+1
 
 query T
 SELECT as_varchar FROM aclcat.acl.relation_types WHERE vname = 'vs.e1';
@@ -258,6 +260,7 @@ ACL ROLE "wide" BEGIN TRANSACTION;
 query I
 ACL ROLE "wide" CREATE TABLE vs.e2 AS SELECT 'a'::ENUM('a', 'b') AS x;
 ----
+1
 
 statement ok
 ACL ROLE "wide" COMMIT;

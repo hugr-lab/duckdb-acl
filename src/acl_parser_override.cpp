@@ -447,6 +447,7 @@ struct StatementAudit {
 			note.renamed = stmt.renamed;
 			note.lazy_sources = stmt.lazy_sources;
 			note.origins = stmt.origins;
+			note.records = stmt.records; // spec 200 stage 3
 			if (stmt.lineage) {
 				stmt.lineage->decision_seq = seq; // spec 107: the run names its decision
 				note.lineage = stmt.lineage;

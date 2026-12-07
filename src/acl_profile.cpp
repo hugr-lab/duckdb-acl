@@ -2,6 +2,9 @@
 // acl_profile.cpp - spec 074: the execution profile
 //===----------------------------------------------------------------------===//
 #include "acl_profile.hpp"
+#include "acl_admin_functions.hpp"
+#include "duckdb/main/valid_checker.hpp"
+#include "duckdb/main/connection.hpp"
 #include "mbedtls/sha256.h"
 #include "acl_lineage.hpp"
 #include "acl_session_hooks.hpp"
@@ -544,6 +547,8 @@ public:
 		} else if (has_note && note.text_hash != current) {
 			has_note = false;
 		}
+		// spec 200 stage 3: the records this execution writes at its end - the note's, each time its text runs
+		statement_records = has_note ? note.records : vector<RecordCall>();
 		// spec 155: a principal's statement - decided now, or a text the instance decided for a principal before (a
 		// gateway's prepared statement, a statement parsed on another connection) - has its error judged on its own
 		// text, which QueryEnd cannot read. Only a note that says NATIVE or the operator makes it the operator's.
@@ -741,11 +746,57 @@ public:
 		}
 	}
 
+	//! spec 200 stage 3: the catalog records the running statement writes at its end (its note's), and those its
+	//! autocommit writes after the commit
+	vector<RecordCall> statement_records;
+	vector<RecordCall> commit_records;
+
+	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
+		if (statement_records.empty() || !context.ActiveQueryIsLastStatement()) {
+			return;
+		}
+		auto records = std::move(statement_records);
+		statement_records.clear();
+		if (error) {
+			return; // the statement failed: it made nothing to record
+		}
+		if (context.transaction.IsAutoCommit()) {
+			// after the commit, where the store's connection sees what the statement made (TransactionCommit)
+			commit_records = std::move(records);
+			return;
+		}
+		// a client's transaction: written now, inside it, as the record statement after it was (spec 154's undo and
+		// the probe at COMMIT read it there); a failure aborts the transaction - its COMMIT refuses with the reason
+		try {
+			for (auto &record : records) {
+				RunRecordCall(context, record);
+			}
+		} catch (std::exception &ex) {
+			ErrorData failure(ex);
+			ValidChecker::Invalidate(context.ActiveTransaction(),
+			                         "acl: the statement's catalog record was not written - " + failure.RawMessage());
+		}
+	}
+
 	void TransactionCommit(MetaTransaction &, ClientContext &context) override {
 		ReleaseHeld(context, LineageOutcome::COMPLETE);
+		if (commit_records.empty()) {
+			return;
+		}
+		auto records = std::move(commit_records);
+		commit_records.clear();
+		// the caller's connection holds no transaction here any more: the records run on one of their own. A failure
+		// is the statement's error - what it made committed, as when the record was the statement after it
+		Connection con(*context.db);
+		con.context->RunFunctionInTransaction([&]() {
+			for (auto &record : records) {
+				RunRecordCall(*con.context, record);
+			}
+		});
 	}
 
 	void TransactionRollback(MetaTransaction &, ClientContext &context, optional_ptr<ErrorData> error) override {
+		commit_records.clear();
 		if (!error && context.transaction.IsAutoCommit()) {
 			aborted = true; // a statement's own transaction, ended undecided (a client's ROLLBACK is not autocommit)
 		}
