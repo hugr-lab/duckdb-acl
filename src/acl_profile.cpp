@@ -31,6 +31,31 @@
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/query_node/cte_node.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/query_node/merge_query_node.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/statement/copy_statement.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/merge_into_statement.hpp"
+#include "duckdb/parser/statement/multi_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_type_info.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 
 #include <algorithm>
@@ -470,7 +495,6 @@ public:
 	bool principal_statement = false;
 	string query_text;
 	//! spec 157 / 159: the keys of the reads the running statement binds first (WriteGuardKeys of its text)
-	vector<string> guard_keys;
 	PrincipalText query_info;
 	weak_ptr<PolicyStore> store_ref;
 	//! spec 123: the running statement's autocommit transaction rolled back with no error - a result
@@ -555,7 +579,6 @@ public:
 				}
 			}
 		}
-		guard_keys = WriteGuardKeys(query);
 		began_us = NowMicros();
 		preparing = false;
 		physical_lineage.reset();
@@ -600,7 +623,6 @@ public:
 
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		query_active = false;
-		guard_keys.clear();
 		if (published_session) {
 			// spec 078: whatever ended the statement - done, failed, interrupted - its session comes off
 			WithdrawStatementSession(context);
@@ -858,8 +880,6 @@ struct AclProfileCallback : ExtensionCallback {
 
 } // namespace
 
-static constexpr const char *WRITE_GUARD_OPEN = "\n/* acl:guard:";
-static constexpr const char *WRITE_GUARD_CLOSE = " */";
 static constexpr idx_t WRITE_GUARD_KEY = 32;
 
 string WriteGuardKey(const GuardRead &read) {
@@ -876,27 +896,122 @@ string WriteGuardKey(const GuardRead &read) {
 	return key;
 }
 
-string WriteGuardMarker(const string &keys) {
-	return string(WRITE_GUARD_OPEN) + keys + WRITE_GUARD_CLOSE;
+//! spec 200: the guards' marker - `system.main.acl_guard('<keys>')`, constants only, so it names nothing and correlates
+//! with nothing; the pre-optimize hook finds it in the bound plan and puts TRUE in its place
+static constexpr const char *GUARD_MARKER = "acl_guard";
+
+unique_ptr<ParsedExpression> GuardMarker(const string &keys) {
+	vector<unique_ptr<ParsedExpression>> children;
+	children.push_back(ConstantExpression::FromValue(Value(keys)));
+	auto marker = make_uniq<FunctionExpression>(Identifier(GUARD_MARKER), std::move(children));
+	marker->SetQualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier(GUARD_MARKER));
+	return std::move(marker);
 }
 
-vector<string> WriteGuardKeys(const string &text) {
-	string open(WRITE_GUARD_OPEN), close(WRITE_GUARD_CLOSE);
-	if (!StringUtil::EndsWith(text, close)) {
-		return {};
+namespace {
+
+void AndMarker(unique_ptr<ParsedExpression> &condition, const string &keys) {
+	if (!condition) {
+		condition = GuardMarker(keys);
+		return;
 	}
-	auto start = text.rfind(open);
-	if (start == string::npos) {
-		return {};
+	condition =
+	    make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(condition), GuardMarker(keys));
+}
+
+//! where a node filters what it reads - planned with it whatever else the statement does
+bool AttachToNode(QueryNode &node, const string &keys) {
+	switch (node.type) {
+	case QueryNodeType::SELECT_NODE:
+		AndMarker(node.Cast<SelectNode>().where_clause, keys);
+		return true;
+	case QueryNodeType::SET_OPERATION_NODE: {
+		auto &children = node.Cast<SetOperationNode>().children;
+		return !children.empty() && AttachToNode(*children[0], keys);
 	}
-	auto list = text.substr(start + open.size(), text.size() - close.size() - start - open.size());
-	auto keys = StringUtil::Split(list, ",");
-	for (auto &key : keys) {
-		if (key.size() != WRITE_GUARD_KEY || key.find_first_not_of("0123456789abcdef") != string::npos) {
-			return {}; // not ours: only a marker the rewriter wrote ends a text with keys
+	case QueryNodeType::RECURSIVE_CTE_NODE:
+		return AttachToNode(*node.Cast<RecursiveCTENode>().left, keys);
+	case QueryNodeType::CTE_NODE:
+		return AttachToNode(*node.Cast<CTENode>().child, keys);
+	case QueryNodeType::UPDATE_QUERY_NODE: {
+		auto &update = node.Cast<UpdateQueryNode>();
+		if (!update.set_info) {
+			return false;
 		}
+		AndMarker(update.set_info->condition, keys);
+		return true;
 	}
-	return keys;
+	case QueryNodeType::DELETE_QUERY_NODE:
+		AndMarker(node.Cast<DeleteQueryNode>().condition, keys);
+		return true;
+	case QueryNodeType::INSERT_QUERY_NODE: {
+		auto &insert = node.Cast<InsertQueryNode>();
+		return insert.select_statement && insert.select_statement->node &&
+		       AttachToNode(*insert.select_statement->node, keys);
+	}
+	case QueryNodeType::MERGE_QUERY_NODE:
+		AndMarker(node.Cast<MergeQueryNode>().join_condition, keys);
+		return true;
+	default:
+		return false;
+	}
+}
+
+} // namespace
+
+bool AttachGuardMarker(SQLStatement &statement, const string &keys) {
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT: {
+		auto &select = statement.Cast<SelectStatement>();
+		return select.node && AttachToNode(*select.node, keys);
+	}
+	case StatementType::INSERT_STATEMENT: {
+		auto &insert = statement.Cast<InsertStatement>();
+		return insert.node && AttachToNode(*insert.node, keys);
+	}
+	case StatementType::UPDATE_STATEMENT: {
+		auto &update = statement.Cast<UpdateStatement>();
+		return update.node && AttachToNode(*update.node, keys);
+	}
+	case StatementType::DELETE_STATEMENT: {
+		auto &del = statement.Cast<DeleteStatement>();
+		return del.node && AttachToNode(*del.node, keys);
+	}
+	case StatementType::MERGE_INTO_STATEMENT: {
+		auto &merge = statement.Cast<MergeIntoStatement>();
+		return merge.node && AttachToNode(*merge.node, keys);
+	}
+	case StatementType::CREATE_STATEMENT: {
+		auto &info = *statement.Cast<CreateStatement>().info;
+		if (info.type == CatalogType::TYPE_ENTRY) {
+			// an implicit PIVOT's ENUM, made from a query that reads the policy
+			auto &type = info.Cast<CreateTypeInfo>();
+			return type.query && AttachGuardMarker(*type.query, keys);
+		}
+		if (info.type != CatalogType::TABLE_ENTRY) {
+			return false; // a view's SQL is stored: its guards ride on its record, never in it
+		}
+		auto &table = info.Cast<CreateTableInfo>();
+		return table.query && table.query->node && AttachToNode(*table.query->node, keys);
+	}
+	case StatementType::COPY_STATEMENT: {
+		auto &copy = statement.Cast<CopyStatement>();
+		return copy.info && copy.info->select_statement && AttachToNode(*copy.info->select_statement, keys);
+	}
+	case StatementType::EXPLAIN_STATEMENT:
+		return AttachGuardMarker(*statement.Cast<ExplainStatement>().stmt, keys);
+	case StatementType::MULTI_STATEMENT: {
+		// an implicit PIVOT: duckdb runs the parts, each planned on its own - each carries the keys, as each part's
+		// text did
+		bool placed = true;
+		for (auto &part : statement.Cast<MultiStatement>().statements) {
+			placed = AttachGuardMarker(*part, keys) && placed;
+		}
+		return placed;
+	}
+	default:
+		return false;
+	}
 }
 
 uint64_t StatementTextHash(const string &text) {
@@ -923,17 +1038,60 @@ bool NameNotFound(const ErrorData &error) {
 	return error.Type() == ExceptionType::BINDER && StringUtil::Contains(error.RawMessage(), "not found");
 }
 
+//! spec 200: the guards' markers in a bound plan - each one's keys taken, TRUE in its place
+struct GuardMarkerVisitor : public LogicalOperatorVisitor {
+	vector<string> keys;
+	bool malformed = false;
+
+	unique_ptr<Expression> VisitReplace(BoundFunctionExpression &expr, unique_ptr<Expression> *expr_ptr) override {
+		if (expr.Function().GetName().GetIdentifierName() != GUARD_MARKER) {
+			return nullptr;
+		}
+		auto &children = expr.GetChildren();
+		if (children.size() != 1 || children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+			malformed = true;
+			return nullptr;
+		}
+		auto &value = children[0]->Cast<BoundConstantExpression>().GetValue();
+		if (value.IsNull()) {
+			malformed = true;
+			return nullptr;
+		}
+		for (auto &key : StringUtil::Split(value.ToString(), ",")) {
+			if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
+				keys.push_back(key);
+			}
+		}
+		return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+	}
+};
+
 void WriteGuardPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	if (!plan || !input.info) {
 		return;
 	}
-	auto state = input.context.registered_state->Get<AclProfileState>(STATE_KEY);
-	if (!state || state->guard_keys.empty()) {
-		return; // no statement running (ExtractPlan), or one no decision marked
+	GuardMarkerVisitor visitor;
+	visitor.VisitOperator(*plan);
+	if (visitor.malformed) {
+		throw BinderException("acl: a guard marker that is not the rewriter's - refused");
+	}
+	if (visitor.keys.empty()) {
+		return; // a statement no decision marked
 	}
 	auto store = static_cast<WriteGuardInfo &>(*input.info).store.lock();
+	BindGuardReads(input.context, store.get(), visitor.keys);
+}
+
+//! spec 200: a marker the pre-optimize hook did not take - it reached execution: the statement refuses
+void GuardUnchecked(DataChunk &, ExpressionState &, Vector &) {
+	throw InvalidInputException("acl: a statement's guards were not checked before it ran - refused");
+}
+
+} // namespace
+
+void BindGuardReads(ClientContext &context, optional_ptr<PolicyStore> store, const vector<string> &keys) {
 	vector<GuardRead> reads;
-	for (auto &key : state->guard_keys) {
+	for (auto &key : keys) {
 		GuardRead read;
 		if (!store || !store->write_guards.Find(key, read)) {
 			throw BinderException("acl: this statement's decision is no longer known - run it again");
@@ -949,7 +1107,7 @@ void WriteGuardPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOpe
 		Parser parser(ParserOptions::Builtin());
 		parser.ParseQuery(read.sql);
 		try {
-			auto binder = Binder::CreateBinder(input.context);
+			auto binder = Binder::CreateBinder(context);
 			binder->Bind(*parser.statements[0]);
 		} catch (std::exception &ex) {
 			ErrorData error(ex);
@@ -968,8 +1126,6 @@ void WriteGuardPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOpe
 		}
 	}
 }
-
-} // namespace
 
 void RegisterWriteGuardOptimizer(DatabaseInstance &db, const shared_ptr<PolicyStore> &store) {
 	OptimizerExtension extension;
@@ -1159,6 +1315,12 @@ void ProfileConnectionFor(ClientContext &context, const shared_ptr<AuditPipeline
 
 void RegisterAclProfile(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {
 	auto &db = loader.GetDatabaseInstance();
+	// spec 200: the guards' marker. CONSISTENT and FALLIBLE: never folded before the hook takes it (a MERGE folded a
+	// non-fallible one while binding), never VOLATILE (a correlated subquery holding it decorrelates otherwise)
+	ScalarFunction marker(Identifier(GUARD_MARKER), {LogicalType::VARCHAR}, LogicalType::BOOLEAN, GuardUnchecked);
+	marker.SetFallible();
+	marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING); // a NULL is no marker of ours: kept, and refused
+	loader.RegisterFunction(marker);
 	auto callback = make_shared_ptr<AclProfileCallback>(weak_ptr<AuditPipeline>(store->audit));
 	DBConfig::GetConfig(db).GetCallbackManager().Register(callback);
 	// the connections open before the load - the one loading, a gateway's pool - get theirs now

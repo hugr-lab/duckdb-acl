@@ -2375,6 +2375,12 @@ void AclSessionUseFunc(DataChunk &args, ExpressionState &state, Vector &result) 
 //! for a session gone since) is an error: no answer carries the scalar's false.
 void RunRecord(ClientContext &context, const FunctionParameters &parameters, const char *name,
                const char *nothing_written) {
+	auto guards = parameters.named_parameters.find(Identifier("guards"));
+	if (guards != parameters.named_parameters.end() && !guards->second.IsNull()) {
+		// spec 200: the statement's guards, carried by its record - bound alone before anything is written
+		auto keys = StringUtil::Split(guards->second.ToString(), ",");
+		BindGuardReads(context, PolicyStore::Of(DatabaseInstance::GetDatabase(context)).get(), keys);
+	}
 	auto &entry = Catalog::GetEntry<ScalarFunctionCatalogEntry>(
 	    context, QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier(name)));
 	vector<unique_ptr<Expression>> children;
@@ -2790,7 +2796,10 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	// spec 151: the records the rewriter emits after a principal's DDL / USE - each the scalar above of its name
 	// (its arity checked there), run as a PRAGMA
 	for (auto &record : RECORD_PRAGMAS) {
-		loader.RegisterFunction(PragmaFunction::PragmaCall(Identifier(record.first), record.second, {}, v));
+		// spec 200: `guards := '<keys>'` - the reads a record's author's statement must bind alone before it writes
+		loader.RegisterFunction(PragmaFunction::PragmaCall(
+		    Identifier(record.first), record.second,
+		    FunctionSignature().AddArgs(Identifier("arguments"), v).AddKeywordOnly(Identifier("guards"), v, Value(v))));
 	}
 	{
 		ScalarFunction kill(Identifier("acl_session_kill"), {v}, LogicalType::BOOLEAN, AclSessionKillFunc);

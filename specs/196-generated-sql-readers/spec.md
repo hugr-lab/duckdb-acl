@@ -139,6 +139,10 @@ rewritten after it is built.
 
 ### Kept: the guard keys at the end of a statement's text
 
+(Superseded by spec 200 stage 2: the keys ride in a marker in the statement, `acl_guard('<keys>')`, which every
+execution's plan carries - a grammar path would lose a text's tail, duckdb setting the statement's text to the
+client's slice.)
+
 The keys of a statement's guards stay a comment line at the end of its text, `\n/* acl:guard:<key>,… */`, and
 `QueryBegin` reads them there (`WriteGuardKeys`). The reasons:
 

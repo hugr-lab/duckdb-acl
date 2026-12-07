@@ -450,8 +450,11 @@ connection the override hands the text to duckdb's parser with our statements am
 (`AclGrammarCache::ParseStatements`: the prefix, `ACL NATIVE <statement>`, the management rules as `Statement` choices
 - `MakeMgmtStatementsGrammar`, finished at their transform by `FinishMgmtStatement`) and decides each by its type
 (`Bound` in acl_parser_override.cpp); a parse while a query runs is duckdb's own (`QueryActive`) and left alone.
-`ACL INGEST` is no text form. Stages 2-4 (the guard marker, a DDL's record in C++, the grammar with no override) are
-the spec's. Tests `acl_bind_role.test`, `test_acl_ingest_prefix.cpp`, the door e2e.
+`ACL INGEST` is no text form. Stage 2 (built): the guards ride in the statement - `system.main.acl_guard('<keys>')`, a
+conjunct where its node filters what it reads (`AttachGuardMarker`; CONSISTENT + FALLIBLE + SPECIAL null handling - a
+marker that ran refuses), taken off the bound plan by `WriteGuardPreOptimize`; a view's record carries them as
+`guards :=` and `RunRecord` binds them first. Stages 3-4 (a DDL's record in C++, the grammar with no override) are the
+spec's. Tests `acl_bind_role.test`, `test_acl_ingest_prefix.cpp`, the door e2e.
 **Spec 192 - native users**: a user the node checks itself - a secret of type `acl_user` (`acl_users.{hpp,cpp}`: the
 login, an argon2id verifier - OpenSSL's, never the password -, a random key, the roles and claims a token would carry)
 in the secrets service, or a standalone node's `local_file`. `CREATE USER <login> PASSWORD | VERIFIER '…' [ROLES (…)]
@@ -504,8 +507,8 @@ completion hook compares hashes); a session script's statements are located on d
 the schema and migration statements are parts (`AclSchemaPart` / `AclSchemaStatement`, written by gen_schema.py,
 `RenderSchemaStatement`); the policy's stored lists are JSON only (`ReadStoredList`; the v17 step writes JSON) and a
 secret's `ALGS` / `AUDIENCES` its own reader (`SecretFieldList`); a mask expression carries its offset (`ReadMasks`'
-`written`); the listing's relation scope is built with its qualifier. Kept: the guard keys at the end of a statement's
-text (the one carrier through every execution). Test `acl_generated_sql_readers.test`.
+`written`); the listing's relation scope is built with its qualifier. Kept then: the guard keys at the end of a
+statement's text - since spec 200 stage 2 a marker in the statement instead. Test `acl_generated_sql_readers.test`.
 **Spec 084**: the doors' registries (quack's `Servers()`, Flight's `ServedDoors`) are never destroyed - a door's
 connections hold its instance, and a static map tore the instance down among the static destructors (an attached quack
 client's curl destructor on a dead mutex, abort; Flight: a serving thread still joinable, `std::terminate`); at exit an
@@ -945,9 +948,11 @@ source before, and an empty column set let a write touch, filter on and return e
 
 **Spec 157 — a write binds the role's read**: the rewriter notes the role's read of a DELETE / UPDATE / MERGE target
 (`NoteReadableGuard`: `TableReadSql` or the RENAME / cast read, markers baked) in `PolicyStore::write_guards` by the hash of
-its text (spec 159) and appends a line `/* acl:guard:<key>,… */` to its text (each part of a MultiStatement); `QueryBegin`
-takes the keys off the running text and `WriteGuardPreOptimize` (acl_profile.cpp) binds each read with a binder of its own
-before the write is optimized - a read that does not bind, or a key gone, refuses. Never added to the statement: a subquery
+its text (spec 159) and puts the keys in the statement (spec 200 stage 2: the marker `system.main.acl_guard('<keys>')`,
+`AttachGuardMarker`; it was a `/* acl:guard:… */` line at the text's end); `WriteGuardPreOptimize` (acl_profile.cpp)
+takes the markers off the bound plan (TRUE in their place) and binds each read with a binder of its own
+(`BindGuardReads`) before the write is optimized - a read that does not bind, or a key gone, refuses. The read itself is
+never added to the statement: a subquery
 guard correlated a lost name to the target's alias / USING / the merge source, a CTE broke mysql's / mssql's whole-statement
 pushdown. `acl_check_catalog`'s `grant_exposes_nothing` (an object grant left no column; replaces its
 `grant_column_missing`). Test `acl_no_column_at_query.test`.
@@ -956,7 +961,7 @@ pushdown. `acl_check_catalog`'s `grant_exposes_nothing` (an object grant left no
 `BuildRenamedSubquery`, a table function called with closed arguments) joins spec 157's guards - bound alone before the
 statement is optimized, so a name its source lost refuses instead of binding to a relation before it (implicit LATERAL), a
 correlated query's column or a write's target. Guards are keyed by content (`WriteGuardKey`, 128 bits of SHA-256; the
-marker `/* acl:guard:<key>,… */` lists them); the statement and its plan are unchanged (hoisting reads into root CTEs kept
+marker `acl_guard('<key>,…')` lists them); the statement and its plan are unchanged (hoisting reads into root CTEs kept
 them materialized under correlated joins over Postgres / MySQL). Shadowing by a principal's CTE / temp table is spec 160's.
 Test `acl_policy_own_source.test`.
 

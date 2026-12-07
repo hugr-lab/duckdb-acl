@@ -172,7 +172,17 @@ Each stage is a PR of its own, mergeable alone; the release can be cut after any
    - Left for stage 4: `USE SCHEMA` / `USE a.b.c` still become `SET` by the routing rules before the parse
      (`UseSchemaAsSet`); a client's own `TRACE` / `LINEAGE` markers are no statement of the bound grammar (the doors
      carry them from headers and settings); `ACL ROLE "r" CLAIMS (…)` on an ordinary connection.
-2. **The guards' carrier**: the marker `acl_guard('<keys>')` below, in place of the comment at a text's end.
+2. **The guards' carrier** (implemented): the marker below, `system.main.acl_guard('<keys>')`, in place of the comment at
+   a text's end. `AttachGuardMarker` (acl_profile.cpp) puts it where the statement's node filters what it reads - a
+   SELECT's WHERE (a set operation's first branch, a CTE's or a recursive CTE's body), an UPDATE's or a DELETE's
+   condition, a MERGE's ON, an INSERT's / a CTAS's / a COPY's query, EXPLAIN's statement, each part of a MultiStatement;
+   a statement with guards and no such place refuses. A view's SQL is stored, so a view carries no marker: its record
+   (`PRAGMA acl_register_view(…, guards := '<keys>')`) and `RunRecord` binds the reads before it writes
+   (`BindGuardReads`, shared with the hook). The hook (`WriteGuardPreOptimize`) takes every marker off the bound plan, TRUE
+   in its place - one whose keys name no decided read, or not a constant (NULL included: SPECIAL null handling keeps the
+   call), refuses; one the hook did not take refuses when it runs. CONSISTENT + FALLIBLE, as the experiment settled; the
+   one acl_* scalar that is not VOLATILE (`acl_scalar_stability.test`). A principal cannot write it (`acl_*`). Test
+   `acl_guard_marker.test`; the guards' own tests (specs 157 / 159 / 164 / 169) unchanged.
 3. **A DDL's record in C++** at the statement's end, in place of the `PRAGMA acl_register_*` statement after it.
 4. **The grammar, no override**: `acl` (a prefix covers one statement, the last of its text) on an ordinary
    connection, `acl_bound` on a bound one; the decision found by its statement's text as duckdb slices it.

@@ -37,7 +37,8 @@ the object through, taken under the verb's policy (spec 145). For a renamed or c
 as a column policy even without a grant list: a declared column the source dropped refuses the write too.
 
 The rewriter gives each statement with noted reads a random token and keeps the reads under it
-(`PolicyStore::write_guards`, 65536 tokens, least recently used). It appends a line `/* acl:guard:<token> */` to the
+(`PolicyStore::write_guards`, 65536 tokens, least recently used; since spec 200 stage 2 the token rides in a marker in
+the statement, `acl_guard('<token>')`). It appends a line `/* acl:guard:<token> */` to the
 statement's text, which a prepared statement keeps for each of its executions. `AclProfileState::QueryBegin` takes
 the token off the running statement's text. Before duckdb optimizes the statement, `WriteGuardPreOptimize`
 (acl_profile.cpp, an optimizer extension) binds each read with a binder of its own, in the statement's context and

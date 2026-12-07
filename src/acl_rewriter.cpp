@@ -6038,12 +6038,15 @@ void RewriteStatements(vector<unique_ptr<SQLStatement>> &statements, const Princ
 					keys.push_back(key);
 				}
 			}
-			written.query += WriteGuardMarker(StringUtil::Join(keys, ","));
-			if (written.type == StatementType::MULTI_STATEMENT) {
-				// an implicit PIVOT: duckdb runs the parts, each under its own text
-				for (auto &part : written.Cast<MultiStatement>().statements) {
-					part->query = written.query;
-				}
+			// spec 200: the keys ride in the statement itself - a marker its plan carries to every execution, or, for
+			// a record (a view's), an argument the record checks before it writes
+			auto joined = StringUtil::Join(keys, ",");
+			if (written.type == StatementType::PRAGMA_STATEMENT) {
+				written.Cast<PragmaStatement>().info->named_parameters["guards"] =
+				    ConstantExpression::FromValue(Value(joined));
+			} else if (!AttachGuardMarker(written, joined)) {
+				throw BinderException("acl: the policy's reads have no place to be checked in a %s statement",
+				                      StatementTypeToString(written.type));
 			}
 		}
 		if (trail) {
