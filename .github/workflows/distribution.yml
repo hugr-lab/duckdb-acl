@@ -109,7 +109,10 @@ jobs:
 
       # the reusable workflow names an artifact acl-<duckdb_version>-extension-<platform> and puts the
       # extension file somewhere inside it; the release wants one flat file per platform, named by
-      # the tag's version so two releases never collide in a download directory.
+      # the tag's version so two releases never collide in a download directory. The name STARTS with
+      # `acl.`: duckdb takes an extension's name from its file name up to the first dot and calls
+      # `<name>_duckdb_cpp_init` - `acl-0.1.0-linux_amd64.duckdb_extension` looked for `acl-0_duckdb_cpp_init`
+      # and did not load (the rehearsal found it, spec 197).
       #
       # The platforms are named, not counted (spec 197): the job used to want nine - the matrix before
       # wasm and osx_amd64 were excluded - and would have failed the first tag on the five that are
@@ -140,7 +143,7 @@ jobs:
               exit 1
             fi
             ext="${file##*/acl.duckdb_extension}"
-            cp "$file" "release/acl-${version}-${platform}.duckdb_extension${ext}"
+            cp "$file" "release/acl.${version}.${platform}.duckdb_extension${ext}"
             built="$built $platform"
           done
           for platform in $PLATFORMS; do
@@ -186,4 +189,5 @@ jobs:
             The signed way to install is community-extensions, which builds the same commit:
             `INSTALL acl FROM community; LOAD acl;` once it has published this version. A file from
             this page is unsigned: load it on a duckdb of the version it names, started with
-            `-unsigned` (or `allow_unsigned_extensions`), by `LOAD '<path>/acl-…-<platform>.duckdb_extension';`.
+            `-unsigned` (or `allow_unsigned_extensions`), by `LOAD '/path/to/acl.<version>.<platform>.duckdb_extension';`
+            - keep the name starting with `acl.`, which is where duckdb reads the extension's name.

@@ -23,9 +23,13 @@ unsigned, so DuckDB loads them only when started with `-unsigned`:
 
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify acl-<version>-linux_amd64.duckdb_extension --repo hugr-lab/duckdb-acl
-duckdb -unsigned -c "LOAD 'acl-<version>-linux_amd64.duckdb_extension'"
+gh attestation verify acl.<version>.linux_amd64.duckdb_extension --repo hugr-lab/duckdb-acl
+duckdb -unsigned -c "INSTALL '/path/to/acl.<version>.linux_amd64.duckdb_extension'"
+duckdb -unsigned          # and then: LOAD acl;
 ```
+
+Keep the file name starting with `acl.`: DuckDB takes the extension's name from the file name, up to the
+first dot. Give the path whole; macOS refuses a relative one.
 
 To build from source instead:
 

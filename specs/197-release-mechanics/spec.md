@@ -36,6 +36,12 @@ failed the first tag, so this fixes it, adds a way to rehearse it without a tag,
   Attestation and the GitHub release run only on a PUSHED `v*` tag; a dispatch on a tag rehearses too.
   Only artifacts named `acl-*-extension-*` are read, so another artifact of the run is no platform. What
   a rehearsal cannot check is the two publishing steps; the rc tag (the owner's) checks them.
+- **A file is named `acl.<version>.<platform>.duckdb_extension`.** The rehearsal found that the old name did not
+  load: duckdb takes an extension's name from its file name up to the first dot and calls
+  `<name>_duckdb_cpp_init`, so `acl-0.0.0-rehearsal.453-osx_arm64.duckdb_extension` looked for
+  `acl-0_duckdb_cpp_init`. With the new name `LOAD` and `INSTALL '<file>'` (which stores it as
+  `acl.duckdb_extension`) work on a stock duckdb v2.0.1 started with `-unsigned` - checked on the rehearsal's
+  osx_arm64 file, a principal's read included.
 - **The release page says how to install.** The signed way is community-extensions (`INSTALL acl FROM
   community`), built from the same commit. A file from the page is unsigned: a duckdb of the version it
   names, started with `-unsigned`.
@@ -71,9 +77,11 @@ files are a workflow artifact of the run, and its version string cannot be mista
 ## Testing
 
 - The collect step's script, run on fake artifact directories: the five platforms pass and are named
-  `acl-<version>-<platform>.duckdb_extension[.ext]`; a missing platform and an unnamed one each fail
+  `acl.<version>.<platform>.duckdb_extension[.ext]`; a missing platform and an unnamed one each fail
   with the error naming it.
-- A dispatched rehearsal on this branch (the run is linked from the PR).
+- A dispatched rehearsal on this branch (run 47807044168): five files and `SHA256SUMS.txt`, both publishing
+  steps skipped. Its files verify against the sums, and the osx_arm64 one, renamed as above, loads in a stock
+  duckdb v2.0.1 and serves a principal's read (`ACL ROLE "r" SELECT * FROM v` = 42).
 
 ## Alternatives considered
 
