@@ -101,16 +101,26 @@ local): a probe function and a pre-optimize hook that records the keys it finds 
   `ToString()` - strip or do not add them there); the keys' registry (`write_guards`) and its refusal of a key gone
   stay as they are.
 
+## Settled with the owner (2026-12-07)
+
+- **No override.** Every statement is decided by the grammar when duckdb reaches it: `acl` on an ordinary connection
+  (the prefix a top-level statement), `acl_bound` - a second grammar extension the door switches on for its
+  connection - wrapping `TopLevelStatement` so every statement is rewritten under the connection's principal (a
+  principal kind is no rule there: a syntax error, so a refusal; `ACL NATIVE` / `ACL <management>` are its rules).
+  duckdb parses a text's next statement after the one before it ran (`Connection::Query`, the quack door's driver), so
+  `CREATE TABLE t …; INSERT INTO t …` in one quack batch works: the INSERT is rewritten after the CREATE and its record.
+- **A DDL's record is C++ at the end of the statement**, not a second statement: the rewritten DDL alone is returned,
+  the record rides on the decision's note. In autocommit it is written in the `TransactionCommit` hook - after the
+  commit, so the new object is visible to the store's connection, and a failure is the statement's error ("an error
+  occurred while committing"). In a client's transaction it is written at the statement's `QueryEnd`, where the second
+  statement runs today (spec 154's undo and the check at COMMIT as they are); a failure there invalidates the
+  transaction, so the client's COMMIT refuses with the reason and nothing is committed. A view's record is already the
+  only statement. quack's `sync.py` hunk that skips record statements goes.
+- **The guards' carrier** - the marker above.
+
 ## Open questions (to settle in this spec)
 
-1. **A principal's DDL and its record** (spec 151) are two statements; a grammar statement yields one. Options: a
-   `MultiStatement` (built and dropped by spec 151 - the profile kept the last plan, a deferred Prepare fired no
-   QueryBegin, the record probed before the CREATE committed), the record written by the DDL's commit, or the record
-   moved into the rewritten DDL.
-2. **Statements without a prefix on a bound connection** must be rewritten: the override, offered the whole text, does
-   it at once as today; or a wrap of `TopLevelStatement`'s transform decides each statement when duckdb reaches it -
-   then a batch can read what it creates.
-3. The role form of a gateway's binding.
+1. The role form of a gateway's binding (below).
 
 ## Consequences
 
