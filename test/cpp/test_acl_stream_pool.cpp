@@ -229,8 +229,16 @@ int main(int argc, char *argv[]) {
 				auto json = load->Collection().GetValue(0, 0).ToString();
 				Check(json.find("\"held_bytes\":0,") != std::string::npos,
 				      "no stream holds anything once they ended: " + json);
-				Check(json.find("\"parked\":0,") == std::string::npos,
-				      "and some batch waited for room on the way (the budget was a fraction of a result): " + json);
+				// the budget had no room at some point: a batch either waited for room (parked) or, being the one
+				// its client waits for, went in over it (forced). Which of the two is the runners' timing - a
+				// 4-core runner whose clients keep up parks nothing and forces a few heads (parked 0, forced 3);
+				// parking itself is judged without timing by the scenarios above
+				auto number = [&](const std::string &key) -> int64_t {
+					auto at = json.find("\"" + key + "\":");
+					return at == std::string::npos ? -1 : std::stoll(json.substr(at + key.size() + 3));
+				};
+				Check(number("parked") > 0 || number("forced") > 0,
+				      "and the budget had no room on the way (it was a fraction of a result): " + json);
 			}
 			// spec 190: the tag also counts what the registries and the audit keep - the streams' share is the rest
 			Exec(con, "SELECT acl_audit_flush()");
