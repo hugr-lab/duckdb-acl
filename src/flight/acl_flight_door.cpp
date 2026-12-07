@@ -24,10 +24,12 @@
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/statement/transaction_statement.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/main/connection_manager.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <grpc/grpc.h>
@@ -3905,15 +3907,85 @@ void RemoveAnchor(const string &directory) {
 
 //! One server per listen uri, per process. Kept here rather than in the store: the store is policy,
 //! and a listening socket is not.
+//!
+//! Never destroyed (spec 084's addendum, as the quack door's registry). A door nobody stopped is a serving
+//! thread still joinable in its entry, and a static registry destroyed it among the static destructors:
+//! std::terminate - the CLI that served a door and exited without acl_flight_stop aborted. A door is torn
+//! down only by acl_flight_stop or by the reclaim of a later serve on its uri, both unchanged.
 struct ServedDoors {
 	std::mutex lock;
 	std::unordered_map<string, ServedDoor> doors;
 
 	static ServedDoors &Get() {
-		static ServedDoors doors;
-		return doors;
+		static auto *doors = new ServedDoors();
+		return *doors;
 	}
 };
+
+//! At exit a door still serving stops (spec 084's addendum): its calls are cancelled, Serve() returns and
+//! the serving thread is joined, before the static destructors run - gRPC's threads must not outlive the
+//! statics they use. The doors are taken out of the registry under its lock and stopped outside it (a call
+//! being cancelled may read the doors' gauges), and nothing is destroyed: the instance behind a door is left
+//! as the process leaves it, as the quack door's is. Not on Windows: a loadable extension's exit handlers
+//! run at DLL_PROCESS_DETACH, after the process has terminated every other thread, and gRPC's shutdown would
+//! wait on threads that are gone; nothing runs past them there.
+#ifndef _WIN32
+void StopDoorsAtExit() {
+	//! never destroyed, as the registry: what the handler takes out of it or locks - a door, its instance, the
+	//! instance's connections - is kept, so no last reference is dropped here and nothing is torn down at exit
+	struct Stopping {
+		vector<ServedDoor> doors;
+		vector<shared_ptr<DatabaseInstance>> instances;
+		vector<shared_ptr<ClientContext>> contexts;
+	};
+	auto *stopping = new Stopping();
+	{
+		auto &doors = ServedDoors::Get();
+		std::lock_guard<std::mutex> guard(doors.lock);
+		for (auto &entry : doors.doors) {
+			stopping->doors.push_back(std::move(entry.second));
+		}
+		doors.doors.clear();
+	}
+	for (auto &door : stopping->doors) {
+		try {
+			if (door.certificate) {
+				door.certificate->Stop();
+			}
+			// every statement of the door's instance is interrupted, so a call executing one returns and the
+			// shutdown is not held by it - a per-call session's connection too, which the door keeps in no list
+			if (auto db = door.owner.lock()) {
+				for (auto &context : db->GetConnectionManager().GetConnectionList()) {
+					context->Interrupt();
+					stopping->contexts.push_back(std::move(context));
+				}
+				stopping->instances.push_back(std::move(db));
+			}
+			auto now = std::chrono::system_clock::now();
+			(void)door.server->Shutdown(&now);
+			if (door.thread.joinable()) {
+				door.thread.join();
+			}
+		} catch (...) { // NOLINT: nothing may escape an exit handler
+		}
+	}
+}
+
+//! Registered once, when the first door is up - not before: exit handlers and static destructors run in the
+//! reverse order of their registration, so a static made after the handler (Arrow's default memory pool, made
+//! at its first use) is destroyed BEFORE the handler stops the doors, while a call may still use it ("cannot
+//! create default memory pool", abort). The server is up by then, and the pool is made here first.
+void RegisterDoorsExitStop() {
+	static std::once_flag once;
+	std::call_once(once, [] {
+		(void)arrow::default_memory_pool();
+		std::atexit(StopDoorsAtExit);
+	});
+}
+#else
+void RegisterDoorsExitStop() {
+}
+#endif
 
 //! `grpc://host:port`, or a bare `host:port` for convenience. Returned by value because everything
 //! after this point needs the host to decide whether serving it in the clear is acceptable.
@@ -4187,6 +4259,7 @@ void AclFlightServeFunc(DataChunk &args, ExpressionState &state, Vector &result)
 		auto *serving = door.server.get();
 		door.thread = std::thread([serving]() { (void)serving->Serve(); });
 		doors.doors.emplace(uri, std::move(door));
+		RegisterDoorsExitStop();
 
 		result.SetValue(row, Value(uri));
 	}
