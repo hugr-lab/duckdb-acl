@@ -32,25 +32,37 @@ a statement reaches the node:
 
 ### 1. A bound connection
 
-- **Which.** A door's connections - a Flight session's (spec 050), a quack client's (made at CONNECT) - are bound by
-  C++ when the door makes them; SQL cannot set or clear it. A gateway that keeps one connection per client session
-  binds its own: `SELECT acl_session_bind('<handle>')` on its native connection, the handle from
-  `acl_session_open(token)` (spec 040); a role the gateway resolved itself binds by a role form (to settle here).
-  There is no unbind in SQL: on a bound connection every statement is the principal's and `acl_*` is in the never
-  set. The gateway closes the connection when the session ends, as the doors do.
+- **Which.**
+  - A door's connections - a Flight session's (spec 050), a quack client's (made at CONNECT) - are bound to the
+    door's session by C++ when the door makes them; SQL cannot set or clear that.
+  - A trusted gateway, or an application that embeds duckdb with acl (any language that embeds duckdb: the API is
+    SQL, never C++), binds a connection of its own to a role: `SELECT acl_bind_role('r'[, claims := {…}])` on a native
+    connection. No session: who is connected, for how long, and when it ends is the gateway's business (the owner,
+    2026-12-07). Its own users can also be the node's (spec 192, secrets).
+  - No unbind in SQL: on a bound connection every statement is the principal's and `acl_*` is in the never set, so
+    the binding can be neither changed nor cleared. A new user is a new connection (cheap in duckdb).
+- **A role-bound connection is no session** (as a gateway's `ACL ROLE` is none today): not in `platform.sessions`, not
+  killable, not counted by a drain (spec 066 - documented: `acl_drain()` says 0 while an embedding still runs
+  statements), not placed in a resource group nor under its limits (spec 096: the gateway's path is not placed), no
+  session a secrets service acts for (spec 078), no session id in the audit. The role's grants are read at every
+  statement, as for `ACL ROLE`.
 - **Everything is rewritten.** Every statement on it, batches included, is decided under the bound principal. The
   door no longer composes text: the client's text reaches the parser as written.
-- **Refused in its text:** every principal kind - `ACL ROLE | TOKEN | SESSION | INGEST | ADMIN`.
+- **Refused in its text:** every principal kind - `ACL ROLE | TOKEN | SESSION | ADMIN`. (`ACL INGEST` is no text form
+  any more, below.)
 - **Kept:** the client's own markers at a statement's start - `ACL NATIVE <statement>` (passthrough) and
   `ACL <management statement>` - each covering one statement (bare management statements need no marker, spec 117).
 - **The door's context moves to the connection:** `TRACE` / `PARENT`, `LINEAGE …` (from headers and settings), and
-  the ingest the Flight door composes (`ACL INGEST` today) become state the door sets on the connection around its
-  own statement.
+  the ingest the Flight door composes become state the door sets on the connection around its own statement. The
+  text form `ACL INGEST` is gone everywhere.
 - **The door's own statements** on that connection run in an explicit internal scope, not as the principal: the
   session's scripts (spec 181, as the node), a takeover's restore (spec 135), quack's server-side drain (spec 042).
 
 ### 2. An ordinary connection
 
+- **`ACL ROLE "r" [CLAIMS (k = v, …)]`:** the trusted gateway's form may carry claims; they replace the role's default
+  claims of the same name, and RLS reads them by `acl_claim`. The gateway already chooses the role, so this is no new
+  degree of trust. `acl_bind_role(…, claims := …)` takes the same.
 - **One prefix, one statement:** `AclPrefixedStatement <- 'ACL' AclPrincipal AclMarker* AclMode? Statement`, a choice
   of `TopLevelStatement` (not of `Statement`: never inside `PREPARE … AS`, `CREATE TABLE … AS`, `EXPLAIN`). `ACL ADMIN`
   and `ACL NATIVE` likewise cover one statement.
@@ -120,12 +132,13 @@ local): a probe function and a pre-optimize hook that records the keys it finds 
 
 ## Open questions (to settle in this spec)
 
-1. The role form of a gateway's binding (below).
+1. One role or a list: `ACL TOKEN` gives the union of the token's roles, `ACL ROLE` one role. A gateway may know a
+   user's several roles - proposed: a list in both forms, `ACL ROLE ("a", "b")` and `acl_bind_role(['a', 'b'], …)`.
 
 ## Consequences
 
-- A gateway that shares a connection sends one statement per call; one that binds a connection per session keeps its
-  batches.
+- A gateway that shares a connection sends one statement per call; one that binds a connection per user
+  (`acl_bind_role`) keeps its batches.
 - Tests: about 240 lines in 39 files write `ACL ADMIN a; b; c` - one statement per prefix after this.
 - The doors (both), hugr-node (its doors are acl's), the docs. Clients over the doors (acl-clients' JDBC driver, the
   DBeaver plugin, the console) send what they send today.
@@ -140,7 +153,8 @@ local): a probe function and a pre-optimize hook that records the keys it finds 
 To write with the design settled: per form, the positive case and the negatives above (a principal kind on a bound
 connection, a statement after a prefixed one, a prefix inside `PREPARE` / `CREATE TABLE AS` / `EXPLAIN`, a string or
 comment holding `ACL ROLE`, enforcement off), the door's internal scope (a session script still runs as the node), and
-a gateway's binding (no unbind from the principal's side).
+a gateway's binding (`acl_bind_role` refused on a bound connection and under any prefix; no unbind), claims on
+`ACL ROLE` replacing the role's defaults.
 
 ## Alternatives considered
 
