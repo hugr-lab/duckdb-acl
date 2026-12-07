@@ -485,10 +485,12 @@ the schema and migration statements are parts (`AclSchemaPart` / `AclSchemaState
 secret's `ALGS` / `AUDIENCES` its own reader (`SecretFieldList`); a mask expression carries its offset (`ReadMasks`'
 `written`); the listing's relation scope is built with its qualifier. Kept: the guard keys at the end of a statement's
 text (the one carrier through every execution). Test `acl_generated_sql_readers.test`.
-**Spec 084**: the doors' registry (`Servers()`) is never destroyed - a door's connections hold its
-instance, and a static map tore the instance down among the static destructors (an attached quack
-client's curl destructor on a dead mutex, abort); at exit an `atexit` stops accepting, nothing more,
-so an unstopped door's instance gets no final checkpoint - stop the doors before closing.
+**Spec 084**: the doors' registries (quack's `Servers()`, Flight's `ServedDoors`) are never destroyed - a door's
+connections hold its instance, and a static map tore the instance down among the static destructors (an attached quack
+client's curl destructor on a dead mutex, abort; Flight: a serving thread still joinable, `std::terminate`); at exit an
+`atexit` stops accepting (Flight: `Shutdown` with an immediate deadline, the thread joined; not on Windows, where a DLL's
+exit handlers run after every other thread is gone), nothing more, so an unstopped door's instance gets no final
+checkpoint - stop the doors before closing.
 **Spec 085 - resource groups**: `CREATE RESOURCE GROUP g (window_start|window_max|batch_bytes|
 max_result_rows|queue_priority|max_sessions …)` / `GRANT RESOURCE GROUP g TO ROLE r` (unrestricted
 manage; schema v15 `resource_groups` + `role_resource_groups`), resolved ONCE at `SessionOpenBody` into

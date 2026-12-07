@@ -749,9 +749,11 @@ close duckdb / terminate the process
 
 Stopping a door closes **every session of the instance**, not only the ones that door served -
 sessions are not attributed to a door - so with both doors open, stop them together at the end of
-the drain, not one of them mid-way. Stop the doors before closing duckdb: a Flight door left
-listening on an instance that closed is a follow-up, not a supported state (a later serve on that
-uri reclaims it; terminating the whole process is always safe). The node **never times out by itself**: the deadline belongs to the
+the drain, not one of them mid-way. Stop the doors before closing duckdb. A door left serving on an
+instance that closed keeps that instance until the process ends (a later serve on that uri reclaims
+it). At exit such a door stops: its calls are cancelled - a client reading a result gets `unavailable`
+- and the port is released, but the instance behind it is not closed, so a persistent database is not
+checkpointed and its WAL replays at the next open (spec 084). The node **never times out by itself**: the deadline belongs to the
 orchestrator that is stopping it (`terminationGracePeriod`, `TimeoutStopSec`, a script), which
 already has one - a second timer inside the node would add a race, not safety. Drain is runtime
 state, not configuration: a restarted node serves; a node that must come up draining calls

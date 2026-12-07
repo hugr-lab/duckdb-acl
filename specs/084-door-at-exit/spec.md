@@ -53,3 +53,42 @@ The test is skipped without a quack build, as the other door tests are.
 - **Tearing the doors down fully in the `atexit` handler.** Rejected: statics created after the first
   serve, such as the curl client's, are already destroyed by then. That is the same crash, moved
   earlier.
+
+## Addendum 2026-12-07: the Flight door
+
+The Flight door had the same shape with another ending. Its registry (`ServedDoors`) was a function-static,
+and an entry holds the thread that runs `Serve()`. A CLI that served the door and exited without
+`acl_flight_stop` destroyed that thread while it was still joinable: `libc++abi: terminating`, exit status
+134, every time. It was found 2026-10-20 by spec 140's `tls.sh` fix and kept in the backlog. It matters for
+the release: a user who installs from community-extensions and tries the door in the CLI meets it first.
+
+- **The registry is never destroyed** (`new`, as quack's), so no serving thread is destroyed at exit.
+- **At exit a door still serving stops.** An `atexit` handler takes the doors out of the registry under its
+  lock and stops them outside it, one by one:
+  1. the certificate watcher;
+  2. an interrupt of every connection of the door's instance (`ConnectionManager`), so a call executing a
+     statement returns - a per-call session's connection too, which the door keeps in no list;
+  3. `Shutdown` with an immediate deadline: every call is cancelled, and a client reading a result gets
+     `unavailable` or the interrupt;
+  4. the serving thread is joined.
+
+  It destroys nothing. The instance behind a door is left as the process leaves it, as the quack door's is.
+- **The handler is registered when the first door is up, after Arrow's default memory pool is made.** Exit
+  handlers and static destructors run in the reverse order of their registration. A static made after the
+  handler is destroyed before it runs, while a call may still use it. Arrow's `SupportedBackends()` is made
+  at the first `default_memory_pool()`, and a door registered before that aborted at exit with `cannot
+  create default memory pool` while a statement ran. Hence the order: the server up, the pool made, then the
+  handler.
+- **Not on Windows.** A loadable extension's exit handlers run at `DLL_PROCESS_DETACH`, after the process has
+  terminated every other thread. gRPC's shutdown would wait on threads that are gone, and no thread runs
+  past the leaked registry there.
+
+Tests:
+
+- `test/cpp/test_acl_flight_exit.cpp` runs the reproduction in a child process three times: serve the door and
+  return from `main`. Without the fix every run aborts (status 6, SIGABRT); with it each exits 0.
+- `test/e2e/flight/stream.sh` ends by closing the serving CLI's input while a client holds a stream of 200M
+  rows. The process must exit by no signal within 10 s. Without the fix: status 134. With it: at once.
+- By hand, a CLI exiting while a client's call runs a long count (13 s on its own): before the interrupt it
+  waited the 13 s, and before the late registration it aborted after them; now it exits at once and the
+  client gets `INTERRUPT Error: Interrupted!`.
