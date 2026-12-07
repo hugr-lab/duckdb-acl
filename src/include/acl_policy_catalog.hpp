@@ -20,6 +20,7 @@
 #include <set>
 
 #include <atomic>
+#include <mutex>
 #include <chrono>
 
 namespace duckdb {
@@ -432,6 +433,11 @@ struct CatalogBackend {
 	};
 
 	mutex lock;
+	//! spec 198: the node's writes to the policy catalog, one at a time. Each is a transaction that bumps the version
+	//! row, and two at once - an acl_* call a statement runs on several threads - conflicted on it after some had
+	//! committed. Held for the whole transaction, before `lock`; recursive, so a write's callback that writes again
+	//! on its own thread fails as it did (a conflict), never waits on itself
+	std::recursive_mutex write_lock;
 	// version state
 	int64_t version = -1;
 	std::chrono::steady_clock::time_point last_check;

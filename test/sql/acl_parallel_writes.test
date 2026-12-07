@@ -1,0 +1,46 @@
+# name: test/sql/acl_parallel_writes.test
+# description: spec 198 - an acl_* writer a statement runs on several threads commits one transaction at a time: every call is written (they conflicted on the version row after some had committed)
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET threads = 8;
+
+# 2M rows are 17 row groups, scanned by several threads: the 20 rows that call the writer are on several of them
+statement ok
+CREATE TABLE t AS SELECT range AS i FROM range(2000000);
+
+query I
+SELECT count(*) FILTER (WHERE ok) FROM (SELECT acl_create_function_category('par_' || i) AS ok FROM t WHERE i % 100000 = 0);
+----
+20
+
+query I
+SELECT count(*) FROM store.acl.function_categories WHERE starts_with(category, 'par_');
+----
+20
+
+# the backlog's own form: one call per category with its members - the rows that call it, on several threads
+query I
+SELECT count(*) FILTER (WHERE ok) FROM (
+	SELECT acl_function_category_add('par_' || i, ['lower', 'upper', 'length']) AS ok FROM t WHERE i % 100000 = 0);
+----
+20
+
+query I
+SELECT count(*) FROM store.acl.function_category_members WHERE starts_with(category, 'par_');
+----
+60
+
+# every write bumped the version once: 20 categories and 20 member lists after the catalog was made
+query I
+SELECT (SELECT CAST("value" AS BIGINT) FROM store.acl.meta WHERE "key" = 'policy_version') >= 40;
+----
+true

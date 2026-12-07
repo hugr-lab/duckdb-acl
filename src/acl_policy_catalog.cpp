@@ -73,6 +73,7 @@ int64_t CatalogBackend::WriteWithReads(
 	if (function_mode) {
 		throw BinderException("acl catalog: the function-driver policy source is read-only");
 	}
+	std::lock_guard<std::recursive_mutex> serial(write_lock); // spec 198
 	auto instance = Db();
 	Connection con(*instance);
 	auto begin = con.Query("BEGIN");
@@ -154,6 +155,7 @@ void CatalogBackend::Write(const vector<string> &statements) {
 	if (function_mode) {
 		throw BinderException("acl catalog: the function-driver policy source is read-only");
 	}
+	std::lock_guard<std::recursive_mutex> serial(write_lock); // spec 198
 	auto instance = Db();
 	Connection con(*instance);
 	auto begin = con.Query("BEGIN");
@@ -2426,6 +2428,7 @@ string CatalogBackend::Migrate() {
 		                      "(%d) - a catalog is only ever migrated forward, by a node of the newer build",
 		                      db_name, schema, from, ACL_SCHEMA_VERSION);
 	}
+	std::lock_guard<std::recursive_mutex> serial(write_lock); // spec 198
 	auto instance = Db();
 	Connection con(*instance);
 	auto begin = con.Query("BEGIN");
