@@ -22,13 +22,18 @@ out="$("$duckdb_abs" -unsigned -csv -noheader -c "
 LOAD '$tmp/acl.duckdb_extension';
 SELECT acl_drain_status();
 SELECT count(*) FROM duckdb_functions() WHERE function_name LIKE 'acl_%';
-SELECT current_setting('allow_parser_override_extension');
+SELECT list_contains(current_setting('active_grammar_extensions'), 'acl');
+SET GLOBAL acl_allow_anonymous_admin = true;
+ACL ADMIN SELECT 42;
 " 2>&1)" || { echo "smoke_load: the artifact did not load:" >&2; echo "$out" >&2; exit 1; }
 
 status="$(sed -n '1p' <<<"$out")"
 functions="$(sed -n '2p' <<<"$out")"
-override="$(sed -n '3p' <<<"$out")"
+grammar="$(sed -n '3p' <<<"$out")"
+prefixed="$(sed -n '4p' <<<"$out")"
 [ "$status" = "serving" ] || { echo "smoke_load: acl_drain_status answered '$status'" >&2; echo "$out" >&2; exit 1; }
 [ "${functions:-0}" -ge 60 ] || { echo "smoke_load: only $functions acl_* functions registered" >&2; exit 1; }
-[ "$override" = "STRICT" ] || { echo "smoke_load: the override is '$override', not STRICT after LOAD" >&2; exit 1; }
-echo "smoke_load: ok ($functions acl_* functions, override STRICT, size $(wc -c < "$ext_abs" | tr -d ' ') bytes)"
+# spec 200 stage 4b: no parser override - the loading connection parses with acl's grammar, and a prefix reads
+[ "$grammar" = "true" ] || { echo "smoke_load: acl's grammar is not on the connection after LOAD" >&2; echo "$out" >&2; exit 1; }
+[ "$prefixed" = "42" ] || { echo "smoke_load: a prefixed statement did not run: '$prefixed'" >&2; echo "$out" >&2; exit 1; }
+echo "smoke_load: ok ($functions acl_* functions, the grammar on, size $(wc -c < "$ext_abs" | tr -d ' ') bytes)"
