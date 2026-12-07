@@ -1239,6 +1239,16 @@ ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, const string
 	Principal principal;
 	ResolvePrincipal(store, prefix, principal);
 	audit.proto.principal = principal;
+	// said before the rights: the door serves no platform catalog to anyone
+	for (idx_t i = 0; i < statements.size(); i++) {
+		if (kinds[i] == Kind::PLATFORM && !principal.session.empty() &&
+		    store.SessionDoorOf(principal.session) == "quack") {
+			// the platform catalog is absent on the quack door - its functions too; the grammar stays
+			NoteDenyReason(Reason::NO_ACCESS);
+			throw BinderException("acl_rewrite: the platform catalog is not served on the quack door - write the "
+			                      "management statement itself (GRANT ..., CREATE ROLE ...)");
+		}
+	}
 	PolicyStore::AdminRights rights;
 	if (secrets > 0) {
 		audit.proto.detail = "secrets";
@@ -1259,15 +1269,6 @@ ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, const string
 			// a manage scope administers the ACL; running SQL outside the virtual catalog is god mode
 			NoteDenyReason(Reason::MGMT_UNAUTHORIZED);
 			throw BinderException("acl admin: native SQL outside the virtual catalog requires a passthrough scope");
-		}
-	}
-	for (idx_t i = 0; i < statements.size(); i++) {
-		if (kinds[i] == Kind::PLATFORM && !principal.session.empty() &&
-		    store.SessionDoorOf(principal.session) == "quack") {
-			// the platform catalog is absent on the quack door - its functions too; the grammar stays
-			NoteDenyReason(Reason::NO_ACCESS);
-			throw BinderException("acl_rewrite: the platform catalog is not served on the quack door - write the "
-			                      "management statement itself (GRANT ..., CREATE ROLE ...)");
 		}
 	}
 
