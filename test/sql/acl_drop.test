@@ -252,7 +252,10 @@ statement ok
 ACL ADMIN DROP VIRTUAL CATALOG hr CASCADE;
 
 statement ok
-ACL ADMIN DROP ROLE analyst2; DROP ROLE owner;
+ACL ADMIN DROP ROLE analyst2;
+
+statement ok
+ACL ADMIN DROP ROLE owner;
 
 query I
 SELECT (SELECT count(*) FROM aclcat.acl.catalogs) + (SELECT count(*) FROM aclcat.acl.roles) + (SELECT count(*) FROM aclcat.acl.relations) + (SELECT count(*) FROM aclcat.acl.issuers);

@@ -80,7 +80,7 @@ idx_t DoorCertificateRefresh(DatabaseInstance &db);
 string ListenHost(const string &uri);
 
 //! What no door may serve past (specs 041/053, one rule for both): a policy source is configured,
-//! anonymous admin is off, the parser override is STRICT - and, unless TLS terminates here or the
+//! anonymous admin is off - and, unless TLS terminates here or the
 //! caller opted into a cleartext server explicitly (`cleartext_ok`: quack's `plain` mode, for a
 //! TLS-terminating proxy upstream), the bind is loopback only, because a cleartext door must not
 //! leave the machine. `fn` names the calling function in the refusal.

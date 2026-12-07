@@ -25,6 +25,7 @@ Both doors stand on the same three-function contract (spec 040):
 ```sql
 acl_session_open(token)        -- VARCHAR handle (128 random bits, hex), or NULL if the token does not verify
 acl_session_sql(handle, sql)   -- 'ACL SESSION ''<handle>'' ' || sql for a live session, NULL otherwise
+                               -- (one statement; a text DuckDB's tokenizer refuses is refused here, drawn against it)
 acl_session_close(handle)      -- ends it; idempotent
 ```
 
@@ -51,22 +52,20 @@ socket is touched, so the refusal names the thing to fix. In order:
 
 1. **A policy source is configured** - `acl_use_db(...)` or the function driver.
 2. **`acl_allow_anonymous_admin` is off.**
-3. **The parser override is STRICT** (`allow_parser_override_extension`; the extension sets it on load
-   unless a value was set before).
-4. **Cleartext binds loopback only.** Without TLS material the door may bind `localhost`,
+3. **Cleartext binds loopback only.** Without TLS material the door may bind `localhost`,
    `127.0.0.1`, `::1` or `[::1]` and nothing else. A certificate lifts this rule; so does the quack
    door's explicit `'plain'` mode (a TLS-terminating proxy upstream).
 
-The four refusals, `<fn>` being `acl_flight_serve` or `acl_quack_serve`:
+The three refusals, `<fn>` being `acl_flight_serve` or `acl_quack_serve`:
 
 ```text
 <fn>: no policy source is configured - a served instance resolves every statement against one, so `acl_use_db` (or the function driver) comes first
 <fn>: `acl_allow_anonymous_admin` is on, so a served client could administer the ACL with a bare `ACL ADMIN` - turn it off before opening the door
-<fn>: the parser override is "<value>", not STRICT - a served statement that failed to parse as ACL would fall through to plain SQL
 <fn>: without a TLS certificate the door serves in the clear, so it binds only localhost - pass a cert and key to serve a non-local address, or put a TLS-terminating proxy in front
 ```
 
-The first three stand regardless of TLS: TLS secures the wire, it does not make an unsafe instance
+The first two stand regardless of TLS (a served connection is bound to its session and parses with acl's grammar,
+whatever DuckDB's `allow_parser_override_extension` says - spec 200): TLS secures the wire, it does not make an unsafe instance
 safe. A typical bootstrap therefore ends its admin block with
 `SET GLOBAL acl_allow_anonymous_admin=false;` and only then serves
 (`test/e2e/flight/bootstrap.sql`).
@@ -434,7 +433,7 @@ which quack turns into its refusal. Both are the defaults of `acl_quack_authenti
 (`quack_serve`, `quack_query`, `quack_active_connections`, `scan_data_from_quack_client`,
 `acl_quack_scan_data`, ...) are in the function gate's never set (spec 072): refused under a principal
 whatever the policy says. Streamed bulk ingest (`SEND_DATA`) is
-generated unprefixed by the server; the parser override recovers the principal from the stream id
+generated unprefixed by the server; acl's grammar recovers the principal from the stream id
 (spec 042) and enforces the write as that principal's, and refuses where recovery fails. A drain into a table is a
 bulk load: it needs the `ingest` capability on the target beside `insert` (spec 173). quack streams every insert into
 an attached table, `VALUES (1)` included, so on this door `ingest` goes with any write of rows; the stream drains only
@@ -926,9 +925,10 @@ denied to a principal.
 - **One of two shapes: gateway-only, or doors.** In the gateway deployment only the gateway connects
   to DuckDB. With doors, clients connect to the node and every door binds the connection it serves a
   client on to that client's session (spec 200); a client never names a principal.
-- **STRICT stays on.** The extension sets `allow_parser_override_extension='STRICT'` on load; a
-  served instance refuses to start under anything else, because under `DEFAULT`/`FALLBACK` a
-  statement that fails to parse as ACL runs as plain SQL with the operator's rights.
+- **acl's grammar is every connection's** (spec 200): a door's connection parses with `acl_bound` and runs only
+  what acl decided on it (a statement another parser took is refused before it is planned); any other connection
+  parses with `acl`, put back after a statement that cleared it. DuckDB's `allow_parser_override_extension` is no
+  switch of acl's - leave it `DEFAULT`, so no other extension's parser override reads a text before acl's grammar.
 - **Anonymous admin off before serving.** `acl_allow_anonymous_admin=true` is the bootstrap's escape
   hatch; end the admin block with `SET GLOBAL acl_allow_anonymous_admin=false;` and only then serve.
 - **TLS on a non-local address.** A cleartext door binds loopback only. To leave the machine, pass a
@@ -963,7 +963,6 @@ denied to a principal.
 | --- | --- |
 | `<fn>: no policy source is configured ...` | serve before `acl_use_db(...)` (or the function driver); configure the policy source first |
 | ``<fn>: `acl_allow_anonymous_admin` is on ...`` | the bootstrap escape hatch is still open; `SET GLOBAL acl_allow_anonymous_admin=false` |
-| `<fn>: the parser override is "fallback", not STRICT ...` | someone set `allow_parser_override_extension`; `SET GLOBAL allow_parser_override_extension='strict'` |
 | `<fn>: without a TLS certificate the door serves in the clear, so it binds only localhost ...` | a non-loopback uri with no cert/key; pass both, or (quack) `'plain'` behind a TLS proxy |
 | `acl_flight_serve: TLS needs both a certificate and a key ...` / `acl_quack_serve: TLS needs both the certificate and the key` | one of the two was NULL or empty |
 | `... the certificate location "<loc>" holds no single document` / `... at "<loc>" is not PEM ...` | the path is wrong, or points at a non-PEM file |

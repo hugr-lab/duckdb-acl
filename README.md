@@ -1,6 +1,6 @@
 # duckdb-acl
 
-Role/token-scoped access control for DuckDB, implemented as a **`parser_override`** that rewrites the
+Role/token-scoped access control for DuckDB, implemented as **a grammar on DuckDB's parser** that rewrites the
 query AST **before bind**. A trusted gateway prepends an `ACL` prefix to every query; the extension
 verifies the principal, resolves virtual names to physical objects, applies row-level security and
 column masking, gates functions, and hands real `SQLStatement`s back to the normal

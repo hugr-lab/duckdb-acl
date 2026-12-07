@@ -293,10 +293,11 @@ void Run() {
 		// a dialect (DialectExtension) is chosen the same way, per connection - refused alike (spec 067's concern)
 		auto dialect = con.Query("ACL TOKEN 'tok' SET current_dialect = 'duckdb'");
 		Refused(*dialect, "SET \"current_dialect\" is not permitted under ACL", "SET current_dialect under ACL TOKEN");
-		// spec 150: the owner's dialect is the owner's - a prefix under one is refused, nothing of ours added to it
+		// spec 150 / 200: the owner's dialect is the owner's - it reads the text by its own rules, so a prefix under
+		// one is the dialect's syntax error, nothing of ours added to it
 		Exec(con, "SET current_dialect = 'toy'");
 		auto under_dialect = con.Query("ACL TOKEN 'tok' SELECT 1");
-		Refused(*under_dialect, "refused on a CONNECT-ed connection or under a dialect", "a prefix under a dialect");
+		Refused(*under_dialect, "syntax error", "a prefix under a dialect");
 		// ... and so is ATTACH … LINEAGE (spec 150 3g-2c): the dialect reads the text by its own rules, the sugar is
 		// the default grammar's - the marker is the dialect's syntax error, and nothing is attached
 		auto marked = con.Query("ATTACH ':memory:' AS under_toy LINEAGE 'postgres://toy:5432'");

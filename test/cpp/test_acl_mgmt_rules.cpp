@@ -325,12 +325,14 @@ int main(int argc, char *argv[]) {
 		auto ran = con.Query("ACL ADMIN TOYKILL '0000'");
 		Check(!ran->HasError() && ran->RowCount() == 1 && !ran->Collection().GetValue(0, 0).GetValue<bool>(),
 		      "it runs: no such session - " + (ran->HasError() ? ran->GetError() : std::string("ok")));
-		auto batch = Compiled(con, "ACL ADMIN TOYKILL '1'; TOYKILL '2'");
-		Check(Has(batch, "acl_session_kill('1')") && Has(batch, "acl_session_kill('2')"),
-		      "a batch of the module's statements: " + batch);
-		auto with_acl = Compiled(con, "ACL ADMIN KILL SESSION 'a'; TOYKILL 'b'");
-		Check(Has(with_acl, "acl_session_kill('a')") && Has(with_acl, "acl_session_kill('b')"),
-		      "acl's statement and the module's in one batch: " + with_acl);
+		// a prefix covers one statement (spec 200 stage 4b): the module's and acl's, each under its own
+		auto second = Compiled(con, "ACL ADMIN TOYKILL '2'");
+		Check(Has(second, "acl_session_kill('2')"), "another of the module's statements: " + second);
+		auto with_acl = Compiled(con, "ACL ADMIN KILL SESSION 'a'");
+		Check(Has(with_acl, "acl_session_kill('a')"), "acl's statement beside the module's: " + with_acl);
+		auto batch = con.Query("ACL ADMIN TOYKILL '1'; TOYKILL '2'");
+		Check(batch->HasError() && Has(batch->GetError(), "covers one statement"),
+		      "a text of two is refused whole: " + ErrorOf(*batch));
 		auto acl_own = Compiled(con, "ACL ADMIN KILL SESSION 'x'");
 		Check(Has(acl_own, "acl_session_kill('x')"),
 		      "acl's own statement, after the refused registrations: " + acl_own);
@@ -386,8 +388,8 @@ int main(int argc, char *argv[]) {
 		Check(unknown->HasError() && Has(unknown->GetError(), "cannot authorize the management call"),
 		      "a call the platform's table does not know: " + ErrorOf(*unknown));
 		auto mixed = con.Query("ACL ADMIN TOYKILL '0000'; SELECT 1");
-		Check(mixed->HasError() && Has(mixed->GetError(), "mixing management statements and queries"),
-		      "a batch mixing it with a query: " + ErrorOf(*mixed));
+		Check(mixed->HasError() && Has(mixed->GetError(), "covers one statement"),
+		      "a text holding a query after it: " + ErrorOf(*mixed));
 	});
 
 	Scenario("the door and the batch tell its statement from a query", [&] {

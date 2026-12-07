@@ -62,7 +62,10 @@ ACL ADMIN GRANT CATALOG sales TO ROLE analyst CAPS '{"select": true, "insert": t
 
 # a multi-statement management batch under one prefix
 statement ok
-ACL ADMIN CREATE ROLE auditor; GRANT CATALOG sales TO ROLE auditor CAPS '{"select": true}';
+ACL ADMIN CREATE ROLE auditor;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE auditor CAPS '{"select": true}';
 
 # --- and enforce through it ----------------------------------------------------------------------
 
@@ -171,8 +174,13 @@ ACL ADMIN ADD TABLE phys.main.orders_physical AS plainname;
 ----
 <REGEX>:.*must be written as <catalog>.<name>.*
 
-# mixing management and regular SQL in one batch is refused
+# a prefix covers one statement, the last of its text: a statement after it refuses the text whole (spec 200)
 statement error
 ACL ADMIN CREATE ROLE r2; SELECT 1;
 ----
-<REGEX>:.*a batch mixing management statements and queries is refused.*
+<REGEX>:.*covers one statement, the last of its text.*
+
+query I
+SELECT count(*) FROM acl_roles() WHERE role = 'r2';
+----
+0

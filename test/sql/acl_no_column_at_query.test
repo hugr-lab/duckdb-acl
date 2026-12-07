@@ -28,7 +28,19 @@ statement ok
 SELECT acl_use_db('store', 'acl', true);
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE r; CREATE ROLE wr; CREATE ROLE d; CREATE ROLE e;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN CREATE ROLE wr;
+
+statement ok
+ACL ADMIN CREATE ROLE d;
+
+statement ok
+ACL ADMIN CREATE ROLE e;
 
 # `logs` declares no list (every source column); `wide` declares id. Spec 158: a catalog grant takes no list (a
 # catalog-wide `COLUMNS (id)` left r no column of logs) and an object grant names only what its object exposes, so r's
@@ -40,7 +52,10 @@ statement ok
 ACL ADMIN CREATE VIRTUAL TABLE c.wide AS phys.main.t COLUMNS (id);
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE r MAIN RLS 'true'; GRANT TABLE c.logs TO ROLE r COLUMNS (tag);
+ACL ADMIN GRANT CATALOG c TO ROLE r MAIN RLS 'true';
+
+statement ok
+ACL ADMIN GRANT TABLE c.logs TO ROLE r COLUMNS (tag);
 
 statement ok
 ACL ADMIN GRANT CATALOG c TO ROLE wr MAIN;
@@ -95,7 +110,10 @@ statement ok
 ACL ADMIN CREATE VIRTUAL TABLE c.drift AS phys.main.d;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE d MAIN; GRANT TABLE c.drift TO ROLE d COLUMNS (msg);
+ACL ADMIN GRANT CATALOG c TO ROLE d MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.drift TO ROLE d COLUMNS (msg);
 
 query I
 ACL ROLE "d" SELECT * FROM drift ORDER BY msg;
@@ -139,7 +157,10 @@ statement ok
 ACL ADMIN CREATE VIRTUAL TABLE c.ed AS phys.main.e COLUMNS (v AS vv);
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE e MAIN; GRANT TABLE c.ed TO ROLE e COLUMNS (vv);
+ACL ADMIN GRANT CATALOG c TO ROLE e MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.ed TO ROLE e COLUMNS (vv);
 
 statement ok
 ACL ROLE "e" DELETE FROM ed WHERE vv = 10;
@@ -272,7 +293,10 @@ d
 
 # a delete-only role is judged by the capability it holds; its finding replaces the item-by-item one
 statement ok
-ACL ADMIN CREATE ROLE w; GRANT CATALOG c TO ROLE w MAIN;
+ACL ADMIN CREATE ROLE w;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE w MAIN;
 
 statement ok
 CREATE TABLE phys.main.d2 (id INTEGER, msg VARCHAR);
@@ -293,7 +317,7 @@ grant_exposes_nothing
 
 # spec 158: the levels can no longer intersect to nothing - a catalog grant takes no COLUMNS
 statement error
-ACL ADMIN CREATE ROLE ix; GRANT CATALOG c TO ROLE ix MAIN COLUMNS (id);
+ACL ADMIN GRANT CATALOG c TO ROLE ix MAIN COLUMNS (id);
 ----
 a catalog grant takes no COLUMNS or MASK
 

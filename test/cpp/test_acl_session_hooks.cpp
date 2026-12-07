@@ -240,10 +240,10 @@ int main(int argc, char *argv[]) {
 			auto during = Scalar(con, "ACL SESSION '" + handle + "' SELECT session_probe()");
 			Check(during == id + "|session|u|" + ISSUER + "|1|1", "during: the session, whole (" + during + ")");
 			Check(Scalar(con, "SELECT session_probe()") == "none", "after: withdrawn");
-			// a batch: every statement of it runs under the session, and the last result says so
-			auto batch = Scalar(con, "ACL SESSION '" + handle + "' SELECT session_probe(); SELECT session_probe()");
-			Check(batch == during, "each statement of a batch (" + batch + ")");
-			Check(Scalar(con, "SELECT session_probe()") == "none", "after the batch: withdrawn");
+			// the next prefixed statement runs under the session again (a prefix covers one statement - spec 200)
+			auto again = Scalar(con, "ACL SESSION '" + handle + "' SELECT session_probe()");
+			Check(again == during, "each prefixed statement (" + again + ")");
+			Check(Scalar(con, "SELECT session_probe()") == "none", "after it: withdrawn");
 			// a statement that fails at execution still takes its session off the connection
 			auto failed = con.Query("ACL SESSION '" + handle +
 			                        "' SELECT session_probe(), CAST('x' || id AS INTEGER) "

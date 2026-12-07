@@ -90,6 +90,11 @@ private:
 	std::deque<uint64_t> decided_order;
 };
 
+//! spec 200 stage 4b: an ordinary connection parses with `acl` - the ACL prefix covering one statement, the management
+//! statements under it, ATTACH … LINEAGE - switched on as the connection opens (and, at load, on each one open); a
+//! connection owner who sets its grammar extensions names `acl` among them to keep reading prefixes
+void ActivateAclGrammar(ClientContext &context);
+
 //! Binds `context`'s connection to a door's session. Throws if the connection is bound already.
 void BindSession(ClientContext &context, const string &handle, const string &door,
                  const string &door_connection = string());

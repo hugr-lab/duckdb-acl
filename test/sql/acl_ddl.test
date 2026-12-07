@@ -261,10 +261,13 @@ SELECT count(*) FROM aclcat.acl.relations WHERE vname = 'vs.ghost';
 ----
 0
 
-# a batch keeps its order: each CREATE is followed by its own record, and a later failure does not
-# undo an earlier success (the batch is not one transaction)
+# each CREATE is followed by its own record, and a later failure does not undo an earlier success (one prefixed
+# statement each - spec 200)
+statement ok
+ACL ROLE "ingest" CREATE TABLE vs.first(id INTEGER);
+
 statement error
-ACL ROLE "ingest" CREATE TABLE vs.first(id INTEGER); CREATE TABLE vs.ghost(id INTEGER);
+ACL ROLE "ingest" CREATE TABLE vs.ghost(id INTEGER);
 ----
 <REGEX>:.*already exists.*
 

@@ -60,9 +60,11 @@ a statement reaches the node:
 
 ### 2. An ordinary connection
 
-- **`ACL ROLE "r" [CLAIMS (k = v, …)]`:** the trusted gateway's form may carry claims; they replace the role's default
+- **`ACL [CLAIMS (k = v, …)] ROLE "r"`:** the trusted gateway's form may carry claims; they replace the role's default
   claims of the same name, and RLS reads them by `acl_claim`. The gateway already chooses the role, so this is no new
-  degree of trust. `acl_bind_role(…, claims := …)` takes the same.
+  degree of trust. `acl_bind_role(…, claims := …)` takes the same. The claims stand BEFORE the role (found building
+  stage 4b): what follows the head is the client's text behind a gateway's `ACL ROLE "r" `, so `ROLE "r" CLAIMS (…)`
+  would let a client write the claims RLS reads.
 - **One prefix, one statement:** `AclPrefixedStatement <- 'ACL' AclPrincipal AclMarker* AclMode? Statement`, a choice
   of `TopLevelStatement` (not of `Statement`: never inside `PREPARE … AS`, `CREATE TABLE … AS`, `EXPLAIN`). `ACL ADMIN`
   and `ACL NATIVE` likewise cover one statement.
@@ -171,7 +173,7 @@ Each stage is a PR of its own, mergeable alone; the release can be cut after any
    - `ACL INGEST` is no text form anywhere (refused on an ordinary connection, a prefix on a bound one).
    - Left for stage 4: `USE SCHEMA` / `USE a.b.c` still become `SET` by the routing rules before the parse
      (`UseSchemaAsSet`); a client's own `TRACE` / `LINEAGE` markers are no statement of the bound grammar (the doors
-     carry them from headers and settings); `ACL ROLE "r" CLAIMS (…)` on an ordinary connection.
+     carry them from headers and settings); `ACL CLAIMS (…) ROLE "r"` on an ordinary connection.
 2. **The guards' carrier** (implemented): the marker below, `system.main.acl_guard('<keys>')`, in place of the comment at
    a text's end. `AttachGuardMarker` (acl_profile.cpp) puts it where the statement's node filters what it reads - a
    SELECT's WHERE (a set operation's first branch, a CTE's or a recursive CTE's body), an UPDATE's or a DELETE's
@@ -227,9 +229,54 @@ Each stage is a PR of its own, mergeable alone; the release can be cut after any
      as management (spec 117's mix refusal is the prefix's alone); `ACL NATIVE ACL NATIVE …` is duckdb's syntax error
      (a marker of ours stands before one statement of duckdb's); a management statement no rule reads is duckdb's
      syntax error there. Tests: `acl_bind_role.test` (the batch, the mix), the door e2e and the Flight e2e.
-   - **4b - an ordinary connection on its grammar, the override gone**: `acl` (a prefix covers one statement, the
-     last of its text); `ATTACH … LINEAGE`, `ACL ROLE … CLAIMS` as rules; the stock-quack drain fence in the
-     pre-optimize hook; the tests that write `ACL ADMIN a; b; c`.
+   - **4b - an ordinary connection on its grammar, the override gone** (implemented). No `parser_override` is
+     registered and `allow_parser_override_extension` is left as it is; `acl` (`AclOrdinaryGrammar`) is put on every
+     connection as it opens (`ActivateAclGrammar` from the profile callback, the open ones at load) and again after a
+     statement that cleared it (QueryEnd - a `RESET active_grammar_extensions` clears every extension); both grammars
+     are compiled once at load, so one that does not compile fails the load.
+     `TopLevelStatement <- AclTopStatement? (';'+ / EndOfInput)`, `AclTopStatement <- AclPrefixedTop /
+     AclAttachLineage / Statement`:
+     - `AclPrefixedTop <- 'ACL' AclPrincipal AclMarker* AclPrefixBody` (`AclPrincipal` adds `CLAIMS (k = v, …) ROLE
+       '<r>'` - the claims read as a role's, `ClaimItemsOf`; before the role, since what follows the head is the
+       client's text). `AclPrefixBody <- AclPrefixRead / AclPrefixUnread`:
+       `AclPrefixInner AclStatementEnd` (native, marked / bare management, USE's forms, `ATTACH … LINEAGE`, duckdb's
+       `Statement`; `AclStatementEnd` a zero-width terminal at `;` or the end), else `AclTailToken*` - so a text whose
+       head reads always matches, and no parse error hands it, prefix and all, to another extension's parser.
+     - **A prefix covers one statement, the last of its text** (`DecidePrefixedStatement`): another statement after it
+       refuses the text whole before any of it runs (it would run as whoever runs the text). The head's rules
+       (`HeadOf`: a quoted value written plainly, markers once, INGEST no text form) are judged there and audited.
+       What no rule read is read by duckdb's parser as its own text (`ReadUnreadRest`, `ParseOneStatement` - without
+       our grammar): a management statement refused in its form's words, `ACL NATIVE`'s statement (another
+       extension's included, spec 067), anything else its own syntax error, drawn against it. An unmarked statement
+       the management rules read but the routing rules call duckdb's is duckdb's (`RouteManagement`: `DROP FUNCTION
+       category CASCADE` drops a macro) - on a bound connection too. The decision is `Decide`, the one a binding's
+       statements take (the anonymous `ACL ADMIN` native unless management; the secrets service looked up only once
+       the capability is judged, the anonymous gateway's call reaching it as before).
+     - What duckdb writes on a statement after the parse: its text is the slice with the head. A CREATE carries its
+       text into the catalog (`info->sql`, `duckdb_tables().sql`), so a decided CREATE goes in a one-part
+       MultiStatement whose part keeps the text without the head - a token is written nowhere. `current_query()` under
+       a prefix answers the client's text (`AuditTrail::client_text`). An error is drawn under the statement's text,
+       its prefix included (like EXPLAIN's); on the lines a token or a session handle stands on the location is cut
+       (`SecretHeadLines` / `CutLocationOnLines` in QueryEnd).
+     - `AclAttachLineage <- AttachStatement 'LINEAGE' StringLiteral` (also inside `ACL NATIVE`): the identity judged
+       where read, the ATTACH then `acl_lineage_source(alias, identity)` as one MultiStatement (the ATTACH keeps the
+       marker in its text, where the hook reads it). An operator's batch is duckdb's: a statement is parsed when
+       duckdb reaches it, so the ATTACH before a statement that does not parse has run.
+     - Any other statement (`DecideTopStatement`): the profile's boundary note (spec 074), and the stock-quack drain
+       fence - a quack server's own drain of a client's stream while a door is open, recovered or refused (spec 042).
+     - Gone with the override: spec 017's switch (`allow_parser_override_extension` set to STRICT at load,
+       `RequireEnforcementEnabled`, the doors' STRICT check, `ParserOverrideMode`), `ReadAclPrefix`, `Prefixed`, the
+       text paths of the drain and of ATTACH … LINEAGE.
+     **Known limit:** a text duckdb's tokenizer refuses (an unclosed literal, comment or quoted name, `""`) - as one
+     that is not UTF-8 (spec 150) - is refused before any statement is read and drawn under the whole text, a prefix's
+     token or session handle included. The doors write no prefix into a text; `acl_session_sql` refuses such a text
+     before it composes (`RequireTokenizes`, drawn against the caller's text); a gateway composing `ACL TOKEN` itself
+     checks the client's text first (security.md's checklist).
+     Tests: the ~240 `ACL … a; b; c` blocks are one statement each (a refusal-batch kept whole where the batch was the
+     point - it is refused now for holding two); `acl_bind_role.test` (`CLAIMS … ROLE`, and claims after the role refused), `acl_prefix_grammar.test`
+     (one statement, the last of its text; `current_query()`; the drawn errors), `acl_session.test` (a token's line
+     cut), `acl_override_setting.test` (rewritten: the setting is no switch, the grammar comes back after a RESET),
+     `acl_lineage.test`, the C++ tests (`ExecEach` in `acl_test_util.hpp`).
 
 ## Open questions (to settle in this spec)
 
@@ -242,7 +289,7 @@ None left in the design; the build settles the rest.
 
 - A gateway that shares a connection sends one statement per call; one that binds a connection per user
   (`acl_bind_role`) keeps its batches.
-- Tests: about 240 lines in 39 files write `ACL ADMIN a; b; c` - one statement per prefix after this.
+- Tests: about 240 lines in 39 files wrote `ACL ADMIN a; b; c` - one statement per prefix since stage 4b.
 - The doors (both), hugr-node (its doors are acl's), the docs. Clients over the doors (acl-clients' JDBC driver, the
   DBeaver plugin, the console) send what they send today.
 

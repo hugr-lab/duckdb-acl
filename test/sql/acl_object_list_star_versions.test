@@ -37,7 +37,10 @@ statement ok
 SET GLOBAL acl_allow_anonymous_admin = true;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE m;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE ROLE m;
 
 statement ok
 ACL ADMIN GRANT CATALOG c TO ROLE m MAIN VERSIONS ANY;
@@ -60,7 +63,13 @@ ACL ROLE "m" SELECT * FROM ex AT (VERSION => 2);
 reads a column name twice
 
 statement ok
-ACL ADMIN CREATE ROLE pin; GRANT CATALOG c TO ROLE pin MAIN; GRANT TABLE c.ex TO ROLE pin VERSIONS AT (VERSION => 2) MASK (doc AS '***');
+ACL ADMIN CREATE ROLE pin;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE pin MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.ex TO ROLE pin VERSIONS AT (VERSION => 2) MASK (doc AS '***');
 
 statement error
 ACL ROLE "pin" SELECT * FROM ex;

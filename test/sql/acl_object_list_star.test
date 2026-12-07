@@ -26,10 +26,25 @@ statement ok
 SET GLOBAL acl_allow_anonymous_admin = true;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE a; CREATE ROLE m; CREATE ROLE r;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE a MAIN; GRANT CATALOG c TO ROLE m MAIN; GRANT CATALOG c TO ROLE r MAIN;
+ACL ADMIN CREATE ROLE a;
+
+statement ok
+ACL ADMIN CREATE ROLE m;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE a MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE m MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r MAIN;
 
 # --- the forms ---------------------------------------------------------------------------------------------------
 

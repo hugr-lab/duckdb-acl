@@ -5,6 +5,8 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/parser/parser.hpp"
 
 #include <functional>
 #include <iostream>
@@ -38,6 +40,35 @@ inline void Exec(duckdb::Connection &con, const std::string &sql) {
 	auto result = con.Query(sql);
 	if (result->HasError()) {
 		throw std::runtime_error("setup failed: " + sql + ": " + result->GetError());
+	}
+}
+
+//! A batch's statements as duckdb's tokenizer ends them (a `;` outside a literal or a comment), each trimmed
+inline std::vector<std::string> SplitStatements(const std::string &batch) {
+	std::vector<std::string> out;
+	duckdb::idx_t last = 0;
+	auto take = [&](duckdb::idx_t end) {
+		auto piece = batch.substr(last, end - last);
+		duckdb::StringUtil::Trim(piece);
+		if (!piece.empty()) {
+			out.push_back(piece);
+		}
+	};
+	for (auto &token : duckdb::Parser::Tokenize(batch)) {
+		if (token.type == duckdb::SimplifiedTokenType::SIMPLIFIED_TOKEN_OPERATOR && batch[token.start] == ';') {
+			take(token.start);
+			last = token.start + 1;
+		}
+	}
+	take(batch.size());
+	return out;
+}
+
+//! spec 200 stage 4b: a prefix covers one statement - `head` (`ACL ADMIN `) is written before each statement of
+//! `batch`, each run on its own; throws on the first failure, as Exec does
+inline void ExecEach(duckdb::Connection &con, const std::string &head, const std::string &batch) {
+	for (auto &statement : SplitStatements(batch)) {
+		Exec(con, head + statement);
 	}
 }
 

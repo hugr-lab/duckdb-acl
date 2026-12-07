@@ -53,13 +53,46 @@ statement ok
 SELECT acl_define_issuer('test/idp/rs', '{"url": "test/idp/rs", "client": {"audiences": ["api://acl-test"], "roles_from": ["roles"]}}');
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE VIRTUAL TABLE c.t AS lk.main.t; CREATE VIRTUAL SCHEMA c.raw AS lk.main;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.t AS lk.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.raw AS lk.main;
 
 statement ok
 ACL ADMIN CREATE VIRTUAL VIEW c.v AS 'SELECT * FROM lk.main.t';
 
 statement ok
-ACL ADMIN CREATE ROLE every; CREATE ROLE everyrls; CREATE ROLE plain; CREATE ROLE cur; CREATE ROLE pin; CREATE ROLE pinrls; CREATE ROLE win; CREATE ROLE old; CREATE ROLE analyst; CREATE ROLE auditor;
+ACL ADMIN CREATE ROLE every;
+
+statement ok
+ACL ADMIN CREATE ROLE everyrls;
+
+statement ok
+ACL ADMIN CREATE ROLE plain;
+
+statement ok
+ACL ADMIN CREATE ROLE cur;
+
+statement ok
+ACL ADMIN CREATE ROLE pin;
+
+statement ok
+ACL ADMIN CREATE ROLE pinrls;
+
+statement ok
+ACL ADMIN CREATE ROLE win;
+
+statement ok
+ACL ADMIN CREATE ROLE old;
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE ROLE auditor;
 
 statement ok
 ACL ADMIN GRANT CATALOG c TO ROLE every MAIN VERSIONS ANY;
@@ -68,16 +101,25 @@ statement ok
 ACL ADMIN GRANT CATALOG c TO ROLE plain MAIN;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE everyrls MAIN VERSIONS ANY; GRANT TABLE c.t TO ROLE everyrls RLS (region = 'eu');
+ACL ADMIN GRANT CATALOG c TO ROLE everyrls MAIN VERSIONS ANY;
+
+statement ok
+ACL ADMIN GRANT TABLE c.t TO ROLE everyrls RLS (region = 'eu');
 
 statement ok
 ACL ADMIN GRANT CATALOG c TO ROLE cur MAIN VERSIONS CURRENT;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE pin MAIN; GRANT TABLE c.t TO ROLE pin VERSIONS AT (VERSION => 2);
+ACL ADMIN GRANT CATALOG c TO ROLE pin MAIN;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE pinrls MAIN VERSIONS AT (VERSION => 3); GRANT TABLE c.t TO ROLE pinrls RLS (region = 'eu');
+ACL ADMIN GRANT TABLE c.t TO ROLE pin VERSIONS AT (VERSION => 2);
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE pinrls MAIN VERSIONS AT (VERSION => 3);
+
+statement ok
+ACL ADMIN GRANT TABLE c.t TO ROLE pinrls RLS (region = 'eu');
 
 statement ok
 ACL ADMIN GRANT CATALOG c TO ROLE win MAIN VERSIONS BETWEEN TIMESTAMP '2000-01-01' AND TIMESTAMP '2100-01-01';
@@ -270,7 +312,10 @@ admit different versions
 
 # an unstated clause is CURRENT where roles unite: beside a stated CURRENT it differs from nothing
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE analyst MAIN; GRANT CATALOG c TO ROLE auditor MAIN VERSIONS CURRENT;
+ACL ADMIN GRANT CATALOG c TO ROLE analyst MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE auditor MAIN VERSIONS CURRENT;
 
 query IT
 ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9ycyIsImF1ZCI6ImFwaTovL2FjbC10ZXN0IiwiZXhwIjo0MTAyNDQ0ODAwLCJzdWIiOiJ1MiIsInJvbGVzIjpbImFuYWx5c3QiLCJhdWRpdG9yIl0sInRpZCI6ImFjbWUifQ.SPf0FiV3Her6HFT4awngyv27bHcGkGga5ptlaaDVdjmX6Y2PgaXLHbpnXXdPO0XO52kqA5BnoomOItvUxZtwFL1sQamV95sd4XTbhjXlrwtpzXzwKE-xaQYNHYprOsRZtET3o2x_L9nGzqU0ziCnDDiMsMjF_PZ4FB84C89dKJJVkDUdGMIM6OFQo-6GYrOAvVR0c7zbYjKgfO6XMRx1X_i9uSebASQvX8tv6ryTJyaCb5h9H4ETBCiyJO0EnYd8n2r-t0wQUQNIL8dP96C7agt6xkEqfEHNubCBQjWt4Ay7IdtkIJPdMEVwDc_8mZOf6OrnFb3gibgpPqxzgNBiFA' SELECT * FROM t;
@@ -302,10 +347,16 @@ ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiO
 # every version won over a limited role whose slice differs: its slice read in history - audited (spec 146), beside the
 # union of columns of the same roles, each its own event
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE analyst MAIN VERSIONS CURRENT; GRANT TABLE c.t TO ROLE analyst RLS (region = 'us') COLUMNS (id);
+ACL ADMIN GRANT CATALOG c TO ROLE analyst MAIN VERSIONS CURRENT;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE auditor MAIN VERSIONS ANY; GRANT TABLE c.t TO ROLE auditor RLS (region = 'eu');
+ACL ADMIN GRANT TABLE c.t TO ROLE analyst RLS (region = 'us') COLUMNS (id);
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE auditor MAIN VERSIONS ANY;
+
+statement ok
+ACL ADMIN GRANT TABLE c.t TO ROLE auditor RLS (region = 'eu');
 
 query I
 ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9ycyIsImF1ZCI6ImFwaTovL2FjbC10ZXN0IiwiZXhwIjo0MTAyNDQ0ODAwLCJzdWIiOiJ1MiIsInJvbGVzIjpbImFuYWx5c3QiLCJhdWRpdG9yIl0sInRpZCI6ImFjbWUifQ.SPf0FiV3Her6HFT4awngyv27bHcGkGga5ptlaaDVdjmX6Y2PgaXLHbpnXXdPO0XO52kqA5BnoomOItvUxZtwFL1sQamV95sd4XTbhjXlrwtpzXzwKE-xaQYNHYprOsRZtET3o2x_L9nGzqU0ziCnDDiMsMjF_PZ4FB84C89dKJJVkDUdGMIM6OFQo-6GYrOAvVR0c7zbYjKgfO6XMRx1X_i9uSebASQvX8tv6ryTJyaCb5h9H4ETBCiyJO0EnYd8n2r-t0wQUQNIL8dP96C7agt6xkEqfEHNubCBQjWt4Ay7IdtkIJPdMEVwDc_8mZOf6OrnFb3gibgpPqxzgNBiFA' SELECT count(*) FROM t AT (VERSION => 3);
@@ -322,7 +373,10 @@ the union of roles analyst, auditor may show cells none of them reads: analyst's
 the union of roles analyst, auditor may show cells none of them reads: auditor's columns outside the lists read on analyst's rows
 
 statement ok
-ACL ADMIN REVOKE TABLE c.t FROM ROLE analyst; GRANT TABLE c.t TO ROLE auditor RLS (region = 'us');
+ACL ADMIN REVOKE TABLE c.t FROM ROLE analyst;
+
+statement ok
+ACL ADMIN GRANT TABLE c.t TO ROLE auditor RLS (region = 'us');
 
 query IT
 ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9ycyIsImF1ZCI6ImFwaTovL2FjbC10ZXN0IiwiZXhwIjo0MTAyNDQ0ODAwLCJzdWIiOiJ1MiIsInJvbGVzIjpbImFuYWx5c3QiLCJhdWRpdG9yIl0sInRpZCI6ImFjbWUifQ.SPf0FiV3Her6HFT4awngyv27bHcGkGga5ptlaaDVdjmX6Y2PgaXLHbpnXXdPO0XO52kqA5BnoomOItvUxZtwFL1sQamV95sd4XTbhjXlrwtpzXzwKE-xaQYNHYprOsRZtET3o2x_L9nGzqU0ziCnDDiMsMjF_PZ4FB84C89dKJJVkDUdGMIM6OFQo-6GYrOAvVR0c7zbYjKgfO6XMRx1X_i9uSebASQvX8tv6ryTJyaCb5h9H4ETBCiyJO0EnYd8n2r-t0wQUQNIL8dP96C7agt6xkEqfEHNubCBQjWt4Ay7IdtkIJPdMEVwDc_8mZOf6OrnFb3gibgpPqxzgNBiFA' SELECT * FROM t AT (VERSION => 2);
@@ -331,7 +385,13 @@ ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiO
 
 # a stored clause of the read that does not read back refuses the write too
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN VERSIONS AT (VERSION => 2); REVOKE TABLE c.t FROM ROLE auditor; GRANT CATALOG c TO ROLE auditor WITH (delete) MAIN;
+ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN VERSIONS AT (VERSION => 2);
+
+statement ok
+ACL ADMIN REVOKE TABLE c.t FROM ROLE auditor;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE auditor WITH (delete) MAIN;
 
 statement error
 ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9ycyIsImF1ZCI6ImFwaTovL2FjbC10ZXN0IiwiZXhwIjo0MTAyNDQ0ODAwLCJzdWIiOiJ1MiIsInJvbGVzIjpbImFuYWx5c3QiLCJhdWRpdG9yIl0sInRpZCI6ImFjbWUifQ.SPf0FiV3Her6HFT4awngyv27bHcGkGga5ptlaaDVdjmX6Y2PgaXLHbpnXXdPO0XO52kqA5BnoomOItvUxZtwFL1sQamV95sd4XTbhjXlrwtpzXzwKE-xaQYNHYprOsRZtET3o2x_L9nGzqU0ziCnDDiMsMjF_PZ4FB84C89dKJJVkDUdGMIM6OFQo-6GYrOAvVR0c7zbYjKgfO6XMRx1X_i9uSebASQvX8tv6ryTJyaCb5h9H4ETBCiyJO0EnYd8n2r-t0wQUQNIL8dP96C7agt6xkEqfEHNubCBQjWt4Ay7IdtkIJPdMEVwDc_8mZOf6OrnFb3gibgpPqxzgNBiFA' DELETE FROM t WHERE id = 2;
@@ -358,7 +418,10 @@ SELECT count(*) FROM lk.t;
 1
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE analyst MAIN; GRANT CATALOG c TO ROLE auditor MAIN;
+ACL ADMIN GRANT CATALOG c TO ROLE analyst MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE auditor MAIN;
 
 # --- an object grant states its own, else the catalog grant's; a rewrite of another part keeps them ---------------
 

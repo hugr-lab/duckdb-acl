@@ -212,28 +212,28 @@ ACL ROLE "reader" GRANT CATALOG sales TO ROLE reader WITH (select, manage);
 statement error
 ACL ROLE "pol" CREATE ROLE mixed_a; SELECT 1;
 ----
-<REGEX>:.*a batch mixing management statements and queries is refused.*
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 statement error
 ACL ROLE "pol" SELECT 1; CREATE ROLE mixed_b;
 ----
-<REGEX>:.*a batch mixing management statements and queries is refused.*
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 statement error
 ACL ROLE "pol" SELECT count(*) FROM orders; -- a comment; with a semicolon
 	GRANT CATALOG sales TO ROLE reader;
 ----
-<REGEX>:.*a batch mixing management statements and queries is refused.*
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 statement error
 ACL ROLE "pol" SELECT platform.create_role('mixed_c'); SELECT 1;
 ----
-<REGEX>:.*a batch mixing management statements and queries is refused.*
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 statement error
 ACL ROLE "pol" CREATE ROLE mixed_d; SELECT platform.create_role('mixed_e');
 ----
-<REGEX>:.*a batch mixing management statements and queries is refused.*
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 query I
 SELECT count(*) FROM store.acl.roles WHERE "role" LIKE 'mixed_%';
@@ -242,17 +242,23 @@ SELECT count(*) FROM store.acl.roles WHERE "role" LIKE 'mixed_%';
 
 # a batch of management statements runs whole; a batch of queries too - a phrase inside a literal is text
 statement ok
-ACL ROLE "pol" CREATE ROLE batch_a; CREATE ROLE batch_b;
+ACL ROLE "pol" CREATE ROLE batch_a;
+
+statement ok
+ACL ROLE "pol" CREATE ROLE batch_b;
 
 # a comment in front of a statement says nothing: the batch is still management, and still one kind
 statement ok
-ACL ROLE "pol" /* the onboarding */ CREATE ROLE commented_a; -- and one more
+ACL ROLE "pol" /* the onboarding */ CREATE ROLE commented_a;
+
+statement ok
+ACL ROLE "pol" /* the onboarding */ -- and one more
 	CREATE ROLE commented_b;
 
 statement error
 ACL ROLE "pol" /* a note */ CREATE ROLE commented_c; SELECT 1;
 ----
-<REGEX>:.*a batch mixing management statements and queries is refused.*
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 query T
 SELECT list("role" ORDER BY "role") FROM store.acl.roles WHERE "role" LIKE 'commented_%';
@@ -260,7 +266,10 @@ SELECT list("role" ORDER BY "role") FROM store.acl.roles WHERE "role" LIKE 'comm
 [commented_a, commented_b]
 
 statement ok
-ACL ROLE "pol" SELECT count(*) FROM orders WHERE tenant <> 'x; GRANT CATALOG sales TO ROLE reader'; SELECT 2;
+ACL ROLE "pol" SELECT count(*) FROM orders WHERE tenant <> 'x; GRANT CATALOG sales TO ROLE reader';
+
+statement ok
+ACL ROLE "pol" SELECT 2;
 
 query I
 SELECT count(*) FROM store.acl.roles WHERE "role" LIKE 'batch_%';

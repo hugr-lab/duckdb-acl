@@ -2,6 +2,8 @@
 #include "acl_grammar_util.hpp"
 #include "acl_binding.hpp"
 #include "acl_parser_override.hpp"
+#include "acl_admin_sql.hpp"
+#include "acl_lineage.hpp"
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
@@ -18,7 +20,9 @@
 #include "duckdb/parser/peg/tokenizer/parser_tokenizer.hpp"
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/attach_statement.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
+#include "duckdb/parser/statement/multi_statement.hpp"
 #include "duckdb/parser/token_iterator.hpp"
 
 #include <mutex>
@@ -63,7 +67,7 @@ struct PrefixParseData : ParserExtensionParseData {
 
 ParserExtensionPlanResult RefusePrefixPlan(ParserExtensionInfo *, ClientContext &,
                                            unique_ptr<ParserExtensionParseData>) {
-	throw BinderException("acl: a prefixed statement is planned only through the acl override (spec 150)");
+	throw BinderException("acl: a prefixed statement is planned only as acl decided it (spec 200)");
 }
 
 ParserExtension PrefixExtension() {
@@ -77,18 +81,22 @@ bool IsPrefixStatement(const SQLStatement &statement) {
 	       statement.Cast<ExtensionStatement>().extension.plan_function == RefusePrefixPlan;
 }
 
-// AclPrefixedStatement <- 'ACL' AclPrincipal AclMarker* AclMode? AclTail?
-arena_ptr<TransformResultValue> FinalizePrefix(PEGTransformer &transformer, ParseResult &parse_result) {
-	auto &list = parse_result.Cast<ListParseResult>();
-	auto data = make_uniq<PrefixParseData>();
-	// AclPrincipal <- AclPrincipalWord AclQuotedValue / 'ADMIN'
-	auto &principal = Strip(list.GetChild(1));
+//! The head's principal and markers (`AclPrincipal AclMarker*`) as the rules read them
+void ReadHeadParts(PEGTransformer &transformer, ParseResult &principal_result, ParseResult &markers_result,
+                   PrefixParseData &head) {
+	auto data = &head;
+	// AclPrincipal <- AclPrincipalClaims / AclPrincipalWord AclQuotedValue / AclPrincipalWord / 'ADMIN'
+	auto &principal = Strip(principal_result);
 	data->kind = KeywordOf(principal);
-	if (principal.type == ParseResultType::LIST) {
+	if (principal.Name() == "AclPrincipalClaims") {
+		// AclPrincipalClaims <- 'CLAIMS' AclClaimItems 'ROLE' AclQuotedValue
+		data->kind = "role";
+		data->value = ValueOf(transformer, principal.Cast<ListParseResult>().GetChild(3), data->value_offset);
+	} else if (principal.type == ParseResultType::LIST) {
 		data->value = ValueOf(transformer, principal.Cast<ListParseResult>().GetChild(1), data->value_offset);
 	}
 	vector<reference<ParseResult>> markers;
-	Collect(list.GetChild(2), markers);
+	Collect(markers_result, markers);
 	for (auto &marker_result : markers) {
 		auto &marker = Strip(marker_result.get()).Cast<ListParseResult>();
 		if (KeywordOf(marker) == "lineage") {
@@ -115,6 +123,13 @@ arena_ptr<TransformResultValue> FinalizePrefix(PEGTransformer &transformer, Pars
 		entry.value = ValueOf(transformer, marker.GetChild(1), entry.offset);
 		data->markers.push_back(std::move(entry));
 	}
+}
+
+// AclPrefixedStatement <- 'ACL' AclPrincipal AclMarker* AclMode? AclTail?
+arena_ptr<TransformResultValue> FinalizePrefix(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto data = make_uniq<PrefixParseData>();
+	ReadHeadParts(transformer, list.GetChild(1), list.GetChild(2), *data);
 	// AclMode <- 'ACL' AclNative?
 	auto &mode = list.Child<OptionalParseResult>(3);
 	if (mode.HasResult()) {
@@ -152,13 +167,15 @@ struct NativeParseData : ParserExtensionParseData {
 
 ParserExtensionPlanResult RefuseNativePlan(ParserExtensionInfo *, ClientContext &,
                                            unique_ptr<ParserExtensionParseData>) {
-	throw BinderException("acl: ACL NATIVE is planned only through the acl override (spec 200)");
+	throw BinderException("acl: ACL NATIVE is planned only as acl decided it (spec 200)");
 }
 
-// AclNativeStatement <- 'ACL' 'NATIVE' Statement
+ParseResult &Chosen(ParseResult &result);
+
+// AclNativeStatement <- 'ACL' 'NATIVE' AclNativeInner
 arena_ptr<TransformResultValue> FinalizeNative(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
-	auto &inner = list.GetChild(2);
+	auto &inner = Chosen(list.GetChild(2)); // AclNativeInner <- AclAttachLineage / Statement
 	auto data = make_uniq<NativeParseData>();
 	data->statement = transformer.Transform<unique_ptr<SQLStatement>>(inner);
 	// its text: from its first token to where duckdb ends the statement - its `;` and what follows up to the next one
@@ -178,7 +195,7 @@ arena_ptr<TransformResultValue> FinalizeNative(PEGTransformer &transformer, Pars
 
 //! spec 200 stage 4: the text duckdb gives the statement it is reading (ParseIterator / Parser::ParseQuery): from where
 //! the statement before it ended to past its own terminators, the last to the end of the text
-string StatementSlice(const TokenIterator &tokens, optional_idx offset) {
+string StatementSlice(const TokenIterator &tokens, optional_idx offset, idx_t *start_out = nullptr) {
 	auto source = tokens.Source();
 	if (!source || !offset.IsValid()) {
 		throw InternalException("acl: a statement read with no text");
@@ -190,6 +207,9 @@ string StatementSlice(const TokenIterator &tokens, optional_idx offset) {
 		start = before.offset + before.length;
 	}
 	idx_t end = tokens.AtEnd() ? source->size() : tokens.ConsumedEndOffset();
+	if (start_out) {
+		*start_out = start;
+	}
 	return source->substr(start, end - start);
 }
 
@@ -223,13 +243,251 @@ arena_ptr<TransformResultValue> FinalizeBoundStatement(PEGTransformer &transform
 	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(statement));
 }
 
+bool TryKindOf(const string &word, GrammarPrefix::Kind &kind);
+
+//! spec 200 stage 4b: where a statement ends - its `;` or the end of the text - matched without taking it
+class AclStatementEndMatcher : public AtomicMatcher {
+public:
+	static constexpr MatcherType TYPE = MatcherType::CUSTOM;
+
+	AclStatementEndMatcher() : AtomicMatcher(TYPE) {
+	}
+
+	MatcherResult MatchAtomic(MatchState &state) const override {
+		auto current = state.token_iterator.Current();
+		if (current && current->type != TokenType::TERMINATOR && current->type != TokenType::END_OF_INPUT &&
+		    current->type != TokenType::END_OF_INPUT_AUTOCOMPLETE) {
+			return MatcherResult::Failure();
+		}
+		return state.AllocateParseResult<EndOfInputParseResult>();
+	}
+
+	SuggestionType AddSuggestionInternal(MatchState &) const override {
+		return SuggestionType::OPTIONAL;
+	}
+
+	string ToString() const override {
+		return "AclStatementEnd";
+	}
+};
+
+//! The alternative a choice rule of ours took (`AclTopStatement`, `AclPrefixInner`, `AclPrefixBody`, `AclNativeInner`):
+//! through its choice and the list of one part the rule makes of it - never into a rule with a transform of its own
+ParseResult &Chosen(ParseResult &result) {
+	reference<ParseResult> node = result;
+	while (true) {
+		auto &current = node.get();
+		if (current.type == ParseResultType::CHOICE) {
+			node = current.Cast<ChoiceParseResult>().GetResult();
+			continue;
+		}
+		auto name = current.Name();
+		if (current.type == ParseResultType::LIST && current.Cast<ListParseResult>().GetChildren().size() == 1 &&
+		    (name == "AclTopStatement" || name == "AclPrefixInner" || name == "AclPrefixBody" ||
+		     name == "AclNativeInner")) {
+			node = current.Cast<ListParseResult>().GetChild(0);
+			continue;
+		}
+		return current;
+	}
+}
+
+//! The statement a choice rule of ours took, transformed
+unique_ptr<SQLStatement> TransformChosen(PEGTransformer &transformer, ParseResult &result) {
+	auto &node = Chosen(result);
+	auto statement = transformer.Transform<unique_ptr<SQLStatement>>(node);
+	if (!transformer.pivot_entries.empty()) {
+		// an implicit PIVOT's ENUM steps are decided with it, never added after the decision (they read its source)
+		statement = transformer.CreatePivotStatement(std::move(statement));
+		transformer.pivot_entries.clear();
+	}
+	if (!transformer.named_parameter_map.empty()) {
+		statement->named_param_map = transformer.named_parameter_map;
+	}
+	return statement;
+}
+
+// AclAttachLineage <- AttachStatement 'LINEAGE' StringLiteral (spec 112 §9): the ATTACH, then the identity declared
+// for its alias - one query, so the declaration is made only when the ATTACH was. The identity is judged here, before
+// anything runs; the ATTACH keeps the marker in its text, where the lineage hook reads it back (its NAMESPACE event
+// names the source as itself)
+arena_ptr<TransformResultValue> FinalizeAttachLineage(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto attach = transformer.Transform<unique_ptr<SQLStatement>>(list.GetChild(0));
+	auto &tokens = transformer.token_iterator;
+	auto source = tokens.Source();
+	auto &literal = list.GetChild(2);
+	auto offset = literal.GetOffset();
+	auto index = offset.IsValid() ? TokenIndexAt(tokens, offset.GetIndex()) : optional_idx();
+	auto identity = transformer.Transform<string>(literal);
+	if (!source || !index.IsValid() || !WrittenPlainly(*source, tokens.GetToken(index.GetIndex()), identity) ||
+	    tokens.GetToken(index.GetIndex()).text[0] != '\'') {
+		throw BinderException("ATTACH … LINEAGE: the identity is one plain '…' literal");
+	}
+	if (!attach || attach->type != StatementType::ATTACH_STATEMENT) {
+		throw BinderException("LINEAGE '<identity>' ends an ATTACH statement");
+	}
+	if (transformer.options.context) {
+		auto &config = ClientConfig::GetConfig(*transformer.options.context);
+		if (config.connected_grammar || config.current_dialect) {
+			throw BinderException("ATTACH … LINEAGE is read by duckdb's own grammar - DISCONNECT, or RESET "
+			                      "current_dialect");
+		}
+	}
+	auto alias = attach->Cast<AttachStatement>().info->name.GetIdentifierName();
+	if (alias.empty()) {
+		throw BinderException("ATTACH … LINEAGE names the source it describes: write AS <alias>");
+	}
+	StringUtil::Trim(identity);
+	if (identity.empty()) {
+		throw BinderException("ATTACH … LINEAGE: the identity is empty - leave LINEAGE out instead");
+	}
+	auto refusal = LineageIdentityRefusal(identity);
+	if (!refusal.empty()) {
+		throw BinderException("ATTACH … LINEAGE: %s", refusal);
+	}
+	attach->query = StatementSlice(tokens, parse_result.GetOffset());
+	auto multi = make_uniq<MultiStatement>();
+	multi->statements.push_back(std::move(attach));
+	auto call = MakeAdminCall("acl_lineage_source", {Value(alias), Value(identity)});
+	call->query = call->ToString();
+	multi->statements.push_back(std::move(call));
+	unique_ptr<SQLStatement> result = std::move(multi);
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(result));
+}
+
+//! spec 200 stage 4b: the head of a prefixed statement, held to the prefix's rules where they are the rules' - a value
+//! one plain quoted literal (a token joined across a line break, an escape string or a bare name never stands for it),
+//! never empty
+GrammarPrefix HeadOf(PEGTransformer &transformer, ListParseResult &list) {
+	PrefixParseData data;
+	ReadHeadParts(transformer, list.GetChild(1), list.GetChild(2), data);
+	auto &tokens = transformer.token_iterator;
+	auto source = tokens.Source();
+	GrammarPrefix out;
+	if (!source || !TryKindOf(data.kind, out.kind)) {
+		throw ParserException("acl_rewrite: the ACL prefix does not parse");
+	}
+	auto require_plain = [&](const optional_idx &offset, const string &value, const string &what) {
+		auto index = offset.IsValid() ? TokenIndexAt(tokens, offset.GetIndex()) : optional_idx();
+		if (!index.IsValid() || !WrittenPlainly(*source, tokens.GetToken(index.GetIndex()), value)) {
+			throw ParserException("acl_rewrite: ACL %s requires a quoted value, written as one plain literal", what);
+		}
+	};
+	if (out.kind != GrammarPrefix::Kind::ADMIN) {
+		// a principal's value is a quoted token - said in the words a client knows
+		auto index = data.value_offset.IsValid() ? TokenIndexAt(tokens, data.value_offset.GetIndex()) : optional_idx();
+		auto &written = index.IsValid() ? tokens.GetToken(index.GetIndex()).text : data.value;
+		if (written.empty() || (written[0] != '\'' && written[0] != '"')) {
+			if (out.kind == GrammarPrefix::Kind::INGEST) {
+				throw ParserException("acl_rewrite: ACL INGEST requires a quoted session handle");
+			}
+			throw ParserException("acl_rewrite: ACL %s requires a quoted value", StringUtil::Upper(data.kind));
+		}
+		require_plain(data.value_offset, data.value, StringUtil::Upper(data.kind));
+		if (data.value.empty()) {
+			throw ParserException("acl_rewrite: ACL %s requires a value", StringUtil::Upper(data.kind));
+		}
+		out.value = data.value;
+	}
+	auto &principal = Strip(list.GetChild(1));
+	if (principal.Name() == "AclPrincipalClaims") {
+		// AclPrincipalClaims <- 'CLAIMS' AclClaimItems 'ROLE' AclQuotedValue
+		out.claims = ClaimItemsOf(transformer, principal.Cast<ListParseResult>().GetChild(1));
+	}
+	for (auto &marker : data.markers) {
+		require_plain(marker.offset, marker.value, MarkerWords(marker.kind));
+		out.markers.push_back(GrammarPrefix::Marker {marker.kind, marker.value});
+	}
+	out.lineage_written = data.lineage_written;
+	return out;
+}
+
+// AclPrefixedTop <- 'ACL' AclPrincipal AclMarker* AclPrefixBody
+//   AclPrefixBody <- AclPrefixRead / AclPrefixUnread, AclPrefixRead <- AclPrefixInner AclStatementEnd,
+//   AclPrefixUnread <- AclTailToken* (a statement no rule reads: refused in its own words, never another parser's)
+arena_ptr<TransformResultValue> FinalizePrefixedTop(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto &tokens = transformer.token_iterator;
+	auto source = tokens.Source();
+	idx_t slice_start = 0;
+	auto text = StatementSlice(tokens, parse_result.GetOffset(), &slice_start);
+	PrefixedRead read;
+	read.text = text;
+	// one prefix covers one statement - the last of its text: a statement after it would run as whoever runs the
+	// text, so a prefixed text is refused whole before anything of it is decided
+	read.more_statements = tokens.HasMoreStatements();
+	try {
+		read.head = HeadOf(transformer, list);
+	} catch (std::exception &ex) {
+		// a head that does not read is a refusal too, audited as one where the statement is decided
+		read.head_refusal = ErrorData(ex).RawMessage();
+	}
+	reference<ParseResult> body = Chosen(list.GetChild(3));
+	// what follows the head starts past its last token and the whitespace after it - a comment there is the client's
+	auto rest_from = [&](idx_t first_offset) {
+		auto first = grammar::FirstTokenFrom(tokens, first_offset);
+		idx_t at = first_offset;
+		if (first > 0 && source) {
+			auto &last = tokens.GetToken(first - 1);
+			at = last.offset + last.length;
+			while (at < first_offset && StringUtil::CharacterIsSpace((*source)[at])) {
+				at++;
+			}
+		}
+		return at - slice_start;
+	};
+	if (body.get().Name() == "AclPrefixRead") {
+		auto &inner = Chosen(body.get().Cast<ListParseResult>().GetChild(0));
+		if (inner.GetOffset().IsValid()) {
+			read.rest_offset = rest_from(inner.GetOffset().GetIndex());
+		}
+		if (!read.more_statements) {
+			read.statement = TransformChosen(transformer, inner);
+		}
+	} else {
+		vector<reference<ParseResult>> rest;
+		reference<ParseResult> unread = body;
+		if (unread.get().type == ParseResultType::LIST &&
+		    unread.get().Cast<ListParseResult>().GetChildren().size() == 1) {
+			unread = unread.get().Cast<ListParseResult>().GetChild(0); // AclPrefixUnread <- AclTailToken*
+		}
+		Collect(unread.get(), rest);
+		if (!rest.empty() && source && rest.front().get().GetOffset().IsValid() &&
+		    rest.back().get().GetOffset().IsValid() && rest.back().get().GetLength().IsValid()) {
+			auto start = rest.front().get().GetOffset().GetIndex();
+			auto end = rest.back().get().GetOffset().GetIndex() + rest.back().get().GetLength().GetIndex();
+			read.rest = source->substr(start, end - start);
+			read.rest_offset = rest_from(start);
+		} else {
+			read.rest_offset = text.size();
+		}
+	}
+	auto statement = DecidePrefixedStatement(transformer.options, std::move(read));
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(statement));
+}
+
+// AclTopStatement <- AclPrefixedTop / AclAttachLineage / Statement
+arena_ptr<TransformResultValue> FinalizeTopStatement(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &node = Chosen(parse_result);
+	auto name = node.Name();
+	auto statement = transformer.Transform<unique_ptr<SQLStatement>>(node);
+	if (name == "AclPrefixedTop" || name == "AclAttachLineage") {
+		return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(statement));
+	}
+	// duckdb's own statement: the one thing done to it is a quack server's drain while a door is open (spec 043)
+	auto text = StatementSlice(transformer.token_iterator, parse_result.GetOffset());
+	statement = DecideTopStatement(transformer.options, std::move(statement), text);
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(statement));
+}
+
 //! The rules. The override's variant passes the rest through as tokens - it is parsed as its own text
 //! afterwards, by whatever reads that mode - the registered one (completion only) offers a statement, and a bound
 //! connection's (spec 200) reads the prefix as a statement - which it refuses by its type - beside `ACL NATIVE
 //! <statement>` (the management statements are MakeMgmtStatementsGrammar's)
 class AclPrefixGrammar final : public GrammarExtension {
 public:
-	enum class Mode : uint8_t { OVERRIDE_HEAD, COMPLETION, BOUND };
+	enum class Mode : uint8_t { BOUND, ORDINARY };
 	AclPrefixGrammar(string name, Mode mode_p)
 	    : GrammarExtension(std::move(name), "acl: the ACL prefix (spec 150)"), mode(mode_p) {
 	}
@@ -238,21 +496,20 @@ public:
 		vector<GrammarChange> changes;
 		changes.push_back(GrammarChange::AddRule(
 		    "AclPrefixedStatement <- 'ACL' AclPrincipal AclMarker* AclMode? AclTail?", grammar::Start<FinalizePrefix>));
-		changes.push_back(GrammarChange::AddRule("AclPrincipal <- AclPrincipalWord AclQuotedValue / 'ADMIN'"));
+		// spec 200: `ACL CLAIMS (k = v, …) ROLE "r"` - the gateway's role and the claims it chose, BEFORE the role:
+		// what follows the head is the client's text behind a gateway's `ACL ROLE "r" `, so claims there would be the
+		// client's
+		changes.push_back(GrammarChange::AddRule(
+		    mode == Mode::ORDINARY
+		        ? "AclPrincipal <- AclPrincipalClaims / AclPrincipalWord AclQuotedValue / AclPrincipalWord / 'ADMIN'"
+		        : "AclPrincipal <- AclPrincipalWord AclQuotedValue / 'ADMIN'"));
 		changes.push_back(GrammarChange::AddRule("AclPrincipalWord <- 'ROLE' / 'TOKEN' / 'SESSION' / 'INGEST'"));
-		if (mode != Mode::BOUND) {
-			// a value is quoted text, '…' or "…" (the reader refuses anything but one literal written plainly); the
-			// value itself is no keyword to offer (a bound connection's grammar has the management rules' own)
-			changes.push_back(GrammarChange::AddRule("AclQuotedValue <- StringLiteral / Identifier", nullptr,
-			                                         /*suppress_suggestions=*/true));
-		}
 		AddPrefixMarkerRules(changes);
 		if (mode == Mode::BOUND) {
 			// spec 200 stage 4: every top-level statement of a bound connection is read through our rule, decided
 			// when duckdb reaches it; a statement nested in another (EXPLAIN's, PREPARE's) is that statement's
 			changes.push_back(GrammarChange::AddRule("AclTail <- Statement"));
-			changes.push_back(GrammarChange::AddRule("AclNativeStatement <- 'ACL' 'NATIVE' Statement",
-			                                         grammar::Start<FinalizeNative>));
+			AddNativeRules(changes);
 			changes.push_back(GrammarChange::AddRule(
 			    "AclBoundStatement <- AclPrefixedStatement / AclNativeStatement / AclMarkedMgmtStatement / "
 			    "AclMgmtStatement / AclUseSchemaStatement / AclUseLongStatement / Statement",
@@ -261,21 +518,43 @@ public:
 			    GrammarChange::ReplaceRule("TopLevelStatement <- AclBoundStatement? (';'+ / EndOfInput)"));
 			return changes;
 		}
-		if (mode == Mode::OVERRIDE_HEAD) {
-			// any token up to the statement's end, the way duckdb's own passthrough dialect matches one
-			changes.push_back(GrammarChange::AddRule("AclTailToken <- Identifier"));
-			changes.push_back(GrammarChange::AddTerminalRuleOverride(
-			    "AclTailToken",
-			    [](const PEGKeywordHelper &) -> unique_ptr<Matcher> { return make_uniq<PassthroughTokenMatcher>(); }));
-			changes.push_back(GrammarChange::AddRule("AclTail <- AclTailToken+"));
-		} else {
+		if (mode == Mode::ORDINARY) {
+			// spec 200 stage 4b: each top-level statement of an ordinary connection is read through our rule: a prefix
+			// covers one statement - a top-level one, never one inside EXPLAIN / PREPARE / CREATE TABLE AS - decided
+			// when duckdb reaches it; any other statement is duckdb's own
+			changes.push_back(
+			    GrammarChange::AddRule("AclPrincipalClaims <- 'CLAIMS' AclClaimItems 'ROLE' AclQuotedValue"));
 			changes.push_back(GrammarChange::AddRule("AclTail <- Statement"));
+			AddNativeRules(changes);
+			changes.push_back(GrammarChange::AddRule(
+			    "AclPrefixInner <- AclNativeStatement / AclMarkedMgmtStatement / AclMgmtStatement / "
+			    "AclUseSchemaStatement / AclUseLongStatement / AclAttachLineage / Statement"));
+			changes.push_back(GrammarChange::AddRule("AclStatementEnd <- Identifier"));
+			changes.push_back(GrammarChange::AddTerminalRuleOverride(
+			    "AclStatementEnd",
+			    [](const PEGKeywordHelper &) -> unique_ptr<Matcher> { return make_uniq<AclStatementEndMatcher>(); }));
+			changes.push_back(GrammarChange::AddRule("AclPrefixRead <- AclPrefixInner AclStatementEnd"));
+			changes.push_back(GrammarChange::AddRule("AclPrefixUnread <- AclTailToken*"));
+			changes.push_back(GrammarChange::AddRule("AclPrefixBody <- AclPrefixRead / AclPrefixUnread"));
+			changes.push_back(GrammarChange::AddRule("AclPrefixedTop <- 'ACL' AclPrincipal AclMarker* AclPrefixBody",
+			                                         grammar::Start<FinalizePrefixedTop>));
+			changes.push_back(GrammarChange::AddRule("AclTopStatement <- AclPrefixedTop / AclAttachLineage / Statement",
+			                                         grammar::Start<FinalizeTopStatement>));
+			changes.push_back(GrammarChange::ReplaceRule("TopLevelStatement <- AclTopStatement? (';'+ / EndOfInput)"));
 		}
-		changes.push_back(GrammarChange::PrependChoice("Statement", "AclPrefixedStatement"));
 		return changes;
 	}
 
 private:
+	//! `ACL NATIVE <statement>` - duckdb's, or an ATTACH naming its source's lineage identity (spec 112 §9)
+	static void AddNativeRules(vector<GrammarChange> &changes) {
+		changes.push_back(GrammarChange::AddRule("AclNativeStatement <- 'ACL' 'NATIVE' AclNativeInner",
+		                                         grammar::Start<FinalizeNative>));
+		changes.push_back(GrammarChange::AddRule("AclNativeInner <- AclAttachLineage / Statement"));
+		changes.push_back(GrammarChange::AddRule("AclAttachLineage <- AttachStatement 'LINEAGE' StringLiteral",
+		                                         grammar::Start<FinalizeAttachLineage>));
+	}
+
 	Mode mode;
 };
 
@@ -290,6 +569,30 @@ public:
 
 	vector<GrammarChange> GetChanges() const override {
 		NoteMgmtGrammarCompiled(); // the modules' rules are in it: a registration after this is refused
+		auto changes = management->GetChanges();
+		for (auto &change : prefix.GetChanges()) {
+			changes.push_back(change);
+		}
+		return changes;
+	}
+
+private:
+	AclPrefixGrammar prefix;
+	shared_ptr<GrammarExtension> management;
+};
+
+//! spec 200 stage 4b: the grammar every ordinary connection parses with (`acl`, switched on when it opens) - a prefix
+//! covering one top-level statement, the management statements under it, ATTACH … LINEAGE; duckdb's statements as they
+//! are
+class AclOrdinaryGrammar final : public GrammarExtension {
+public:
+	AclOrdinaryGrammar()
+	    : GrammarExtension("acl", "acl: the ACL prefix, one statement each (spec 200)"),
+	      prefix("acl_ordinary_prefix", AclPrefixGrammar::Mode::ORDINARY), management(MakeMgmtStatementsGrammar()) {
+	}
+
+	vector<GrammarChange> GetChanges() const override {
+		NoteMgmtGrammarCompiled();
 		auto changes = management->GetChanges();
 		for (auto &change : prefix.GetChanges()) {
 			changes.push_back(change);
@@ -362,11 +665,8 @@ const char *MarkerWords(GrammarPrefix::MarkerKind kind) {
 }
 
 struct AclGrammarCache::Impl {
-	//! what the override parses with, never registered; and what a connection may switch on
-	shared_ptr<AclPrefixGrammar> grammar =
-	    make_shared_ptr<AclPrefixGrammar>("acl_prefix_head", AclPrefixGrammar::Mode::OVERRIDE_HEAD);
-	shared_ptr<AclPrefixGrammar> registered =
-	    make_shared_ptr<AclPrefixGrammar>("acl", AclPrefixGrammar::Mode::COMPLETION);
+	//! spec 200 stage 4b: every ordinary connection's grammar (`acl`)
+	shared_ptr<GrammarExtension> registered = make_shared_ptr<AclOrdinaryGrammar>();
 	//! spec 200: a bound connection's statements - the prefix (refused by its type), ACL NATIVE, the management
 	//! statements - beside duckdb's own, compiled per set of the connection's grammar extensions
 	shared_ptr<GrammarExtension> bound = make_shared_ptr<AclBoundGrammar>();
@@ -381,39 +681,6 @@ struct AclGrammarCache::Impl {
 	shared_ptr<GrammarExtension> forms = MakeRouteGrammar(true);
 	shared_ptr<CompiledGrammar> forms_compiled;
 	std::mutex lock;
-	//! the caller's grammar extensions, in order -> the grammar compiled with ours behind them
-	vector<pair<vector<string>, shared_ptr<CompiledGrammar>>> compiled;
-	static constexpr idx_t MAX_COMPILED = 16;
-
-	shared_ptr<CompiledGrammar> For(optional_ptr<ClientContext> context) {
-		vector<string> names;
-		vector<reference<GrammarExtension>> extensions;
-		if (context) {
-			auto &config = ClientConfig::GetConfig(*context);
-			auto &callbacks = ExtensionCallbackManager::Get(*context);
-			for (auto &name : config.active_grammar_extensions) {
-				auto extension = callbacks.FindGrammarExtension(name);
-				// the registered rules are ours: the override's own take their place
-				if (extension && extension->Name() != registered->Name() && extension->Name() != bound->Name()) {
-					names.push_back(extension->Name());
-					extensions.emplace_back(*extension);
-				}
-			}
-		}
-		extensions.emplace_back(*grammar);
-		std::lock_guard<std::mutex> guard(lock);
-		for (auto &entry : compiled) {
-			if (entry.first == names) {
-				return entry.second;
-			}
-		}
-		auto result = CompiledGrammar::Create(extensions);
-		if (compiled.size() >= MAX_COMPILED) {
-			compiled.erase(compiled.begin());
-		}
-		compiled.emplace_back(std::move(names), result);
-		return result;
-	}
 };
 
 AclGrammarCache::AclGrammarCache() : impl(make_uniq<Impl>()) {
@@ -451,6 +718,15 @@ unique_ptr<SQLStatement> TakeNativeStatement(SQLStatement &statement) {
 		inner->Cast<CreateStatement>().info->sql = inner->query;
 	}
 	return inner;
+}
+
+unique_ptr<SQLStatement> MakeNativeStatement(unique_ptr<SQLStatement> statement, string text) {
+	auto data = make_uniq<NativeParseData>();
+	data->statement = std::move(statement);
+	data->text = std::move(text);
+	ParserExtension extension;
+	extension.plan_function = RefuseNativePlan;
+	return make_uniq<ExtensionStatement>(std::move(extension), std::move(data));
 }
 
 shared_ptr<CompiledGrammar> AclGrammarCache::ManagementGrammar() {
@@ -495,138 +771,6 @@ shared_ptr<CompiledGrammar> AclGrammarCache::FormsGrammar() {
 
 StatementForm AclGrammarCache::FormOf(const string &text) {
 	return ReadStatementForm(FormsGrammar(), text);
-}
-
-bool AclGrammarCache::ReadPrefix(const string &query, const ParserOptions &options, GrammarPrefix &out) {
-	auto context = options.context;
-	ParserOptions inner = options;
-	inner.parser_override_setting = AllowParserOverride::DEFAULT_OVERRIDE;
-	inner.compiled_grammar = impl->For(context);
-	auto tokenize = [&](const string &text) {
-		auto owned = make_uniq<vector<MatcherToken>>();
-		ParserTokenizerBehavior behavior(text);
-		inner.compiled_grammar->GetTokenizer().TokenizeInput(behavior);
-		*owned = std::move(behavior.tokens); // duckdb 2.0.1: the behavior owns its tokens
-		return owned;
-	};
-	unique_ptr<vector<MatcherToken>> owned;
-	try {
-		owned = tokenize(query);
-	} catch (ParserException &ex) {
-		// a text duckdb's tokenizer refuses past the head is the rest's to report, where its mode reads it - after
-		// the principal is judged, and under ACL NATIVE by whichever parser it reaches (spec 067): the head is read
-		// from the text before the refusal. One inside the head leaves a head that does not read.
-		ErrorData error(ex);
-		auto entry = error.ExtraInfo().find("position");
-		idx_t at = 0;
-		if (entry == error.ExtraInfo().end() || !TryCast::Operation(string_t(entry->second), at, false) || at == 0 ||
-		    at > query.size()) {
-			throw;
-		}
-		owned = tokenize(query.substr(0, at));
-	}
-	TokenIterator tokens(std::move(owned));
-	if (!StartsWithPrefix(tokens)) {
-		return false;
-	}
-	if (context) {
-		auto &config = ClientConfig::GetConfig(*context);
-		if (config.connected_grammar || config.current_dialect) {
-			// a grammar of the connection owner's choosing: nothing of ours can be added to it, and nothing
-			// there runs as a principal
-			throw ParserException("acl_rewrite: an ACL prefix is refused on a CONNECT-ed connection or under a "
-			                      "dialect - DISCONNECT, or RESET current_dialect");
-		}
-	}
-	// a principal's value must follow its kind as a quoted token - said here, in the words a client knows, rather than
-	// as the rule's syntax error at whatever came instead
-	TryKindOf(tokens.GetToken(1).text, out.kind);
-	auto kind_word = StringUtil::Lower(tokens.GetToken(1).text);
-	if (out.kind != GrammarPrefix::Kind::ADMIN) {
-		auto value_quoted = tokens.Size() > 2 && !tokens.GetToken(2).text.empty() &&
-		                    (tokens.GetToken(2).text[0] == '\'' || tokens.GetToken(2).text[0] == '"');
-		if (!value_quoted) {
-			if (kind_word == "ingest") {
-				throw ParserException("acl_rewrite: ACL INGEST requires a quoted session handle");
-			}
-			throw ParserException("acl_rewrite: ACL %s requires a quoted value", StringUtil::Upper(kind_word));
-		}
-	}
-	// the head and the rest of its statement, passed through; the statements after it are the rest's
-	TokenIterator cursor(tokens);
-	Parser parser(inner);
-	unique_ptr<SQLStatement> statement;
-	try {
-		statement = parser.ParseTopLevelStatement(cursor);
-	} catch (ParserException &) {
-		// never the parser's own message: it draws the text - a token, a session handle - under its caret
-		throw ParserException("acl_rewrite: the ACL prefix does not parse");
-	}
-	if (!statement || !IsPrefixStatement(*statement)) {
-		throw ParserException("acl_rewrite: the ACL prefix does not parse");
-	}
-	auto &data = statement->Cast<ExtensionStatement>().parse_data->Cast<PrefixParseData>();
-	auto require_plain = [&](const optional_idx &offset, const string &value, const string &what) {
-		auto index = offset.IsValid() ? TokenIndexAt(tokens, offset.GetIndex()) : optional_idx();
-		if (!index.IsValid() || !WrittenPlainly(query, tokens.GetToken(index.GetIndex()), value)) {
-			throw ParserException("acl_rewrite: ACL %s requires a quoted value, written as one plain literal", what);
-		}
-	};
-	if (out.kind != GrammarPrefix::Kind::ADMIN) {
-		require_plain(data.value_offset, data.value, StringUtil::Upper(data.kind));
-		if (data.value.empty()) {
-			throw ParserException("acl_rewrite: ACL %s requires a value", StringUtil::Upper(data.kind));
-		}
-		out.value = data.value;
-	}
-	for (auto &marker : data.markers) {
-		require_plain(marker.offset, marker.value, MarkerWords(marker.kind));
-		out.markers.push_back(GrammarPrefix::Marker {marker.kind, marker.value});
-	}
-	// a marker word whose value did not read is where the rule stopped: said in the words a client knows, rather than
-	// as the rest's syntax error (the mode marker ends the markers - after it such a word is the rest's)
-	if (!data.mode_written && data.tail_offset.IsValid()) {
-		auto first = TokenIndexAt(tokens, data.tail_offset.GetIndex());
-		auto word = first.IsValid() ? StringUtil::Lower(tokens.GetToken(first.GetIndex()).text) : string();
-		bool after_lineage = !data.markers.empty() && data.markers.back().kind != GrammarPrefix::MarkerKind::TRACE &&
-		                     data.markers.back().kind != GrammarPrefix::MarkerKind::PARENT;
-		if (word == "trace" || (word == "parent" && !after_lineage)) {
-			throw ParserException("acl_rewrite: ACL %s requires a quoted value", StringUtil::Upper(word));
-		}
-		if (word == "lineage") {
-			auto next = first.GetIndex() + 1 < tokens.Size()
-			                ? StringUtil::Lower(tokens.GetToken(first.GetIndex() + 1).text)
-			                : string();
-			if (next == "parent" || next == "root" || next == "job") {
-				throw ParserException("acl_rewrite: ACL LINEAGE %s requires a quoted value", StringUtil::Upper(next));
-			}
-			throw ParserException("acl_rewrite: ACL LINEAGE needs PARENT, ROOT or JOB");
-		}
-		if (after_lineage && (word == "parent" || word == "root" || word == "job")) {
-			throw ParserException("acl_rewrite: ACL LINEAGE %s requires a quoted value", StringUtil::Upper(word));
-		}
-	}
-	out.lineage_written = data.lineage_written;
-	out.mode_written = data.mode_written;
-	out.native = data.native;
-	// the rest starts past the head's last token and the whitespace after it
-	idx_t head_end = 0;
-	auto head_tokens = cursor.Position();
-	for (idx_t i = 0; i < head_tokens && i < tokens.Size(); i++) {
-		auto &token = tokens.GetToken(i);
-		if (data.tail_offset.IsValid() && token.offset >= data.tail_offset.GetIndex()) {
-			break;
-		}
-		if (token.type == TokenType::TERMINATOR || token.type == TokenType::END_OF_INPUT) {
-			break;
-		}
-		head_end = token.offset + token.length;
-	}
-	while (head_end < query.size() && StringUtil::CharacterIsSpace(query[head_end])) {
-		head_end++;
-	}
-	out.rest_start = head_end;
-	return true;
 }
 
 } // namespace acl

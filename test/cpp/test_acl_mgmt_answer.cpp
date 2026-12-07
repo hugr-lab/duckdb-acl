@@ -57,8 +57,9 @@ int main(int argc, char *argv[]) {
 			// run twice, the second CREATE would be refused as the role's that exists
 			auto made = Answer(con, "ACL ADMIN CREATE ROLE analyst");
 			Check(made == "true|NULL", "a plain write: " + made);
-			auto batch = con.Query("ACL ADMIN CREATE ROLE a2; CREATE ROLE a3");
-			Check(!batch->HasError() && Columns(*batch) == "ok,message", "each of a batch answers the pair");
+			// a prefix covers one statement (spec 200 stage 4b): each answers the pair on its own
+			auto second = con.Query("ACL ADMIN CREATE ROLE a2");
+			Check(!second->HasError() && Columns(*second) == "ok,message", "each statement answers the pair");
 			Exec(con, "ACL ADMIN CREATE VIRTUAL CATALOG c");
 		});
 

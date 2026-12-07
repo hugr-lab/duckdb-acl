@@ -84,23 +84,13 @@ int main(int argc, char *argv[]) {
 			      "made, renamed and dropped: only orders is left");
 		});
 
-		Scenario("a batch answers the DDL, then the query", [&]() {
+		Scenario("a prefixed text holding a second statement runs none of it", [&]() {
+			// a prefix covers one statement, the last of its text (spec 200 stage 4b)
 			auto result = con.Query(wide + "CREATE TABLE vs.b1(i INTEGER); SELECT 42 AS answer");
-			// the record is no statement of the batch (spec 200 stage 3): what comes back is duckdb's, the query's last
-			if (CheckOk(*result, "the batch")) {
-				optional_ptr<QueryResult> last = result.get();
-				bool no_record = true;
-				for (optional_ptr<QueryResult> at = result.get(); at; at = at->next.get()) {
-					for (auto &name : at->GetNames()) {
-						no_record = no_record && name.GetIdentifierName().find("acl_") == std::string::npos;
-					}
-					last = at;
-				}
-				Check(no_record, "no result of the batch is the record's");
-				Check(last->RowCount() == 1 && last->Collection().GetValue(0, 0).ToString() == "42",
-				      "...the last is the query's");
-			}
-			AnswersNothing(*con.Query(wide + "DROP TABLE vs.b1"), "cleanup");
+			Check(result->HasError() && result->GetError().find("covers one statement") != std::string::npos,
+			      "the text is refused whole");
+			Check(One(con, wide + "SELECT count(*) FROM information_schema.tables WHERE table_name = 'b1'") == "0",
+			      "...the CREATE before the query never ran");
 		});
 
 		Scenario("a prepared CREATE VIEW announces Success", [&]() {

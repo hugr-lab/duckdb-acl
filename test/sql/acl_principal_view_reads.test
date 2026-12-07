@@ -28,10 +28,22 @@ statement ok
 SET GLOBAL acl_allow_anonymous_admin = true;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG sales; CREATE VIRTUAL SCHEMA sales.vs FROM phys.lake; CREATE ROLE w;
+ACL ADMIN CREATE VIRTUAL CATALOG sales;
 
 statement ok
-ACL ADMIN GRANT CATALOG sales TO ROLE w MAIN; GRANT SCHEMA sales.vs TO ROLE w WITH (select, create, drop); GRANT TABLE sales.vs.orders TO ROLE w RLS (region = 'eu');
+ACL ADMIN CREATE VIRTUAL SCHEMA sales.vs FROM phys.lake;
+
+statement ok
+ACL ADMIN CREATE ROLE w;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE w MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA sales.vs TO ROLE w WITH (select, create, drop);
+
+statement ok
+ACL ADMIN GRANT TABLE sales.vs.orders TO ROLE w RLS (region = 'eu');
 
 statement ok
 ACL ROLE "w" CREATE VIEW vs.mine AS SELECT o.id, o.amount FROM (SELECT 'eu' AS region) s, vs.orders o;
@@ -40,7 +52,10 @@ statement ok
 ACL ROLE "w" CREATE VIEW vs.counted AS SELECT (SELECT count(*) FROM vs.orders) AS n FROM (SELECT 'eu' AS region) s;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL TABLE FUNCTION sales.tf AS 'SELECT * FROM phys.lake.orders'; GRANT OBJECT sales.tf TO ROLE w RLS (region = 'eu');
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION sales.tf AS 'SELECT * FROM phys.lake.orders';
+
+statement ok
+ACL ADMIN GRANT OBJECT sales.tf TO ROLE w RLS (region = 'eu');
 
 statement ok
 ACL ROLE "w" CREATE VIEW vs.viaf AS SELECT f.id, f.amount FROM (SELECT 'eu' AS region) s, sales.tf() f;

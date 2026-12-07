@@ -335,7 +335,22 @@ ACL ADMIN DROP RELATION c.raw.orders;
 holds object grants (role analyst, r_cat, r_obj, r_path, r_positions, r_whole_mask)
 
 statement ok
-ACL ADMIN REVOKE TABLE c.raw.orders FROM ROLE analyst; REVOKE TABLE c.raw.orders FROM ROLE r_cat; REVOKE TABLE c.raw.orders FROM ROLE r_obj; REVOKE TABLE c.raw.orders FROM ROLE r_path; REVOKE TABLE c.raw.orders FROM ROLE r_positions; REVOKE TABLE c.raw.orders FROM ROLE r_whole_mask;
+ACL ADMIN REVOKE TABLE c.raw.orders FROM ROLE analyst;
+
+statement ok
+ACL ADMIN REVOKE TABLE c.raw.orders FROM ROLE r_cat;
+
+statement ok
+ACL ADMIN REVOKE TABLE c.raw.orders FROM ROLE r_obj;
+
+statement ok
+ACL ADMIN REVOKE TABLE c.raw.orders FROM ROLE r_path;
+
+statement ok
+ACL ADMIN REVOKE TABLE c.raw.orders FROM ROLE r_positions;
+
+statement ok
+ACL ADMIN REVOKE TABLE c.raw.orders FROM ROLE r_whole_mask;
 
 statement ok
 ACL ADMIN DROP RELATION c.raw.orders;

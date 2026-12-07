@@ -31,7 +31,10 @@ statement ok
 SELECT acl_use_db('store', 'acl', true);
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE r;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
 
 statement ok
 ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.raw(p VARCHAR) AS 'SELECT acl_arg(1) FROM phys.main.logs';
@@ -61,7 +64,10 @@ statement ok
 ACL ADMIN CREATE VIRTUAL SCALAR c.lookup(k INTEGER) RETURNS VARCHAR AS (SELECT max(region) FROM phys.main.logs WHERE id = acl_arg(1));
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE r MAIN; GRANT TABLE c.orders TO ROLE r RLS (tenant = 'acme' AND amount < 4242);
+ACL ADMIN GRANT CATALOG c TO ROLE r MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.orders TO ROLE r RLS (tenant = 'acme' AND amount < 4242);
 
 # a column argument names the item after the column, an expression after its text - as duckdb names them
 query T
@@ -137,7 +143,19 @@ source column (SELECT max(o.tenant) FROM orders AS o WHERE (o.id = s."key"))
 
 # a principal's own view: its reader reads its query as stored (spec 169), the relations qualified
 statement ok
-ACL ADMIN CREATE VIRTUAL SCHEMA c.vs FROM phys.main; GRANT SCHEMA c.vs TO ROLE r WITH (select, create, drop); CREATE ROLE r2; GRANT CATALOG c TO ROLE r2 MAIN; GRANT SCHEMA c.vs TO ROLE r2 WITH (select);
+ACL ADMIN CREATE VIRTUAL SCHEMA c.vs FROM phys.main;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.vs TO ROLE r WITH (select, create, drop);
+
+statement ok
+ACL ADMIN CREATE ROLE r2;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r2 MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.vs TO ROLE r2 WITH (select);
 
 statement ok
 ACL ROLE "r" CREATE VIEW vs.v1 AS SELECT f.* FROM (SELECT 1 AS k) s, c.raw((SELECT max(o.amount) + s.k FROM orders o)) f;

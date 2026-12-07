@@ -32,10 +32,19 @@ statement ok
 SET GLOBAL acl_allow_anonymous_admin = true;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE r; CREATE ROLE boss;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE r MAIN; GRANT ADMIN policy TO ROLE boss;
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN CREATE ROLE boss;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r MAIN;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE boss;
 
 statement ok
 ACL ADMIN CREATE VIRTUAL SCHEMA c.raw AS phys.main;
@@ -81,7 +90,10 @@ ACL ROLE "r" SELECT * FROM raw.t;
 
 # a relation-only grant is not handed to the alias's object either: the role named by it reads nothing there
 statement ok
-ACL ADMIN CREATE ROLE outsider; CREATE VIRTUAL TABLE c.raw.pub2 AS phys.main.t2;
+ACL ADMIN CREATE ROLE outsider;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.raw.pub2 AS phys.main.t2;
 
 statement ok
 ACL ADMIN GRANT TABLE c.raw.pub2 TO ROLE outsider WITH (select);
@@ -99,7 +111,19 @@ statement ok
 INSERT INTO phys.main.hr VALUES (1, 100000);
 
 statement ok
-ACL ADMIN CREATE ROLE dev; CREATE ROLE ana; GRANT CATALOG c TO ROLE dev WITH (select) MAIN; GRANT CATALOG c TO ROLE ana CAPS '{}' MAIN; GRANT SCHEMA c.raw TO ROLE dev WITH (select, create, drop);
+ACL ADMIN CREATE ROLE dev;
+
+statement ok
+ACL ADMIN CREATE ROLE ana;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE dev WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE ana CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.raw TO ROLE dev WITH (select, create, drop);
 
 statement ok
 ACL ROLE "dev" CREATE VIEW raw.v AS SELECT id FROM raw.t2;

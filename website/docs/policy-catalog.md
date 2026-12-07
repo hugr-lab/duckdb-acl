@@ -14,11 +14,6 @@ resolver:
 `schema_version`, `policy_version`, `version_check_interval`, `enumerates`. Both doors refuse to serve
 without a policy source ([authentication.md](authentication.md)).
 
-Both enablers refuse while enforcement is off: *"acl: allow_parser_override_extension is DEFAULT, so
-no `ACL …` statement is parsed and nothing is enforced - SET GLOBAL
-allow_parser_override_extension='STRICT' before ..."*. The extension sets `STRICT` on load unless an
-explicit value was set before it.
-
 ## Choosing the catalog database
 
 Any database duckdb can ATTACH will do - a duckdb file, PostgreSQL through `postgres_scanner`, SQL
