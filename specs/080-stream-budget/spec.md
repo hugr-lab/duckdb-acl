@@ -122,3 +122,13 @@ Then the door, with room for exactly one stream and a 1 s wait:
 - The reservation is a worst case. With the server-announced read-ahead (P2, duckdb-quack #277), the
   window cap becomes the client's real depth, and the default drops.
 - Resource groups (P3) would give a profile its own reserve, and a priority in the queue.
+
+## Addendum (2026-12-08): a statement is judged once
+
+`StreamBudget::Acquire` judged the room twice: the wait loop ended on a look that fitted, then a second look decided.
+The room is what the producing statements hold, and one admitted just before counts its bytes after it leaves the
+line, so the second look could see the room full and refuse a statement that had fitted - its wait not over, counted
+as a refusal. Found as a flake of the aging scenario on the linux distribution build (the fresh statement refused, the
+order `old` alone). The decision is now the loop's own look. Test: "a statement the room fitted is admitted, whatever
+the room says a moment later" (a room that fits once, then not) - it fails without the fix (the room asked twice, the
+second statement refused).
