@@ -249,7 +249,7 @@ in the pool and small - `OBJECT_CACHE` 20 MiB (~2.6 KB an object), `EXTENSION` 1
 where a native process reading the same tables has ~294 MiB (its catalog of 10,000 tables, the binary). The 2 GiB of
 `BASE_TABLE` without a limit is duckdb's block cache of the tables read: a row filter scans the data, where the native
 `count(*)` answers from statistics. 1,000 distinct role sets add ~58 MiB of RSS outside the pool (the per-role-set
-caches) - spec 202's.
+caches) - spec 203's.
 
 ## Enforcement & security
 
@@ -295,7 +295,7 @@ listings' (a test joins them). Tests pin each verdict as written today.
   pairs, not only the rows answered.
 - **A grant with a row filter costs ~210 µs per reference warm** (the policy reads bound alone per statement, spec 159,
   are the suspect - measure first).
-- **Memory outside the pool**: the per-role-set caches and the audit floors (spec 202).
+- **Memory outside the pool**: the per-role-set caches and the audit floors (spec 203).
 - The object grant's mask on a function probed at write (fix 1's note) - not done in PR 2.
 
 - Spec 148 (security, next): a grant's mask, computed column or RLS text must parse as exactly one expression with nothing
