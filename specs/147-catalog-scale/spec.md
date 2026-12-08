@@ -1,10 +1,10 @@
 # Spec 147: a big virtual catalog - what it costs, and what that showed
 
 - **Status**: implemented - PR 1 (fixes 1, 4, 7; 2026-10-23, #257); PR 2 (fixes 2, 3, and 5/6 as a fold function; the
-  doors' catalog measured; 2026-12-08) (accepted by the owner, 2026-10-23: "да целиком можно двумя pr")
+  doors' catalog measured; 2026-12-08) (accepted by the owner, 2026-10-23: "yes, all of it, in two PRs")
 - **Date**: 2026-10-23
-- **Author**: hugr lab (the owner, 2026-10-23: "10к таблиц/функций представлений, причем замер как по памяти так и по
-  времени ddl/dml и при запросах данных и при большом количестве ролей")
+- **Author**: hugr lab (the owner, 2026-10-23: "10k tables / functions / views, measured both in memory and in
+  time - DDL/DML, data queries, and with many roles")
 
 ## Summary
 

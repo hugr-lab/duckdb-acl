@@ -19,7 +19,7 @@ holds is counted in duckdb's buffer pool, as spec 187 counts a quack stream's ba
 - A batch is held whole while the load reads it: in gRPC's receive buffer, then as Arrow buffers in the batch the
   scan converts. duckdb's arrow scan keeps each thread's last batch until that thread takes the next one, and its
   zero-copy columns point into it.
-- None of it is the buffer pool's, so `memory_limit` did not see it (design/083's inventory: "до GiB").
+- None of it is the buffer pool's, so `memory_limit` did not see it (design/083's inventory: "up to GiB").
 
 ## Design
 

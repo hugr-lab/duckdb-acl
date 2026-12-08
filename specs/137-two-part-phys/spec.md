@@ -1,6 +1,6 @@
 # Spec 137: a relation's physical name is stored whole
 
-- **Status**: implemented (accepted by the owner 2026-10-19: «Принимаем 137»; the design was narrowed by review
+- **Status**: implemented (accepted by the owner 2026-10-19: "137 accepted"; the design was narrowed by review
   137, see "What the review found")
 - **Date**: 2026-10-19
 - **Author**: Claude (with the owner)

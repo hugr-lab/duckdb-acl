@@ -66,8 +66,8 @@ whole truth the refusals may use. From that:
    only (`acl_rewrite: object "orders" exposes no readable columns` — probed 2026-09-01). Tests pin
    it; nothing to build. A declared list IS the opt-in to clean refusals, per object, at zero
    query-path cost — the operational guidance for sensitive objects.
-2. **The grant's list is judged where it is written** (returned to scope by the user: "тоже можно,
-   но только там где возможно — без пробы"). Only the **bare** items are judged — a `name = expr`
+2. **The grant's list is judged where it is written** (returned to scope by the user: "that can be done too,
+   but only where possible - without a probe"). Only the **bare** items are judged — a `name = expr`
    entry defines its own column (a mask, a computed column, spec 026) and owes nothing to existing
    names; on a declared object the computed case keeps spec 037's own richer refusal. A bare list
    that matches no column of any *known-shape* object of the grant's scope is refused at write,

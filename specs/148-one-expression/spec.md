@@ -1,6 +1,6 @@
 # Spec 148: a policy expression is one expression
 
-- **Status**: implemented (accepted by the owner, 2026-10-23: "да давай")
+- **Status**: implemented (accepted by the owner, 2026-10-23: "yes, go ahead")
 - **Date**: 2026-10-23
 - **Author**: hugr lab (found by spec 147's review)
 
@@ -103,8 +103,8 @@ accepted by every check: the mask's select list is `j AS m`, the FROM is never s
 
 ## Follow-ups
 
-- The next spec moves our whole grammar onto the PEG parser (the owner, 2026-10-23: "вообще не будем разбирать текст
-  запроса вручную"):
+- The next spec moves our whole grammar onto the PEG parser (the owner, 2026-10-23: "we will not parse a query's text
+  by hand at all"):
   - the prefix, the markers and the management statements become grammar-extension rules over the standard parser;
   - an expression position is the engine's `Expression` rule;
   - this spec's text check becomes "the text parses as the rule".

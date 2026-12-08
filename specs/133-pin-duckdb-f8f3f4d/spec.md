@@ -2,8 +2,8 @@
 
 - **Status**: implemented
 - **Date**: 2026-10-17
-- **Author**: the agent, at the owner's ask ("сейчас tresor переходит на свежую голову duckdb 2.0, давай мы тоже
-  сделаем", "у ducklake тоже сдвинулось")
+- **Author**: the agent, at the owner's ask ("tresor is moving to the fresh head of duckdb 2.0 now, let's do the
+  same", "ducklake moved too")
 
 ## Problem
 

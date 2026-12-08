@@ -148,7 +148,7 @@ it. It checks that:
   owner's rule: nothing rolls back automatically).
 - **Clamping a value outside the window** (`greatest(lo, least(hi, v))`). It is safe with any `v`, but it reads
   another version than the one asked for without a word.
-- **A rolling window (`LAST INTERVAL …`) and a window of version numbers.** They are left out ("не переусложняй"). A
+- **A rolling window (`LAST INTERVAL …`) and a window of version numbers.** They are left out ("do not overcomplicate"). A
   version number says nothing about its time, so a time window refuses `AT (VERSION => …)`.
 - **JSON for the stored clause.** It would be a second format to read. The clause read by duckdb's parser is the
   form's own.

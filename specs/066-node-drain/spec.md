@@ -159,8 +159,8 @@ before serving).
 
 ## Addendum (2026-10-20): the node's own rights are seated, call by call
 
-- **Status**: implemented (the owner's decision of 2026-10-20: "из консоли нужно иметь возможность оператору
-  кластера вернуть ноду, которая в drain"; the addendum accepted the same day).
+- **Status**: implemented (the owner's decision of 2026-10-20: "the cluster operator must be able to bring back
+  a draining node from the console"; the addendum accepted the same day).
 
 **Problem.** Since spec 118 a drain and its end are an operator's acts from a session of the operator's own
 (`DRAIN NODE` / `RESUME NODE`, `platform.drain` / `platform.resume`, the `operate` bundle), and a console acts on a
@@ -176,7 +176,7 @@ platform's authorizer lets read a view of the node's (`PlatformViewClass::NODE`:
 OPERATE`: `kill_session`, `drain`, `resume`, the tracing ones - the `operate` bundle, a point grant on one; a deny wins,
 as everywhere) - and nothing else new (`MayOperateNode`). What the seated call may then do is the authorizer's, as on
 any node: an observer watches the drain, an operator ends its stragglers, whoever may resume it resumes it (the owner,
-2026-10-20: "видеть нагрузку и сессии и если есть права то и грохнуть сессии вручную, что бы ускорить дренаж"). The rule
+2026-10-20: "see the load and the sessions and, with the rights, kill sessions by hand to speed the drain up"). The rule
 is `SessionOpen`'s (`per_call`), and the one kind of session it applies to is the Flight door's per-call session (spec
 050): a call without a cookie, whose session closes on its way out.
 

@@ -3,8 +3,8 @@
 - **Status**: implemented - stages 1-3 (stage 3: 3a-3g) and 4 (4a-4f, the last 2026-11-12, #289); the hand-written
   readers it left were specs 193-196's
 - **Date**: 2026-10-23
-- **Author**: hugr lab (the owner, 2026-10-23: "отдельная спека с переделкой всей нашей семантики (грамматики) в
-  рерайтере на peg парсер ... вообще не будем разбирать текст запроса вручную")
+- **Author**: hugr lab (the owner, 2026-10-23: "a separate spec moving all our semantics (the grammar) in the
+  rewriter onto the PEG parser ... we will not parse a query's text by hand at all")
 
 ## Summary
 
@@ -656,9 +656,9 @@ an inventory of `src/`, each with its verdict; the REPLACE ones are the next wor
    reading the stored text (`ParseColumnList`) - split on duckdb's tokens since 4e (decision 2, `SplitListItems`); a write-side rule
    and it must split one list alike, which stage 4's tests pin.
 2. A mask with a list / struct literal (`COLUMNS (tags = ['a', 'b'])`, `{'k': 1}`) works as in duckdb (the owner,
-   2026-11-06: "что бы работало так же") - by duckdb's own grammar and tokenizer, not a second hand-written one.
-3. A name in a management statement is read exactly as duckdb reads an identifier (the owner, 2026-11-06: "Ровно
-   как duckdb") - no check of ours on top. It replaces the same day's "Unicode letters and digits only", which
+   2026-11-06: "so that it works the same") - by duckdb's own grammar and tokenizer, not a second hand-written one.
+3. A name in a management statement is read exactly as duckdb reads an identifier (the owner, 2026-11-06: "Exactly
+   as duckdb") - no check of ours on top. It replaces the same day's "Unicode letters and digits only", which
    refused what duckdb reads (a format character, a decomposed spelling) and read what duckdb refuses (`full`, `9t`).
 
 ## Enforcement & security

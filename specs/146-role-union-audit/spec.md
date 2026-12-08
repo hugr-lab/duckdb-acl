@@ -2,8 +2,8 @@
 
 - **Status**: implemented
 - **Date**: 2026-10-23
-- **Author**: hugr lab (found by spec 145's review; the owner, 2026-10-23: document it, write an audit event - "это
-  конечно дыра но тогда можно сказать что раз так то будьте аккуратны", the per-cell union too complex for pushdown)
+- **Author**: hugr lab (found by spec 145's review; the owner, 2026-10-23: document it, write an audit event - "it is
+  a hole, of course, but then we can say: since it is so, be careful", the per-cell union too complex for pushdown)
 
 ## Summary
 

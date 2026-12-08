@@ -274,7 +274,7 @@ before it does not know the bundles).
 - **Known**: a virtual schema named `platform` in a MAIN catalog is no longer reached as
   `platform.<x>` (the system catalog takes the two-part name); the v21 step writes plain VARCHAR keys,
   as the earlier steps do (a SQL Server catalog needs the bounded type - the existing step pattern).
-- **Not here** (as the spec says): the metadata row limit, the timeout and batching of design/079 §3.2в
+- **Not here** (as the spec says): the metadata row limit, the timeout and batching of design/079 §3.2c
   (spec 119), `view_as` / effective rights / ddl (120), `operate` / `cluster` and the node operations
   (118).
 - **Gate**: the whole sqllogictest suite, `make test-cpp`, `make schema-check` (20 -> 21), `make

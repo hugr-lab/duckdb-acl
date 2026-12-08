@@ -2,7 +2,7 @@
 
 - **Status**: implemented (mssql-extension: see below)
 - **Date**: 2026-10-12
-- **Author**: the agent, at the owner's ask ("давай поднимем пин duckdb, ducklake и сканеры")
+- **Author**: the agent, at the owner's ask ("let's bump the duckdb, ducklake and scanner pins")
 
 ## Problem
 

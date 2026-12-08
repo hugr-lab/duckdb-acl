@@ -5,8 +5,8 @@
 - **Date**: 2026-10-06
 - **Follows**: spec 099 (types under the ACL, its follow-up), spec 011 (grant levels and the union of
   roles), spec 026 (a grant's projection is probed where it is written), spec 037/038 (a grant hides
-  and masks, it never names or computes), the owner's discussion 2026-10-02 ("можно ли ограничить
-  видимость полей структурных типов и их маскирование под роли?")
+  and masks, it never names or computes), the owner's discussion 2026-10-02 ("can the visibility of
+  struct fields, and their masking, be restricted per role?")
 
 ## Summary
 

@@ -1,6 +1,6 @@
 # Spec 135: a session moves between nodes - its context in the cookie, an error only for what cannot move
 
-- **Status**: implemented (accepted by the owner 2026-10-19: «По спекам ок»)
+- **Status**: implemented (accepted by the owner 2026-10-19: "the specs are OK")
 - **Date**: 2026-10-19
 - **Author**: Claude (with the owner)
 
