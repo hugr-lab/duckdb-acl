@@ -1,0 +1,98 @@
+# name: test/sql/acl_catalog_predicate_chunks.test
+# description: spec 147 fix 2 - a catalog grant's row filter is judged against its catalog's relations a chunk (200) at
+#   a time; a chunk that does not bind is judged one by one, so the verdict is what judging each relation gives: a
+#   relation whose source does not bind judges nothing, a relation the predicate does not bind over makes it unchecked
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.t(c0 INTEGER, tenant INTEGER);
+
+statement ok
+CREATE TABLE phys.main.narrow(c0 INTEGER);
+
+statement ok
+CREATE TABLE phys.main.doomed(c0 INTEGER, tenant INTEGER);
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG k;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+# 250 relations over one source: two chunks
+loop i 0 250
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE k.t{i} AS phys.main.t;
+
+endloop
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW k.v AS SELECT c0, tenant FROM phys.main.t;
+
+statement ok
+ACL ADMIN GRANT CATALOG k TO ROLE r WITH (select) RLS (tenant = 1);
+
+query I
+SELECT rls_checked FROM acl_grants() WHERE role = 'r';
+----
+true
+
+# a relation whose source no longer binds, in the second chunk: that chunk is judged one by one, and the relation
+# judges nothing - the predicate still binds over every other
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE k.zz_gone AS phys.main.doomed;
+
+statement ok
+DROP TABLE phys.main.doomed;
+
+statement ok
+ACL ADMIN GRANT CATALOG k TO ROLE r WITH (select) RLS (tenant = 2);
+
+query I
+SELECT rls_checked FROM acl_grants() WHERE role = 'r';
+----
+true
+
+# a relation without the predicate's column: unchecked, whichever chunk holds it
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE k.zz_narrow AS phys.main.narrow;
+
+statement ok
+ACL ADMIN GRANT CATALOG k TO ROLE r WITH (select) RLS (tenant = 3);
+
+query I
+SELECT rls_checked FROM acl_grants() WHERE role = 'r';
+----
+false
+
+statement ok
+ACL ADMIN DROP VIRTUAL TABLE k.zz_narrow;
+
+statement ok
+ACL ADMIN GRANT CATALOG k TO ROLE r WITH (select) RLS (tenant = 4);
+
+query I
+SELECT rls_checked FROM acl_grants() WHERE role = 'r';
+----
+true
+
+# a predicate the parser reads as more than one expression never reaches a probe (spec 148)
+statement error
+ACL ADMIN GRANT CATALOG k TO ROLE r WITH (select) RLS 'tenant = 5) OR (true';
+----
+not one expression

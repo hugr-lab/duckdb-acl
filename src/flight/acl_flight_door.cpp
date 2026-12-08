@@ -3189,7 +3189,23 @@ private:
 
 	static arrow::Result<std::unique_ptr<flight::FlightDataStream>>
 	StreamOf(const std::shared_ptr<arrow::Schema> &schema, std::shared_ptr<arrow::RecordBatch> batch) {
-		std::vector<std::shared_ptr<arrow::RecordBatch>> batches {std::move(batch)};
+		// spec 147: a catalog answer in messages a client takes - GetTables with its schemas over 10,000 tables was ONE
+		// message of 28 MB, past the 16 MiB a Go ADBC client receives (gRPC's own default is 4 MiB). Slices of at most
+		// 2 MiB and a duckdb chunk's rows; a slice shares the batch's buffers, and the IPC writer sends only its part
+		constexpr int64_t TARGET_BYTES = 2 << 20;
+		constexpr int64_t MAX_ROWS = STANDARD_VECTOR_SIZE;
+		std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+		auto rows = batch->num_rows();
+		auto bytes = arrow::util::TotalBufferSize(*batch);
+		auto per = rows <= 0 || bytes <= TARGET_BYTES ? rows : std::max<int64_t>(1, rows * TARGET_BYTES / bytes);
+		per = std::min<int64_t>(std::max<int64_t>(per, 1), MAX_ROWS);
+		if (rows <= per) {
+			batches.push_back(std::move(batch));
+		} else {
+			for (int64_t offset = 0; offset < rows; offset += per) {
+				batches.push_back(batch->Slice(offset, std::min<int64_t>(per, rows - offset)));
+			}
+		}
 		ARROW_ASSIGN_OR_RAISE(auto reader, arrow::RecordBatchReader::Make(std::move(batches), schema));
 		return std::make_unique<flight::RecordBatchStream>(std::move(reader));
 	}

@@ -36,7 +36,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 FIFO="$TMP/ctl"; mkfifo "$FIFO"
-{ echo "LOAD '$ACL_EXT';"; sed "s|\${ACL_E2E_URI}|$URI|g" "$HERE/bootstrap.sql"; echo "SELECT 1;"; } >"$TMP/server.sql"
+# spec 147: a catalog whose GetTables with schemas is bigger than a client's message limit - 400 tables of 100 columns,
+# written before the door opens (while the bootstrap still allows the anonymous ACL ADMIN)
+{
+	echo "CREATE TABLE wide_src AS SELECT $(seq -f 'i AS c%03g' 0 99 | paste -sd, -) FROM range(1) t(i);"
+	echo "ACL ADMIN CREATE VIRTUAL CATALOG wide;"
+	echo "ACL ADMIN GRANT CATALOG wide TO ROLE analyst WITH (select);"
+	seq -f "ACL ADMIN CREATE VIRTUAL TABLE wide.w%03g AS memory.main.wide_src;" 0 399
+} >"$TMP/wide.sql"
+{
+	echo "LOAD '$ACL_EXT';"
+	sed "s|\${ACL_E2E_URI}|$URI|g" "$HERE/bootstrap.sql" |
+		awk -v wide="$TMP/wide.sql" '/^SET GLOBAL acl_allow_anonymous_admin=false;/ { while ((getline l < wide) > 0) print l } { print }'
+	echo "SELECT 1;"
+} >"$TMP/server.sql"
 "$DUCKDB" -unsigned <"$FIFO" >"$TMP/server.log" 2>&1 & SERVER_PID=$!
 exec 3>"$FIFO"; cat "$TMP/server.sql" >&3
 ready=""
@@ -48,6 +61,23 @@ done
 [ -n "$ready" ] || { cat "$TMP/server.log" >&2; fail "the door never came up on $URI"; }
 
 "$PYBIN" "$HERE/adbc_client.py" "$URI" "$TOKEN" || fail "adbc assertions failed"
+
+# --- spec 147: a catalog answer in messages a client takes --------------------------------------------
+# GetTables with the tables' schemas over 400 tables of 100 columns is ~6 MB; ONE message of it was past a client's
+# limit (Go ADBC: 16 MiB, gRPC's default 4) - the door answers it in slices, so a client capped at 3 MiB reads it all
+"$PYBIN" - "$URI" "$TOKEN" <<'PY' || fail "a client with a 3 MiB message limit could not read the wide catalog"
+import sys
+from adbc_driver_flightsql import dbapi, DatabaseOptions
+uri, token = sys.argv[1], sys.argv[2]
+with dbapi.connect(uri, db_kwargs={DatabaseOptions.AUTHORIZATION_HEADER.value: f"Bearer {token}",
+                                   DatabaseOptions.WITH_COOKIE_MIDDLEWARE.value: "true",
+                                   DatabaseOptions.WITH_MAX_MSG_SIZE.value: str(3 << 20)}) as conn:
+    objects = conn.adbc_get_objects(depth="all", catalog_filter="wide").read_all().to_pylist()
+    tables = [t for c in objects for s in c["catalog_db_schemas"] or [] for t in s["db_schema_tables"] or []]
+    columns = sum(len(t["table_columns"] or []) for t in tables)
+    assert len(tables) == 400 and columns == 40000, (len(tables), columns)
+print("  ok:   GetTables with schemas over 400 x 100 columns reaches a client capped at 3 MiB, in slices")
+PY
 
 # --- spec 112: a job's writes in lineage - one run per executemany, an ingest with its parent ---------
 # Ask the serving process itself (its stdin is ours): one marked query, the marked csv lines back.

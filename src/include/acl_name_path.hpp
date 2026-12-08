@@ -293,9 +293,10 @@ private:
 
 //! A name folded for comparison: ASCII letters only, as duckdb's catalog (and StringUtil::Lower /
 //! CIEquals) folds - SQL's lower() folds Unicode, and two folds would make two answers to "is this the
-//! same name" (`Ä` / `ä` are two names, as in duckdb). Byte-for-byte length-preserving.
+//! same name" (`Ä` / `ä` are two names, as in duckdb). Byte-for-byte length-preserving. The extension's own
+//! `acl_key_fold` (spec 147): `translate` built its character map again for every row.
 inline string KeyFoldSql(const string &expr) {
-	return "translate(" + expr + ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
+	return "system.main.acl_key_fold(" + expr + ")";
 }
 //! Two key expressions name the same thing (case-insensitively, as duckdb's catalog compares)
 inline string KeyEqSql(const string &a, const string &b) {

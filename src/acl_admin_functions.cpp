@@ -1052,7 +1052,7 @@ FunctionSpec ParseFunctionSpec(const string &spec_p, const char *fn) {
 	return out;
 }
 
-#define FOLD_SQL(column) "system.main.translate(" column ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
+#define FOLD_SQL(column) "system.main.acl_key_fold(" column ")"
 
 //! spec 072: a member or an admitting grant names a function this node has, unless its kind was
 //! written explicitly. Read off duckdb_functions() on a connection of its own, at write time only -
