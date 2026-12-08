@@ -29,7 +29,8 @@ under [specs/](specs/); [specs/001](specs/001-parser-override-ast-rewrite/spec.m
 Policy lives in a **policy catalog** — a schema the extension manages in any ATTACHed database — and is
 written in management SQL. A statement reaches the engine one of two ways:
 
-- **through a gateway**, which prefixes every statement with the principal it verified:
+- **through a gateway**, which prefixes a statement with the principal it verified (one statement each, the last
+  of its text) - or binds a connection of its own to a role once (`acl_bind_role`):
 
   ```
   ACL ROLE  "<role>"   <sql>            -- the gateway resolved the role
@@ -39,11 +40,12 @@ written in management SQL. A statement reaches the engine one of two ways:
 
 - **through a door**, for a client that connects for itself: the built-in **Arrow Flight SQL** server
   (`acl_flight_serve`, any ADBC/JDBC driver) or the embedded **quack** server (`acl_quack_serve`). A door
-  turns the client's JWT into a session and prefixes every statement after that.
+  turns the client's JWT into a session once and binds the client's connection to it: the client's statements
+  run as written.
 
-Either way the override rewrites the statement before bind: virtual names resolve to physical objects,
-row filters and column masks are applied, functions are gated, and ordinary `SQLStatement`s go on to
-bind → optimize → execute.
+Either way acl's grammar on DuckDB's PEG parser decides the statement and rewrites it before bind: virtual
+names resolve to physical objects, row filters and column masks are applied, functions are gated, and ordinary
+`SQLStatement`s go on to bind → optimize → execute.
 
 ```sql
 LOAD acl;                                    -- enables the override in STRICT mode on load

@@ -35,8 +35,8 @@ docs:
     -- catalog, applies row filters and column masks, and hands ordinary SQL to the binder.
     ACL ROLE 'analyst' SELECT id, amount FROM orders;
   extended_description: |
-    The extension enforces access control in a `parser_override`: it rewrites the statement before
-    bind, so a principal only ever sees the objects, rows and columns its grants allow. Clients that
-    connect for themselves are served through a door - quack, or the built-in Arrow Flight SQL server
-    reachable by any ADBC or JDBC driver - which turns a JWT into a session and prefixes every
-    statement after that.
+    The extension enforces access control with its own grammar on DuckDB's PEG parser: it decides
+    each statement and rewrites it before bind, so a principal only ever sees the objects, rows and
+    columns its grants allow. Clients that connect for themselves are served through a door - quack,
+    or the built-in Arrow Flight SQL server reachable by any ADBC or JDBC driver - which turns a JWT
+    into a session once and binds the client's connection to it.

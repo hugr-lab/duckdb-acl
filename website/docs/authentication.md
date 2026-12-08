@@ -514,7 +514,7 @@ settings too (spec 095); the session settings need a policy catalog.
 | `token rejected: the secret of issuer|client "X" (service.name) cannot be read` | the secrets service is down, detached, or the node may not `use` the secret | the service's own audit says why |
 | `token rejected: client "X" has a parameter both on itself and in its secret` | the secret gained a field the client also states (judged at use, fail closed) | keep it in one place |
 | `session unknown` / `session expired` / `session idle` | the `ACL SESSION` handle is not usable | the door reconnects; `acl_session_reason` tells the client why |
-| `... requires a quoted value` | `ACL SESSION`/`TOKEN` without a quoted value | a door composes the prefix; a client never writes one |
+| `... requires a quoted value` | `ACL SESSION`/`TOKEN` without a quoted value | quote the value (`ACL TOKEN '<jwt>'`); a door's client writes no prefix - the door binds its connection |
 | `acl_session_token_binding accepts 'connect' or 'every_use', not 'X'` / `... is global - use SET GLOBAL` | a bad or session-scoped value | `SET GLOBAL` one of the two |
 | `acl_session_idle_timeout=0 would leave no automatic session reaper under acl_session_token_binding='connect' ...` / `... needs a live idle reaper ...` | the reaper-less combination | switch the binding to `every_use` first, or keep idle > 0 |
 | `acl admin: an issuer's keys and algorithms are never written into the policy …` / `a client secret is never written into the policy …` | `KEYS`, `ALGS` or `CLIENT SECRET` in `CREATE ISSUER` | put them in an `oidc_issuer` / `oidc_client` secret and name it with `FROM SECRET` |
