@@ -11,8 +11,9 @@ model is [authentication.md](authentication.md); the one-page shape of a node is
 There are two ways a principal reaches the ACL:
 
 - **The gateway deployment** (spec 001). A trusted component owns the DuckDB connection and prepends
-  `ACL ROLE "r"` or `ACL TOKEN '<jwt>'` to every statement. The node keeps no state per client; only
-  the gateway connects to DuckDB.
+  `ACL ROLE "r"` or `ACL TOKEN '<jwt>'` to every statement - one statement each, the last of its text - or binds a
+  connection it holds per user to a role (`acl_bind_role('<role>'[, claims])`, spec 200), batches included. The node
+  keeps no state per client; only the gateway connects to DuckDB.
 - **The doors** (specs 040 onward). A client with an ordinary driver connects to the node itself. It
   cannot prefix its own statements, so the node turns its token into a **session** once, and the door
   binds the connection it serves that client on to the session (spec 200): every statement on it is
@@ -165,8 +166,8 @@ What the door serves, every RPC authenticated per call from the `authorization: 
   `GetImportedKeys`/`GetExportedKeys`/`GetCrossReference` (declared references, spec 022). Every one
   is a `SELECT` over the principal's own `information_schema`, run on the session's own connection as
   its statements are - there is no second path from the door to the physical catalog. A hidden column is absent
-  from the promised schema; a masked column carries the mask's type. `GetSqlInfo` answers build-time
-  constants only (`duckdb-acl`, the version, transactions supported, bulk ingestion supported).
+  from the promised schema; a masked column keeps its column's type (a mask is stored cast to it, spec 158).
+  `GetSqlInfo` answers build-time constants only (`duckdb-acl`, the version, transactions supported, bulk ingestion supported).
 - **Bulk ingest** (specs 049/051): `DoPut(CommandStatementIngest)` - ADBC `adbc_ingest`. The stream
   becomes a server-composed `INSERT <named columns> SELECT ... FROM arrow_scan(...)`, run as the door's
   own load - set on the session's bound connection by the door's C++, never a text form (spec 200) - so capabilities, the grant's predicate and injected
@@ -295,7 +296,7 @@ door's metadata, all of it answered for the connected principal:
 - **Type names** - every field the door describes (GetTables `include_schema`, a statement's result,
   a prepared statement's parameters) carries Flight SQL's `ARROW:FLIGHT:SQL:TYPE_NAME` with duckdb's
   type text (`STRUCT(city VARCHAR)`, `INTEGER[]`, `DECIMAL(9,2)` plus precision and scale) - what the
-  role reads, a narrowed struct included.
+  role reads (a grant hides or masks a whole column, never a struct's field - spec 158).
 - **GetXdbcTypeInfo** - the system catalog's types (a principal names no other, spec 099).
 - **Functions** - Flight SQL has no RPC for them; a tool reads `duckdb_functions()` (every catalog
   the principal holds, a table function's result as `TABLE(…)`) and `acl_function_columns()`
@@ -439,10 +440,11 @@ which quack turns into its refusal. Both are the defaults of `acl_quack_authenti
 / `acl_quack_authorization_function`, so a plain serve needs no `SET`. quack's own functions
 (`quack_serve`, `quack_query`, `quack_active_connections`, `scan_data_from_quack_client`,
 `acl_quack_scan_data`, ...) are in the function gate's never set (spec 072): refused under a principal
-whatever the policy says. Streamed bulk ingest (`SEND_DATA`) is
-generated unprefixed by the server; acl's grammar recovers the principal from the stream id
-(spec 042) and enforces the write as that principal's, and refuses where recovery fails. A drain into a table is a
-bulk load: it needs the `ingest` capability on the target beside `insert` (spec 173). quack streams every insert into
+whatever the policy says. Streamed bulk ingest (`SEND_DATA`) is drained by an `INSERT … SELECT * FROM
+scan_data_from_quack_client('<id>', …)` the client composes (quack f4328c5): it arrives on the bound connection like
+any statement, the write is the session's, and the scan reads only that exact stream (spec 042). A stock quack's
+server-generated drain, unprefixed, is recovered from the stream id or refused (the fence, spec 042). A drain into a
+table is a bulk load: it needs the `ingest` capability on the target beside `insert` (spec 173). quack streams every insert into
 an attached table, `VALUES (1)` included, so on this door `ingest` goes with any write of rows; the stream drains only
 into the source of an INSERT (what the client composes).
 
@@ -784,7 +786,8 @@ failed:
   only on a session of the client's own`;
 - the scope is not GLOBAL: `SET GLOBAL "<name>" is not permitted under ACL: a global setting changes
   the node for every principal - set it for the session`;
-- the statement arrived through `ACL SESSION` - a door's client whose session **is** a connection:
+- the statement runs on a session of the client's own - a door's bound connection, or `ACL SESSION` - whose
+  session **is** a connection:
   `SET "<name>" needs a session of the client's own (a door's ACL SESSION): a per-statement prefix
   runs on a connection the gateway shares, where a setting would leak to the next principal`;
 - the value is a constant: `SET "<name>" takes a constant value under ACL`.
@@ -817,8 +820,8 @@ USE SCHEMA main;       -- back to the catalog's root
 USE sales;             -- the role's MAIN catalog: back where the session began
 ```
 
-- Only on a session of the client's own (`ACL SESSION`, a door's client) - a gateway's per-statement
-  prefix is refused, as a `SET` is - and only a catalog or schema the principal holds a grant on; it
+- Only on a session of the client's own (a door's bound connection, or `ACL SESSION`) - a gateway's
+  per-statement prefix is refused, as a `SET` is - and only a catalog or schema the principal holds a grant on; it
   grants nothing, a short name reaches what the full one does. A name whose first part is a catalog
   the principal holds stays that catalog's; if that part is also a schema of the session's catalog,
   the statement is refused as ambiguous.
@@ -995,6 +998,6 @@ denied to a principal.
 | client: `... is not permitted under ACL: only the client-local rendering settings ...` | `SET` of anything but `TimeZone`/`Calendar` |
 | client: `SET "<name>" needs a session of the client's own ...` | a `SET` through a gateway prefix; give the client a session |
 | `function "acl_session_open" is not allowed` (any `acl_*` control function) | called under a principal; these are the node's, use the node's own connection or `ACL NATIVE` as a passthrough admin |
-| `acl_rewrite: session unknown|expired|idle` | a handle in an `ACL SESSION` prefix that is dead; the door should reopen (or the client fetch a fresh token when `expired`) |
+| `acl_rewrite: session unknown|expired|idle` | a handle in a gateway's `ACL SESSION` prefix that is dead; a door's client whose session ended connects again (or fetches a fresh token when `expired`) |
 | `acl_session_idle_timeout=0 would leave no automatic session reaper ...` | switch the binding to `every_use` first, or keep idle > 0 |
 | `acl_session_token_binding is global - use SET GLOBAL` | the setting is GLOBAL-only |

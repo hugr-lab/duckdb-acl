@@ -4,7 +4,7 @@ Three questions an operator asks about a node, and the signal that answers each:
 
 | question | signal | where it comes from |
 | --- | --- | --- |
-| *what was decided* about a statement, and why | the **audit** (spec 069): one event per decision, refusal, session, ingest, door, policy and keys occurrence | the parser override, after the decision |
+| *what was decided* about a statement, and why | the **audit** (spec 069): one event per decision, refusal, session, ingest, door, policy and keys occurrence | acl's grammar, where it decides the statement (spec 200) |
 | *how much* of everything is happening | the **metrics** (spec 069): counters derived from the events, gauges the owners register | `acl_metrics()`, `GET /metrics` on the quack listener |
 | *what then happened* when the statement ran, and where the time went | the **execution profile** (spec 074): one `profile` event per decided statement executed | a per-connection hook duckdb calls when the query ends |
 
@@ -67,16 +67,15 @@ name for attribution only, the numbers. The tests pin it: an RLS predicate with 
 
 ### What duckdb does on a failure
 
-An execution that fails still profiles: outcome, class, wall time, linked to its decision. Whether
-the tree is there is duckdb's: in autocommit the rollback at the statement's end resets the profiler
-before any hook runs, so the tree is gone; inside a transaction the client owns nothing is rolled
-back there and the tree of the failed execution is in the event. A failure at bind - an allowed
+An execution that fails still profiles: outcome, class, wall time, linked to its decision. Since duckdb
+v2.0.1 the profiler keeps a failed statement's tree, in autocommit too (v2.0.0 reset it at the rollback, before
+any hook - spec 185), so the tree of the failed execution is in the event. A failure at bind - an allowed
 statement duckdb then refused - has no tree either way, and is the one place the audit records that
 the allowed statement did not run.
 
 A result closed before anything ended it - a client that stops reading, a stream the session's next
 statement supersedes - is aborted by duckdb: in autocommit it is rolled back, so its profile is like
-a failure's (outcome, wall time, no tree) with `detail` = `aborted`.
+a failure's (outcome, wall time, its tree) with `detail` = `aborted`.
 
 ## Switching it on
 
@@ -99,7 +98,8 @@ wins:
 4. **The node** - `SET GLOBAL acl_profile_level = 'off' | 'sampled' | 'all'`.
 
 `sampled` profiles the statements whose trace context carries the sampled flag - the `TRACE ...
-PARENT '<traceparent>'` markers every door composes, or the session's `acl_traceparent` - so the
+PARENT '<traceparent>'` markers of a gateway's prefix, a door's call context (a Flight client's `traceparent`
+header) or the session's `acl_traceparent` - so the
 caller's tracer decides, the OpenTelemetry way. `acl_sessions()` shows, per live session, the level
 in force (`profile_level`) and which of the four decided it (`profile_source` = `override` /
 `policy` / `instance`).
@@ -154,7 +154,7 @@ SELECT acl_session_profile('62F31C2A7615', 'all');
 SELECT acl_session_profile('62F31C2A7615', '');
 
 -- the same, by an administrator connected through a door, for their own session
-ACL SESSION 'h…' ACL PROFILE SESSION CURRENT ON;
+PROFILE SESSION CURRENT ON;
 
 -- the operator's own connection, without touching the node
 SET SESSION acl_profile_level = 'all';

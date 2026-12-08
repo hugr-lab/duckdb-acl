@@ -12,15 +12,13 @@ gateway may connect" (spec 017). The deployment invariant from `CLAUDE.md` is th
 perimeter: **only the gateway connects to DuckDB** - or, when clients are served directly, only the
 doors (section 5), which bind every connection they serve to its client's session.
 
-**The prefix is the principal.** A statement arrives as `ACL ROLE "<role>" <sql>`,
-`ACL TOKEN '<jwt>' <sql>`, `ACL SESSION '<handle>' <sql>`, `ACL INGEST '<handle>' <insert>` (a door's
-own composition, never a client's) or the anonymous `ACL ADMIN <sql>`. "Exactly one prefix is
-stripped; the remainder is parsed natively; role/claims apply to the whole `;` batch" (spec 001).
-`ROLE` trusts the gateway; `TOKEN` verifies offline; `SESSION` and `INGEST` resolve a handle a door
-already exchanged a token for. A second `ACL …` inside the text is text: "Exactly one prefix is
-stripped (spec 001) and the inner parse runs with the override disabled, so `ACL ROLE "r" ACL NATIVE
-ACL ADMIN CREATE VIRTUAL CATALOG x` reaches duckdb's own parser as `ACL ADMIN CREATE …` and fails
-there - no re-entry, no mode laundering" (spec 009).
+**The prefix is the principal.** On an ordinary connection a statement arrives as `ACL ROLE "<role>" <sql>`,
+`ACL TOKEN '<jwt>' <sql>`, `ACL SESSION '<handle>' <sql>` or the anonymous `ACL ADMIN <sql>` (`ACL INGEST` has no
+text form: a door's load is set by its C++, spec 200). A prefix covers one statement, the last of its text (spec 200).
+`ROLE` trusts the gateway; `TOKEN` verifies offline; `SESSION` resolves a handle `acl_session_open`
+already exchanged a token for. A second `ACL …` inside the prefixed statement is no second principal: `ACL ROLE "r"
+ACL NATIVE ACL ADMIN CREATE VIRTUAL CATALOG x` is refused (`one ACL prefix per statement`) or is duckdb's syntax
+error - no re-entry, no mode laundering (specs 009, 200).
 
 **A bound connection takes no principal from its text (spec 200).** A door binds the connection it
 makes for a client to the client's session, and a gateway or an embedding binds a connection of its own
@@ -77,8 +75,8 @@ picks per object.
 
 **The golden rule.** "The rewriter adds **no query parameters** - a user's `$1`/`?` is the only
 parameter and binds normally" (spec 001). User-supplied values "are inserted as AST nodes (no text
-injection)"; the door-composed ingest binds its own `$1..$3` in a statement that "carries no client
-SQL and therefore no client parameters to renumber" (spec 049).
+injection)"; the door-composed ingest carries no parameters at all - its stream reaches `arrow_scan()` as
+process-local bind input, never as a parameter or as SQL text (spec 049, duckdb #25726).
 
 **State is per instance.** The `PolicyStore` - policy, sessions, drain flag - is reached through
 `AclParserInfo` / `AclScalarInfo`, "no process globals, so two instances in one process never
@@ -97,16 +95,18 @@ share sessions" (spec 040).
   parsed" (spec 012).
 - A grant only narrows: "a grant may narrow, never widen" (spec 011/012). An object grant's column
   list may hide or mask a column the object exposes and nothing else - "naming, computing and
-  ordering belong to the virtual catalog" (spec 037). A catalog-wide list intersects by bare name
-  and **refuses** where a mask cannot be applied: "an unapplied *mask* is an error, never a skipped
-  protection" (spec 038). Two roles masking one column differently are refused (spec 011/026).
+  ordering belong to the virtual catalog" (spec 037). A catalog grant states no column list (spec 158; a
+  stored one refuses every read under it), and a mask that cannot be applied **refuses**: "an unapplied
+  *mask* is an error, never a skipped protection" (spec 038). Two roles masking one column differently are
+  refused (spec 011/026).
 - A CTE name never resolves as a catalog object (spec 001).
 
 ### Writes
 
 - The per-verb capability (`insert`/`update`/`delete`/`merge`) gates every DML target, and a
-  target must be RENAME-form: "Declaring `COLUMNS` on the *object* makes it a projection, and a
-  projection is read-only by construction" (spec 042).
+  target must be RENAME-form: an object whose own list only names and renames its source's columns
+  (`COLUMNS (id, amount AS total)`) is written through, a list with a computed item makes it a projection,
+  and "a projection is read-only by construction" (specs 042, 171).
 - **A grant's predicate confines what is written** (spec 024): it is AND-ed into the `WHERE` and
   checked per row where the value is written - `CASE WHEN <predicate over the new row> THEN <value>
   ELSE error('… cannot be written') END`. "A violating row fails the whole statement rather than
@@ -372,7 +372,7 @@ mode of default-deny is a refusal, and the refusal names the function.
 | `EXPLAIN [ANALYZE]` | needs the explicit `explain` capability on the MAIN grant, then the inner statement is rewritten (spec 052); refused over a DDL that writes the virtual catalog's record - a view, a recorded table, a rename or drop of one (spec 151) |
 | `CREATE`, `DROP` | tables and views under `create`/`drop`/`temp` (above); `SECRET` under the explicit `secrets` capability, constant parameters only - kept in the attached secrets service, never `TEMPORARY` there (spec 082); with no service attached (a standalone node, spec 118) kept by the node itself, `PERSISTENT` in its secret files on disk - there `secrets` administers every secret of the node, the operator's included; on a platform node (hugr-node's `hugr_node`, a cluster node by construction) only in the service |
 | `PRAGMA` | `table_info`, `show_tables` answered; the rest denied by name (spec 031) |
-| `SET` / `RESET` | `TimeZone`, `Calendar` only, session scope, constant value, only on an `ACL SESSION` connection (spec 068) |
+| `SET` / `RESET` | `TimeZone`, `Calendar` only, session scope, constant value, only on a session of the client's own - a door's bound connection, or `ACL SESSION` (spec 068) |
 | `BEGIN` / `COMMIT` / `ROLLBACK` | pass through: "they are session control, not access" |
 | anything else | `acl_rewrite: statement type <T> is not permitted under ACL` |
 
@@ -414,8 +414,9 @@ combined with a certificate. Both doors require cert **and** key together.
 - "A catalog-scoped `manage` edits its catalogs' content but may not run `GRANT|REVOKE CATALOG` or
   `ALTER GRANT`" - handing out access is privilege administration; `acl_grant_admin` /
   `acl_revoke_admin` require `passthrough`: "no self-escalation".
-- A management batch "is authorized **statement by statement at parse time**, so a refusal anywhere
-  in it executes nothing"; execution itself is not atomic.
+- A management statement is authorized before it runs. A prefix covers one statement; on a bound connection
+  each statement of a batch is decided when duckdb reaches it, so the statements before a refusal have run
+  (spec 200); execution itself is not atomic.
 - The anonymous `ACL ADMIN` hatch "is off by default the moment a real policy source exists"
   (`acl_allow_anonymous_admin`), and a door refuses to open while it is on.
 - What `manage` really is: "may expose, through C, anything the DuckDB instance can reach - the
@@ -468,7 +469,8 @@ combined with a certificate. Both doors require cert **and** key together.
   INFRASTRUCTURE), before anything runs; an operation the table does not know is refused.
 - **Management calls run at the top level only** - `SELECT platform.f(…)` with one item and nothing
   else, or `CALL platform.f(…)`; in FROM, a subquery, a WHERE, a CTE or per row of another selection
-  they are refused at rewrite, and a batch mixing management and queries is refused. One call is one
+  they are refused at rewrite; on a bound connection a management statement beside a query runs as
+  management (spec 200). One call is one
   change and one `admin` audit event.
 - **Arguments that carry authorization are constants** (a catalog, a role, an object, a scope): they are
   judged before the call runs, which a `?` parameter cannot be. Other arguments may be parameters, and
@@ -549,8 +551,8 @@ node resolves such a union - a table, a view, a live schema alias, a table funct
 `role_union_widens`: the object, and each pair of roles with the items one lists on the other's rows (up to 16
 pairs; never a value or a predicate), counted as `acl.policy.role_union_widens`. It judges what the policy states: a third role that reads
 those rows whole, or the same filter written twice, is no widening. A filter that contains another (a manager's rows
-holding an employee's) still reports, hence "may". So does an item that a catalog-wide list names but an object
-without a declared column list lacks, since the node does not look at the source on a query's path. A union is judged
+holding an employee's) still reports, hence "may". So does a grant's `*` or `* EXCLUDE (…)` on an object without a
+declared column list (reported as `*`), since the node does not look at the source on a query's path. A union is judged
 when it is resolved - once per role set, name as written and capability until the policy changes; one resolved while
 auditing is `off` is counted, not recorded. A capability's policy is the union of the roles that hold it (spec 145): a
 role that may not read the object contributes nothing to what is read (a function call included), nor
@@ -602,7 +604,8 @@ useless outside this instance".
   compose and end; all three are `acl_*` and therefore denied to a principal, so "a client can
   neither mint a session, nor compose a prefix, nor close somebody else's".
 - quack (spec 041): the connection id is "a bearer credential in quack's model; our handle is
-  separate, minted by us, and only ever appears in SQL we compose". The callbacks "run on a fresh
+  separate, minted by us", and never appears in SQL: the door binds the client's connection to it (spec 200). The
+  callbacks "run on a fresh
   transient connection of quack's own making".
 - Flight (spec 050): the session cookie "only selects a session, and only one of the **same
   principal**" - the match is the principal fingerprint including the token's subject; "a cookie
@@ -645,14 +648,15 @@ no session cookie, and leaves the calling call's own session out of `acl_drain()
 working; `ACL TOKEN` / `ACL ROLE` statements keep working; the three drain functions are denied to a principal;
 quack's discovery document answers 503 `draining`. Ending a straggler is `acl_session_kill`, an operator's act.
 
-**The unprefixed drain fence** (spec 042; `src/acl_parser_override.cpp`). quack generates its bulk
-`INSERT … SELECT * FROM <scan>(…)` **unprefixed** on the client's connection. While a door of this
-instance is open (`store.DoorOpen()`), any unprefixed statement that *calls* `acl_quack_scan_data` or
+**The drain and the unprefixed fence** (spec 042; `src/acl_parser_override.cpp`). A quack client composes its bulk
+`INSERT … SELECT * FROM scan_data_from_quack_client('<id>', …)` itself (quack f4328c5); it arrives on the connection
+the door bound to its session, like any statement, and the rewriter retargets the call to `acl_quack_scan_data`. The
+session's principal carries `ingest_stream` set to that exact id, so the never-set scan passes "for that principal and
+nothing else". The fence stays for a stock quack's server-generated drain, which carries no principal: while a door of
+this instance is open (`store.DoorOpen()`), any unprefixed statement that *calls* `acl_quack_scan_data` or
 `scan_data_from_quack_client` is either rewritten under the principal recovered from the stream id
 (`connection_id:uuid` → session → principal) or refused: "The refusal is the default and the rewrite
-is the exception". The recovered principal carries `ingest_stream` set to that exact id, so the
-never-set scan passes "for that principal and nothing else". With no door open the fence is off -
-a stock quack's own ingest "is its own business".
+is the exception". With no door open the fence is off - a stock quack's own ingest "is its own business".
 
 **The Flight ingest** (spec 049): the door composes `INSERT … SELECT … FROM arrow_scan()` - the
 client's stream attached to that ref as process-local bind input (duckdb #25726), never as SQL text -
@@ -668,14 +672,17 @@ opener; a stop from another instance is refused (`belongs to another database in
 
 ## 6. Accepted risks and known limits
 
-Each item below is written down in a spec as accepted, pending or open. None is a data leak; two
-are name leaks bounded to an already-granted principal.
+Each item below is written down in a spec as accepted, pending or open. None is a data leak; one
+confirms a name to an already-granted principal.
 
-- **Binder errors can name physical columns for an unknowable shape (spec 065, accepted).** For "a
-  bare alias, every table function", a misconfigured grant or a drifted source mapping "still
-  surfaces **duckdb's** binder error, which names physical columns … What leaks is *names, never
-  data*: RLS and masks are not bypassed, and only a principal already holding a grant on that object
-  can provoke it - an admin-misconfiguration surface, not an outsider's." Declared shapes refuse
+- **A binder error echoes a name the client wrote (spec 065, narrowed by spec 155).** For "a
+  bare alias, every table function", a misconfigured grant or a drifted source mapping still
+  surfaces **duckdb's** binder error, rewritten where the client reads it (spec 155): its `Did you mean` and
+  candidate lines (once the source's physical columns) are cut, and a missing column keeps its name only when the
+  statement's tokens hold it - else `acl: a column this statement reads does not exist in its source`. What remains:
+  an alias written as a guess (`SELECT 1 AS ssn_raw …`) keeps a drifted source column's name, so a principal can
+  confirm the guessed name of a column that no longer exists. RLS and masks are not bypassed, and only a principal
+  already holding a grant on that object can provoke it. Declared shapes refuse
   cleanly (`acl_rewrite: object "orders" exposes no readable columns`, pinned in
   `test/sql/acl_listing_truth.test`), and "declaring the shape upgrades any given object to clean
   refusals". A mask whose column is gone surfaces duckdb's `Column "ssn" in REPLACE list not found`
@@ -683,11 +690,11 @@ are name leaks bounded to an already-granted principal.
   the query path, it probes every stored fact against the source and names what no longer holds -
   the dead declared column included - with the repair each finding wants; the tables listings mark
   a broken object rather than describe a narrower one.
-- **A write-path binder error cites the physical leaf table name (spec 052, accepted).** An
-  `INSERT`/`UPDATE` naming a nonexistent column gets duckdb's `Table "orders_physical" does not have
-  column …`: the principal "already holds a write capability on *this exact object*, learns only its
-  unqualified leaf name (never the catalog/schema/database), and only by deliberately naming a
-  column that does not exist".
+- **A write's constraint error is an oracle (spec 155).** The physical leaf name spec 052 accepted in a write's
+  error is gone: an `INSERT`/`UPDATE` naming a nonexistent column gets duckdb's `Table "<virtual name>" does not have
+  a column with name …` - the leaf the rewrite substituted reads as the virtual name - and a constraint error says
+  only its kind. Whether a write breaks a CHECK over a hidden column, or a key the RLS hides, still tells a
+  principal that holds a write capability something about rows it cannot read: weigh it when granting writes.
 - **A plan names physical objects - by grant (spec 052).** `EXPLAIN` under the `explain`
   capability shows `phys.schema.table`; "that a principal who may run a query also learns where it
   lands is acceptable *behavior*, but it belongs to a role that was granted it". A **SECURE view**
@@ -705,8 +712,9 @@ are name leaks bounded to an already-granted principal.
   with that key exists outside the principal's slice … a deployment that cares should not grant
   `merge` on a table whose key space is shared across tenants".
 - **Concurrency under load is proven the way spec 043 asked for (implemented 2026-09-04).**
-  Isolation is by construction - the override receives no `ClientContext`, "which is *why*
-  identity rides in the statement text"; each session executes under its own lock on its own
+  Isolation is by construction - identity rides in the statement's prefix or in the connection's binding (a
+  door's session, `acl_bind_role`; spec 200), never in state another principal shares; each session executes under
+  its own lock on its own
   connection - and it is exercised two ways. In process, on every build: four writers of two
   tenants, an auditor with a hidden column and a thread bumping the policy version under them,
   then six threads interleaving two principals' prefixes on one shared connection
@@ -739,19 +747,19 @@ are name leaks bounded to an already-granted principal.
 - **The function gate is default-deny by category** (spec 072): a newly loaded extension's functions
   are refused until the operator puts them in a category; quack's functions and `arrow_scan` are in
   the never set, which no grant re-opens.
-- **The listing narrows while a declared object is dead.** Verified today (section 7): after the
-  source drops a mapped column, `SELECT *` fails with the binder error above while
-  `information_schema.columns` lists the remaining columns. `specs/BACKLOG.md` (pre-release): "The
-  listing marks a broken object instead of narrowing it". Likewise "an object whose mask cannot be
-  applied is unreadable but still listed" (spec 038).
+- **The listing marks a declared object that is dead (spec 039).** After the source drops a mapped column, a
+  read of it fails with the refusal above, the tables listings mark the object in its comment (`acl: broken -
+  declared column(s) … no longer exist in the source`) and `information_schema.columns` keeps the contract as
+  written, the vanished column included. Likewise "an object whose mask cannot be applied is unreadable but still
+  listed" (spec 038).
 - **`manage` is trusted-operator territory** (spec 009): its physical targets are unrestricted; "a
   physical allowlist per scope is possible future work".
 - **Management and native SQL through the doors** are the session's scope, exactly (spec 009
   addendum, 2026-09-03; `test_acl_session.cpp`): no scope is refused both, `manage` administers but
   is refused `ACL NATIVE` and cannot grant itself `passthrough`, and `passthrough` runs native SQL
   including the node's control surface - that is the operator path over a door, by decision.
-- **No audit trail yet** (blocker 3, decided in the release): no event per engine decision exists
-  today.
+- **The audit trail is the node's events** (spec 069): every decision is an event, delivered to a ring, a JSON-lines
+  file and registered sinks; a full queue drops events and counts them (`acl.audit.dropped`).
 - **Memory mode** (no policy catalog) is the dev stub: the anonymous hatch is unconditionally open
   there (spec 009), and it cannot serve, list or read a JWKS.
 - **`enums = varchar` hides a domain from readers, not from writers (spec 099).** A role that may write
@@ -780,7 +788,7 @@ granting it. That is what live means, and spec 014 states it at the schema level
 excluded". Verified: a table created in the source after `CREATE VIRTUAL SCHEMA c.raw AS phys.main`
 was readable as `raw.newtab` and listed at once.
 
-**A mask is by name.** `ssn = NULL` protects the column named `ssn` and knows nothing about an
+**A mask is by name.** `MASK (ssn AS NULL)` protects the column named `ssn` and knows nothing about an
 `ssn_backup` added later. Whether the new column is *visible* depends only on whether a column list
 is in force somewhere in the chain:
 
@@ -789,22 +797,22 @@ is in force somewhere in the chain:
 | plain alias | whole-table (no `COLUMNS`) | **appears, ungranted** | the object adapts (the rest is readable) |
 | plain alias | `COLUMNS (id, tenant, ssn) MASK (ssn AS NULL)` | invisible - not listed | a bare name intersects away (spec 038); a masked name that vanished **refuses** with duckdb's `Column "ssn" in REPLACE list not found` |
 | plain alias | `COLUMNS (* EXCLUDE (salary))` | **appears** (every column but the excluded) | the object adapts |
-| declared object (`COLUMNS (pk AS id, internal_tenant AS tenant, ssn_raw AS ssn)`) | any | invisible until declared | **the object refuses, it does not narrow** - with `acl: a column this statement reads does not exist in its source` (spec 065 probe A; duckdb's own text named the source's columns until spec 155); `information_schema.columns` meanwhile lists `id, tenant` |
+| declared object (`COLUMNS (pk AS id, internal_tenant AS tenant, ssn_raw AS ssn)`) | any | invisible until declared | **the object refuses, it does not narrow** - with `acl: a column this statement reads does not exist in its source` (spec 065 probe A; duckdb's own text named the source's columns until spec 155); the tables listings mark it `acl: broken - …` while `information_schema.columns` keeps the declared columns (spec 039) |
 | alias schema (`AS`) | whole-table | a **whole new table** appears and is listed | the table is gone |
 | expansion schema (`FROM`) | whole-table | invisible (`no access to object "cur.newtab"`) until `ALTER VIRTUAL SCHEMA c.cur REFRESH`, which reported `1` and made it readable | `REFRESH PRUNE` removes the record (spec 014) |
 
 Three consequences, stated as the decision:
 
-1. **A whole-table grant on a live alias is a grant on the source's future.** A catalog-wide mask
-   such as `ssn = NULL` does not cover an `ssn_backup` added later; with a whole-table grant that
+1. **A whole-table grant on a live alias is a grant on the source's future.** A mask
+   such as `MASK (ssn AS NULL)` does not cover an `ssn_backup` added later; with a whole-table grant that
    column is readable in the clear. A schema alias likewise exposes every table the source grows.
 2. **For sensitive objects, declare the shape.** Give the object an explicit `COLUMNS (…)` list
    (or grant with a `COLUMNS` list): a new physical column is then invisible until it is declared,
    and a dropped one makes the object refuse rather than quietly narrow. Note what "refuse" means
-   here: the refusal is duckdb's binder error and names physical columns (the spec 065 accepted
-   risk) - it is fail-closed on data, not name-tight. The name-tight refusal (`acl_rewrite: object
-   "orders" exposes no readable columns`) is the empty-intersection case on a declared object,
-   whatever the row filter - and every write of it refuses too (spec 156). A `DELETE` / `UPDATE` / `MERGE`
+   here: the refusal is duckdb's binder error, rewritten by spec 155 to name no column the statement did not
+   write (`acl: a column this statement reads does not exist in its source`) - fail-closed on data. The
+   refusal `acl_rewrite: object "orders" exposes no readable columns` is the empty-intersection case on a
+   declared object, whatever the row filter - and every write of it refuses too (spec 156). A `DELETE` / `UPDATE` / `MERGE`
    binds the role's read of its target, so a source that dropped the columns a grant names refuses it too
    (spec 157). A policy text - an RLS, a mask, a computed column, a view's SQL - binds only to its own source:
    a name the source lost refuses, never binding to a column of the principal's query (spec 159). A table a
@@ -825,9 +833,9 @@ Three consequences, stated as the decision:
 
 Every refusal the extension raises carries a prefix that names its subsystem, then a message that
 names **virtual facts only**: "every message a principal can provoke names only what the principal's
-own catalog shows - virtual names, virtual columns, the acl prefix" (spec 065). The exceptions are
-the accepted-risk cases in section 6, where duckdb's own binder error - not ours - surfaces physical
-names to an already-granted principal.
+own catalog shows - virtual names, virtual columns, the acl prefix" (spec 065). duckdb's own errors under a
+principal are rewritten to the same rule (spec 155); what remains is the accepted-risk cases in section 6, where
+duckdb's binder error echoes a name the statement wrote to an already-granted principal.
 
 Prefixes in use (`grep -rhoE '"acl[a-z_ ]*:' src/ | sort | uniq -c`, 2026-09-03), and what each
 marks:
@@ -835,7 +843,7 @@ marks:
 | prefix | raised by | what it marks |
 | --- | --- | --- |
 | `acl_rewrite:` | the prefix's reader (`ParserException`), principal resolution (`… token rejected: …`, `… role verification failed`, `… session unknown|expired|idle`), every `Deny()` of the rewriter (`BinderException`), the per-row write check (`InvalidInputException` via `error()`: `the row does not satisfy the grant on "<name>", so it cannot be written`), template errors | **a principal's statement was refused** - the class a client sees most |
-| `acl admin:` | the management grammar and its authorization in `acl_parser_override.cpp`, the admin functions, the catalog writers | a management statement or admin function was malformed or not authorized (`a bare ACL ADMIN is disabled - …`) |
+| `acl admin:` | the management grammar (`acl_mgmt_grammar.cpp`) and the one authorizer (`acl_platform.cpp`), the admin functions, the catalog writers | a management statement or admin function was malformed or not authorized (`a bare ACL ADMIN is disabled - …`) |
 | `acl catalog:` | `acl_policy_catalog.cpp` | the policy-catalog backend: malformed caps/claim JSON, a failed catalog read/write/transaction, the read-only function driver |
 | `acl:` | the drain fence (`a streamed insert carries no principal, so it would be written outside the policy (…)`), door runtime refusals returned as `arrow::Status` (`node is draining - not accepting new sessions`, transaction and ticket errors, the password handshake), the multi-relation predicate check, join-expression checks, internal errors (`this build's std::random_device is deterministic, …`) | the door or the store refused something that is not one statement's rewrite; **also** the description text of every `acl_*` setting, which the grep counts |
 | `acl_flight_serve:`, `acl_quack_serve:`, `acl_flight_stop:`, `acl_quack_stop:` | the serve/stop functions (`RefuseUnlessServable` substitutes the function name) | a door could not be opened or closed: preconditions, TLS arguments, an occupied uri, `belongs to another database instance` |
@@ -928,9 +936,9 @@ Before a node serves anyone:
 - [ ] Stopping a node follows spec 066: `acl_drain()` → watch the count → `acl_session_kill` for
       stragglers → `acl_flight_stop` / `acl_quack_stop` → close duckdb. Stop the Flight door before
       closing the instance.
-- [ ] The accepted risks of section 6 are known to whoever owns the policy: physical column names
-      in a binder error reach only an already-granted principal, and only on shapes the catalog
-      does not know.
+- [ ] The accepted risks of section 6 are known to whoever owns the policy: a binder error echoes a
+      column name the statement wrote, and a constraint error tells a writer something about rows it
+      cannot read - both only to an already-granted principal.
 
 ## Unverified
 

@@ -68,9 +68,10 @@ capabilities.
 - **Predicates.** A grant's **RLS** predicate is AND-ed into every read and write. It is also
   checked against the row being written, so an `INSERT` or `UPDATE` cannot leave a row outside the
   principal's slice.
-- **Columns.** A grant's **column list** narrows what the object exposes. A **mask** replaces a
-  column's value, for example `ssn = NULL` or `email = left(email, 2) || '…'`. `DESCRIBE` and the
-  listings describe what the role actually reads.
+- **Columns.** An object grant's **`COLUMNS`** is a test on the object's column names (`a, b`, `*`,
+  `* EXCLUDE (…)`): it hides columns, never adds or renames one. Its **`MASK`** replaces a column's value, for
+  example `MASK (ssn AS NULL, email AS left(email, 2) || '…')`. A catalog grant states neither (spec 158).
+  `DESCRIBE` and the listings describe what the role actually reads.
 - **Claims.** Predicates and masks read the token's claims through `acl_claim('<name>')`. The
   claim's value is baked in as a constant, never passed as a query parameter.
 
@@ -94,11 +95,12 @@ Every function call is judged by the **function gate**.
 
 Administering the ACL is itself a capability.
 
-- **Scopes.** `manage` on a catalog grant administers that catalog. A global `manage` or
-  `passthrough` scope administers the whole policy. Only `passthrough` may run plain SQL outside the
-  virtual catalog (`ACL NATIVE …`).
-- **Syntax.** A principal writes management statements after the `ACL` marker, for example
-  `ACL TOKEN '…' ACL GRANT CATALOG c TO ROLE r …`. The gateway's `ACL ADMIN …` is the anonymous form.
+- **Scopes.** `manage` on a catalog grant administers that catalog. Global administration is a set of
+  bundles - `observe`, `operate`, `cluster`, `policy` and `passthrough` (a global `manage` is `policy` +
+  `observe`) - or a point grant on one of `platform`'s views or functions (spec 117). Only `passthrough`
+  may run plain SQL outside the virtual catalog (`ACL NATIVE …`).
+- **Syntax.** A principal writes management statements bare or after the `ACL` marker, for example
+  `ACL TOKEN '…' GRANT CATALOG c TO ROLE r …` (spec 117). The gateway's `ACL ADMIN …` is the anonymous form.
   Once a policy source is enabled, `ACL ADMIN` works only while `acl_allow_anonymous_admin` is on.
 
 ## Sessions and doors

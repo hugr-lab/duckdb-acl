@@ -433,7 +433,8 @@ SELECT catalog, object, kind, role, caps FROM platform.exposures('pg', 'public',
 
 ## The grammar without the marker
 
-Under a principal prefix (`ACL ROLE`, `ACL TOKEN`, `ACL SESSION` - every door) the management grammar
+Under a principal - a prefix (`ACL ROLE`, `ACL TOKEN`, `ACL SESSION`) or a bound connection (every door,
+`acl_bind_role`) - the management grammar
 needs no `ACL` marker: `GRANT CATALOG sales TO ROLE analyst WITH (select)`, `CREATE ROLE r`, `CREATE
 VIRTUAL TABLE …` are written as in any DBMS. A statement is management when its leading phrase is one
 of the grammar's (`GRANT` / `REVOKE` / `DENY`, `CREATE|ALTER|DROP ROLE|ISSUER|CLIENT|VIRTUAL …|FUNCTION
@@ -443,17 +444,19 @@ TABLE`, `DROP TABLE`, `ALTER TABLE … RENAME`, duckdb's `COMMENT ON TABLE`, `AN
 FUNCTION` are answered as before. `ACL <mgmt>` is still accepted; `ACL ADMIN` and `ACL NATIVE` are
 unchanged.
 
-**A batch is all management or all queries**: one mixing them (in either order, the grammar or a
-platform call) is refused - send each kind in a batch of its own.
+**A prefix covers one statement**, so a prefixed text is management or a query, never both; on a bound connection
+each statement of a batch is decided when DuckDB reaches it, a management statement beside a query included (spec
+200).
 
 ## Schema v21
 
-The platform catalog needs schema version 21: `admins` is keyed `(role, scope, vcat)` (a role holds
+The platform catalog needs schema version 21 or later (this build's is 29, its `min_reader_version` 28):
+`admins` is keyed `(role, scope, vcat)` (a role holds
 several bundles) and `platform_grants` is new. An older catalog is migrated with
 `SELECT acl_migrate_catalog('<db>'[, '<schema>'])`; the rows spec 009 wrote read as bundles (`manage`
 → policy + observe, a catalog-scoped `manage` → that catalog, `observe`, `passthrough` as they are) -
 nothing is rewritten. The step refuses while a virtual catalog (or a grant on one) is named `platform`:
-rename or drop it, then migrate. `min_reader_version` is 21 - a build before it does not know the
+rename or drop it, then migrate. The step set `min_reader_version` to 21 - a build before it does not know the
 bundles and does not serve a v21 catalog.
 
 Schema v22 (spec 120) adds `created_by` and `created_roles` at the end of `relations`, `schemas`, `functions` and

@@ -9,11 +9,13 @@ SELECT count(*) FROM remote.main.orders;               -- your slice
 INSERT INTO remote.main.orders SELECT * FROM payload;  -- bulk SEND_DATA drain, enforced row by row
 ```
 
+- A drain is a bulk load: it needs the explicit `ingest` capability on the target beside `insert` (spec 173).
 - Instead of an inline TOKEN, a secret works today: `CREATE SECRET s (TYPE quack, TOKEN '...',
   SCOPE 'quack:<host>:<port>')` and ATTACH without TOKEN.
 - Bulk staging is a granted schema (spec 056): `CREATE TABLE remote.stage.load(...)`, drain into it,
-  promote with ordinary SQL, `DROP` it. A bulk insert into a predicate-confined table needs the
-  grant to carry a `COLUMNS` list (the drain is positional on the wire).
+  promote with ordinary SQL, `DROP` it. A bulk insert into a predicate-confined table needs a list of
+  named columns - the grant's `COLUMNS (a, b, …)` or the object's own list (spec 171) - since the drain is
+  positional on the wire.
 - The client's own `CREATE TEMP TABLE` is local to the client and never reaches the server.
 
 ## OIDC without hand-carried tokens (spec 061)

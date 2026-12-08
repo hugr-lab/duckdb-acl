@@ -66,7 +66,7 @@ object of booleans (`{"select": true, "manage": true}`), extensible without a mi
 | --- | --- |
 | `meta` | `schema_version` (the shape of these tables), `min_reader_version` (the oldest build that may read it, spec 094), `policy_version` (bumped on every policy write) and `config_version` (on every cluster profile write, spec 093) |
 | `catalogs` | the virtual catalogs and their comments |
-| `relations` | virtual tables and views: `form` (`alias` / `subquery` / `view`), physical target, view SQL, inline RLS, origin, whether the RLS was checked, the object's own type policy (`alias_types`, `enum_types`; NULL = the node's, spec 099) |
+| `relations` | virtual tables and views: `form` (`alias` / `subquery` / `view`), physical target, view SQL, inline RLS, origin, whether the RLS was checked, the object's own type policy (`alias_types`, `enum_types`; NULL = the node's, spec 099), `query` (a principal's view as written, read under its reader's grants - spec 169) |
 | `relation_types` | the source's column types an exposure policy changes, probed where the object is written: per column the exposed spelling with aliases stripped, with ENUMs as VARCHAR, and with both (spec 099) |
 | `relation_columns` | an object's own projection: position, name, expression, nullability |
 | `relation_write_values` | what an INSERT (`verb` 'insert') or an UPDATE ('update') of a relation sets by itself: position, column, expression (spec 172) |
@@ -74,7 +74,7 @@ object of booleans (`{"select": true, "manage": true}`), extensible without a mi
 | `functions` | virtual table functions and scalars: kind, `form` (`alias` / `macro`), target, template, params |
 | `schemas` | virtual schemas: path, physical path (an alias) or none, origin (an expansion), comment |
 | `schema_dropped` | records dropped on purpose from an expanded schema, so a `REFRESH` does not bring them back |
-| `roles` | the roles and their comments |
+| `roles` | the roles and their comments, a role's session script (`session_script`, `session_on_error`; spec 181) |
 | `role_claims` | a role's default claims (`role, claim, value`) |
 | `role_catalogs` | catalog grants: `is_main`, caps, RLS, `rls_checked`, `versions` (a column list is no longer written, spec 158) |
 | `role_schemas` | schema grants: caps, whether inherited, `into` (the physical home for `create`), `virtual_only` |
@@ -82,19 +82,21 @@ object of booleans (`{"select": true, "manage": true}`), extensible without a mi
 | `function_categories` | the function categories (spec 072): name, comment, `builtin` (seeded at creation - never touched by the extension again) |
 | `function_category_members` | a category's keys: `database, schema, name, kind` (`scalar` / `table`) |
 | `function_grants` | per-role or every role's (`role = ''`) grants and denies on a category (key columns `''`) or on a function by name (category `''`); a deny anywhere wins |
-| `resource_groups` | spec 085: a group's limits (`window_start`, `window_max`, `batch_bytes`, `max_result_rows`, `queue_priority`, `max_sessions`; NULL = the node's setting) and comment |
-| `role_resource_groups` | which roles are in which groups |
-| `admins` | global administration scopes: `observe`, `manage` or `passthrough` (one per role), optionally per catalog; a scope this build does not know grants nothing but keeps the role privileged |
+| `resource_groups` | spec 085: a group's limits (`window_start`, `window_max`, `batch_bytes`, `max_result_rows`, `queue_priority`, `max_sessions`; NULL = the node's setting), comment and session script (spec 181) |
+| `role_resource_groups` | which roles are in which groups, and the session script of that grant (spec 181) |
+| `admins` | administration scopes keyed `(role, scope, vcat)` - a role holds several bundles (spec 117) - optionally per catalog; a scope this build does not know grants nothing but keeps the role privileged |
+| `platform_grants` | point grants and denies on the `platform` catalog's objects (`role, object, kind, allowed`; kind `view`, `function` or `source`; specs 117, 118.3) |
 | `issuers` | JWT issuers (spec 095): name, URL, and the name of an `oidc_issuer` secret with its service - never a key |
 | `clients` | which tokens of an issuer count and what they become: audiences, azp, requires, roles from/constant, unmapped, attributes, subject, token type, client id, flows, an `oidc_client` secret's name, implicit - never a credential |
 | `role_mappings` | external value → role, scoped to a client or an issuer (`scope_kind`, `scope_name`), per source (`group` / `claim-value`) |
 | `references` / `reference_columns` | declared join paths between objects and the columns each end names (spec 022) |
 | `keys` | a declared primary key per object - a hint, never enforced (spec 048) |
+| `column_comments` | a column's virtual comment where the object stores no column list (spec 143) |
 
 ## Schema versions and migration (specs 034, 094)
 
-The catalog says which shape it is: `meta.schema_version`, currently **22**. It also says the oldest
-build that may still read it: `meta.min_reader_version`, currently **21**. A build judges the pair
+The catalog says which shape it is: `meta.schema_version`, currently **29**. It also says the oldest
+build that may still read it: `meta.min_reader_version`, currently **28**. A build judges the pair
 where the catalog is chosen (`acl_use_db`) and again at every freshness check (below), so a catalog
 migrated under a running node is noticed without a restart.
 
@@ -136,7 +138,8 @@ so it keeps v17 readers (a v17 build has no placement to widen). v19 adds the ty
 (spec 099) and keeps v18 readers: a v18 build ignores them and exposes types exactly as it always
 did - it has no `SET TYPES` to honour, and it refuses policy writes for the window, so during a
 rolling upgrade an object set to `enums = varchar` still shows its ENUM on the old nodes until they
-are rolled. Every other step is strict - v17 rebuilds the identity tables.
+are rolled. v22, v23 and v29 only add what an older build ignores, so they keep older readers too. Every other step is
+strict - v17 rebuilds the identity tables.
 
 The steps are also kept as files (`schema/migrations/v<n>.sql`, duckdb dialect) for applying by hand on
 another engine. The shipped steps are:
@@ -155,6 +158,13 @@ another engine. The shipped steps are:
 | `v20` | 116 | names may hold a quoted part and compare case-insensitively; refuses case collisions; stamps `min_reader_version` 20 |
 | `v21` | 117 | rebuilds `admins` keyed `(role, scope, vcat)`, adds `platform_grants`; refuses a catalog named `platform`; stamps `min_reader_version` 21 |
 | `v22` | 120 | adds `created_by` / `created_roles` to `relations`, `schemas`, `functions`, `references` (who defined an object first; the roles the source gate bound for its current definition); keeps `min_reader_version` 21 |
+| `v23` | 143 | adds `column_comments` (a virtual comment for an alias relation's column); keeps `min_reader_version` 21 |
+| `v24` | 167 | adds `versions` to `role_catalogs` and `role_object_caps` (the versions of a time-travel table a grant admits); stamps `min_reader_version` 24 |
+| `v25` | 158 | adds `masks` to `role_object_caps`; a catalog grant's column list is no longer written; stamps `min_reader_version` 25 |
+| `v26` | 169 | adds `query` to `relations` (a principal's view, read under its reader's grants); stamps `min_reader_version` 26 |
+| `v27` | 158 | drops `grant_columns`; stamps `min_reader_version` 27 |
+| `v28` | 172 | adds `relation_write_values` (values an object computes on a write); stamps `min_reader_version` 28 |
+| `v29` | 181 | adds `session_script` / `session_on_error` to `roles`, `resource_groups`, `role_resource_groups`; keeps `min_reader_version` 28 |
 
 The contract behind this is in `schema/migrations/README.md`:
 - `acl_schema.sql` always creates the current version complete, and a migrated catalog must be

@@ -105,8 +105,8 @@ ACL TOKEN 'eyJhbGciOi…' SELECT * FROM orders;
 
 ## 6. Serve clients directly
 
-A client that connects for itself cannot add a prefix, so a **door** does it. The door turns the
-client's token into a session and prefixes every statement after that. See
+A client that connects for itself writes no prefix: a **door** turns the client's token into a
+session once and binds the client's connection to it, so the client's statements run as written. See
 [Serving clients](serving.md).
 
 ```sql
