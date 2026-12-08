@@ -41,6 +41,7 @@
 #include <arrow/array/builder_primitive.h>
 #include <arrow/util/byte_size.h>
 #include <arrow/util/config.h>
+#include <arrow/device.h> // default_cpu_memory_manager: made before the exit handler (spec 084)
 
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
@@ -4003,11 +4004,14 @@ void StopDoorsAtExit() {
 //! Registered once, when the first door is up - not before: exit handlers and static destructors run in the
 //! reverse order of their registration, so a static made after the handler (Arrow's default memory pool, made
 //! at its first use) is destroyed BEFORE the handler stops the doors, while a call may still use it ("cannot
-//! create default memory pool", abort). The server is up by then, and the pool is made here first.
+//! create default memory pool", abort). The server is up by then, and what a call uses is made here first: the
+//! pool, and the CPU memory manager every DoGet batch is serialized through (`Buffer::ViewOrCopy`) - made at the
+//! first DoGet, it was gone while a stream still wrote (SIGSEGV in CPUMemoryManager::ViewBufferFrom at exit).
 void RegisterDoorsExitStop() {
 	static std::once_flag once;
 	std::call_once(once, [] {
 		(void)arrow::default_memory_pool();
+		(void)arrow::default_cpu_memory_manager();
 		std::atexit(StopDoorsAtExit);
 	});
 }
