@@ -290,14 +290,7 @@ bool BatchIsAllMgmt(const vector<StatementRoute> &routes) {
 
 unique_ptr<SQLStatement> CompileMgmtStatement(MgmtParsed entry, const string &current_session) {
 	for (auto &list : entry.texts) {
-		string read;
-		switch (list.kind) {
-		case MgmtParsed::TextKind::GRANT_COLUMNS: // spec 158: the writer reads the list (`ReadSelectList`)
-		case MgmtParsed::TextKind::TEXT:
-			read = list.text;
-			break;
-		}
-		entry.args[list.arg] = Value(read);
+		entry.args[list.arg] = Value(list.text); // the writer reads it (spec 202)
 	}
 	if (entry.current_session) {
 		if (current_session.empty()) {

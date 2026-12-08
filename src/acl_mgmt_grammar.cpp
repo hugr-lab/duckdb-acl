@@ -66,11 +66,7 @@ struct MgmtParseData : ParserExtensionParseData {
 	//! inside its parentheses, a body its first token to its last) - or, written as a quoted string, its value
 	struct Span {
 		idx_t arg;
-		MgmtParsed::TextKind kind;
 		bool body = false;
-		//! SQL read by duckdb's parser (an RLS predicate, a body) - any literal; a list our readers split takes
-		//! `'…'` literals only
-		bool sql = false;
 		idx_t start = 0;
 		idx_t end = 0;
 		bool resolved = false;
@@ -78,8 +74,6 @@ struct MgmtParseData : ParserExtensionParseData {
 		string what;
 		//! a body that is an expression (a scalar's template), not a statement
 		bool expression = false;
-		//! a quoted list a reader of ours splits: judged as the compiler's text is (no comment, no `$$`, ...)
-		bool judge = false;
 	};
 	vector<Span> spans;
 	//! spec 200: read as a statement of duckdb's grammar - what the batch reader makes of it, made at its transform
@@ -567,8 +561,9 @@ idx_t AddArg(MgmtParseData &data, Value value = Value(string())) {
 }
 
 //! `AclParenList <- '(' AclListItem* ')'` into argument `arg`: its text between the parentheses, read once the
-//! batch's tokens are known (no argument: judged, not stored - what an alias form does not keep)
-void ParensInto(ParseResult &result, optional_idx arg, MgmtParsed::TextKind kind, bool sql, MgmtParseData &data) {
+//! batch's tokens are known (no argument: neither read nor stored - an alias form keeps no key). Its writer reads it,
+//! with duckdb's parser (spec 202)
+void ParensInto(ParseResult &result, optional_idx arg, MgmtParseData &data) {
 	auto &list = Strip(result).Cast<ListParseResult>();
 	auto &open = list.GetChild(0);
 	auto &close = list.GetChild(list.GetChildren().size() - 1);
@@ -576,12 +571,10 @@ void ParensInto(ParseResult &result, optional_idx arg, MgmtParsed::TextKind kind
 		throw ParserException("acl admin: a list has no position");
 	}
 	if (!arg.IsValid()) {
-		return; // its tokens are judged with the batch's
+		return; // an alias form keeps no key: nothing reads it
 	}
 	MgmtParseData::Span span;
 	span.arg = arg.GetIndex();
-	span.kind = kind;
-	span.sql = sql;
 	span.start = open.GetOffset().GetIndex() + 1;
 	span.end = close.GetOffset().GetIndex();
 	data.spans.push_back(std::move(span));
@@ -591,18 +584,17 @@ void ParensInto(ParseResult &result, optional_idx arg, MgmtParsed::TextKind kind
 void OptionalParensInto(ListParseResult &list, idx_t index, idx_t arg, MgmtParseData &data) {
 	auto &part = list.Child<OptionalParseResult>(index);
 	if (part.HasResult()) {
-		ParensInto(part.GetResult(), arg, MgmtParsed::TextKind::TEXT, false, data);
+		ParensInto(part.GetResult(), arg, data);
 	}
 }
 
 //! `AclList <- AclParenList / AclQuotedValue` into argument `arg`: a list as written, or the legacy quoted string -
-//! both to the compiler's reader of that kind; `sql` for a list duckdb's parser reads (an RLS predicate), which may
-//! hold any literal
-void ListInto(PEGTransformer &transformer, ParseResult &result, optional_idx arg, MgmtParsed::TextKind kind, bool sql,
-              const char *what, MgmtParseData &data) {
+//! both to the writer, which reads it with duckdb's parser (spec 202)
+void ListInto(PEGTransformer &transformer, ParseResult &result, optional_idx arg, const char *what,
+              MgmtParseData &data) {
 	auto &node = Strip(result);
 	if (node.Name() == "AclParenList") {
-		ParensInto(node, arg, kind, sql, data);
+		ParensInto(node, arg, data);
 		return;
 	}
 	QuotedValue entry;
@@ -614,10 +606,6 @@ void ListInto(PEGTransformer &transformer, ParseResult &result, optional_idx arg
 	}
 	MgmtParseData::Span span;
 	span.arg = arg.GetIndex();
-	// a quoted columns list goes to its reader, split by a reader of ours - judged as the compiler's text is
-	span.kind = kind;
-	span.judge = kind != MgmtParsed::TextKind::TEXT;
-	span.what = "columns list";
 	span.resolved = true;
 	span.text = entry.value;
 	data.spans.push_back(std::move(span));
@@ -635,10 +623,10 @@ void DeclaredColumnsInto(PEGTransformer &transformer, ParseResult &result, optio
 		                      "`name: <expression>`, each name an identifier as duckdb reads one");
 	}
 	if (node.Name() != "AclDeclaredItems") {
-		ListInto(transformer, result, arg, MgmtParsed::TextKind::TEXT, true, "a column list", data);
+		ListInto(transformer, result, arg, "a column list", data);
 		return;
 	}
-	ParensInto(node, arg, MgmtParsed::TextKind::TEXT, true, data);
+	ParensInto(node, arg, data);
 }
 
 string AttrNameOf(PEGTransformer &transformer, ParseResult &result, const char *what, MgmtParseData &data);
@@ -658,16 +646,13 @@ void ClaimsInto(PEGTransformer &transformer, ParseResult &result, idx_t arg, Mgm
 		                      "quoted ('eu-west')");
 	}
 	if (node.Name() != "AclClaimItems") {
-		// the quoted csv as it stands, split by its reader - judged as a quoted columns list is
+		// the quoted list as it stands - `ReadClaims` reads it with duckdb's parser, here and at the call
 		QuotedValue entry;
 		entry.value = ValueOf(transformer, node, entry.offset);
 		entry.what = "claims list";
 		data.quoted.push_back(entry);
 		MgmtParseData::Span span;
 		span.arg = arg;
-		span.kind = MgmtParsed::TextKind::TEXT;
-		span.judge = true;
-		span.what = "claims list";
 		span.resolved = true;
 		span.text = entry.value;
 		data.spans.push_back(std::move(span));
@@ -691,9 +676,7 @@ void ClaimsInto(PEGTransformer &transformer, ParseResult &result, idx_t arg, Mgm
 void BodyInto(ParseResult &result, idx_t arg, const char *what, bool expression, MgmtParseData &data) {
 	MgmtParseData::Span span;
 	span.arg = arg;
-	span.kind = MgmtParsed::TextKind::TEXT;
 	span.body = true;
-	span.sql = true;
 	RepeatSpan(result, span.start, span.end, "a body");
 	span.what = what;
 	span.expression = expression;
@@ -1008,7 +991,7 @@ arena_ptr<TransformResultValue> FinalizeCreateReference(PEGTransformer &transfor
 			data->args[expr] =
 			    Value(Quoted(transformer, condition.Cast<ListParseResult>(), 1, "a join expression", *data));
 		} else {
-			ListInto(transformer, condition, pairs, MgmtParsed::TextKind::TEXT, false, "column pairs", *data);
+			ListInto(transformer, condition, pairs, "column pairs", *data);
 		}
 	} else if (!to_function) {
 		throw BinderException("acl admin: a reference between objects needs an ON condition");
@@ -1073,8 +1056,7 @@ arena_ptr<TransformResultValue> FinalizeCreateView(PEGTransformer &transformer, 
 			data->args[comment] = Value(Quoted(transformer, ClauseList(clause), 1, "comment", *data));
 		} else {
 			// AclPrimaryKey <- 'PRIMARY' 'KEY' AclList
-			ListInto(transformer, ClauseList(clause).GetChild(2), pk, MgmtParsed::TextKind::TEXT, false, "key columns",
-			         *data);
+			ListInto(transformer, ClauseList(clause).GetChild(2), pk, "key columns", *data);
 		}
 	}
 	return MgmtResult(transformer, std::move(data));
@@ -1107,7 +1089,7 @@ void ReturnsInto(ListParseResult &list, idx_t index, bool scalar, optional_idx a
 	if (items.empty()) {
 		throw BinderException("acl admin: RETURNS TABLE needs a column list");
 	}
-	ParensInto(type.Cast<ListParseResult>().GetChild(1), arg, MgmtParsed::TextKind::TEXT, false, data);
+	ParensInto(type.Cast<ListParseResult>().GetChild(1), arg, data);
 }
 
 // AclCreateFunction <- 'CREATE' AclOrReplace? 'VIRTUAL' AclFunctionKind AclIfNotExists? AclPath AclParenList?
@@ -1127,13 +1109,12 @@ arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transform
 	auto &definition = Strip(list.GetChild(10)).Cast<ListParseResult>();
 	auto mode = CreateMode(list, 1, 4);
 	if (KeywordOf(definition.GetChild(0)) == "alias") {
-		// AclAliasOf <- 'ALIAS' 'OF' AclFunctionPathName AclComment? - an alias keeps no parameters, result or key: its
-		// result's shape and a quoted key are judged as the body form judges them, a parenthesised list only with the
-		// batch's tokens
+		// AclAliasOf <- 'ALIAS' 'OF' AclFunctionPathName AclComment? - an alias keeps no parameters, result or key, so
+		// what is written for them is neither read nor stored (spec 202's follow-up)
 		ReturnsInto(list, 7, scalar, optional_idx(), *data);
 		if (pk.HasResult()) {
 			ListInto(transformer, Strip(pk.GetResult()).Cast<ListParseResult>().GetChild(2), optional_idx(),
-			         MgmtParsed::TextKind::TEXT, false, "key columns", *data);
+			         "key columns", *data);
 		}
 		data->function = scalar ? "acl_add_scalar_alias" : "acl_add_table_function_alias";
 		auto target = PathNameOf(transformer, definition.GetChild(2), "a target function", *data);
@@ -1155,8 +1136,7 @@ arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transform
 		// a key describes the result (spec 048); a scalar result has no key to declare
 		auto key = AddArg(*data);
 		if (pk.HasResult()) {
-			ListInto(transformer, Strip(pk.GetResult()).Cast<ListParseResult>().GetChild(2), key,
-			         MgmtParsed::TextKind::TEXT, false, "key columns", *data);
+			ListInto(transformer, Strip(pk.GetResult()).Cast<ListParseResult>().GetChild(2), key, "key columns", *data);
 		}
 	}
 	return MgmtResult(transformer, std::move(data));
@@ -1190,16 +1170,16 @@ arena_ptr<TransformResultValue> FinalizeCreateTable(PEGTransformer &transformer,
 			auto verb = KeywordOf(value.GetChild(1));
 			ClauseOnce(seen, "on " + verb);
 			ListInto(transformer, value.GetChild(3), verb == "insert" ? on_insert : on_update,
-			         MgmtParsed::TextKind::TEXT, true, verb == "insert" ? "ON INSERT" : "ON UPDATE", *data);
+			         verb == "insert" ? "ON INSERT" : "ON UPDATE", *data);
 			continue;
 		}
 		ClauseOnce(seen, keyword);
 		if (keyword == "columns") {
 			DeclaredColumnsInto(transformer, value.GetChild(1), columns, *data);
 		} else if (keyword == "rls") {
-			ListInto(transformer, value.GetChild(1), rls, MgmtParsed::TextKind::TEXT, true, "RLS predicate", *data);
+			ListInto(transformer, value.GetChild(1), rls, "RLS predicate", *data);
 		} else if (keyword == "primary") {
-			ListInto(transformer, value.GetChild(2), pk, MgmtParsed::TextKind::TEXT, false, "key columns", *data);
+			ListInto(transformer, value.GetChild(2), pk, "key columns", *data);
 		} else {
 			data->args[comment] = Value(Quoted(transformer, value, 1, "comment", *data));
 		}
@@ -1272,8 +1252,7 @@ arena_ptr<TransformResultValue> FinalizeAddTable(PEGTransformer &transformer, Pa
 	}
 	auto &rls_part = list.Child<OptionalParseResult>(6);
 	if (rls_part.HasResult()) {
-		ListInto(transformer, ClauseList(rls_part.GetResult()).GetChild(1), rls, MgmtParsed::TextKind::TEXT, true,
-		         "RLS predicate", *data);
+		ListInto(transformer, ClauseList(rls_part.GetResult()).GetChild(1), rls, "RLS predicate", *data);
 	}
 	return MgmtResult(transformer, std::move(data));
 }
@@ -1328,8 +1307,7 @@ void ObjectChangeInto(PEGTransformer &transformer, ParseResult &result, const ch
 		auto key = AddArg(data);
 		if (name == "AclSetKey") {
 			// AclSetKey <- 'SET' AclPrimaryKey; AclPrimaryKey <- 'PRIMARY' 'KEY' AclList
-			ListInto(transformer, ClauseList(parts.GetChild(1)).GetChild(2), key, MgmtParsed::TextKind::TEXT, false,
-			         "key columns", data);
+			ListInto(transformer, ClauseList(parts.GetChild(1)).GetChild(2), key, "key columns", data);
 		}
 		return;
 	}
@@ -1359,7 +1337,7 @@ void ObjectChangeInto(PEGTransformer &transformer, ParseResult &result, const ch
 	} else if (name == "AclSetTypes") {
 		// AclSetTypes <- 'SET' 'TYPES' AclList (spec 099: aliases = base|keep|default, enums = ...)
 		data.args.emplace_back("types");
-		ListInto(transformer, parts.GetChild(2), AddArg(data), MgmtParsed::TextKind::TEXT, false, "types list", data);
+		ListInto(transformer, parts.GetChild(2), AddArg(data), "types list", data);
 	} else if (name == "AclSetColumns") {
 		// AclSetColumns <- 'SET' AclColumnsClause
 		data.args.emplace_back("columns");
@@ -1367,14 +1345,12 @@ void ObjectChangeInto(PEGTransformer &transformer, ParseResult &result, const ch
 	} else if (name == "AclSetRls") {
 		// AclSetRls <- 'SET' AclRlsClause
 		data.args.emplace_back("rls");
-		ListInto(transformer, ClauseList(parts.GetChild(1)).GetChild(1), AddArg(data), MgmtParsed::TextKind::TEXT, true,
-		         "RLS predicate", data);
+		ListInto(transformer, ClauseList(parts.GetChild(1)).GetChild(1), AddArg(data), "RLS predicate", data);
 	} else if (name == "AclSetOnWrite") {
 		// AclSetOnWrite <- 'SET' 'ON' AclWriteVerb AclList (spec 172)
 		auto verb = KeywordOf(parts.GetChild(2));
 		data.args.emplace_back("on_" + verb);
-		ListInto(transformer, parts.GetChild(3), AddArg(data), MgmtParsed::TextKind::TEXT, true,
-		         verb == "insert" ? "ON INSERT" : "ON UPDATE", data);
+		ListInto(transformer, parts.GetChild(3), AddArg(data), verb == "insert" ? "ON INSERT" : "ON UPDATE", data);
 	} else if (name == "AclDropOnWrite") {
 		// AclDropOnWrite <- 'DROP' 'ON' AclWriteVerb
 		data.args.emplace_back("on_" + KeywordOf(parts.GetChild(2)));
@@ -1745,10 +1721,10 @@ void GrantColumnsInto(PEGTransformer &transformer, ParseResult &result, optional
 		                      "identifier as duckdb reads one (a mask is MASK (<column> AS <expression>))");
 	}
 	if (node.Name() == "AclParenList" || node.Name() == "AclGrantColumnItems") {
-		ParensInto(node, arg, MgmtParsed::TextKind::TEXT, true, data);
+		ParensInto(node, arg, data);
 		return;
 	}
-	ListInto(transformer, result, arg, MgmtParsed::TextKind::TEXT, false, "a column list", data);
+	ListInto(transformer, result, arg, "a column list", data);
 }
 
 //! Whether a grant's column list (`AclGrantColumnList`) is empty as written - `()`, separators only or `''`
@@ -1783,8 +1759,7 @@ void GrantClausesInto(PEGTransformer &transformer, ListParseResult &list, idx_t 
 			// spec 158: `MASK (<column> AS <expression>, …)` - read by the writer (`ReadMasks`); spec 180: or the
 			// same items as one literal, `MASK '<items>'`, read by the same writer
 			clauses.masks_written = !ListIsEmpty(transformer, parts.GetChild(1));
-			ListInto(transformer, parts.GetChild(1), clauses.masks, MgmtParsed::TextKind::TEXT, true, "a MASK list",
-			         data);
+			ListInto(transformer, parts.GetChild(1), clauses.masks, "a MASK list", data);
 			continue;
 		}
 		if (keyword == "with") {
@@ -1793,8 +1768,7 @@ void GrantClausesInto(PEGTransformer &transformer, ListParseResult &list, idx_t 
 			data.args[clauses.caps.GetIndex()] = Value(Quoted(transformer, parts, 1, "caps JSON", data));
 		} else if (keyword == "rls") {
 			clauses.rls_written = !ListIsEmpty(transformer, parts.GetChild(1));
-			ListInto(transformer, parts.GetChild(1), clauses.rls, MgmtParsed::TextKind::TEXT, true, "an RLS predicate",
-			         data);
+			ListInto(transformer, parts.GetChild(1), clauses.rls, "an RLS predicate", data);
 		} else {
 			clauses.columns_written = !GrantColumnsAreEmpty(transformer, parts.GetChild(1));
 			GrantColumnsInto(transformer, parts.GetChild(1), clauses.columns, data);
@@ -1983,7 +1957,6 @@ arena_ptr<TransformResultValue> FinalizeAlterGrant(PEGTransformer &transformer, 
 	} else if (field == "columns") {
 		MgmtParseData::Span span;
 		span.arg = AddArg(*data);
-		span.kind = MgmtParsed::TextKind::GRANT_COLUMNS;
 		span.resolved = true;
 		span.text = Quoted(transformer, change, 1, "a column list", *data);
 		data->spans.push_back(std::move(span));
@@ -3560,7 +3533,7 @@ bool JoinsStrings(const MatcherToken &previous, const MatcherToken &next) {
 //! would join the strings on its two sides (`'a' -- c⏎'b'` is `'ab'`), when the text's reader joins them as duckdb
 //! does (`joins`) - else as written
 string TokensText(const string &text, const TokenIterator &tokens, idx_t start, idx_t end, bool comments_as_space,
-                  bool joins, const string &refusal, const std::function<void(const MatcherToken &)> &judge) {
+                  bool joins, const string &refusal) {
 	auto refuse = [&refusal]() {
 		throw BinderException(refusal);
 	};
@@ -3572,7 +3545,6 @@ string TokensText(const string &text, const TokenIterator &tokens, idx_t start, 
 		if (token.offset >= end || token.type == TokenType::END_OF_INPUT) {
 			break;
 		}
-		judge(token);
 		if (previous_end.IsValid()) {
 			auto gap_start = previous_end.GetIndex();
 			if (token.offset < gap_start) {
@@ -3609,66 +3581,13 @@ bool BetweenParentheses(const string &text, idx_t start, idx_t end) {
 }
 
 //! A parenthesised list's text between its parentheses, as written with each comment a space (a comment would
-//! otherwise be read as part of the list: `(a = 1 -- note⏎)` left an open comment in an RLS predicate). A list our
-//! readers split (`SplitTopLevel` knows `'…'` with `''` and `"…"` only) refuses a literal it would split into other
-//! items than written - a `$$…$$` string, an `E'…'` one with a backslash, a backtick name (an item that is SQL - a
-//! mask, a REMAP expression - is read by duckdb); one duckdb's parser reads (`sql`) takes any. Spec 095's lists are
-//! rules since spec 150 4c
-string ListText(const string &text, const TokenIterator &tokens, idx_t start, idx_t end, bool sql) {
+//! otherwise be read as part of the list: `(a = 1 -- note⏎)` left an open comment in an RLS predicate). Its writer
+//! reads it with duckdb's parser (specs 158, 194, 195), so any literal duckdb reads is one item (spec 202)
+string ListText(const string &text, const TokenIterator &tokens, idx_t start, idx_t end) {
 	if (!BetweenParentheses(text, start, end)) {
 		throw BinderException(TILING_REFUSAL);
 	}
-	return TokensText(text, tokens, start, end, true, true, TILING_REFUSAL, [&](const MatcherToken &token) {
-		if (sql) {
-			return;
-		}
-		if (token.text.empty()) {
-			return;
-		}
-		bool dollar = token.type == TokenType::STRING_LITERAL && token.text[0] == '$';
-		bool escapes = token.type == TokenType::STRING_LITERAL && (token.text[0] == 'E' || token.text[0] == 'e') &&
-		               StringUtil::Contains(token.text, "\\");
-		if (dollar || escapes || token.text[0] == '`') {
-			throw BinderException("acl admin: a list is written with '...' literals - a $$...$$ string, an E'...' one "
-			                      "with a backslash and a backtick name are not read as one item here yet");
-		}
-	});
-}
-
-//! Why a list reader of ours cannot read the tokens in [start, end) as written, '' when it can: its scanner knows
-//! `'…'` and `"…"` and whitespace only, so a comment, a `$$…$$` string, an `E'…'` string with a backslash or a
-//! backtick name would be read as something else than duckdb reads (`WITH (select, /*, manage, */ insert)` granted
-//! manage) - refused (stage 4 makes the lists rules)
-string ScannerUnreadable(const string &text, const TokenIterator &tokens, idx_t start, idx_t end) {
-	optional_idx previous_end;
-	for (idx_t index = grammar::FirstTokenFrom(tokens, start); index < tokens.Size(); index++) {
-		auto &token = tokens.GetToken(index);
-		if (token.offset >= end || token.type == TokenType::END_OF_INPUT || token.type == TokenType::TERMINATOR) {
-			break;
-		}
-		if (previous_end.IsValid()) {
-			if (token.offset < previous_end.GetIndex()) {
-				return "its text does not read as written";
-			}
-			auto gap = text.substr(previous_end.GetIndex(), token.offset - previous_end.GetIndex());
-			StringUtil::Trim(gap);
-			if (!gap.empty()) {
-				return "a comment";
-			}
-		}
-		if (!token.text.empty() && token.type == TokenType::STRING_LITERAL && token.text[0] == '$') {
-			return "a $$...$$ string";
-		}
-		if (token.type == TokenType::STRING_LITERAL && !token.text.empty() &&
-		    (token.text[0] == 'E' || token.text[0] == 'e') && StringUtil::Contains(token.text, "\\")) {
-			return "an E'...' string with a backslash";
-		}
-		if (!token.text.empty() && token.text[0] == '`') {
-			return "a backtick name";
-		}
-		previous_end = token.offset + token.length;
-	}
-	return string();
+	return TokensText(text, tokens, start, end, true, true, TILING_REFUSAL);
 }
 
 //! A body's text, its first token to its last as written (the comments inside it are the body's own; one before its
@@ -3695,7 +3614,7 @@ string BodyText(const string &text, const TokenIterator &tokens, idx_t start, id
 			return value;
 		}
 	}
-	return TokensText(text, tokens, start, end, false, true, TILING_REFUSAL, [](const MatcherToken &) {});
+	return TokensText(text, tokens, start, end, false, true, TILING_REFUSAL);
 }
 
 //! A body read as what it is - one statement (a view's SQL, a table function's template) or one expression list (a
@@ -3870,35 +3789,6 @@ vector<string> SplitMgmtStatements(shared_ptr<CompiledGrammar> compiled, const s
 	}
 	flush();
 	return statements;
-}
-
-string JudgeListText(shared_ptr<CompiledGrammar> compiled, const string &text) {
-	vector<MatcherToken> owned;
-	SplitTokenizerBehavior behavior(text);
-	compiled->GetTokenizer().TokenizeInput(behavior);
-	owned = std::move(behavior.tokens); // duckdb 2.0.1: the behavior owns its tokens
-	TokenIterator tokens(owned);
-	for (auto &token : owned) {
-		if (token.type == TokenType::TERMINATOR) {
-			return "a `;`"; // the judgment would stop there, the reader not
-		}
-	}
-	auto why = ScannerUnreadable(text, tokens, 0, text.size());
-	if (!why.empty()) {
-		return why;
-	}
-	// the whole text: what stands before its first token or after its last is a comment too
-	idx_t first = text.size();
-	idx_t last = 0;
-	for (auto &token : owned) {
-		if (token.type != TokenType::END_OF_INPUT && token.type != TokenType::TERMINATOR) {
-			first = MinValue(first, token.offset);
-			last = MaxValue(last, token.offset + token.length);
-		}
-	}
-	auto outside = first <= last ? text.substr(0, first) + text.substr(last) : text;
-	StringUtil::Trim(outside);
-	return outside.empty() ? string() : "a comment";
 }
 
 namespace {
@@ -4981,22 +4871,13 @@ MgmtParsed FinishMgmtStatement(const string &text, const TokenIterator &tokens, 
 			string value;
 			if (span.resolved) {
 				value = span.text;
-				if (span.judge) {
-					// a quoted list is split by a reader of ours, which knows no comment
-					auto why = JudgeListText(compiled, value);
-					if (!why.empty()) {
-						throw BinderException("acl admin: %s in a quoted %s - its reader would read it otherwise "
-						                      "than written; write the list in parentheses",
-						                      why, span.what);
-					}
-				}
 			} else if (span.body) {
 				value = BodyText(text, tokens, span.start, span.end, span.what);
 				JudgeBody(value, span.what, span.expression, options);
 			} else {
-				value = ListText(text, tokens, span.start, span.end, span.sql);
+				value = ListText(text, tokens, span.start, span.end);
 			}
-			parsed.texts.push_back(MgmtParsed::TextArg {span.arg, std::move(value), span.kind});
+			parsed.texts.push_back(MgmtParsed::TextArg {span.arg, std::move(value)});
 		}
 	}
 	return parsed;

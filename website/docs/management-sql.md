@@ -106,14 +106,17 @@ catalog forms refuse.
   does. In the forms of the virtual catalog's objects (`CREATE | ALTER VIRTUAL …`, `ADD …`) a `$$…$$`
   string is a literal too, and an inline body keeps the comments inside it, not one before its first
   token or after its last.
-- A list is written `( … )` or as the legacy quoted csv/JSON string; both are accepted wherever a
-  list is taken. `WITH (select, insert)` and `CAPS '{"select": true, "insert": true}'` store the same.
-  A comment inside a parenthesised list reads as a space, and a list split into items (claims, columns,
-  keys, pairs, parameters, REMAP, TYPES, a category's members, a resource group's limits, an issuer's
-  or a client's lists) refuses a `$$…$$` string, an `E'…'` string with a backslash and a backtick name
-  - an RLS predicate takes any literal. Where an item is a value (a role's claims, a resource group's
-  limits, an issuer's or a client's lists) a string continued on the next line is refused too; a mask
-  or a REMAP item is SQL and duckdb joins it.
+- A list is written `( … )` or as the legacy quoted csv/JSON string; both are accepted wherever a list
+  is taken. `WITH (select, insert)` and `CAPS '{"select": true, "insert": true}'` store the same. A
+  comment inside a parenthesised list reads as a space. A list its writer reads with duckdb's parser (a
+  key, a reference's pairs and arguments, parameters, a declared result, TYPES, columns, REMAP, the
+  quoted form of a role's claims) is read as duckdb reads it - a `$$…$$` string, an `E'…'` string and a
+  backtick name are one item - and its reader judges the shape (a key is names, a setting a word); a
+  comment in a quoted list is refused, so a stored list reads back as written. An RLS predicate is one
+  expression, read whole by duckdb, its comments kept. A list read item by item by acl's own rules (a
+  parenthesised claims list, a resource group's limits, an issuer's or a client's lists, a category's
+  members) takes a value as one plain literal (`'…'`, `"…"` or a backtick name): a `$$…$$` string or a
+  string continued on the next line is refused there. A mask or a REMAP item is SQL and duckdb joins it.
 - Keywords are case-insensitive. Statements of a batch are separated by `;`, where duckdb's tokenizer
   ends a statement. A comment may stand anywhere between a form's words, as in SQL.
 - Write modes on `CREATE`: `CREATE` refuses an existing object, `CREATE OR REPLACE` overwrites,

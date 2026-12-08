@@ -1,0 +1,141 @@
+# name: test/sql/acl_list_literals.test
+# description: spec 202 - a list in a management statement is read by its writer, with duckdb's parser: a $$...$$
+#   string, an E'...' one and a backtick name are what duckdb reads them as, a comment is the reader's refusal. The
+#   judgments made for acl's old list splitters are gone.
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.orders (id INTEGER, "a b" INTEGER, tenant VARCHAR);
+
+statement ok
+CREATE TABLE phys.main.cust (id INTEGER, name VARCHAR);
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+ACL ADMIN CREATE ROLE boss;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE boss;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+# --- a quoted claims list: what duckdb reads as one value is one value ---------------------------------------------
+
+# a $$...$$ string was refused ("its reader would read it otherwise than written"); duckdb reads it as one string, its
+# comma its own
+statement ok
+ACL ADMIN CREATE ROLE q CLAIMS 'region = $$e,u$$';
+
+query TT
+ACL ROLE "boss" SELECT claim, value FROM platform.role_claims WHERE role = 'q' ORDER BY claim;
+----
+region	e,u
+
+# an E'...' string is read with its escapes, as duckdb reads it
+statement ok
+ACL ADMIN CREATE ROLE e CLAIMS 'path = E''a\\b''';
+
+query TT
+ACL ROLE "boss" SELECT claim, value FROM platform.role_claims WHERE role = 'e';
+----
+path	a\b
+
+# a backtick name is the claim it names
+statement ok
+ACL ADMIN ALTER ROLE q SET CLAIMS '`home region` = ''eu'', tier = 1';
+
+query TT
+ACL ROLE "boss" SELECT claim, value FROM platform.role_claims WHERE role = 'q' ORDER BY claim;
+----
+home region	eu
+tier	1
+
+# a comment is refused by the reader itself, as every list reader refuses one: a stored list reads back as written
+statement error
+ACL ADMIN ALTER ROLE q SET CLAIMS 'region = ''eu'' /*, admin = ''yes'' */';
+----
+holds a comment
+
+# more than one statement is refused by the reader, and nothing of it runs
+statement error
+ACL ADMIN ALTER ROLE q SET CLAIMS 'region = ''eu''; DROP TABLE phys.main.orders';
+----
+holds more than
+
+statement ok
+SELECT * FROM phys.main.orders;
+
+query TT
+ACL ROLE "boss" SELECT claim, value FROM platform.role_claims WHERE role = 'q' ORDER BY claim;
+----
+home region	eu
+tier	1
+
+# a `;` that ends the list ends duckdb's one statement: the list is what stands before it (the old judge refused it)
+statement ok
+ACL ADMIN CREATE ROLE t CLAIMS 'a = 1;';
+
+query TT
+ACL ROLE "boss" SELECT claim, value FROM platform.role_claims WHERE role = 't';
+----
+a	1
+
+# --- a parenthesised list: a backtick name is one name --------------------------------------------------------------
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.o AS phys.main.orders PRIMARY KEY (`a b`, id);
+
+query IT
+SELECT pos, "column" FROM store.acl.keys WHERE vname = 'o' ORDER BY pos;
+----
+0	a b
+1	id
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.cu AS phys.main.cust PRIMARY KEY (id);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE c.by_pair FROM c.o TO c.cu ON (`a b` = id);
+
+query ITT
+SELECT pos, side, "column" FROM store.acl.reference_columns WHERE name = 'by_pair' ORDER BY pos, side;
+----
+0	from	a b
+0	to	id
+
+# a function's parameters are stored as written and read back by the same reader: a backtick name is one name, a
+# $$...$$ default one value
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.f(`p q` INTEGER, r := $$a,b$$) RETURNS TABLE (`x y` INTEGER) AS SELECT 1;
+
+query T
+SELECT params FROM store.acl.functions WHERE vname = 'f';
+----
+`p q` INTEGER, r := $$a,b$$
+
+query T
+ACL ROLE "boss" SELECT params FROM platform.functions WHERE name = 'f';
+----
+['"p q" INTEGER', r]
+
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE c.by_arg FROM c.o TO FUNCTION c.f(`p q` => `a b`);
+
+query TTT
+SELECT side, "column", param FROM store.acl.reference_columns WHERE name = 'by_arg';
+----
+from	a b	p q

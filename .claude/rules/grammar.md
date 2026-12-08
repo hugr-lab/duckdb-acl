@@ -132,6 +132,16 @@ located on duckdb's tokens (`;` is a `TERMINATOR`); the schema and migration sta
 mask expression carries its offset (`ReadMasks`' `written`); the listing's relation scope is built with its qualifier.
 Test `acl_generated_sql_readers.test`.
 
+**Spec 202 - a list is its writer's to read**: what the grammar hands a writer (`ParensInto` / `ListInto` /
+`ClaimsInto`, a span's text, `MgmtParsed::TextArg`) is the list as written - a parenthesised one with each comment a
+space (`ListText`) - and the writer reads it with duckdb's parser (`ReadClaims`, `ReadColumnTest`, `ReadNameList`,
+`ReadColumnPairs`, `ReadNamedArguments`, `ReadWordSettings`, `ReadDeclared*`): a `$$…$$` string, an `E'…'` one and a
+backtick name are one item, a comment in a quoted list is the reader's refusal (`ParseOne`). Nothing judges a list
+against a reader of acl's own (`JudgeListText`, `ScannerUnreadable`, `TextKind` and the span's `judge` / `sql` are
+gone); the lists acl's rules read item by item (a parenthesised claims list, limits, an issuer's or a client's lists)
+keep their plain-literal rule. `SplitTopLevel` reads only two csv strings of the old function forms (`acl_grant_table`'s
+caps, `acl_function_category_add`'s members as one string). Test `acl_list_literals.test`.
+
 **Spec 200 - the principal on the connection**: a door binds the connection it makes for a client to its session
 (`acl_binding.{hpp,cpp}`: `AclBinding` state, `BindSession` - Flight `ConnFor`, quack `AclQuackSessionOpened`), a
 gateway / an embedding a connection of its own to a role (`acl_bind_role(role[, claims])`, claims a STRUCT / MAP;
