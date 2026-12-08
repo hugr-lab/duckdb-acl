@@ -3083,9 +3083,12 @@ public:
 	arrow::Result<std::unique_ptr<flight::FlightDataStream>>
 	DoGetPrimaryKeys(const flight::ServerCallContext &context, const flightsql::GetPrimaryKeys &command) override {
 		// spec 048: the *declared* key, from the same acl_keys() surface a principal reads - still
-		// never a physical fact (spec 035's rule stands; the declaration is the virtual object's own)
+		// never a physical fact (spec 035's rule stands; the declaration is the virtual object's own); a native
+		// connection's is the node's own constraint (spec 201)
+		auto table = TableRefFrom(command.table_ref);
 		return CatalogStream(context, flightsql::SqlSchema::GetPrimaryKeysSchema(),
-		                     BuildPrimaryKeyListing(TableRefFrom(command.table_ref)));
+		                     CallMode(context).native ? BuildNativePrimaryKeyListing(table)
+		                                              : BuildPrimaryKeyListing(table));
 	}
 
 	arrow::Result<std::unique_ptr<flight::FlightInfo>>
@@ -3097,7 +3100,7 @@ public:
 	arrow::Result<std::unique_ptr<flight::FlightDataStream>>
 	DoGetImportedKeys(const flight::ServerCallContext &context, const flightsql::GetImportedKeys &command) override {
 		return CatalogStream(context, flightsql::SqlSchema::GetImportedKeysSchema(),
-		                     BuildKeyListing(KeyListing::IMPORTED, TableRefFrom(command.table_ref), CatalogTableRef()));
+		                     Keys(context, KeyListing::IMPORTED, TableRefFrom(command.table_ref), CatalogTableRef()));
 	}
 
 	arrow::Result<std::unique_ptr<flight::FlightInfo>>
@@ -3109,7 +3112,7 @@ public:
 	arrow::Result<std::unique_ptr<flight::FlightDataStream>>
 	DoGetExportedKeys(const flight::ServerCallContext &context, const flightsql::GetExportedKeys &command) override {
 		return CatalogStream(context, flightsql::SqlSchema::GetExportedKeysSchema(),
-		                     BuildKeyListing(KeyListing::EXPORTED, TableRefFrom(command.table_ref), CatalogTableRef()));
+		                     Keys(context, KeyListing::EXPORTED, TableRefFrom(command.table_ref), CatalogTableRef()));
 	}
 
 	arrow::Result<std::unique_ptr<flight::FlightInfo>>
@@ -3123,7 +3126,15 @@ public:
 	                    const flightsql::GetCrossReference &command) override {
 		return CatalogStream(
 		    context, flightsql::SqlSchema::GetCrossReferenceSchema(),
-		    BuildKeyListing(KeyListing::CROSS, TableRefFrom(command.pk_table_ref), TableRefFrom(command.fk_table_ref)));
+		    Keys(context, KeyListing::CROSS, TableRefFrom(command.pk_table_ref), TableRefFrom(command.fk_table_ref)));
+	}
+
+	//! The key listing of a call: a plain connection's are the virtual catalog's declared references (spec 048), a
+	//! native connection's the node's own foreign keys (spec 201)
+	static CatalogQuery Keys(const flight::ServerCallContext &context, KeyListing listing, const CatalogTableRef &table,
+	                         const CatalogTableRef &second) {
+		return CallMode(context).native ? BuildNativeKeyListing(listing, table, second)
+		                                : BuildKeyListing(listing, table, second);
 	}
 
 private:

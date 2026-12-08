@@ -42,7 +42,7 @@ tree, `getCatalog` - stayed the virtual catalog, unlike the statements beside th
 The header widens nothing a passthrough principal could not do with `ACL NATIVE` written before each statement; it is
 judged on every call, never cached past one; it is read only on a door's bound session (a gateway's connection and a role
 bound by `acl_bind_role` never see it); an unknown value refuses the call rather than reading it as data. GetPrimaryKeys
-/ the foreign-key RPCs still answer the virtual catalog's declared keys (`acl_keys()`) - a known limit.
+/ the foreign-key RPCs answer the node's own constraints there (the addendum below).
 
 ## Tests
 
@@ -68,3 +68,29 @@ bound by `acl_bind_role` never see it); an unknown value refuses the call rather
   of its own and NATIVE became the person's marker there.
 - The mode on a person's statements only (the driver's own reads stay virtual): Arrow's JDBC driver sends a property's
   header on every call - and a native connection seeing the physical catalog in its tree too is what the owner asked.
+
+## Addendum 2026-12-08: the node's own, as its CLI is
+
+The owner: "в native режиме можно получить ACL ROLE x ...; и вызвать что то под ролью - это нормально - то есть native
+режим сессии это по сути как в duckdb cli", and the keys too.
+
+- **A principal named in its text.** On a native connection `ACL ROLE "r" <statement>` (any prefix kind) is read as an
+  ordinary connection reads it (`ParseAsOrdinary`, the `acl` grammar beside the connection's others) and decided under
+  that principal - the CLI's way. Each statement of a batch is its own. The event carries the native connection's
+  session and door, which name the person who ran it. A plain connection still refuses a principal in its text.
+- **Keys.** GetPrimaryKeys / GetImportedKeys / GetExportedKeys / GetCrossReference answer the node's own constraints
+  (`duckdb_constraints()`: a primary key's columns numbered from 1, a foreign key's column pairs with its referenced
+  table in the same schema, rules "no action" - duckdb has no other; `BuildNativePrimaryKeyListing`,
+  `BuildNativeKeyListing`), as its tables are physical.
+- `acl_*` functions there run as the node (owner, the same day: "под ACL NATIVE запрос не переписывается и права не
+  проверяются ... отдают всё, без фильтра по роли").
+
+Tests:
+- `test_acl_statement_mode.cpp`:
+  - `ACL ROLE "analyst"` on a native connection reads the role's virtual table and no physical one, each statement of a
+    batch its own;
+  - the event carries the native connection's session; without that change it does not;
+  - a plain connection still refuses it.
+- `admin.sh`:
+  - a native connection's GetPrimaryKeys / imported / exported keys over a physical primary key and foreign key;
+  - `ACL ROLE "analyst"` on it reads no physical table.

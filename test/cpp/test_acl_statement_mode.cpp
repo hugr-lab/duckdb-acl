@@ -102,6 +102,26 @@ int main(int argc, char *argv[]) {
 			Check(Answer(*marked) == "3", "ACL NATIVE stays a marker - " + Answer(*marked));
 		});
 
+		Scenario("a native connection is the node's own, as its CLI: a principal named in its text", [&]() {
+			Exec(con, "SET GLOBAL acl_audit_level = 'all'");
+			auto as_role = Called(door, true, "ACL ROLE \"analyst\" SELECT count(*) FROM c.v");
+			Check(Answer(*as_role) == "3", "ACL ROLE on a native connection reads as the role - " + Answer(*as_role));
+			auto role_physical = Called(door, true, "ACL ROLE \"analyst\" " + physical);
+			Check(Has(Answer(*role_physical), "no access to object"),
+			      "... and the role reads no physical table - " + Answer(*role_physical));
+			auto batch = Called(door, true, "ACL ROLE \"analyst\" SELECT count(*) FROM c.v; " + physical);
+			Check(Answer(*batch) == "3", "each statement of a batch its own - " + Answer(*batch));
+			// the event of a statement under the role carries the native connection's session
+			Exec(con, "SELECT acl_audit_flush()");
+			auto events = con.Query("SELECT count(*) FROM acl_audit_events() WHERE kind = 'statement' AND "
+			                        "list_contains(roles, 'analyst') AND session <> ''");
+			Check(!events->HasError() && Answer(*events) != "0",
+			      "the role's statement is audited with the native connection's session - " + Answer(*events));
+			// a plain connection still refuses a principal in its text (spec 200)
+			auto plain = Called(door, false, "ACL ROLE \"analyst\" SELECT count(*) FROM c.v");
+			Check(Has(Answer(*plain), "bound to its principal"), "a plain connection refuses it - " + Answer(*plain));
+		});
+
 		Scenario("negative tests of the gate", [&]() {
 			// a role without passthrough: its native statement is refused, whichever way the mode came
 			Connection other(db);

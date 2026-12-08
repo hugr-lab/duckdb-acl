@@ -20,8 +20,10 @@ There are two ways a principal reaches the ACL:
   (`ACL ROLE | TOKEN | SESSION | INGEST | ADMIN …`) is refused. The client's own markers stay, each
   before one statement: `ACL NATIVE <statement>` and `ACL <management statement>`. A **native connection** says
   `x-acl-statement-mode: native` on its calls instead (spec 201; the JDBC driver's `acl.mode=native`): it sees the
-  node's physical catalog as it is - every statement decided as `ACL NATIVE` would decide it, its `USE` too, and the
-  catalog RPCs list the physical catalog; a management statement stays one. Only the passthrough scope opens one:
+  node's physical catalog as it is - every statement decided as `ACL NATIVE` would decide it, its `USE` too, the
+  catalog and key RPCs answer the physical catalog and its constraints, and a principal named in its text (`ACL ROLE
+  "r" …`) is decided under it, as the node's CLI does; a management statement stays one. Only the passthrough scope
+  opens one:
   a call declaring it without passthrough is refused, so is that principal's connect. `data` or no header is a plain
   connection; any other value refuses the call.
 
