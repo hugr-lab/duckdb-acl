@@ -8,7 +8,11 @@ paths:
   - "test/cpp/test_acl_pool_*.cpp"
   - "test/cpp/test_acl_stream_pool.cpp"
   - "test/cpp/test_acl_instance_*.cpp"
-  - "test/sql/acl_node_load_memory.test"
+  - "test/sql/**/acl_node_load_memory.test"
+  - "src/quack_embed/acl_quack_door.cpp"
+  - "src/quack_embed/acl_embed_fetch_collector.cpp"
+  - "src/flight/acl_flight_door.cpp"
+  - "src/acl_audit.cpp"
 ---
 
 # Memory: acl's bytes in duckdb's buffer pool and object cache

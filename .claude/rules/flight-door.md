@@ -9,13 +9,15 @@ paths:
   - "src/include/acl_door_common.hpp"
   - "src/include/acl_result_rows.hpp"
   - "test/e2e/flight/**"
-  - "test/sql/acl_flight_serve.test"
-  - "test/sql/acl_ingest_gate.test"
+  - "test/sql/**/acl_flight_serve.test"
+  - "test/sql/**/acl_ingest_gate.test"
   - "test/cpp/test_acl_catalog_rpc.cpp"
   - "test/cpp/test_acl_flight_exit.cpp"
   - "test/cpp/test_acl_statement_mode.cpp"
   - "test/cpp/test_acl_ingest_prefix.cpp"
   - "test/cpp/test_acl_concurrency.cpp"
+  - "test/sql/**/acl_temp.test"
+  - "test/sql/**/acl_secure_views.test"
 ---
 
 # The Flight SQL door
@@ -159,3 +161,7 @@ the call and so the connect refused); every statement its client wrote no marker
 catalog RPCs list in the call's mode (`CallMode`), the key RPCs the node's constraints (`BuildNative*KeyListing`); `ACL
 ROLE "r" …` there is read as an ordinary connection reads it (`ParseAsOrdinary`) - the CLI's way, its event carrying the
 native session. Tests `test_acl_statement_mode.cpp`, `admin.sh`.
+
+**Also in this door's code**, documented with their areas: spec 115's tool metadata (`WithTypeNames`, GetXdbcTypeInfo -
+listings.md), spec 135's session move (`SessionFor`, `TakeOverState`, `MovedTxnGuardLocked` - sessions.md), spec 188's
+ingest batches in the pool (`IngestPool` - pool.md), spec 192's Basic sign-in (`NativeSignIn` - identity.md).

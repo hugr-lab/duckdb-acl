@@ -51,18 +51,25 @@ def read_spec(path):
 
 def render():
     rows = ["| Spec | Title | Status |", "| --- | --- | --- |"]
-    for path in sorted(glob.glob(os.path.join(ROOT, "specs", "[0-9]*", "spec.md"))):
+    folders = glob.glob(os.path.join(ROOT, "specs", "[0-9]*", ""))
+    for folder in sorted(folders, key=lambda f: (int(re.match(r"\d+", os.path.basename(f[:-1])).group()), f)):
+        path = os.path.join(folder, "spec.md")
+        if not os.path.exists(path):
+            raise SystemExit(f"{folder}: no spec.md")
         number, title, status = read_spec(path)
-        folder = os.path.basename(os.path.dirname(path))
-        rows.append(f"| [{number}]({folder}/spec.md) | {title} | {status} |")
+        name = os.path.basename(folder[:-1])
+        rows.append(f"| [{number}]({name}/spec.md) | {title} | {status} |")
     return "\n".join(rows)
 
 
 def main():
+    unknown = [a for a in sys.argv[1:] if a != "--check"]
+    if unknown:
+        raise SystemExit(f"usage: spec_index.py [--check] (unknown: {' '.join(unknown)})")
     with open(README, encoding="utf-8") as f:
         text = f.read()
-    if BEGIN not in text or END not in text:
-        raise SystemExit(f"{README}: the markers {BEGIN} / {END} are missing")
+    if text.count(BEGIN) != 1 or text.count(END) != 1 or text.index(BEGIN) > text.index(END):
+        raise SystemExit(f"{README}: needs one {BEGIN} followed by one {END}")
     before, rest = text.split(BEGIN, 1)
     _, after = rest.split(END, 1)
     updated = f"{before}{BEGIN}\n{render()}\n{END}{after}"

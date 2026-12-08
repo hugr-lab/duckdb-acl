@@ -5,10 +5,10 @@ paths:
   - "src/include/acl_function_categories.hpp"
   - "src/acl_principal_functions.cpp"
   - "schema/function_categories/**"
-  - "test/sql/acl_function*.test"
-  - "test/sql/acl_principal_functions.test"
-  - "test/sql/acl_serialized_sql_gate.test"
-  - "test/sql/acl_scalar_stability.test"
+  - "test/sql/**/acl_function*.test"
+  - "test/sql/**/acl_principal_functions.test"
+  - "test/sql/**/acl_serialized_sql_gate.test"
+  - "test/sql/**/acl_scalar_stability.test"
   - "test/cpp/test_acl_never_set_prefix.cpp"
 ---
 
@@ -17,6 +17,14 @@ paths:
 How a call is admitted under a principal (`PolicyStore::ResolveFunction`, spec 072's categories and grants by name, the
 never set) and what `duckdb_functions()` answers a principal. The rewriter's side of a call (arguments, templates,
 probes) is in rewriter.md.
+
+**Where categories live** (spec 072): in the policy catalog (`function_categories` / `function_category_members` /
+`function_grants`, seeded ONCE at creation from `schema/function_categories/*.txt` - nothing is ever added automatically
+after that) or, in memory mode, in the seed (`src/acl_function_seed.hpp`, generated). The model
+(`acl_function_categories.hpp`) is built when the policy loads and never reads the source on the query path. Result
+columns keep the names duckdb gives them (`KeepItemNames`). `acl_function_status([role])` is the operator's screen:
+every function of the node with its categories and status (`never` / `categorized` / `uncategorized` - the last is what
+a freshly loaded extension shows).
 
 **Spec 072 — function categories**, the admin functions: `acl_create_function_category(name[, comment])`,
 `acl_drop_function_category(name)`, `acl_function_category_add/remove(category, members)` (a list or a csv of

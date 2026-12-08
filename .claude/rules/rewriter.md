@@ -8,29 +8,40 @@ paths:
   - "src/include/acl_versions.hpp"
   - "src/include/acl_grant_columns.hpp"
   - "src/acl_profile.cpp"
-  - "test/sql/acl_principal_view_*.test"
-  - "test/sql/acl_cte_scope.test"
-  - "test/sql/acl_no_column_at_query.test"
-  - "test/sql/acl_policy_own_source.test"
-  - "test/sql/acl_policy_tables_qualified.test"
-  - "test/sql/acl_call_*.test"
-  - "test/sql/acl_carrier_names.test"
-  - "test/sql/acl_versioned_tables.test"
-  - "test/sql/acl_object_list_star*.test"
-  - "test/sql/acl_dml_*.test"
-  - "test/sql/acl_empty_grant_projection.test"
-  - "test/sql/acl_capability_union.test"
-  - "test/sql/acl_role_union_audit.test"
-  - "test/sql/acl_principal_errors.test"
-  - "test/sql/acl_types.test"
-  - "test/sql/acl_nearest_and_at.test"
-  - "test/sql/acl_ddl*.test"
-  - "test/sql/acl_guard_marker.test"
-  - "test/sql/acl_grant_*.test"
-  - "test/sql/acl_view_call_probes.test"
-  - "test/sql/acl_write_check.test"
-  - "test/sql/acl_columns_*.test"
+  - "test/sql/**/acl_principal_view_*.test"
+  - "test/sql/**/acl_cte_scope.test"
+  - "test/sql/**/acl_no_column_at_query.test"
+  - "test/sql/**/acl_policy_own_source.test"
+  - "test/sql/**/acl_policy_tables_qualified.test"
+  - "test/sql/**/acl_call_*.test"
+  - "test/sql/**/acl_carrier_names.test"
+  - "test/sql/**/acl_versioned_tables.test"
+  - "test/sql/**/acl_object_list_star*.test"
+  - "test/sql/**/acl_dml_*.test"
+  - "test/sql/**/acl_empty_grant_projection.test"
+  - "test/sql/**/acl_capability_union.test"
+  - "test/sql/**/acl_role_union_audit.test"
+  - "test/sql/**/acl_principal_errors.test"
+  - "test/sql/**/acl_types.test"
+  - "test/sql/**/acl_nearest_and_at.test"
+  - "test/sql/**/acl_ddl*.test"
+  - "test/sql/**/acl_guard_marker.test"
+  - "test/sql/**/acl_grant_*.test"
+  - "test/sql/**/acl_view_call_probes.test"
+  - "test/sql/**/acl_write_check.test"
   - "test/cpp/test_acl_principal_errors.cpp"
+  - "src/acl_policy_catalog.cpp"
+  - "src/include/acl_policy_catalog.hpp"
+  - "src/acl_catalog_admin.cpp"
+  - "test/sql/**/acl_set_operations.test"
+  - "test/sql/**/acl_create_view.test"
+  - "test/sql/**/acl_column_*.test"
+  - "test/sql/**/acl_multi_relation_writes.test"
+  - "test/sql/**/acl_bare_names_writable.test"
+  - "test/sql/**/acl_expression_positions.test"
+  - "test/sql/**/acl_struct_fields.test"
+  - "test/sql/**/acl_interleave.test"
+  - "test/sql/**/acl_columns_*.test"
 ---
 
 # The rewriter: reads, writes, columns, masks, guards, types, versions
@@ -159,12 +170,6 @@ a correlated query's column or a write's target. Guards are keyed by content (`W
 marker `acl_guard('<key>,…')` lists them); the statement and its plan are unchanged (hoisting reads into root CTEs kept
 them materialized under correlated joins over Postgres / MySQL). Shadowing by a principal's CTE / temp table is spec
 160's. Test `acl_policy_own_source.test`.
-
-**Spec 160 — a policy's tables are written whole**: `QualifyBodies` (acl_platform.cpp, before the authorizers) has
-`QualifiedBodyTables` (acl_platform_rights.cpp) rewrite each table a stored body names (RLS, mask, computed column, view
-SQL, template - `BodiesOf`) to its entry's `<db>.<schema>.<table>` (`ResolvedReference`, the binder's reading), at the
-name's location, the rest as written - so a principal's CTE or temp table never stands in for it. Stored rows are the
-check's `body_table_unqualified`. Test `acl_policy_tables_qualified.test`.
 
 **Spec 163 — a call's arguments are the caller's**: only `Spliceable` arguments (constants, casts, operators, CASE, the
 system's plain scalars - `SystemScalarFunction` - and parameters) are spliced into a template; others are evaluated

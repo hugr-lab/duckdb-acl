@@ -9,19 +9,19 @@ paths:
   - "src/include/acl_platform.hpp"
   - "src/include/acl_admin_sql.hpp"
   - "src/include/acl_mgmt_answer.hpp"
-  - "test/sql/platform_*.test"
-  - "test/sql/acl_admin_*.test"
-  - "test/sql/acl_observe.test"
-  - "test/sql/acl_secrets.test"
-  - "test/sql/acl_source_gate_bodies.test"
-  - "test/sql/acl_created_by.test"
-  - "test/sql/node_operate.test"
+  - "test/sql/**/platform_*.test"
+  - "test/sql/**/acl_admin_*.test"
+  - "test/sql/**/acl_observe.test"
+  - "test/sql/**/acl_secrets.test"
+  - "test/sql/**/acl_created_by.test"
+  - "test/sql/**/node_operate.test"
   - "test/cpp/test_acl_view_as.cpp"
   - "test/cpp/test_acl_mgmt_answer.cpp"
   - "test/cpp/test_acl_partial_sources.cpp"
   - "test/cpp/test_acl_lazy_sources.cpp"
   - "test/cpp/test_acl_secrets.cpp"
   - "test/cpp/test_acl_params_passthrough.cpp"
+  - "test/sql/**/acl_source_gate_*.test"
 ---
 
 # Administration: scopes, the platform catalog, the one authorizer, node and cluster management
@@ -182,10 +182,11 @@ reads both instead of guessing.
 
 **Spec 126 — the split's seams**: the platform part (hugr-node) plugs in through registration points -
 `RegisterPlatformView/Function` (a view's `body`, a function's argument `rule`), `RegisterMgmtRules`
-(`acl_mgmt_rules.hpp`), `RegisterAdminScope(CLUSTER)`, and `PolicyStore::NodeTraits` (deployment, node group, group
-known, profile version). **Spec 127** moved it, with its history and tests, to `hugr-lab/hugr-node`: that repository
-builds this acl in (`acl_sources.cmake`, `LoadAclCore`, `ACL_EMBEDDED`) as one extension, `hugr_node`, and registers its
-part; this repository is the open node (tag `pre-platform-split` = the last state with the part in).
+(`acl_mgmt_rules.hpp`), `RegisterAdminScope(CLUSTER)`, and `PolicyStore::NodeTraits` (`cluster_node`, node group, group
+known, profile version, partial / lazy sources, the management note). **Spec 127** moved it, with its history and tests,
+to `hugr-lab/hugr-node`: that repository builds this acl in (`acl_sources.cmake`, `LoadAclCore`, `ACL_EMBEDDED`) as one
+extension, `hugr_node`, and registers its part; this repository is the open node (tag `pre-platform-split` = the last
+state with the part in).
 
 **Spec 138 — the source gate judges what a body names, by catalog entry** (catalog admins only; the virtual catalog is a
 facade - a right on a view / table function is enough, what it reads inside is the constructor's): `BodyReferences`
@@ -203,6 +204,12 @@ case-insensitively (`ALTER ISSUER KC` is kc), and judges a batch with its own `a
 (`RoleArg`, every writer and revoke; only a function grant's `''` = every role), and an issuer / client spec JSON names
 a property once and the attributes in one spelling. Judged when decided (a prepared statement executes as decided - a
 known limit). Test `platform_review.test`.
+
+**Spec 160 — a policy's tables are written whole**: `QualifyBodies` (acl_platform.cpp, before the authorizers) has
+`QualifiedBodyTables` (acl_platform_rights.cpp) rewrite each table a stored body names (RLS, mask, computed column, view
+SQL, template - `BodiesOf`) to its entry's `<db>.<schema>.<table>` (`ResolvedReference`, the binder's reading), at the
+name's location, the rest as written - so a principal's CTE or temp table never stands in for it. Stored rows are the
+check's `body_table_unqualified`. Test `acl_policy_tables_qualified.test`.
 
 **Spec 176 — a node with part of the sources writes no policy** (hugr-node spec 035): `NodeTraits::partial_sources` (the
 platform part's) names the group whose declared source set is all the node attaches; there every management call but

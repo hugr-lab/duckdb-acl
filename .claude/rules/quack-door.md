@@ -4,7 +4,7 @@ paths:
   - "src/oidc/acl_quack_auth.cpp"
   - "src/include/acl_stream_budget.hpp"
   - "test/e2e/door/**"
-  - "test/sql/acl_quack_door*.test"
+  - "test/sql/**/acl_quack_door*.test"
   - "test/sql/integration/acl_quack*.test"
   - "test/cpp/test_acl_quack_*.cpp"
   - "test/cpp/test_acl_stream_budget.cpp"
@@ -20,10 +20,12 @@ exit) is in flight-door.md; the batches' memory in pool.md.
 **Spec 041 — the quack door**: quack calls an authentication function per connection and an authorization function per
 statement **whose VARCHAR return replaces the executed SQL**, so serving under the ACL is two thin wrappers over the
 contract: `acl_quack_authenticate(session_id, client_token, server_token)` opens a session and binds it to the
-connection, `acl_quack_authorize(connection_id, query)` composes the prefix or answers NULL, which quack turns into a
-refusal. `acl_quack_serve(uri, token)` installs both and starts the listener, refusing one without an explicit server
-token; `acl_quack_stop(uri)` closes the door and sweeps the sessions it served. quack's own functions are in spec 072's
-never set — refused under a principal whatever the data says.
+connection, `acl_quack_authorize(connection_id, query)` answers the client's text (the connection is bound to the
+session, spec 200) or NULL, which quack turns into a refusal. `acl_quack_serve(uri, token)` installs both and starts the
+listener, refusing an instance a client could step out of (no server token; and, as every door - `RefuseUnlessServable`:
+no policy source, `acl_allow_anonymous_admin` on, cleartext off loopback without `plain` or a certificate);
+`acl_quack_stop(uri)` closes the door and sweeps the sessions it served. quack's own functions are in spec 072's never
+set — refused under a principal whatever the data says.
 
 **Spec 063** (062's loopback front superseded): the door is quack's **server compiled into acl** (`third_party/quack`
 submodule, the server object graph in `src/quack_embed/`). `AclQuackServer` binds the public address itself, terminates
@@ -53,12 +55,12 @@ produced (a pop wakes it; only when that batch's own FETCH has arrived - one she
 the timer), then until the ack moves or 20 ms (doubling to 500 ms while the ack stays stuck): the client's scan threads
 each claim their own index, and without the hold they spin empty FETCHes for as long as a batch takes (a sort: seconds,
 then MAX_AHEAD fails the query). The window starts at `acl_quack_fetch_window` (8; 0 = quack's behaviour) and doubles
-per window acknowledged up to `acl_quack_fetch_window_max` (0 = no cap; equal = fixed): A fixed window of 8 halves the
-full read (the client decodes a batch per thread). Four hunks of the FETCH handler in `sync.py`, the window per stream
-on the session's connection. GLOBAL; a resource group's `window_start` / `window_max` set it per session (spec 085).
-Many clients at once (`test/bench/door_concurrent.py`): the door seats ~16 quack clients
-(`acl_quack_server_max_connections` 1024 / a client's 64 keep-alive connections, one per FETCH in flight); past that
-quack's pool sheds connections and queries fail, with or without the window.
+per window acknowledged up to `acl_quack_fetch_window_max` (0 = no cap; equal = fixed): LIMIT 1 over 1B rows 0.126 s /
++55 MiB, the full read unchanged, where a fixed 8 halves it (the client decodes a batch per thread). Four hunks of the
+FETCH handler in `sync.py`, the window per stream on the session's connection. GLOBAL; a resource group's `window_start`
+/ `window_max` set it per session (spec 085). Many clients at once (`test/bench/door_concurrent.py`): the door seats ~16
+quack clients (`acl_quack_server_max_connections` 1024 / a client's 64 keep-alive connections, one per FETCH in flight);
+past that quack's pool sheds connections and queries fail, with or without the window.
 
 **Spec 079 - the node's seats**: the connect handler (a `sync.py` patch) sweeps lapsed leases, counts live connections
 and asks `AclQuackSeatClaim` (seated + clients still authenticating, under the store's `quack_seat_lock`) against
@@ -69,10 +71,11 @@ is the load report - sessions per door, each quack door's seats, draining, admit
 /.well-known/acl-node` and the Flight Handshake payload `node-load`, both behind `acl_metrics_endpoint` and (spec 097)
 an `observe` bearer.
 
-**Spec 080 - the stream budget**: a producing quack statement reserves (`AclQuackStreamSlot` in the driver patch, inside
-the `try` around `Query()`, released when it returns) its promise ((threads + 1) x batch, spec 187) against
-`acl_node_stream_budget` (the streams' share of the pool, spec 187); a full budget makes the statement WAIT in arrival
-order (`StreamBudget`, header-only, tickets; a lone oversized stream is admitted; an abandoned ticket is skipped) up to
+**Spec 080 - the stream budget**: a producing quack statement takes a slot (`AclQuackStreamSlot` in the driver patch,
+inside the `try` around `Query()`, released when it returns), admitted when nothing is producing or when (producing + 1)
+x its promise ((threads + 1) x batch) fits `acl_node_stream_budget` and the pool can take one promise
+(`AclQuackStreamRoom`; spec 187); nothing stays reserved; a full budget makes the statement WAIT in arrival order
+(`StreamBudget`, header-only, tickets; a lone oversized stream is admitted; an abandoned ticket is skipped) up to
 `acl_stream_queue_timeout` (25 s - under the quack client's 30 s http_timeout), then fail with the reason as the
 stream's error, which PREPARE answers; the load report's `streams` + `admit.new_stream`, gauges `acl.streams.*`. Flight
 holds one chunk per stream and does not reserve.
@@ -86,3 +89,7 @@ fence stays for a stock quack's server-generated drain: it carries no principal 
 **granted schema** (spec 056): a client's `CREATE TEMP` is its own local catalog and an attached catalog cannot hold
 one, so the Flight door's server-side temp (spec 050) is unreachable from here by construction —
 CREATE/drain/promote/DROP through specs 016/042/051 is the pattern instead.
+
+**Also in this door's code**, documented with their areas: spec 084's registries at exit (flight-door.md), spec 085's
+resource limits on the door connection (sessions.md), spec 187's batches in the pool (`AclQuackPoolGrowth`,
+`AclQuackPoolAdmit` - pool.md), spec 192's `POST /acl/token` (identity.md).

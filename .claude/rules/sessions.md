@@ -13,17 +13,18 @@ paths:
   - "src/include/acl_node_label.hpp"
   - "src/include/acl_placement.hpp"
   - "src/include/acl_wait_term.hpp"
-  - "test/sql/acl_session*.test"
-  - "test/sql/acl_drain.test"
-  - "test/sql/acl_client_settings.test"
-  - "test/sql/acl_resource_groups.test"
-  - "test/sql/acl_wait_term.test"
-  - "test/sql/acl_node_label.test"
-  - "test/sql/node_operate.test"
+  - "test/sql/**/acl_session*.test"
+  - "test/sql/**/acl_drain.test"
+  - "test/sql/**/acl_client_settings.test"
+  - "test/sql/**/acl_resource_groups.test"
+  - "test/sql/**/acl_wait_term.test"
+  - "test/sql/**/acl_node_label.test"
+  - "test/sql/**/node_operate.test"
   - "test/cpp/test_acl_session*.cpp"
   - "test/cpp/test_acl_placement.cpp"
   - "test/cpp/test_acl_node_label.cpp"
   - "test/cpp/test_acl_wait_term.cpp"
+  - "src/flight/acl_flight_door.cpp"
 ---
 
 # Sessions and the node: the session contract, lifetimes, groups, scripts, moves, drain
@@ -42,7 +43,8 @@ text out - while `acl_session_open()` itself still raises, since the gateway is 
 closed or past its `exp` — judged on every use), `acl_session_close(handle)` ends it. `ACL SESSION '<handle>'` is a
 fourth prefix kind alongside ROLE/TOKEN/ADMIN, carrying the same markers. All three functions are denied to a principal:
 a client can neither mint a session, compose a prefix, nor close somebody else's. State is in memory per
-`DatabaseInstance` - no shared backend: a session moves between nodes by its state (spec 135).
+`DatabaseInstance` - no shared backend: a Flight session moves between nodes by its state (spec 135), a quack client
+connects again.
 
 **Spec 044 — sessions end when nobody ends them**: a door mints one per connection and quack calls nothing on
 disconnect, so two rules bound the map. A session dies at its token's `exp` *or* after `acl_session_idle_timeout`

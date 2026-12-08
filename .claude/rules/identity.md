@@ -15,11 +15,11 @@ paths:
   - "duckdb-ext-common/oidc/**"
   - "test/idp/**"
   - "test/scripts/idp_fixtures.py"
-  - "test/sql/acl_identity.test"
-  - "test/sql/acl_jwt.test"
-  - "test/sql/acl_jwks*.test"
-  - "test/sql/acl_native_users.test"
-  - "test/sql/acl_role_claims_values.test"
+  - "test/sql/**/acl_identity.test"
+  - "test/sql/**/acl_jwt.test"
+  - "test/sql/**/acl_jwks*.test"
+  - "test/sql/**/acl_native_users.test"
+  - "test/sql/**/acl_role_claims_values.test"
   - "test/cpp/test_acl_identity_*.cpp"
   - "test/cpp/test_acl_native_users.cpp"
   - "test/cpp/test_acl_oidc_provider.cpp"
@@ -30,30 +30,31 @@ paths:
 How a token becomes a principal: offline JWT verification, issuers and clients (spec 095), role mappings, key documents
 and their locations, the OIDC core's own client, native users and their tickets.
 
-**JWT** (spec 007): a JWT-shaped `ACL TOKEN` verifies offline (RS256/ES256/HS256; mbedtls + vendored p256-m), roles
-resolve as a multi-role union. **Spec 095 - issuers and clients** (`acl_identity.{hpp,cpp}` the pure model and
-decisions, `acl_identity_store.cpp` the store's side): an `ISSUER` is the trust anchor - a name, a URL (unique; a
-token's `iss` routes to it), its keys by OIDC discovery (`<url>/.well-known/openid-configuration` → `jwks_uri`, algs ∩
-{RS256, ES256}) or by an `oidc_issuer` secret (`URL`, `KEYS`, `KEYS_FROM`, `ALGS`; HS256 only from pasted `KEYS` with
-`ALGS` naming it). A `CLIENT` is which of its tokens count and what they become: `AUDIENCES` (required), `AZP`,
-`REQUIRE` (`=`, `IN`, contains, `LIKE`), `ROLES FROM` / `ROLES CONSTANT`, `UNMAPPED IGNORE|AS ROLE`, `ATTRIBUTES` (paths
-or `CONSTANT` - the claims RLS reads), `SUBJECT`, `TOKEN TYPE`, `CLIENT ID`, `FLOWS`, or an `oidc_client` secret
-(`AUDIENCES`, `CLIENT_ID`, `CLIENT_SECRET`). A token goes to the MOST SPECIFIC accepting client (AZP/REQUIRE 2 >
-explicit 1 > implicit 0); a tie is refused, never unioned; overlap visible at write is refused there. Role mappings are
-scoped `FROM CLIENT|ISSUER`; a role holding an admin scope is reached ONLY through the client's own mapping (never
-issuer-scope, `AS ROLE` or a constant). The short form `CREATE ISSUER '<url>' AUDIENCES … ROLE CLAIM … [CLAIM MAP]
-[CLIENT ID]` = issuer + implicit client named after it (`UNMAPPED AS ROLE`, flows `authcode, device` for a public id /
-`password` for a confidential one, set at creation only); an explicit client defaults to `IGNORE`. The door's password
-handshake runs as THE ONE client with `FLOWS (password)` (several are refused - a password never goes to a second IdP);
-a write judges only what it touches. **No key and no credential in the policy**: they live in the secrets service (spec
-082's tresor), named by `FROM SECRET s [IN c]`, read at use on the store's own connection (the node as the caller),
-never from the node's memory/local_file storage; a service that goes away fails only its issuers closed; a
-resolved-connection change is a `policy` event `connection_changed`. Functions `acl_define_issuer(name, spec_json[,
-mode])`, `acl_define_client(name, issuer, spec_json[, mode])`, `acl_alter_*`, `acl_drop_*`, `acl_map_role(scope_kind,
-scope, source, value, role)`; listings `acl_issuers()` / `acl_clients()` / `acl_role_mappings()`; schema v17 (strict).
-The memory store keeps the same model and reads discovery, documents, secrets and the `acl_jwks_*` settings through its
-instance. Tests: issuers are fixtures under `test/idp/<x>/` read relative to the repository root (`SET GLOBAL
-acl_jwks_locations = 'test/idp/'`), tokens minted by `test/scripts/idp_fixtures.py`.
+**JWT** (spec 007; the leeway on exp / nbf is `acl_jwt_clock_skew`): a JWT-shaped `ACL TOKEN` verifies offline
+(RS256/ES256/HS256; mbedtls + vendored p256-m), roles resolve as a multi-role union. **Spec 095 - issuers and clients**
+(`acl_identity.{hpp,cpp}` the pure model and decisions, `acl_identity_store.cpp` the store's side): an `ISSUER` is the
+trust anchor - a name, a URL (unique; a token's `iss` routes to it), its keys by OIDC discovery
+(`<url>/.well-known/openid-configuration` → `jwks_uri`, algs ∩ {RS256, ES256}) or by an `oidc_issuer` secret (`URL`,
+`KEYS`, `KEYS_FROM`, `ALGS`; HS256 only from pasted `KEYS` with `ALGS` naming it). A `CLIENT` is which of its tokens
+count and what they become: `AUDIENCES` (required), `AZP`, `REQUIRE` (`=`, `IN`, contains, `LIKE`), `ROLES FROM` /
+`ROLES CONSTANT`, `UNMAPPED IGNORE|AS ROLE`, `ATTRIBUTES` (paths or `CONSTANT` - the claims RLS reads), `SUBJECT`,
+`TOKEN TYPE`, `CLIENT ID`, `FLOWS`, or an `oidc_client` secret (`AUDIENCES`, `CLIENT_ID`, `CLIENT_SECRET`). A token goes
+to the MOST SPECIFIC accepting client (AZP/REQUIRE 2 > explicit 1 > implicit 0); a tie is refused, never unioned;
+overlap visible at write is refused there. Role mappings are scoped `FROM CLIENT|ISSUER`; a role holding an admin scope
+is reached ONLY through the client's own mapping (never issuer-scope, `AS ROLE` or a constant). The short form `CREATE
+ISSUER '<url>' AUDIENCES … ROLE CLAIM … [CLAIM MAP] [CLIENT ID]` = issuer + implicit client named after it (`UNMAPPED AS
+ROLE`, flows `authcode, device` for a public id / `password` for a confidential one, set at creation only); an explicit
+client defaults to `IGNORE`. The door's password handshake runs as THE ONE client with `FLOWS (password)` (several are
+refused - a password never goes to a second IdP); a write judges only what it touches. **No key and no credential in the
+policy**: they live in the secrets service (spec 082's tresor), named by `FROM SECRET s [IN c]`, read at use on the
+store's own connection (the node as the caller), never from the node's memory/local_file storage; a service that goes
+away fails only its issuers closed; a resolved-connection change is a `policy` event `connection_changed`. Functions
+`acl_define_issuer(name, spec_json[, mode])`, `acl_define_client(name, issuer, spec_json[, mode])`, `acl_alter_*`,
+`acl_drop_*`, `acl_map_role(scope_kind, scope, source, value, role)`; listings `acl_issuers()` / `acl_clients()` /
+`acl_role_mappings()`; schema v17 (strict). The memory store keeps the same model and reads discovery, documents,
+secrets and the `acl_jwks_*` settings through its instance. Tests: issuers are fixtures under `test/idp/<x>/` read
+relative to the repository root (`SET GLOBAL acl_jwks_locations = 'test/idp/'`), tokens minted by
+`test/scripts/idp_fixtures.py`.
 
 **Spec 023**: the discovery document and the JWKS are read through duckdb's own filesystem (an https IdP needs httpfs)
 and cached by location: `acl_jwks_refresh_interval` (300s), a re-read when a token names an unknown `kid`, and

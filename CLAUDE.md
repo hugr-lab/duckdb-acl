@@ -7,9 +7,9 @@ physical objects, applies row-level security and column masking, gates functions
 the normal bind → optimize → execute path.
 
 Read **[specs/001-parser-override-ast-rewrite/spec.md](specs/001-parser-override-ast-rewrite/spec.md)** for the core
-model. This file holds what every session needs; the detail of each area is in **`.claude/rules/`** (see
-[Where the detail lives](#where-the-detail-lives)). Deeper research/thinking lives in a local `design/` folder
-(gitignored).
+model (its `parser_override` hook is spec 200's grammar now). This file holds what every session needs; the detail
+of each area is in **`.claude/rules/`** (see [Where the detail lives](#where-the-detail-lives)). Deeper
+research/thinking lives in a local `design/` folder (gitignored).
 
 ## Technology
 
@@ -22,9 +22,9 @@ model. This file holds what every session needs; the detail of each area is in *
     `GetLiteral().ToValue()` - by value, not by reference.
   - **A result is a `QueryResult`** (no `MaterializedQueryResult` / `StreamQueryResult` / `PendingQueryResult`):
     `Connection::Query` and `PreparedStatement::Execute` answer a retained result (`RowCount`, `Fetch`); `Submit`
-    answers a handle that runs on the workers but decides nothing; a `QueryResultStream<>` opened on a handle is the
-    one streaming form. There is no `GetValue`: `Collection().GetValue(c, r)` rebuilds every row per call, so a loop
-    over rows reads a `ResultRows` (`acl_result_rows.hpp`) built once.
+    answers a handle that runs on the workers but decides nothing; a `QueryResultStream<>` (the chunk format) opened
+    on a handle is the one streaming form. There is no `GetValue`: `Collection().GetValue(c, r)` rebuilds every row
+    per call, so a loop over rows reads a `ResultRows` (`acl_result_rows.hpp`) built once.
   - **The planner decides nothing** (spec 123): `Submit` leaves every result to its consumer, a write waits at its count
     until something settles it, a result closed before its end is rolled back; `StreamsByDefault(written type, result,
     reads_to_the_end)` is duckdb's rule of who streams.
@@ -40,11 +40,17 @@ model. This file holds what every session needs; the detail of each area is in *
     `duckdb_extension_statically_link` (`DONT_LINK` is a FATAL_ERROR). We link acl, icu, ducklake and quack's json /
     autocomplete / httpfs; postgres / mysql / quack / mssql stay loadables by not being named.
   - **Extension pins**: httpfs and mysql_scanner are the submodule's own (`.github/config/extensions/`, patches
-    included - none at v2.0.1); ducklake (08089b1, with duckdb's test patches), postgres_scanner (8b9d0bb) and mssql
-    (1a47de8; its openssl override is azure's 3.6.0 - v2.0.1 refuses two that differ) are pins of ours (specs 131, 185,
-    186); quack is the submodule's pin (3bc63c0), with duckdb's patches for it applied to the loadable
-    (`APPLY_PATCHES`) and, by `sync.py`, to the embedded server's copies alike.
-- **Dependencies**: none of our own (no vcpkg/OpenSSL). The **shared repository** `duckdb-ext-common` is a submodule
+    included - none at v2.0.1). ducklake, postgres_scanner and mssql are pins of ours (spec 131): ducklake (08089b1,
+    with duckdb's test patches) and postgres_scanner (8b9d0bb) the v2.0.1 release's own (spec 185), mssql its main
+    (1a47de8, spec 186: its openssl override is azure's 3.6.0 - v2.0.1 refuses two that differ). quack is the
+    submodule's pin (3bc63c0); duckdb carries no patch for it at v2.0.1, and `sync.py` copies the pin as it is into
+    the embedded server.
+  - **On a pin bump**: run the whole gate (`'test/sql/*'`, `make test-cpp`, the e2e); re-run spec 139's sweep of the
+    expression-bearing fields of the parser's nodes (a field the rewriter does not walk is a gate bypass); regenerate
+    the quack embed with `sync.py`; acl-otel (and hugr-node, which builds this acl) re-pin to the same duckdb the
+    same day.
+- **Dependencies**: the Flight door (built by default) takes Arrow Flight SQL, gRPC and OpenSSL from vcpkg, the
+  scanners for the integration build too; nothing else. The **shared repository** `duckdb-ext-common` is a submodule
   pinned to a tag (spec 076): the audit contract (`contracts/acl_audit.hpp` + `acl_principal.hpp`, the same header
   acl-otel compiles), `contracts/acl_connection.hpp` (spec 078: the session a statement runs under, session open /
   close observers - tresor's) and the OIDC client core (`oidc/`, compiled from its source list under OUR namespace,
@@ -101,7 +107,7 @@ the `PolicyStore` types); TU-local code stays in anonymous namespaces.
 ```sh
 git submodule update --init --recursive
 GEN=ninja make                      # release build of duckdb + the extension
-build/release/test/unittest 'test/sql/*'         # run the WHOLE suite (what CI runs; ~145 files)
+build/release/test/unittest 'test/sql/*'         # the WHOLE suite (what CI runs; ~165 files with integration/)
 build/release/test/unittest test/sql/acl.test    # one file (acl.test is the memory-mode baseline only)
 GEN=ninja make test-cpp             # standalone C++ invariant tests (specs/002)
 make tidy                           # clang-tidy (the repo config) over our sources; needs LLVM's clang-tidy
@@ -178,18 +184,11 @@ as the connection opens, and again after a statement that cleared it), a bound o
   (or to `''`, every role) or is granted by name; a deny anywhere wins; a key in no category is
   refused; the **never set** (`acl_*`, `ducklake_*`, `quack_*`, `arrow_scan*`, `query*`,
   `json_execute_serialized_sql`, scanners' `*_query/_execute/_attach`, the engine's `__internal_*`
-  helpers, a secrets service's `act_for_sessions` - spec 092) is code and no grant re-opens it. Categories live in the policy catalog
-  (`function_categories` / `function_category_members` / `function_grants`, seeded ONCE at creation
-  from `schema/function_categories/*.txt` - nothing is ever added automatically after that) or, in
-  memory mode, in the seed (`src/acl_function_seed.hpp`, generated). The model
-  (`acl_function_categories.hpp`) is built when the policy loads and never reads the source on the
-  query path. Every admitted call is emitted **qualified** to its key (`system.main.lower(x)`), so a
-  macro named like a builtin in a physical catalog cannot take a principal's call; result columns
-  keep the names duckdb gives them (`KeepItemNames`). `acl_function_status([role])` is the operator's
-  screen: every function of the node with its categories and status (`never` / `categorized` /
-  `uncategorized` - the last is what a freshly loaded extension shows).
-- **State is per-instance**: `PolicyStore` reached via `AclParserInfo` (parser) and `AclScalarInfo`
-  (admin functions' `function_info`) — no process globals. Every `acl_*` scalar is registered through
+  helpers, a secrets service's `act_for_sessions` - spec 092) is code and no grant re-opens it. Every admitted call
+  is emitted **qualified** to its key (`system.main.lower(x)`), so a macro named like a builtin in a physical catalog
+  cannot take a principal's call. Where categories live: functions.md.
+- **State is per-instance**: `PolicyStore` reached via `PolicyStore::Of(db)` and `AclScalarInfo` (admin functions'
+  `function_info`) — no process globals. Every `acl_*` scalar is registered through
   `MarkAclScalar` (fallible **and volatile**): a foldable side effect runs while the optimizer plans
   and may run again at execution; `test/sql/acl_scalar_stability.test` lists any function that forgot.
 - **Names are canonical keys** (spec 116): every vcat / vname / path / phys string in C++ is a `NamePath` key (parts
@@ -199,10 +198,16 @@ as the connection opens, and again after a statement that cleared it), a bound o
 - **duckdb's grammar, never a scanner of ours** (specs 150, 193–196): every text acl reads - a statement, a policy text,
   a client's text, our own generated SQL - is read by duckdb's PEG rules, parser or tokenizer (`SqlTokens`); a reader of
   our own needs its reason in its spec. Detail in grammar.md.
-- **No cache is the process's** (specs 189–191): acl's caches are entries of the instance's `ObjectCache`, weighed into
-  duckdb's buffer pool; what stays process-wide is code and ports. Detail in pool.md.
-- **`ACL NATIVE` is the break-glass** (spec 118): nothing is refused there (passthrough only); a node's divergence is
+- **No cache is the process's** (specs 189–191): what acl keeps is the instance's (the store, or its `ObjectCache` -
+  the big caches weighed into duckdb's buffer pool), never a static; what stays process-wide is code and ports.
+  Detail in pool.md.
+- **`ACL NATIVE` is the break-glass** (spec 118): no policy veto there (passthrough only); a node's divergence is
   shown by the drift and the audit, never blocked.
+- **acl's own parses** (spec 200): a parse acl makes while deciding or reading a text of its own runs under
+  `AclParseGuard` - without it, a parse with the client's `ParserOptions` on a bound connection is decided as the
+  principal's statement. Detail in grammar.md.
+- **An event carries no secret** (spec 069): never a claim value, a handle, a token or statement text on an audit
+  event, whoever emits it (`AuditReasonText`, `AuditIngest`; reasons ≤ 512 bytes). Detail in audit-lineage.md.
 
 ## Where the detail lives
 
@@ -244,8 +249,8 @@ We do **not** run full spec-kit. Instead, each feature gets one lightweight spec
 
 1. Before (or alongside) implementing a feature, create `specs/NNN-slug/spec.md` from
    `specs/TEMPLATE.md` — problem, design, enforcement/security, tests, alternatives.
-2. Implement with tests; keep the spec updated; set its status to `implemented` when done; run
-   `scripts/spec_index.py` (the index in specs/README.md).
+2. Implement with tests (sqllogictest in `test/sql/` first); keep the spec updated; set its status to `implemented`
+   when done; run `scripts/spec_index.py` (the index in specs/README.md).
 3. Write the current state where the next session reads it: a paragraph `**Spec NNN — <title>**: …` in its area's
    `.claude/rules/<area>.md` - what holds now, the symbols and the tests, never how it got there (that is the spec's). A
    later spec edits the paragraphs it changes instead of adding a "since"; a superseded spec's paragraph goes. A new

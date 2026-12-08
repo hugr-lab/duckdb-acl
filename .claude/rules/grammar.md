@@ -13,19 +13,21 @@ paths:
   - "src/include/acl_sql_text.hpp"
   - "src/include/acl_binding.hpp"
   - "src/include/acl_attach_lineage.hpp"
-  - "test/sql/acl_prefix_*.test"
-  - "test/sql/acl_mgmt_grammar.test"
-  - "test/sql/acl_*_readers.test"
-  - "test/sql/acl_bind_role.test"
-  - "test/sql/acl_override_setting.test"
-  - "test/sql/acl_grant_literal_clauses.test"
-  - "test/sql/acl_pivot.test"
+  - "test/sql/**/acl_prefix_*.test"
+  - "test/sql/**/acl_mgmt_grammar.test"
+  - "test/sql/**/acl_*_readers.test"
+  - "test/sql/**/acl_bind_role.test"
+  - "test/sql/**/acl_override_setting.test"
+  - "test/sql/**/acl_grant_literal_clauses.test"
+  - "test/sql/**/acl_pivot.test"
   - "test/cpp/test_acl_foreign_parser.cpp"
   - "test/cpp/test_acl_mgmt_rules.cpp"
   - "test/cpp/test_acl_list_items.cpp"
   - "test/cpp/test_acl_client_mgmt.cpp"
   - "test/cpp/test_acl_ingest_prefix.cpp"
   - "test/cpp/test_acl_module_after_core.cpp"
+  - "test/sql/**/acl_statement_gate.test"
+  - "src/acl_profile.cpp"
 ---
 
 # The ACL grammar: the prefix, the bound connection, management statements, text readers
@@ -50,37 +52,38 @@ one yielding an `ExtensionStatement` is denied; the grammar is the connection ow
 [NATIVE]`; `AclTail <- Statement`), its transform an `ExtensionStatement` whose plan function refuses
 (`IsPrefixStatement`). Each value is one plain literal (`WrittenPlainly`: the token is the value in its quotes - no
 string joined across a line break, no `E'…'`, no bare name; never empty); markers once, a LINEAGE parent a run ref,
-INGEST no mode marker, ADMIN native unless marked. `AclGrammarCache` (on `AclParserInfo`, per instance) compiles the
-connection's grammar extensions with ours behind them; a CONNECT-ed / dialect connection refuses a prefix; a text not
-starting with the word ACL is never tokenized. The management statements are acl_mgmt_grammar.cpp's rules (`Statement <-
-AclMgmtStatement`, compiled once): each family's rule yields the acl_* call (`MgmtParsed` -> `MakeAdminCall`,
-`MakeAdminTableCall` for CHECK's `table_call`); a statement no rule reads is refused in its form's own words
-(`RefuseUnreadStatement`; the forms by spec 193's `FormOf`). A batch's statement heads are read on duckdb's tokens
-(`ReadStatementHeads` -> `IsMgmtHead`; the Flight door's `ClientTextIsMgmt` reads the same heads); a token run passes
-through by duckdb's `PassthroughTokenMatcher` as a terminal override. The families: KILL SESSION, SET SESSION … AUDIT
-LEVEL, PROFILE SESSION, DRAIN / RESUME NODE, MIGRATE POLICY CATALOG; CREATE / ALTER / DROP ROLE, GRANT / REVOKE ADMIN,
-[DROP] MAP, SET / RESET SESSION VIEW AS; the virtual catalog's objects (CREATE / ALTER / COMMENT ON / ANALYZE / DROP
-VIRTUAL …, DROP RELATION | [VIRTUAL] REFERENCE, CHECK, REPAIR, the ADD forms); GRANT / REVOKE CATALOG | SCHEMA | TABLE |
-VIEW | OBJECT and ALTER GRANT (`WITH (…)` a list of names quoted as JSON; `ParseCaps(json, strict)` where caps are
-written; a platform view's grant a point grant, `PlatformGrantCall`); CREATE / ALTER / DROP ISSUER | CLIENT (the spec
-JSON built in the transform); function categories and grants, platform's point grants, sources, resource groups; GRANT /
-REVOKE SECRET (`MgmtParsed::secrets`); `USE [SCHEMA]` and `ATTACH … LINEAGE` on duckdb's tokens (the identity judged at
-parse, the sugar off under a dialect). The values are read on duckdb's tokens: `AclTokenMatcher` (a word - the run of
-tokens the tokenizer split at a leading digit -, a quoted name, a dotted name judged whole, a list item), `AclName`,
-`AclNameValue`, `AclPathToken` (a path judged whole into its canonical key), `AclPathName`, `AclList` (a list as
-written, each comment a space), `AclBody` (one plain quoted token its value, else its tokens' text as written). A
-module's statements are rules too (`RegisterMgmtRules` / `MgmtCall`, `acl_mgmt_rules.hpp` - public, hugr-node includes
-it for its CLUSTER forms; forms with their usage, rules named `Acl<Keyword>…`, a registration that would touch acl's
-statements refused at load). A name is read exactly as duckdb reads an identifier (`DuckdbIdentifier`: quoted, or bare
-without a leading digit and no keyword duckdb's identifier mask refuses; a function's one part by its function mask;
-nothing of ours on top; a refusal names the keyword - `NameHint`), a value stays the scanner's word, `ToGrammar` quotes
-as `KeywordHelper::RequiresQuotes`, every revoke of nothing is refused (`ThrowNothingToRevoke`), `PlainColumnName` is
-duckdb's parser. Policy texts are read by rules where written (stored rows stay text): a group's limits (`AclLimits`,
-`LimitsJson`), a client's lists (`AclItems`, `AclRequireList`, `AclAttributeList`, `AclClaimMapList`), a role's claims
-(`AclClaimItems`; one reader of their text - `ReadClaims`, spec 195), a grant's column list (`AclGrantColumnItems`: a
-path of duckdb identifiers, a mask duckdb's `Expression`), an object's own column list (`AclDeclaredItems`, read by
-`SplitDeclaredColumns`; what it may hold is spec 158's). Tests `acl_prefix_grammar.test`, `acl_prefix_completion.test`,
-`acl_mgmt_grammar.test`, `test_acl_client_mgmt.cpp`, `test_acl_mgmt_rules.cpp`.
+INGEST no mode marker, ADMIN native unless marked. `AclGrammarCache` (`PolicyStore::grammar`, per instance) compiles the
+connection's grammar extensions with ours behind them; since spec 200 every connection parses with acl's grammar (`acl`
+/ `acl_bound`). The management statements are acl_mgmt_grammar.cpp's rules (`Statement <- AclMgmtStatement`, compiled
+once): each family's rule yields the acl_* call (`MgmtParsed` -> `MakeAdminCall`, `MakeAdminTableCall` for CHECK's
+`table_call`); a statement no rule reads is refused in its form's own words (`RefuseUnreadStatement`; the forms by spec
+193's `FormOf`). Which statements are acl's is spec 193's routing (`RouteStatements`, which the Flight door's
+`ClientTextIsMgmt` reads too); `ReadStatementHeads` reads a text's first tokens where only those matter (the profile
+note, `ATTACH … LINEAGE`); a token run passes through by duckdb's `PassthroughTokenMatcher` as a terminal override. The
+families: KILL SESSION, SET SESSION … AUDIT LEVEL, PROFILE SESSION, DRAIN / RESUME NODE, MIGRATE POLICY CATALOG; CREATE
+/ ALTER / DROP ROLE, GRANT / REVOKE ADMIN, [DROP] MAP, SET / RESET SESSION VIEW AS; the virtual catalog's objects
+(CREATE / ALTER / COMMENT ON / ANALYZE / DROP VIRTUAL …, DROP RELATION | [VIRTUAL] REFERENCE, CHECK, REPAIR, the ADD
+forms); GRANT / REVOKE CATALOG | SCHEMA | TABLE | VIEW | OBJECT and ALTER GRANT (`WITH (…)` a list of names quoted as
+JSON; `ParseCaps(json, strict)` where caps are written; a platform view's grant a point grant, `PlatformGrantCall`);
+CREATE / ALTER / DROP ISSUER | CLIENT (the spec JSON built in the transform); function categories and grants, platform's
+point grants, sources, resource groups; GRANT / REVOKE SECRET (`MgmtParsed::secrets`); `USE [SCHEMA]` and `ATTACH …
+LINEAGE` on duckdb's tokens (the identity judged at parse, the sugar off under a dialect). The values are read on
+duckdb's tokens: `AclTokenMatcher` (a word - the run of tokens the tokenizer split at a leading digit -, a quoted name,
+a dotted name judged whole, a list item), `AclName`, `AclNameValue`, `AclPathToken` (a path judged whole into its
+canonical key), `AclPathName`, `AclList` (a list as written, each comment a space), `AclBody` (one plain quoted token
+its value, else its tokens' text as written). A module's statements are rules too (`RegisterMgmtRules` / `MgmtCall`,
+`acl_mgmt_rules.hpp` - public, hugr-node includes it for its CLUSTER forms; forms with their usage, rules named
+`Acl<Keyword>…`, a registration that would touch acl's statements refused at load). A name is read exactly as duckdb
+reads an identifier (`DuckdbIdentifier`: quoted, or bare without a leading digit and no keyword duckdb's identifier mask
+refuses; a function's one part by its function mask; nothing of ours on top; a refusal names the keyword - `NameHint`),
+a value stays the scanner's word, `ToGrammar` quotes as `KeywordHelper::RequiresQuotes`, every revoke of nothing is
+refused (`ThrowNothingToRevoke`), `PlainColumnName` is duckdb's parser. Policy texts are read by rules where written
+(stored rows stay text): a group's limits (`AclLimits`, `LimitsJson`), a client's lists (`AclItems`, `AclRequireList`,
+`AclAttributeList`, `AclClaimMapList`), a role's claims (`AclClaimItems`; one reader of their text - `ReadClaims`, spec
+195), a grant's column list (`AclGrantColumnItems`: a path of duckdb identifiers, a mask duckdb's `Expression`), an
+object's own column list (`AclDeclaredItems`, read by `SplitDeclaredColumns`; what it may hold is spec 158's). Tests
+`acl_prefix_grammar.test`, `acl_prefix_completion.test`, `acl_mgmt_grammar.test`, `test_acl_client_mgmt.cpp`,
+`test_acl_mgmt_rules.cpp`.
 
 **Spec 180 — a grant's MASK and VERSIONS as one literal**: `AclMaskClause <- 'MASK' AclList` and `AclVersionsSpec` also
 `AclQuotedValue` - `MASK '<items>'` / `VERSIONS '<clause>'`, as `RLS '<predicate>'`, read by the same writers
@@ -161,3 +164,10 @@ client's text (`AuditTrail::client_text`), a token's / handle's lines cut from a
 with `acl_lineage_source`); the drain fence and the profile boundary in `DecideTopStatement`. Tests
 `acl_bind_role.test`, `acl_prefix_grammar.test`, `acl_override_setting.test`, `test_acl_ingest_prefix.cpp`, the door
 e2e.
+
+**acl's own parses** (spec 200): a parse acl makes while it decides a statement or reads a text of its own runs under
+`AclParseGuard` (`InAclParse()`, acl_grammar_util.hpp; guards nest): it is acl's, never a statement of the client's to
+decide - a nested `ACL …` prefix stays unparseable, and a management statement's body judged on a bound connection
+(`JudgeBody`) is not decided as the principal's. Without the guard, a parse with the client's `ParserOptions` on a bound
+connection is decided as the principal's statement. A parse while a query runs (`QueryActive`) is duckdb's own and left
+alone.
