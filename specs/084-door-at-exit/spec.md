@@ -92,3 +92,24 @@ Tests:
 - By hand, a CLI exiting while a client's call runs a long count (13 s on its own): before the interrupt it
   waited the 13 s, and before the late registration it aborted after them; now it exits at once and the
   client gets `INTERRUPT Error: Interrupted!`.
+
+## Addendum 2026-12-08: the CPU memory manager, made before the handler too
+
+`stream.sh`'s exit scenario ended now and then in SIGSEGV (status 139), only on Linux CI: once in four runs of PR
+#347, never on macOS. The owner asked to find it (2026-12-07). Reproduced in a loop on an Ubuntu runner: 60 runs
+clean, then under load on every core (`stress-ng`) run 32 crashed. The core's crashing thread was a gRPC handler of a
+DoGet writing its next batch - `FlightDataSerialize` → `Buffer::ViewOrCopy(buf, default_cpu_memory_manager())` →
+`CPUMemoryManager::ViewBufferFrom` - while the main thread stood in the exit handler's `Shutdown`.
+
+The same order as the pool's, twice. `default_cpu_memory_manager()` returns a copy of a function-static made at its
+first use, and the IPC writer puts a function-static null buffer (`RecordBatchSerializer::VisitArray`'s `kNullBuffer`)
+into every array without a validity bitmap: both are made at the first DoGet, after the handler was registered, so at
+exit they were destroyed before the handler stopped the doors, and a stream still writing copied a destroyed
+`shared_ptr` - the second crash site, `~FlightPayload` releasing that copy, showed in the loop's cores once the first
+was gone. Both are now made beside the pool before the handler is registered (`RegisterDoorsExitStop`: the manager
+asked for, one batch serialized).
+
+Tests: `stream.sh`'s exit scenario adds a client reading the 200M-row result as fast as it can (`stream_client.py
+reading`) beside the one holding its stream, so a DoGet serializes batches while the process exits. The loop on the
+runner, under load (`stress-ng` on every core two runs in three): without the change 6 of 30 runs crashed at exit, with the
+manager alone made early 1 of 60 (the null buffer's site), with both 0 of 90.

@@ -354,29 +354,34 @@ echo "  pass a batch past acl_flight_max_message_bytes is refused; a load's batc
 
 # --- spec 084's addendum: the serving process exits with the door serving and a stream open ------------
 # The CLI reads its statements from our fifo, so closing it ends the CLI's input: it exits without
-# acl_flight_stop while a client holds a stream. It used to abort (a serving thread destroyed while still
-# joinable); it must exit at once, by no signal. The client must not hold the fifo itself (3>&-), or the
-# CLI never sees the end of its input.
+# acl_flight_stop while one client holds a stream and another reads one as fast as it can. It used to abort
+# (a serving thread destroyed while still joinable), then to crash now and then (a DoGet serializing a batch
+# through an Arrow static the exit had already destroyed); it must exit at once, by no signal. The clients
+# must not hold the fifo themselves (3>&-), or the CLI never sees the end of its input.
 ACL_STREAM_PAUSE=30 python3 "$HERE/stream_client.py" "$URI" killed "SELECT * FROM big" >"$TMP/exit.out" 2>&1 3>&- &
 EXIT_CLIENT_PID=$!
+python3 "$HERE/stream_client.py" "$URI" reading "SELECT * FROM big" >"$TMP/exit_reading.out" 2>&1 3>&- &
+READING_CLIENT_PID=$!
 for _ in $(seq 1 40); do
-	grep -q "^held" "$TMP/exit.out" 2>/dev/null && break
+	grep -q "^held" "$TMP/exit.out" 2>/dev/null && grep -q "^reading" "$TMP/exit_reading.out" 2>/dev/null && break
 	sleep 0.25
 done
 grep -q "^held" "$TMP/exit.out" || { cat "$TMP/exit.out" >&2; fail "the client never held its first batch before the exit"; }
+grep -q "^reading" "$TMP/exit_reading.out" ||
+	{ cat "$TMP/exit_reading.out" >&2; fail "the reading client never read its first batch before the exit"; }
 exec 3>&-
 started=$(date +%s)
 status=0
 wait "$SERVER_PID" || status=$?
 SERVER_PID=""
 took=$(( $(date +%s) - started ))
-kill "$EXIT_CLIENT_PID" 2>/dev/null || true
-wait "$EXIT_CLIENT_PID" 2>/dev/null || true
+kill "$EXIT_CLIENT_PID" "$READING_CLIENT_PID" 2>/dev/null || true
+wait "$EXIT_CLIENT_PID" "$READING_CLIENT_PID" 2>/dev/null || true
 if [ "$status" -ge 128 ] || grep -q "terminating\|terminate called" "$TMP/server.log"; then
 	tail -5 "$TMP/server.log" >&2
 	fail "the serving process ended by a signal (status $status) with the door serving"
 fi
 [ "$took" -le 10 ] || fail "the serving process took ${took}s to exit with a stream open"
-echo "  pass the process exits at once, by no signal, with the door serving and a stream open (spec 084)"
+echo "  pass the process exits at once, by no signal, with the door serving, one stream held and one read (spec 084)"
 
 echo "PASS: the door streams, and hears a client that stops"
