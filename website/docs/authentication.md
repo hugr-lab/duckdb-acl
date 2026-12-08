@@ -13,7 +13,8 @@ Keycloak and Entra tokens verify the same way; a node may trust several issuers 
 notes, live-earned (`test/live/RUNBOOK.md`): Microsoft's discovery and JWKS endpoints need
 `SET GLOBAL force_download=true` under httpfs, and an app registration issues v1-style tokens
 (`iss: sts.windows.net/...`) unless its `requestedAccessTokenVersion` is set to 2 - or simply
-configure the issuer as whatever `iss` the token actually carries.
+configure the issuer as whatever `iss` the token actually carries. A multi-tenant (`/common`) Entra application is one
+issuer per tenant: its tokens' `iss` names the tenant.
 
 ## The three prefix forms
 
@@ -38,9 +39,9 @@ A token that is not JWT-shaped falls to the dev stub `acl_define_token(token, ro
 (memory-only, never the catalog). A JWT-shaped token *always* takes the real path - it can fail, it
 can never fall back to the stub.
 
-## Issuers and clients (spec 095)
+## Issuers and clients
 
-A token becomes a principal in three steps, each an object of its own:
+A token becomes a principal in three steps, each an object of its own (spec 095):
 
 1. **`ISSUER`** - the trust anchor for one IdP: its URL (the token's `iss`) and where its keys come
    from - the IdP's OIDC discovery by default.
@@ -296,34 +297,64 @@ role the token maps to - **explicit token claims win** over a role default, so a
 session is opened (spec 040's addendum): `ACL SESSION` answers exactly what `ACL TOKEN` would for
 the same token, role defaults included.
 
-## Sessions (spec 040) and token binding (spec 059)
+## Sessions and token binding
 
 A door turns a token into a principal **once** and binds the connection it serves the client on to that
 session (spec 200); a gateway holding a session puts an opaque handle in front of a statement instead
-(`acl_session_sql`). Either way the raw JWT never travels in query text, `EXPLAIN` output or logs.
+(`acl_session_sql`). Either way the raw JWT never travels in query text, `EXPLAIN` output or logs (spec 040).
 
 ```sql
 acl_session_open(token)        -- 32 hex chars (128 random bits), or NULL if the token does not verify
 acl_session_sql(handle, sql)   -- 'ACL SESSION ''<handle>'' ' || sql, or NULL if the session is not usable
+                               -- (one statement; a text DuckDB's tokenizer refuses is refused here, drawn against it)
 acl_session_close(handle)      -- ends it; idempotent
 acl_session_reason(handle)     -- 'live' | 'expired' | 'idle' | 'unknown' - read-only, survives the NULL
 ```
 
 A gateway's use is "call `acl_session_sql`, run what it returns, refuse if it is NULL"; a door runs the client's
-text as written on the bound connection, refusing once the session is no longer usable. All of
-these are the door's or the gateway's, not a principal's: under a prefix each is refused (`... is not
-allowed`), so a client can neither mint a session, compose a prefix, nor close somebody else's. A handle a client
-invents is refused by the prefix itself: *"acl_rewrite: session unknown"* (or `expired` / `idle`).
+text as written on the bound connection, refusing once the session is no longer usable. How each door opens, holds
+and ends its sessions is in [Serving clients](serving.md#sessions).
+
+A session is opened when a token is verified - by a door or by `acl_session_open` - and ends when:
+
+- it is closed (`acl_session_close`, the driver's `CloseSession`, quack re-authenticating the same
+  connection, a door stopping);
+- it goes **idle** for `acl_session_idle_timeout` seconds (default 900);
+- its token's `exp` passes - **only under `acl_session_token_binding='every_use'`** (below);
+- an operator kills it (`acl_session_kill`).
 
 **Sessions end when nobody ends them** (spec 044): a session dies after `acl_session_idle_timeout`
-seconds unused (default 900; `0` disables the rule), `acl_session_sweep()` drops every dead record
-and returns how many, `SessionOpen` runs the same pass itself at most once a minute or whenever the
-map is at `acl_max_sessions` (default 1000; `0` unlimited). At the cap a new session is **refused**
-(NULL), never an old one evicted. `acl_session_count()` reports the live total; `acl_sessions()`
-returns a JSON array of `{"id", "subject", "roles", "idle_seconds", "expires_at"}` - a short public
-id, never the handle - and `acl_session_kill(id)` ends one.
+seconds unused (default 900; `0` disables the rule). Dead records are swept in one pass: `acl_session_sweep()` drops
+every dead record and returns how many, and `SessionOpen` runs the same pass itself at most once a minute or whenever
+the map is at `acl_max_sessions` (default 1000; `0` unlimited). At the cap a new session is **refused**
+(NULL), never an old one evicted - an arriving stranger must not be able to end somebody's session.
 
-**Token binding** - `acl_session_token_binding` decides when a token's `exp` is judged:
+**The operator's surface**, on the node's own connection (or through a passthrough admin's `ACL NATIVE`):
+
+```sql
+SELECT acl_sessions();            -- JSON: [{"id":"...","subject":"...","roles":[...],"idle_seconds":N,"expires_at":N}, ...]
+SELECT acl_session_kill('<id>');  -- BOOLEAN: true if a session with that ops id was ended
+SELECT acl_session_count();       -- BIGINT: sessions live right now
+SELECT acl_session_sweep();       -- BIGINT: dead records removed
+SELECT acl_session_reason('<handle>');  -- 'live' | 'expired' | 'idle' | 'unknown', read-only
+```
+
+- `acl_sessions()` never shows the handle (a bearer credential); the `id` is a separate, short, non-secret ops
+  id. It lists the records on the node; a record judged dead but not yet swept can still appear, so
+  `acl_session_sweep()` first gives the exact live set. `expires_at` is the token's `exp`, raw - under
+  `connect` a session may legitimately outlive it.
+- `acl_session_kill(id)` ends the session and its bindings.
+- `acl_session_reason(handle)` is for the component that holds the contract: a NULL from
+  `acl_session_sql` followed by `expired` means "fetch a fresh token", `idle`/`unknown` mean "reopen
+  with the same one" (closed and never-existed both read `unknown`).
+- Every one of these, the contract functions and the serve/stop functions are the door's or the gateway's, **denied
+  to a principal** (`function "acl_session_open" is not allowed`, and likewise for each): a client can
+  neither mint a session, compose a prefix, close somebody else's, read who else is connected, nor drain the node. A
+  client writing `ACL SESSION '...'` into its own query text does not become another principal - a
+  principal written on a bound connection is refused (spec 200); a handle a client invents, or a dead one in a
+  gateway's prefix, is refused by the prefix itself: *"acl_rewrite: session unknown"* (or `expired` / `idle`).
+
+**Token binding** - `acl_session_token_binding` decides when a token's `exp` is judged (spec 059):
 
 - **`connect` (default)** - freshness gates *establishment*. A session opened with a valid token
   keeps working until it goes idle, is closed, or is killed. Nobody has to refresh a token
@@ -355,25 +386,16 @@ the IdP's policy, not a setting of ours - there is no flow toggle on the node.
 | Fabric / Azure notebooks | the environment's identity mints an Entra token; passed as the same Bearer header | [clients/powerbi-fabric.md](clients/powerbi-fabric.md) |
 | Power BI connector, browser-login JDBC driver, an `acl-login` agent | separate repos, not shipped here; the node is discoverable and password-capable for them | spec 064 |
 
-### The quack provider secret (spec 061)
+### The quack provider secret
 
-`CREATE SECRET s (TYPE quack, PROVIDER oidc, SCOPE 'quack:<host>:<port>', ISSUER '...',
-CLIENT_ID '...', FLOW 'token' | 'client_credentials' | 'password' | 'device' [, CLIENT_SECRET ...]
-[, USERNAME ...] [, PASSWORD ...] [, TOKEN ...] [, OAUTH_SCOPE ...])`. Every CREATE (OR REPLACE)
-mints fresh. Only the device flow keeps its refresh token, keyed by issuer, client and scope, so a replace does not
-ask its user again - in that database instance alone: another instance in the same process runs its own flow
-(spec 191). A password or a client secret is written in the statement, so its grant runs every time and the IdP
-judges it: a replace with a wrong password is refused.
-`ISSUER` may be omitted when `SCOPE` names a concrete door - the door's
-`GET /.well-known/quack-auth` answers the issuers it trusts, and the secret refuses by count when it
-advertises none or several (*"name ISSUER explicitly"*). A missing FLOW is refused with guidance
-(*"name a FLOW ('token', 'client_credentials', 'password' or 'device')"*); a flow missing its
-credential with *"FLOW 'x' needs Y"*; an IdP refusal is surfaced verbatim (*"the password flow was
-refused: ..."*).
+`CREATE SECRET s (TYPE quack, PROVIDER oidc, …)` runs the flow (`token`, `client_credentials`, `password` or `device`)
+at `CREATE` and stores the minted token where quack reads it (spec 061); `ISSUER` may be omitted when `SCOPE` names a
+door, which advertises its issuers. Its parameters, the refresh it keeps and its refusals are in
+[duckdb + quack](clients/quack.md#oidc-without-hand-carried-tokens).
 
-### Discovery and the password handshake on the Flight door (spec 064)
+### Discovery and the password handshake on the Flight door
 
-The Handshake RPC answers two pre-auth questions unauthenticated:
+The Handshake RPC answers two pre-auth questions unauthenticated (spec 064):
 
 - **Discovery**: a handshake payload of `discover-auth` returns the same document the quack door
   serves at `/.well-known/quack-auth`, composed live from the policy:
@@ -417,12 +439,12 @@ The Handshake RPC answers two pre-auth questions unauthenticated:
 A payload-less, header-less handshake still succeeds and gates nothing (spec 058): the per-call
 Bearer header remains the real gate.
 
-## Native users (spec 192)
+## Native users
 
-A node may know users itself, beside its IdPs, or instead of them: a node without an IdP serves people with a
+A node may know users itself (spec 192), beside its IdPs, or instead of them: a node without an IdP serves people with a
 password. A user is a secret of type `acl_user` in the node's secrets service (on a standalone node without one, in
 its persistent secret storage): the login, an argon2id verifier, a random key, and the roles and claims a token would
-carry. The policy does not change; [CREATE USER](management-sql.md#native-users-spec-192) makes one.
+carry. The policy does not change; [CREATE USER](management-sql.md#native-users) makes one.
 
 **Signing in.** A user signs in with the password and gets a **ticket**, the node's own token:
 `acl1.<payload>.<mac>`. The payload holds the login, the roles, the claims and the times; the mac is HMAC-SHA256
@@ -458,10 +480,10 @@ An unknown login and a wrong password get one answer. A refusal is a `session` e
 `at_capacity` / `source_error`) naming the login; the counter is `acl.users.sign_in{door, outcome}`. Nothing logs a
 password, a verifier, a key or a ticket.
 
-## An IdP behind a private CA (spec 130)
+## An IdP behind a private CA
 
 Point `ca_cert_file` at a PEM bundle that holds the CA (`SET GLOBAL ca_cert_file = '/etc/acl/ca.pem'`; it is
-httpfs's setting). The node reaches an IdP in two ways, and both trust that bundle:
+httpfs's setting). The node reaches an IdP in two ways, and both trust that bundle (spec 130):
 
 - **The key documents** (the discovery document and the JWKS) are read through httpfs. There the bundle
   **replaces** the system's roots.
@@ -486,9 +508,9 @@ settings too (spec 095); the session settings need a policy catalog.
 | `acl_jwks_refresh_interval` | 300 | seconds a read document (discovery, JWKS) is used before it is read again |
 | `acl_jwks_max_stale` | 3600 | seconds a document that can no longer be read may still be used; `0` = a failed read is fatal |
 | `acl_jwks_locations` | `https://` | comma-separated prefixes every location the node reads keys from may start with (discovery, JWKS, a secret's `KEYS_FROM`); `''` admits none (specs 071, 095) |
-| `acl_session_idle_timeout` | 900 | seconds a session may go unused; `0` disables (refused under `connect`) |
-| `acl_session_token_binding` | `connect` | when `exp` is judged: `connect` or `every_use` |
-| `acl_max_sessions` | 1000 | live sessions at once; a new one is refused at the cap; `0` unlimited |
+| `acl_session_idle_timeout` | 900 | seconds a session may go unused before it is dead; `0` disables the rule - refused while the binding is `connect` (`acl_session_idle_timeout=0 would leave no automatic session reaper under acl_session_token_binding='connect' - set the binding to 'every_use' first (spec 059)`) |
+| `acl_session_token_binding` | `connect` | `connect` judges `exp` at establishment only; `every_use` re-judges it on every use. GLOBAL-only (`acl_session_token_binding is global - use SET GLOBAL`); other values refused (`acl_session_token_binding accepts 'connect' or 'every_use', not '<v>'`); entering `connect` with idle at 0 is refused (`acl_session_token_binding='connect' needs a live idle reaper: set acl_session_idle_timeout > 0 first (it is currently 0/disabled)`). Memory mode (no policy catalog) stays at `every_use` |
+| `acl_max_sessions` | 1000 | sessions that may live at once; at the cap a new one is refused; `0` = unlimited |
 | `acl_allow_anonymous_admin` | false | whether a bare `ACL ADMIN` is accepted once a policy source is enabled |
 
 ## Troubleshooting: verification refusals
@@ -528,10 +550,3 @@ settings too (spec 095); the session settings need a policy catalog.
 | `… have the same URL "u" - one IdP is one issuer` | a second issuer for one URL | add a client to the existing issuer instead |
 | `… holds an administration scope, so it is mapped FROM CLIENT only` / `ROLES CONSTANT names "r", which holds an administration scope` | a privileged role reached for every client, or as a constant | map it from the one client that may grant it |
 | `… has its URL|AUDIENCES|CLIENT ID both on the … and in its secret` | one parameter in two places | keep it in one |
-
-## Not verified
-
-- The exact text of the "requires a quoted value" and "is not allowed" refusals beyond the fragments
-  the tests pin.
-- A live Entra multi-tenant (`/common`) issuer: its `iss` names the tenant, so it is one issuer per
-  tenant until the URL template of a later spec.

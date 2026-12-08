@@ -4,7 +4,8 @@ The policy of the extension - virtual catalogs, the objects in them, roles, issu
 administered with a small SQL grammar. Every statement of it compiles, with no side effect at parse
 time, into a call of one `acl_*` administration function (`SELECT acl_<fn>(<constants>)`), which then
 runs through the normal bind -> execute path. The grammar and the functions are therefore the same
-operation; use whichever a script is easier to write in. Both are listed here, family by family.
+operation; use whichever a script is easier to write in. Both are listed here, family by family, and the
+[function reference](functions.md) lists every function in one place.
 
 ## Where management SQL runs
 
@@ -30,17 +31,26 @@ The `acl_*` functions themselves can only be called in the native context (`ACL 
 acl_…(…)`, `ACL … ACL NATIVE SELECT acl_…(…)`, or a plain connection). A principal's own query may
 not name any of them.
 
-**Under a principal prefix the marker is optional** (spec 117): `ACL ROLE "r" GRANT CATALOG sales TO
-ROLE analyst WITH (select)` is the management statement, recognized by the same leading phrases;
-everything else stays an ordinary query rewritten in the virtual catalog (`CREATE TABLE`, `DROP TABLE`,
-duckdb's `COMMENT ON TABLE`, `ANALYZE t`, `CREATE FUNCTION` are answered as before). A principal reaches
-every management operation also as a function of the system catalog, `SELECT platform.<op>(…)` at the
-top level of a statement, judged by the same authorizer, and reads the policy and the node through
-`platform`'s views - see [the platform catalog](platform-catalog.md).
+A principal reaches every management operation also as a function of the system catalog, `SELECT
+platform.<op>(…)` at the top level of a statement, judged by the same authorizer, and reads the policy and the node
+through `platform`'s views - see [the platform catalog](platform-catalog.md).
 
-### What a statement answers (spec 179)
+### Without the ACL marker
 
-Every management statement and every top-level `platform.<op>(…)` call answers one row of two columns:
+**Under a principal the marker is optional** (spec 117) - under a prefix (`ACL ROLE`, `ACL TOKEN`, `ACL SESSION`)
+or on a bound connection (every door, `acl_bind_role`): `ACL ROLE "r" GRANT CATALOG sales TO ROLE analyst WITH
+(select)` is the management statement, and `GRANT CATALOG sales TO ROLE analyst WITH (select)`, `CREATE ROLE r`,
+`CREATE VIRTUAL TABLE …` are written as in any DBMS. A statement is management when its leading phrase is one of the
+grammar's (`GRANT` / `REVOKE` / `DENY`, `CREATE|ALTER|DROP ROLE|ISSUER|CLIENT|VIRTUAL …|FUNCTION CATEGORY|RESOURCE
+GROUP`, `MAP`, `DROP MAP|RELATION`, `ADD`, `CHECK|REPAIR VIRTUAL`, `PROFILE SESSION`, `CLUSTER`, `COMMENT ON
+VIRTUAL`, `ANALYZE VIRTUAL`); everything else stays an ordinary query rewritten in the virtual catalog - `CREATE
+TABLE`, `DROP TABLE`, `ALTER TABLE … RENAME`, duckdb's `COMMENT ON TABLE`, `ANALYZE t` and `CREATE FUNCTION` are
+answered as before. `ACL <mgmt>` is still accepted; `ACL ADMIN` and `ACL NATIVE` are unchanged. How a prefix and a
+bound connection's batch are decided is in [Statements and authorization](#statements-and-authorization).
+
+### What a statement answers
+
+Every management statement and every top-level `platform.<op>(…)` call answers one row of two columns (spec 179):
 
 | column    | type    | what it says                                                                                     |
 | --------- | ------- | ------------------------------------------------------------------------------------------------ |
@@ -287,10 +297,11 @@ ACL ADMIN CREATE VIRTUAL VIEW sales.created_view (n BIGINT) COMMENT 'row count' 
 Function: `acl_add_view(vcat, vname, select_sql[, returns[, comment[, mode[, pk_csv]]]])` -
 `returns` is the declared column list (`day VARCHAR NOT NULL, total INTEGER`).
 
-### Column types (spec 099)
+### Column types
 
 How a column's type is exposed - in the rows and in every listing alike - is the node's setting,
-overridden per object:
+overridden per object (spec 099). The read, the listings, the DDL a quack client binds and the Flight schema always
+agree: the rewriter casts where the source is read, and every listing describes the cast type.
 
 | | values | node setting (`SET GLOBAL`, or the cluster profile) | default |
 | --- | --- | --- | --- |
@@ -305,11 +316,21 @@ ACL ADMIN ALTER VIRTUAL TABLE c.legacy SET TYPES (aliases = keep, enums = defaul
 
 A key not written keeps its value; an operator's redefinition (`ALTER … SET RLS`, `CREATE OR REPLACE
 VIRTUAL …`) keeps both - a principal's own `CREATE` registers a fresh record, as it does its comment.
-The cast sits above the row filter: predicates read the physical values, the projection and masks
-the exposed ones. The types are probed where the object is written and stored (`relation_types`); `SET TYPES`
-and `ANALYZE VIRTUAL TABLE` probe them again. `base` is what lets a quack client without the source's
-extension attach the catalog at all; `keep` is for clients that have it. `varchar` hides an ENUM's
-labels from readers (see the security model).
+A cast changes only the read - the relation stays writable, a string still reaches the ENUM column.
+The cast sits above the row filter: predicates (the object's or a grant's) read the physical values, the projection
+and masks the exposed ones - an ENUM orders by its labels' positions, a VARCHAR lexically, so a predicate over the
+cast value would change which rows a role sees. The types are probed where the object is written and stored
+(`relation_types`; nothing on the query path reads the source): a source retyped since is reported as `types_stale`,
+and `SET TYPES` and `ANALYZE VIRTUAL TABLE` probe them again. `acl_check_catalog` also names an entry or a mask that no
+longer binds over the exposed type (`types_incompatible`, e.g. `enum_code(...)`) or that makes a type of its own
+(`types_mismatch`). A live schema alias, a table function and the memory store are not cast: they expose the source's
+types as they are.
+
+`base` is what lets a quack client without the source's extension attach the catalog at all; `keep` is for clients
+that have it. **An ENUM's type carries its whole domain**: whoever sees the column sees every label, whatever RLS
+leaves visible - `varchar` hides the labels from readers (not from a role that may write the column, see the
+[security model](security.md#6-accepted-risks-and-known-limits)), and `acl_check_catalog` reports
+`enum_domain_exposed` where a predicate narrows a table whose ENUMs are kept.
 
 ## Virtual schemas
 
@@ -499,7 +520,7 @@ ACL ADMIN DROP ROLE IF EXISTS nobody;
 Functions: `acl_define_role(role, claims_csv[, mode])`, `acl_alter_role(role, claims_csv)`,
 `acl_drop_role(role[, mode])`.
 
-## Native users (spec 192)
+## Native users
 
 ```
 CREATE USER <login> PASSWORD '<password>' | VERIFIER '<verifier>' [ROLES (<role>, …)] [CLAIMS (<name> = '<value>', …)]
@@ -511,8 +532,8 @@ DROP USER [IF EXISTS] <login>
 
 A user the node checks itself: a secret of type `acl_user` holding the login, an argon2id verifier (never the
 password), a random key, and the roles and claims a token would carry. A user signs in with the password at a door,
-or a gateway calls `acl_user_sign_in(login, password)`, and gets a ticket, the node's own token. See
-[Authentication: native users](authentication.md#native-users-spec-192).
+or a gateway calls `acl_user_sign_in(login, password)`, and gets a ticket, the node's own token (spec 192). How a
+user signs in, what a ticket is and how long it lives are in [Authentication: native users](authentication.md#native-users).
 
 - **The login** is a name or a quoted string (`"dave@corp"`). It is compared case-insensitively.
 - **The roles** are role names, read as `CREATE ROLE` reads one. Each must exist.
@@ -568,7 +589,7 @@ DROP CLIENT [IF EXISTS] <name>
 
 An issuer is the trust anchor of one IdP (spec 095); a client is which of its tokens count and what
 they become. The model, the routing and the role rules are in
-[authentication.md](authentication.md#issuers-and-clients-spec-095). The clauses come in any order,
+[authentication.md](authentication.md#issuers-and-clients). The clauses come in any order,
 each once - and `ROLE CLAIM` / `ROLES FROM` (both the role sources) and `ATTRIBUTES` / `CLAIM MAP`
 (both the attributes) are one clause each: the second would take effect while a reader saw the first.
 
@@ -659,7 +680,7 @@ REVOKE TABLE | VIEW | OBJECT <catalog>.<name> FROM ROLE <role>
 The grant that makes a catalog resolve for a role. `REVOKE TABLE | VIEW | OBJECT` (spec 120) takes one object's own
 grant (`GRANT TABLE … CAPS …`) - its caps, policy and columns; the catalog's or a schema's grant then decides that
 object again (`acl_revoke_object(role, catalog, name)`). Policy-level, like every grant. Clauses after the role come in any order, each once.
-`VERSIONS` limits the versions of the catalog's time-travel tables the role reads ([below](#versions-of-a-time-travel-table-spec-167));
+`VERSIONS` limits the versions of the catalog's time-travel tables the role reads ([below](#versions-of-a-time-travel-table));
 an object grant that states none takes the catalog grant's, and `ALTER GRANT` keeps it.
 
 - **Capabilities.** `WITH (…)` is the list form of `CAPS '{"select": true, …}'`. A grant that states
@@ -744,27 +765,11 @@ principal's view is its record alone, a `PRAGMA acl_register_view(…)` answerin
 quack batch (`CREATE TABLE …; SELECT …`) the `SELECT` answers. Over Flight the door runs a DDL as text (spec 153), so a `CREATE TABLE`,
 `DROP TABLE` or table `RENAME` in an expansion - the DDL and its record - works there too. With `drop`
 on an expansion, a `DROP` or `CREATE OR REPLACE` acts on the physical table, one the expansion does not
-show included (the owner, 2026-11-05). In an expansion, `CREATE TABLE IF NOT EXISTS` of a name with
+show included. In an expansion, `CREATE TABLE IF NOT EXISTS` of a name with
 no record is refused when a physical table holds it - it would adopt a table the expansion does not
 show (`VIRTUAL ONLY` registers what exists, by design). An `EXPLAIN` of a DDL that writes a record (any
 `RENAME` among them) is refused; one in a live alias's schema explains, and a no-op answers the empty
 `Success` it always did.
-
-The record is written in the policy store's own transaction, so other sessions see it before the client's
-`COMMIT`. A `ROLLBACK` (an aborted transaction's `COMMIT`, a closed connection) takes back what the client's
-records wrote, newest first (spec 154):
-
-- a created object's record goes - with a grant or a comment written on it meanwhile, as a `DROP` takes them;
-- a dropped one comes back with its grants, references and comments, but only when nothing else was written to
-  the policy store since the `DROP` (one `CREATE ROLE` by anybody is enough) - otherwise it stays dropped, which
-  only the event names: add the record and its grants again;
-- a replaced view gets its old body back, and a renamed object its old name, unless another write changed them
-  meanwhile (a renamed object the transaction created goes back and goes whatever was written on it).
-
-What is not taken back is left as the write made it, with a `policy` event `record_not_undone`. A `USE` is not
-taken back (a setting, as in duckdb). A node that crashes - or a session moved to another node, until its old
-node ends it - takes nothing back. An operator's own management statement is no record: it commits at once,
-whatever the operator's transaction does.
 
 ```sql
 ACL ADMIN GRANT SCHEMA sales.raw TO ROLE analyst WITH (select) COMMENT 'raw zone, read only';
@@ -798,6 +803,27 @@ Functions: `acl_grant_schema(role, vcat, path, caps_json[, comment[, into, virtu
 `acl_revoke_schema(role, vcat, path)`, and the repair call
 `acl_rematerialize_schema_caps(vcat[, path])`, which rebuilds a subtree's inherited rows from the
 nearest ancestor that states capabilities (function only).
+
+### A record follows the client's ROLLBACK
+
+The record is written in the policy store's own transaction, so other sessions see it before the client's
+`COMMIT`. A `ROLLBACK` (an aborted transaction's `COMMIT`, a closed connection) takes back what the client's
+records wrote, newest first (spec 154):
+
+- a created object's record goes - with a grant or a comment written on it meanwhile, as a `DROP` takes them;
+- a dropped one comes back with its grants, references and comments, but only when nothing else was written to
+  the policy store since the `DROP` (one `CREATE ROLE` by anybody is enough) - otherwise it stays dropped, which
+  only the event names: add the record and its grants again. An operator's `REVOKE CATALOG`, `DROP ROLE` or schema
+  drop meanwhile is never undone by it, and the object then stays dropped (fail closed: no grant it had comes back
+  without it);
+- a replaced view gets its old body back, and a renamed object its old name, unless another write changed them
+  meanwhile (a renamed object the transaction created goes back and goes whatever was written on it).
+
+What is not taken back is left as the write made it, with a `policy` event `record_not_undone`. A `USE` is not
+taken back (a setting, as in duckdb). A node that crashes - or a session moved to another node, until its old
+node ends it - takes nothing back: a crash before the `ROLLBACK` leaves the records as written - a created one is
+reported by `acl_check_catalog` (`source_missing`), a dropped one stays dropped. An operator's own management
+statement is no record: it commits at once, whatever the operator's transaction does.
 
 ## Object grants
 
@@ -867,10 +893,10 @@ Function: `acl_grant_object(role, vcat, vname, caps_json[, rls, columns[, versio
 `object_grants` view shows `columns` as `STRUCT(mode, names)` (`all` | `only` | `except`) and `masks` as
 `LIST(STRUCT(column, mask))`, for an editor.
 
-### Versions of a time-travel table (spec 167)
+### Versions of a time-travel table
 
 A table of a catalog that keeps its history (DuckLake, Iceberg) is read at an older version with duckdb's
-`AT (VERSION => n)` / `AT (TIMESTAMP => t)`. A grant's `VERSIONS` says which versions the role reads:
+`AT (VERSION => n)` / `AT (TIMESTAMP => t)`. A grant's `VERSIONS` says which versions the role reads (spec 167):
 
 | `VERSIONS` | the role reads |
 | --- | --- |
@@ -1088,7 +1114,7 @@ they live in [hugr-node](https://github.com/hugr-lab/hugr-node) (its `docs/clust
 the platform node's extension, `hugr_node` (spec 127). An open node is configured by its bootstrap SQL and its
 admin's `ACL NATIVE`.
 
-## Session scripts (spec 181)
+## Session scripts
 
 ```sql
 ALTER RESOURCE GROUP <group> SET SESSION SCRIPT '<sql>' [ON ERROR FAIL SESSION | CONTINUE]
@@ -1099,7 +1125,7 @@ ALTER RESOURCE GROUP <group> FOR ROLE <role> SET SESSION SCRIPT '<sql>' [ON ERRO
 ALTER RESOURCE GROUP <group> FOR ROLE <role> DROP SESSION SCRIPT
 ```
 
-A session script is SQL the node runs on a client session's own connection when the session opens, before the
+A session script (spec 181) is SQL the node runs on a client session's own connection when the session opens, before the
 session's first statement. It runs **as the node**: unprefixed, outside the ACL, with the node's full rights. It may
 put the session's variables in place, a local setting (`SET TimeZone`), or anything else the node itself may do on a
 connection.
@@ -1210,14 +1236,14 @@ ACL ADMIN ALTER RESOURCE GROUP north FOR ROLE analyst SET SESSION SCRIPT 'SET VA
 ACL ADMIN ALTER ROLE etl DROP SESSION SCRIPT;
 ```
 
-## Sources (spec 118.3)
+## Sources
 
 ```
 GRANT SOURCE <database>[.<schema>] TO ROLE <role>
 REVOKE SOURCE <database>[.<schema>] FROM ROLE <role>
 ```
 
-A source granted to a role - by `policy` or `passthrough` - is what a catalog admin sees of the node's
+A source granted to a role (spec 118.3) - by `policy` or `passthrough` - is what a catalog admin sees of the node's
 physical sources (`platform.attached.<alias>.<schema>`, metadata only) and the only physical names it may
 build over: a table, a schema alias / expansion, a function alias, the tables and views a view / macro / RLS /
 mask body names - each judged by the object it resolves to (spec 138: a physical view by its own database, `t`
@@ -1398,7 +1424,7 @@ show the virtual comment over the source's, which shows where there is none. A t
 keeps theirs, and takes none for a source column its list does not read. `IS ''` removes a comment - a kept one even
 once the source dropped its column or the table came to declare its columns (`CHECK VIRTUAL CATALOG` reports
 `comment_column_missing` with that repair). A grant that names a column, masked or not, keeps its comment. A Flight client reads the comments in the Arrow schema
-([serving](serving.md#descriptions-and-tags-in-the-arrow-schema-spec-143)).
+([serving](serving.md#descriptions-and-tags-in-the-arrow-schema)).
 
 Function: `acl_comment(vcat, vname, kind, column, comment)` with `kind` = `relation` (table or view)
 | `schema` | `table` (table function) | `scalar`; `column` empty for the object itself.
@@ -1467,7 +1493,8 @@ against the source and answers **one row per finding** - `vcat`, `kind` (`table`
 A bare alias (no declared list) has no contract beyond "binds", so only `source_missing` (and spec 137's
 `phys_incomplete`, spec 143's `comment_column_missing`) can be found on it - declaring `COLUMNS` is the opt-in to `column_missing`, as it is to spec 065's clean
 refusals. A column *added* to the source is not a finding: it appears live under a whole-table grant
-by design (docs/security.md, "a grant on the source's future").
+by design ([security](security.md#7-the-live-alias-decision-what-happens-when-the-source-grows): "a grant on the
+source's future").
 
 `REPAIR VIRTUAL TABLE` mends a declared list on purpose, and **never drops a mask silently**:
 
@@ -1613,115 +1640,3 @@ what it should read (spec 170). A principal's own `DROP TABLE | VIEW` takes its 
   turns it on; the setting is global, a session `SET` changes nothing). The doors refuse to serve
   while it is on. The usual bootstrap is one `GRANT ADMIN passthrough TO ROLE platform` through the
   hatch, then closing it.
-
-## Function reference
-
-All functions are registered by the extension; unless noted they return `BOOLEAN` and take
-`VARCHAR` arguments. Optional arguments are in brackets; `mode` is the write mode of the *Notation*
-section.
-
-**Policy source**
-
-| Function                                   | Purpose                                                                       |
-| ------------------------------------------ | ----------------------------------------------------------------------------- |
-| `acl_use_db(db[, schema[, init BOOLEAN]])` | read policy from an ATTACHed database (schema `acl`; `init` creates/migrates) |
-| `acl_use_functions(slot_map_json)`         | read policy from registered table functions (read-only)                       |
-
-**Virtual catalog content**
-
-| Function                                                                                              | Purpose                                                                 |
-| ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `acl_create_catalog(vcat[, comment[, mode]])`                                                         | create a virtual catalog                                                |
-| `acl_alter_catalog(vcat, comment)`                                                                    | set its comment                                                         |
-| `acl_drop_catalog(vcat[, cascade BOOLEAN[, mode]])`                                                   | drop it; `cascade` removes the grants on it                             |
-| `acl_add_relation(vcat, vname, phys, columns_csv, rls[, comment[, mode[, pk_csv]]])`                  | virtual table over a physical one                                       |
-| `acl_add_view(vcat, vname, select_sql[, returns[, comment[, mode[, pk_csv]]]])`                       | virtual view                                                            |
-| `acl_alter_relation(vcat, vname, field, value)`                                                       | change `phys` / `columns` / `rls` / `view`                              |
-| `acl_drop_relation(vcat, vname[, mode])`                                                              | drop a table or view definition                                         |
-| `acl_add_schema_alias(vcat, path, phys[, comment[, mode]])`                                           | live schema alias                                                       |
-| `acl_expand_schema(vcat, path, phys[, comment[, mode]])`                                              | schema expansion (one record per object, now)                           |
-| `acl_alter_schema_alias(vcat, path, phys)`                                                            | retarget an alias                                                       |
-| `acl_refresh_schema_objects(vcat, path[, prune BOOLEAN])` -> BIGINT                                   | re-read an expansion's source; records changed                          |
-| `acl_drop_schema_alias(vcat, path[, mode[, cascade BOOLEAN]])`                                        | drop a schema; `cascade` takes its expanded records                     |
-| `acl_add_table_function(vcat, vname, sql_template[, params, returns[, comment[, mode[, pk_csv]]]])`   | table-function macro                                                    |
-| `acl_add_table_function_alias(vcat, vname, target[, '', '', comment[, mode]])`                        | table-function alias                                                    |
-| `acl_add_scalar(vcat, vname, expr_template[, params, returns[, comment[, mode]]])`                    | scalar macro                                                            |
-| `acl_add_scalar_alias(vcat, vname, target[, '', '', comment[, mode]])`                                | scalar alias                                                            |
-| `acl_alter_function(vcat, vname, kind, form, definition)`                                             | redefine: `kind` `table`/`scalar`, `form` `macro`/`alias`               |
-| `acl_drop_function(vcat, vname, kind[, mode])`                                                        | drop a function definition                                              |
-| `acl_set_key(vcat, vname, kind[, pk_csv])`                                                            | declared primary key; `kind` `relation`/`table`; empty list drops it    |
-| `acl_comment(vcat, vname, kind, column, comment)`                                                     | comment an object (`column` empty) or a column                          |
-| `acl_refresh_schema(vcat[, vname])` -> BIGINT                                                         | re-derive stored schemas; objects re-probed                             |
-| `acl_check_catalog([vcat])` (table function)                                                          | what no longer holds against the source, one row per finding (spec 039) |
-| `acl_repair_relation(vcat, vname, action[, spec])` -> BIGINT                                          | mend a declared list: `remap`, `drop_missing`, `drop_missing_and_masks` |
-| `acl_effective_rights(role, vcat[, vname])` (table function)                                          | what a role gets of each object and which grant decides it (spec 120)   |
-| `acl_check_grant(role, vcat, vname, rls, columns[, caps])` (table function)                           | what writing that grant would say, written nowhere (spec 122)           |
-| `acl_exposures(source[, schema[, object]])` (table function)                                          | the virtual objects reading a physical source, per role (spec 120)      |
-| `acl_add_reference(vcat, name, from, to[, to_kind, args, pairs, expr, cardinality, optional, join_method, comment, mode])` | declare a join path                                |
-| `acl_drop_reference(vcat, name[, mode])`                                                              | drop it                                                                 |
-| `acl_register_created(vcat, vname, phys[, origin])`                                                   | internal: the record a principal's own `CREATE` writes                  |
-| `acl_register_existing(vcat, vname, phys[, origin])`                                                  | internal: the `VIRTUAL ONLY` form (refuses a missing physical object)   |
-| `acl_register_view(vcat, vname, body[, author[, query]])`                                             | internal: the record a principal's own `CREATE VIEW` writes             |
-| `acl_rematerialize_schema_caps(vcat[, path])`                                                         | rebuild a subtree's inherited schema capabilities                       |
-
-**Grants and scopes**
-
-| Function                                                                       | Purpose                                                                  |
-| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
-| `acl_grant_catalog(role, vcat, caps_json[, is_main BOOLEAN[, rls, columns]])`  | grant a catalog; empty `caps_json` = every data capability, `'{}'` = none |
-| `acl_alter_grant(role, vcat, field, value)`                                    | change `caps` / `rls` / `columns` / `main` of a catalog grant             |
-| `acl_revoke_catalog(role, vcat)`                                               | revoke it, with the role's object grants in it                            |
-| `acl_grant_schema(role, vcat, path, caps_json[, comment[, into, virtual_only BOOLEAN]])` | schema grant                                                     |
-| `acl_revoke_schema(role, vcat, path)`                                          | revoke it                                                                 |
-| `acl_grant_object(role, vcat, vname, caps_json[, rls, columns])`               | object grant (table, view or function)                                    |
-| `acl_grant_admin(role, scope)`                                                 | global scope `manage` / `passthrough`                                     |
-| `acl_revoke_admin(role)`                                                       | drop the role's global scope                                              |
-| `acl_session_profile(id, level)`                                               | the operator's profile level on a live session; `''` clears (spec 074)    |
-
-**Principals**
-
-| Function                                                                                                                   | Purpose                                                  |
-| -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| `acl_define_role(role, claims_csv[, mode])`                                                                                | role with default claims                                 |
-| `acl_alter_role(role, claims_csv)`                                                                                         | replace its claims                                       |
-| `acl_drop_role(role[, mode])`                                                                                              | drop it and everything attached to it                    |
-| `acl_define_issuer(name, spec_json[, mode])`                                                                              | an issuer, and its implicit client when the spec has one (spec 095) |
-| `acl_alter_issuer(name, spec_json)` / `acl_drop_issuer(name[, mode])`                                                     | change / drop it (with its implicit client and mappings) |
-| `acl_define_client(name, issuer, spec_json[, mode])` / `acl_alter_client` / `acl_drop_client`                              | a client of an issuer                                    |
-| `acl_map_role(scope_kind, scope, source, external_value, role)`                                                           | map `group` / `claim-value` to a role, per client or issuer |
-| `acl_drop_role_mapping(scope_kind, scope, source, external_value, role)`                                                  | drop a mapping                                           |
-| `acl_define_token(token, role, claims_csv)`                                                                                | **legacy, dev**: bind a non-JWT token to a role in memory |
-
-**Legacy wrappers** - the pre-catalog API, kept for dev and test scripts. Without a policy source
-they fill the in-memory store; with a catalog they write the same content into the implicit virtual
-catalog `default`, granted to the role as its main catalog. `default` is an SQL keyword, so a
-statement names it in double quotes: `CHECK VIRTUAL CATALOG "default"`, `"default".orders`.
-
-| Function                                                        | Purpose                                                          |
-| --------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `acl_grant_table(role, vname, phys, cols_csv, rls, caps_csv)`   | **legacy**: table policy for one role (`caps_csv` defaults to `select`) |
-| `acl_grant_view(role, vname, select_sql)`                       | **legacy**: view for one role                                    |
-| `acl_grant_table_function(role, vname, sql_template)`           | **legacy**: table-function macro                                 |
-| `acl_grant_table_function_alias(role, vname, target)`           | **legacy**: table-function alias                                 |
-| `acl_grant_scalar(role, vname, expr_template)`                  | **legacy**: scalar macro                                         |
-| `acl_grant_scalar_alias(role, vname, target)`                   | **legacy**: scalar alias                                         |
-| `acl_deny_function(name)` / `acl_allow_function(name)`          | **legacy**: a grant by name to every role, denied or allowed, for both kinds (spec 072) |
-| `acl_create_function_category(name[, comment])` / `acl_drop_function_category(name)` | spec 072: a category of the operator's own; dropping one takes its members and grants with it |
-| `acl_function_category_add(category, members)` / `acl_function_category_remove(category, members)` | spec 072: members as a list or a csv of `[db.schema.]name [TABLE]` (default `system.main`, default scalar); the never set is refused |
-| `acl_grant_function_category(role, category[, allowed])` / `acl_revoke_function_category(role, category)` | spec 072: role `''` is every role; `allowed = 'false'` is a deny, which wins |
-| `acl_grant_function(role, spec[, allowed])` / `acl_revoke_function(role, spec)` | spec 072: a grant by name admits the key whatever its categories (an admin's macro: `'lake.main.peek TABLE'`); a deny by name refuses it whatever they grant |
-| `acl_function_status([role])` (table function) | spec 072: every function of the node with its categories and status (`never` / `categorized` / `uncategorized`), `present` for members this node has no function for; with a role, `allowed` and `decided_by` |
-
-**Doors and sessions** - registered alongside the admin functions; they are the operator's and the
-door's, never a principal's, and have no management-SQL form. `acl_flight_serve` / `acl_flight_stop`
-are registered elsewhere and documented with the Flight door.
-
-| Function                                                                   | Returns  | Purpose                                                        |
-| -------------------------------------------------------------------------- | -------- | -------------------------------------------------------------- |
-| `acl_quack_serve(uri, token[, mode])` / `(uri, token, cert, key[, mode])`, `acl_quack_stop(uri)` | VARCHAR | open the quack door (`mode` `embedded` / `plain`); close it and, if it was the last door, sweep its sessions |
-| `acl_quack_authenticate(session_id, client_token, server_token)`, `acl_quack_authorize(connection_id, query)` | BOOLEAN, VARCHAR | the door's per-connection and per-statement callbacks (prefixed SQL, or NULL to refuse) |
-| `acl_session_open(token)`, `acl_session_sql(handle, sql)`, `acl_session_reason(handle)` | VARCHAR | mint a handle (NULL if the token fails), prefix a statement (NULL if unusable), `live`/`expired`/`idle`/`unknown` |
-| `acl_session_close(handle)`, `acl_session_kill(id)`                        | BOOLEAN  | end a session by handle, or by the ops id `acl_sessions()` shows |
-| `acl_sessions()`                                                           | VARCHAR  | live sessions as JSON: ops ids (never handles), door, audit level in force and its source |
-| `acl_session_sweep()`, `acl_session_count()`                               | BIGINT   | drop dead sessions / count live ones                            |
-| `acl_drain()`, `acl_resume()`, `acl_drain_status()`                        | BIGINT, BOOLEAN, VARCHAR | stop seating new clients, resume, `draining`/`serving` |

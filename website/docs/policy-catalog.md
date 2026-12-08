@@ -93,9 +93,9 @@ object of booleans (`{"select": true, "manage": true}`), extensible without a mi
 | `keys` | a declared primary key per object - a hint, never enforced (spec 048) |
 | `column_comments` | a column's virtual comment where the object stores no column list (spec 143) |
 
-## Schema versions and migration (specs 034, 094)
+## Schema versions and migration
 
-The catalog says which shape it is: `meta.schema_version`, currently **29**. It also says the oldest
+The catalog says which shape it is (specs 034, 094): `meta.schema_version`, currently **29**. It also says the oldest
 build that may still read it: `meta.min_reader_version`, currently **28**. A build judges the pair
 where the catalog is chosen (`acl_use_db`) and again at every freshness check (below), so a catalog
 migrated under a running node is noticed without a restart.
@@ -166,6 +166,14 @@ another engine. The shipped steps are:
 | `v28` | 172 | adds `relation_write_values` (values an object computes on a write); stamps `min_reader_version` 28 |
 | `v29` | 181 | adds `session_script` / `session_on_error` to `roles`, `resource_groups`, `role_resource_groups`; keeps `min_reader_version` 28 |
 
+**The platform catalog needs v21 or later** (spec 117): `admins` is keyed `(role, scope, vcat)` - a role holds
+several bundles - and `platform_grants` is new. The v21 step reads the rows spec 009 wrote as bundles (`manage` →
+policy + observe, a catalog-scoped `manage` → that catalog, `observe`, `passthrough` as they are) - nothing is
+rewritten. It refuses while a virtual catalog (or a grant on one) is named `platform`: rename or drop it, then
+migrate. It sets `min_reader_version` to 21, so a build before it, which does not know the bundles, does not serve a
+v21 catalog. v22's `created_by` and `created_roles` (spec 120) come at the end of their tables and are nullable, so a
+v21 build serves a v22 catalog and, inside the window, never writes it; objects defined before v22 stay NULL.
+
 The contract behind this is in `schema/migrations/README.md`:
 - `acl_schema.sql` always creates the current version complete, and a migrated catalog must be
   identical to a fresh one.
@@ -195,9 +203,9 @@ refused (*"acl catalog: the policy_version source returned N rows, expected 1"*)
 Rights are resolved per statement against the store; only identity is cached in a session handle
 ([authentication.md](authentication.md)), so a revoked grant bites at the next statement.
 
-## The function-driver source (spec 008)
+## The function-driver source
 
-For a platform whose catalog lives behind C-API table functions - which never receive filter
+For a platform whose catalog lives behind C-API table functions (spec 008) - which never receive filter
 pushdown, so a table-shaped source would materialise everything on each miss - the callback arguments
 *are* the pushdown:
 
@@ -309,7 +317,8 @@ Nodes are identical and share nothing but the catalog:
 - Sessions are per node: a client's session exists only on the node that opened it, so a front that
   routes must keep a client on one node (the Flight door's session cookie, quack's per-connection
   binding). There is no shared session backend, by decision. A Flight session whose node goes away moves:
-  its `USE` and settings ride a cookie, and what cannot move errors once (spec 135, see deployment).
+  its `USE` and settings ride a cookie, and what cannot move errors once (spec 135, see
+  [deployment](deployment.md#a-session-moves-to-another-node)).
 - Issuer keys are re-read per node (`acl_jwks_refresh_interval`), so an IdP rotation reaches each
   node independently; a `kid` a node has not seen triggers its own re-read. A secret's change reaches
   each node at its next read through the service's cache, with no policy write.
@@ -317,10 +326,5 @@ Nodes are identical and share nothing but the catalog:
   with `connect` judge the same session differently.
 - A read-only replica of the catalog database serves a node that never writes; administration goes
   to a node attached to the primary.
-
-## Not verified
-
-- Behaviour when two nodes write the catalog concurrently: each write is one transaction ending in
-  the version bump, and nothing beyond the database's own isolation orders them.
-- Whether the mssql scanner honours `CREATE TABLE IF NOT EXISTS` on a *current* catalog re-init; the
-  extension judges the stamp before running any DDL, which is what makes re-running it safe.
+- Two nodes writing at once are ordered by nothing beyond the database's own isolation: each write is one
+  transaction ending in the version bump.

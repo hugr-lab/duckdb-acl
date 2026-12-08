@@ -1,10 +1,11 @@
 # Serving clients directly
 
-How one node serves clients that connect for themselves: the two doors, the sessions behind them, the
-operator's control surface, graceful shutdown, and the invariants a served deployment must hold. The
-per-client connection recipes live in [clients/](index.md#reference) and are linked, not repeated; the token
-model is [authentication.md](authentication.md); the one-page shape of a node is
-[deployment.md](deployment.md).
+How one node serves clients that connect for themselves: the two doors, what each does with the sessions behind
+them, capacity, and graceful shutdown. The per-client connection recipes live in [clients/](index.md#reference) and
+are linked, not repeated; the token model and the sessions themselves are [authentication.md](authentication.md); the
+one-page shape of a node is [deployment.md](deployment.md); the audit and the metrics are
+[observability.md](observability.md); the invariants a served deployment must hold are the security model's
+[hardening checklist](security.md#9-hardening-checklist).
 
 ## Overview
 
@@ -28,16 +29,9 @@ There are two ways a principal reaches the ACL:
   a call declaring it without passthrough is refused, so is that principal's connect. `data` or no header is a plain
   connection; any other value refuses the call.
 
-Both doors stand on the same three-function contract (spec 040):
-
-```sql
-acl_session_open(token)        -- VARCHAR handle (128 random bits, hex), or NULL if the token does not verify
-acl_session_sql(handle, sql)   -- 'ACL SESSION ''<handle>'' ' || sql for a live session, NULL otherwise
-                               -- (one statement; a text DuckDB's tokenizer refuses is refused here, drawn against it)
-acl_session_close(handle)      -- ends it; idempotent
-```
-
-`acl_session_sql` is a gateway's way to use a session. A door binds its connection instead and runs the
+Both doors stand on the same session contract (spec 040; [Authentication](authentication.md#sessions-and-token-binding)):
+`acl_session_open(token)` turns a token into a session, `acl_session_close(handle)` ends it, and
+`acl_session_sql(handle, sql)` is a gateway's way to use one. A door binds its connection instead and runs the
 client's text as written, refusing once the session is no longer usable. The door decides nothing about policy: rights are resolved per statement in the rewriter, exactly as for a
 gateway-prefixed statement, and only identity is cached in the handle. The handle is minted from the
 OS CSPRNG, never derived from the token, never handed to a client (a Flight client sees a cookie, a
@@ -160,7 +154,7 @@ What the door serves, every RPC authenticated per call from the `authorization: 
     - `executeUpdate` of a DDL answers DuckDB's own count (a `CREATE TABLE … AS` its rows): its record is
       written at its end, no statement after it (spec 200).
     - Inside a client's transaction (`BeginTransaction`), a `ROLLBACK` takes back the catalog records its DDL
-      wrote, as on every door ([management SQL](management-sql.md), spec 154).
+      wrote, as on every door ([management SQL](management-sql.md#a-record-follows-the-clients-rollback), spec 154).
 - **The catalog RPCs** (spec 046): `GetCatalogs`, `GetDbSchemas`, `GetTables` (with
   `include_schema`), `GetTableTypes`, `GetPrimaryKeys` (declared virtual keys, spec 048),
   `GetImportedKeys`/`GetExportedKeys`/`GetCrossReference` (declared references, spec 022). Every one
@@ -255,24 +249,13 @@ What the door serves, every RPC authenticated per call from the `authorization: 
   back first (savepoints are a follow-up)`). A session that ends mid-transaction is rolled back by
   connection teardown. Use either the protocol's actions or raw `BEGIN`/`COMMIT`, not both.
 - **Session options** (spec 068): `SetSessionOptions`/`GetSessionOptions` for `TimeZone` and
-  `Calendar` - see [Client-local settings](#client-local-settings-spec-068).
-- **Auth discovery** (spec 064, spec 095): a `Handshake` whose payload is `discover-auth` answers,
-  without credentials, the issuers the node trusts (name and URL), the endpoints the IdP's own OIDC
-  discovery names, and each issuer's clients a driver can run a flow as (`name`, `client_id`,
-  `flows`). The same document the quack door serves at `/.well-known/quack-auth`.
-- **The password handshake** (spec 064): a `Handshake` carrying `authorization: Basic <user:password>`
-  becomes the OAuth password grant, run by the node as the one client of the node with
-  `FLOWS (password)` - several are refused rather than tried in turn, so a password goes to one IdP -
-  its client secret, if any, read from the secrets service for the call only (spec 095). The token
-  the IdP answers is verified offline like any bearer and returned in the response header
-  `authorization: Bearer <token>`, which stock JDBC, ADBC and pyarrow read. The node has no flow
-  toggle - the IdP's refusal is the gate (`acl: the IdP at <issuer> refused the password grant: ...`).
-  It needs a client with the password flow (`acl: no client here runs the password flow (FLOWS
-  (password)), so the door cannot run the password grant - authenticate with a bearer token
-  instead`) and a TLS door (`acl: the
-  password handshake needs a TLS door (acl_flight_serve with a certificate) - refused over
-  cleartext`). A payload-less, header-less handshake is a no-op success (spec 058) - the per-call
-  bearer stays the only authority.
+  `Calendar` - see [Client-local settings](#client-local-settings).
+- **Auth discovery and the password handshake** (specs 064, 095): a `Handshake` whose payload is `discover-auth`
+  answers, without credentials, the issuers the node trusts and the clients a driver can run a flow as - the same
+  document the quack door serves at `/.well-known/quack-auth`. A `Handshake` carrying `authorization: Basic
+  <user:password>` signs a native user in, or runs the IdP's password grant as the node's one client with
+  `FLOWS (password)`, and answers the token in the response header `authorization: Bearer <token>` - on a TLS door
+  only. See [Authentication](authentication.md#discovery-and-the-password-handshake-on-the-flight-door).
 
 Refusals a client sees: `acl: authentication failed` for a missing, unverifiable or expired-at-open
 token (and nothing more); `acl: node is draining - not accepting new sessions` (gRPC UNAVAILABLE)
@@ -285,10 +268,10 @@ Clients: [DBeaver / JDBC](clients/dbeaver.md), [ADBC (python)](clients/adbc.md),
 [Power BI / Fabric](clients/powerbi-fabric.md). The cookie middleware
 (`DatabaseOptions.WITH_COOKIE_MIDDLEWARE` in ADBC) is what makes a connection one session.
 
-### What a tool reads (spec 115)
+### What a tool reads
 
 A database tool (DBeaver, DataGrip, an ADBC or JDBC driver) builds its tree and its SQL from the
-door's metadata, all of it answered for the connected principal:
+door's metadata, all of it answered for the connected principal (spec 115):
 
 - **GetSqlInfo** - `"` as the identifier quote, `catalog` / `schema` / `function` as the terms, the
   catalog at the start of a name, `\` as the search escape, transactions supported, and the reserved
@@ -326,9 +309,9 @@ door's metadata, all of it answered for the connected principal:
   node's is refused, and the node's lower bound always holds (a `RESET` or the default written back changes
   nothing).
 
-### Descriptions and tags in the Arrow schema (spec 143)
+### Descriptions and tags in the Arrow schema
 
-Flight SQL has no remarks column: a description travels as Arrow metadata, and the door writes the virtual
+Flight SQL has no remarks column: a description travels as Arrow metadata (spec 143), and the door writes the virtual
 catalog's into every schema it describes - always the principal's own listings' (a hidden column is no field, a
 physical name never appears):
 
@@ -355,17 +338,17 @@ physical name never appears):
 
 A quack client reads none of this yet: its protocol has no per-column metadata.
 
-### Administering through the door (spec 117)
+### Administering through the door
 
-An administrator connects like any client and manages the node without `ACL NATIVE`. The
+An administrator connects like any client and manages the node without `ACL NATIVE` (spec 117). The
 [platform catalog](platform-catalog.md) answers the catalog RPCs like any other catalog: GetCatalogs
 lists `platform` to a principal holding a bundle, a catalog's `manage` or a point grant on it,
 GetDbSchemas its schema `main`, GetTables its views (with `include_schema`, their typed columns) - and
 only the objects that principal holds; a principal without administration sees no `platform` at all.
 Its views are read with plain `SELECT` (`SELECT * FROM platform.sessions`), its operations are called at
 the top level (`SELECT platform.grant_catalog('analyst', 'sales', caps := ['select'])`), and the
-management grammar is written without the `ACL` marker (`GRANT CATALOG sales TO ROLE analyst WITH
-(select)`), ad-hoc or prepared; a prepared call may bind its payload arguments (`comment := ?`), never
+management grammar is written [without the `ACL` marker](management-sql.md#without-the-acl-marker) (`GRANT
+CATALOG sales TO ROLE analyst WITH (select)`), ad-hoc or prepared; a prepared call may bind its payload arguments (`comment := ?`), never
 the ones that carry authorization. A management statement or call is a change, not a query: like a
 DML without `RETURNING` (spec 111) it runs at GetFlightInfo, its answer kept for the DoGet, so a client
 that executes and never fetches (a DBAPI `execute`, ADBC) keeps the change. In
@@ -427,7 +410,7 @@ reads the policy and the node through the Flight door.
   therefore served as its base type by default (`acl_alias_types = 'base'`) - a client without mssql
   attaches and reads it; ENUMs are served as they are unless `acl_enum_types` / `SET TYPES (enums =
   varchar)` says otherwise. The description and the stream always agree
-  ([management SQL: column types](management-sql.md#column-types-spec-099)); the Flight door needs
+  ([management SQL: column types](management-sql.md#column-types)); the Flight door needs
   nothing - its Arrow schema is the result's (a kept ENUM goes out as a dictionary, a cast one as
   utf8).
 
@@ -459,9 +442,11 @@ error: `Stopped listening on <uri> (N session(s) closed)`, or `No server found l
 connection arrived at, so sessions are closed only when the instance has no quack door left; with
 another still open the answer is `Stopped listening on <uri> (another quack server is still open, so
 its sessions stay)`. A stop naming a uri nobody serves is the `No server found` note and nothing
-else - nothing of ours closed, so nothing is swept (it used to run the last-door close anyway; fixed
-2026-09-03). A door of another instance is refused: `acl_quack_stop: the server on <uri> belongs to
+else - nothing of ours closed, so nothing is swept. A door of another instance is refused: `acl_quack_stop: the server on <uri> belongs to
 another database instance`.
+
+Client recipe: [clients/quack.md](clients/quack.md) (`ATTACH 'quack:<host>:<port>' AS remote (TYPE
+quack, TOKEN '<token>')`, or a secret).
 
 The embedded server's settings (registered with the door; UBIGINT unless noted):
 
@@ -486,7 +471,9 @@ The embedded server's settings (registered with the door; UBIGINT unless noted):
 | `acl_quack_enable_reconnects` (BOOLEAN) | false | any | keep the last result until acknowledged |
 | `acl_quack_debug_emit_delay_ms` | 0 | any | debug: random delay before a batch is published |
 
-**The fetch window** (spec 077). A quack client keeps its whole read-ahead of FETCHes in flight
+### The fetch window
+
+A quack client keeps its whole read-ahead of FETCHes in flight
 (64 on a 16-core client). When its query stops early, on a `LIMIT` or a cursor closed, it waits for
 all of them before it cancels. Without a window, one `LIMIT 1` over a large result makes the server
 produce and send 64 batches.
@@ -509,7 +496,9 @@ threads would spin on empty answers for as long as a slow batch takes.
 
 The window works within the protocol and needs nothing from the client. Measurements are in spec 077.
 
-**Seats and the load report** (spec 079). The door keeps a worker thread per keep-alive connection,
+### Seats and the load report
+
+The door keeps a worker thread per keep-alive connection (spec 079),
 and a quack client keeps one connection per FETCH in flight, which is its read-ahead: 64 by default.
 So the door seats `acl_quack_server_max_connections / acl_quack_client_depth` clients, 16 by default.
 The next client is refused at connect with the reason: `acl: node at capacity - 16 of 16 quack
@@ -575,8 +564,10 @@ scrape_configs:
       - targets: ["node-1:8815"]
 ```
 
-**The streams in the buffer pool** (spec 080, spec 187). A quack stream's batches live in duckdb's buffer
-pool, so `memory_limit` bounds them with everything else.
+### The streams in the buffer pool
+
+A quack stream's batches live in duckdb's buffer
+pool (specs 080, 187), so `memory_limit` bounds them with everything else.
 
 - **Admission.** Each sealed batch takes its bytes from the pool before the client can fetch it. The pool evicts
   its caches to make room. The bytes go back when the batch's memory is freed.
@@ -598,7 +589,9 @@ pool, so `memory_limit` bounds them with everything else.
 - **Reconnects.** With `acl_quack_enable_reconnects`, a result whose stream ran out of room is not kept for a
   reconnect.
 
-**Resource groups** (spec 085). A group is a set of named limits, bound to roles
+## Resource groups
+
+A group is a set of named limits, bound to roles (spec 085)
 ([management-sql.md](management-sql.md#resource-groups)).
 
 - **When it applies.** A session takes its groups' limits when it opens and keeps them until it ends.
@@ -625,72 +618,34 @@ pool, so `memory_limit` bounds them with everything else.
   `config` - the profile version the node targets and the one its agent reported applied. A node
   without a group serves everyone, exactly as before.
 
-Client recipe: [clients/quack.md](clients/quack.md) (`ATTACH 'quack:<host>:<port>' AS remote (TYPE
-quack, TOKEN '<token>')`, or a secret).
-
 ## Sessions
 
-A session is opened when a token is verified - by a door or by `acl_session_open` - and ends when:
+A door's session is the one [Authentication](authentication.md#sessions-and-token-binding) describes: opened when the
+client's token verifies, ended by a close, the idle timeout, an operator's kill or - under `every_use` - its token's
+`exp`, capped by `acl_max_sessions` (refused at the cap, never evicted), and listed and killed with `acl_sessions()` /
+`acl_session_kill`. What a door adds:
 
-- it is closed (`acl_session_close`, the driver's `CloseSession`, quack re-authenticating the same
-  connection, a door stopping);
-- it goes **idle** for `acl_session_idle_timeout` seconds (default 900);
-- its token's `exp` passes - **only under `acl_session_token_binding='every_use'`**. Under the default
-  `connect`, `exp` is judged at establishment only: an expired token opens nothing, but an open session
-  keeps working until idle, close or kill (spec 059; the trade is spelled out in
-  [authentication.md](authentication.md));
-- an operator kills it (`acl_session_kill`).
+- **A door closes its sessions** when the driver sends `CloseSession`, when quack re-authenticates the same
+  connection, and when the door stops.
+- **On the Flight door each session holds a duckdb connection**, so the cap bounds held connections too. When
+  `acl_session_kill(id)` ends one, the held connection (temp tables, an open transaction) is reclaimed by the door's
+  sweep, and the connection's next call is a new session - refused while draining.
+- **Session scripts** (spec 181): when a door opens a session it first runs, on the session's own connection and as
+  the node, the SQL the policy keeps for it - its resource group's, each of its roles', each grant of the group to its
+  roles - with the variables `acl_session_roles`, `acl_session_groups`, `acl_session_group` and `acl_session_subject`
+  set before them. A script that fails `ON ERROR FAIL SESSION` (the default) refuses the session ("the session could not
+  be prepared"); one that fails `CONTINUE` is recorded and the session served. On Flight a cookie-less call runs them
+  for its one-call session, and a moved session runs them before its carried settings are restored; on quack they run
+  right after authentication. A gateway's own sessions (`acl_session_open`) and per-statement prefixes run none. See
+  [Session scripts](management-sql.md#session-scripts).
 
-**Session scripts** (spec 181): when a door opens a session it first runs, on the session's own connection and as
-the node, the SQL the policy keeps for it - its resource group's, each of its roles', each grant of the group to its
-roles - with the variables `acl_session_roles`, `acl_session_groups`, `acl_session_group` and `acl_session_subject`
-set before them. A script that fails `ON ERROR FAIL SESSION` (the default) refuses the session ("the session could not
-be prepared"); one that fails `CONTINUE` is recorded and the session served. On Flight a cookie-less call runs them
-for its one-call session, and a moved session runs them before its carried settings are restored; on quack they run
-right after authentication. A gateway's own sessions (`acl_session_open`) and per-statement prefixes run none. See
-[Session scripts](management-sql.md#session-scripts-spec-181).
-
-Dead records are swept in one pass: explicitly by `acl_session_sweep()`, automatically inside
-`SessionOpen` at most once every 60 seconds or whenever the map is at `acl_max_sessions`. At the cap
-a new session is **refused**, never an old one evicted - an arriving stranger must not be able to end
-somebody's session. On the Flight door each session holds a duckdb connection, so the cap bounds held
-connections too.
-
-The operator's surface, on the node's own connection (or through a passthrough admin's `ACL NATIVE`):
-
-```sql
-SELECT acl_sessions();            -- JSON: [{"id":"...","subject":"...","roles":[...],"idle_seconds":N,"expires_at":N}, ...]
-SELECT acl_session_kill('<id>');  -- BOOLEAN: true if a session with that ops id was ended
-SELECT acl_session_count();       -- BIGINT: sessions live right now
-SELECT acl_session_sweep();       -- BIGINT: dead records removed
-SELECT acl_session_reason('<handle>');  -- 'live' | 'expired' | 'idle' | 'unknown', read-only
-```
-
-- `acl_sessions()` never shows the handle (a bearer credential); the `id` is a separate non-secret ops
-  id. It lists the records on the node; a record judged dead but not yet swept can still appear, so
-  `acl_session_sweep()` first gives the exact live set. `expires_at` is the token's `exp`, raw - under
-  `connect` a session may legitimately outlive it.
-- `acl_session_kill(id)` ends the session and its bindings; on the Flight door the held connection
-  (temp tables, an open transaction) is reclaimed by the door's sweep, and the connection's next call
-  is a new session - refused while draining.
-- `acl_session_reason(handle)` is for the component that holds the contract: a NULL from
-  `acl_session_sql` followed by `expired` means "fetch a fresh token", `idle`/`unknown` mean "reopen
-  with the same one" (closed and never-existed both read `unknown`).
-- Every one of these, the contract functions and the serve/stop functions are **denied to a
-  principal** (`function "acl_session_open" is not allowed`, and likewise for each): a client can
-  neither mint a session, compose a prefix, read who else is connected, nor drain the node. A
-  client writing `ACL SESSION '...'` into its own query text does not become another principal - a
-  principal written on a bound connection is refused (spec 200); a dead handle in a gateway's prefix
-  is refused as `acl_rewrite: session unknown|expired|idle`.
-
-Settings (all GLOBAL - the store reads them through the instance, so a session-scoped `SET` would
-report success and change nothing):
+Settings of the doors (all GLOBAL - the store reads them through the instance, so a session-scoped `SET` would
+report success and change nothing); the session, token and key settings are
+[Authentication's](authentication.md#settings), `acl_version_check_interval` the
+[policy catalog's](policy-catalog.md#staleness-policy_version-and-acl_version_check_interval):
 
 | setting | default | meaning |
 | --- | --- | --- |
-| `acl_session_idle_timeout` | 900 | seconds a session may go unused before it is dead; `0` disables the rule - refused while the binding is `connect` (`acl_session_idle_timeout=0 would leave no automatic session reaper under acl_session_token_binding='connect' - set the binding to 'every_use' first (spec 059)`) |
-| `acl_session_token_binding` | `connect` | `connect` judges `exp` at establishment only; `every_use` re-judges it on every use. GLOBAL-only (`acl_session_token_binding is global - use SET GLOBAL`); other values refused (`acl_session_token_binding accepts 'connect' or 'every_use', not '<v>'`); entering `connect` with idle at 0 is refused (`acl_session_token_binding='connect' needs a live idle reaper: set acl_session_idle_timeout > 0 first (it is currently 0/disabled)`). Memory mode (no policy catalog) stays at `every_use` |
-| `acl_max_sessions` | 1000 | sessions that may live at once; at the cap a new one is refused; `0` = unlimited |
 | `acl_max_ingest_rows` | 0 | rows one Flight ingest may stream; `0` = unlimited |
 | `acl_flight_ingest_idle` | 300 | seconds a Flight ingest may wait for its next batch before the load rolls back and the session is free; `0` = no limit (spec 174) |
 | `acl_flight_max_message_bytes` | 67108864 | the largest message (one batch) a Flight door receives; a bigger one is refused by gRPC; `0` = no limit; read when the door is served (spec 188) |
@@ -698,16 +653,11 @@ report success and change nothing):
 | `acl_max_result_rows` | 0 | rows one Flight statement may hand out: exactly that many go out, then the stream ends in a refusal; `0` = unlimited (spec 070) |
 | `acl_door_certificate_refresh` | 60 | seconds between a door's re-reads of its certificate and key when they were given as local files; a renewed pair that checks serves the new connections; `0` = read once, at serve. GLOBAL (spec 140) |
 | `acl_flight_stream_idle` | 30 | seconds a Flight result stream may sit unpulled (since its last pull returned) before the session's next statement ends it and runs; a stream being pulled is never ended - the statement waits; `0` = never - the statement waits for the stream's own end (spec 070) |
-| `acl_jwt_clock_skew` | 60 | seconds of skew allowed on JWT `exp`/`nbf` (GLOBAL since the 2026-09-03 review) |
-| `acl_version_check_interval` | 1000 | milliseconds between `policy_version` re-reads of the policy catalog (`0` = every batch) |
-| `acl_jwks_refresh_interval` | 300 | seconds a fetched JWKS is used before it is read again |
-| `acl_jwks_max_stale` | 3600 | seconds a JWKS that can no longer be read may still be used; `0` = a failed read is fatal at once |
-| `acl_jwks_locations` | `https://` | prefixes every location the node reads an issuer's keys from may start with (its discovery, the JWKS, a secret's `KEYS_FROM`); `''` admits none (specs 071, 095) |
 | `acl_allow_anonymous_admin` | false | a bare `ACL ADMIN` with no principal; must be off to serve |
 
-## Graceful shutdown (spec 066)
+## Graceful shutdown
 
-A serving node can be put into **drain**: it stops seating new clients while every established session
+A serving node can be put into **drain** (spec 066): it stops seating new clients while every established session
 keeps working, so in-flight statements, transactions, ingests and fetch streams finish naturally.
 
 ```sql
@@ -738,8 +688,10 @@ the node's (the `observe` bundle, a point grant) or one of its operations (the `
 wins). Its session closes on its way out, so a person holding no session on a draining node (a console acts with such
 calls) watches the drain, ends its stragglers or runs `RESUME NODE` as their rights allow, and nothing new holds the
 drain. A connection-long session - a driver that keeps the door's cookie, a
-quack connection, `acl_session_open` - is refused to an operator too, before anything is verified. For the cookie-less
-call the node verifies the token; whoever else makes one gets the same draining answer, and the seated call's
+quack connection, `acl_session_open` - is refused to an operator too, before anything is verified (but on the
+session-state cookie's path, spec 135, which matches a verified token first). For the cookie-less
+call the node verifies the token; whoever else makes one gets the same draining answer - but a node of another
+resource group, which tells an operator so (spec 096) - and the seated call's
 `session` event (a decision, on record at the default level) says it was seated while draining. `acl_drain()` counts
 what remains to be drained - not the session of the call that asks - and `platform.sessions`, `platform.drain`
 (`acl_session_count()`) and the load report leave that session out too. A draining node hands out no session cookie, so a driver that keeps cookies stays
@@ -773,9 +725,9 @@ already has one - a second timer inside the node would add a race, not safety. D
 state, not configuration: a restarted node serves; a node that must come up draining calls
 `acl_drain()` in its init script before serving. All three functions are denied to a principal.
 
-## Client-local settings (spec 068)
+## Client-local settings
 
-`SET` is refused under a principal except for the two ICU rendering settings, `TimeZone` and
+`SET` is refused under a principal (spec 068) except for the two ICU rendering settings, `TimeZone` and
 `Calendar` - a `TIMESTAMPTZ` rendered in the server's zone is a wrong answer, not a cosmetic one - the
 trace and lineage context settings, and `acl_metadata_max_rows` (spec 119: lowered only) - and
 only where the principal owns its connection. The gate checks four things, and the refusal says which
@@ -805,9 +757,9 @@ connection - the door's read; `current_setting` stays denied to principals. On q
 `SET TimeZone = 'Asia/Tokyo'` is plain SQL through `acl_quack_authorize` and the gate is the whole
 mechanism. duckdb autoloads `icu` for the settings themselves.
 
-## The session's catalog and schema (spec 114)
+## The session's catalog and schema
 
-A short name (`orders`, `dbt_home.m`) resolves in the role's MAIN catalog. A client chooses another for
+A short name (`orders`, `dbt_home.m`) resolves in the role's MAIN catalog (spec 114). A client chooses another for
 its session with plain SQL:
 
 ```sql
@@ -837,135 +789,12 @@ USE sales;             -- the role's MAIN catalog: back where the session began
   the MAIN catalog. Under `USE <catalog>.<schema alias>` a session temp table is `temp.main.<name>` -
   the alias claims every bare name in it.
 
-## Audit and metrics (spec 069)
+## Audit and metrics
 
-Every decision the node makes about a principal is one **event**: a statement admitted or refused
-(with the objects it touched and the capability judged for each), a management statement, a session
-opened / closed / refused / moved / refused a move (spec 135: the items it carried or lost, by name - never a value,
-reason codes `session_pinned`, `session_unrestorable`, `session_unreadable`), an ingest completed with its row count, a Flight ticket issued / redeemed /
-expired / presented by somebody else, a Flight result stream ended (consumed, cancelled, superseded,
-capped, failed - with the rows that went out) or an ingest its client cancelled, the password
-handshake, a policy reload or source error, a source a listing could not read (`source_unreadable`, spec 136), a
-principal's roles uniting into cells none of them reads (`role_union_widens`, spec 146 - see
-[security](security.md)), a record a client's `ROLLBACK` could not take back (`record_not_undone`, spec 154 - see
-[management SQL](management-sql.md)), a keys refresh. An event carries who (subject, roles - never a claim value), where (`door`, the session's ops
-id - never the handle), what (the statement class - never the text), the verdict, and on a refusal
-one `reason_code` from a bounded taxonomy (`no_access`, `capability`, `read_only`, `function_denied`,
-`statement_type`, `unchecked_predicate`, `setting_denied`, `parse`, `principal`,
-`mgmt_unauthorized`, `ddl_home`, `draining`, `at_capacity`, `wrong_resource_group`, `session_script` (a session
-script refused the session, or failed under `CONTINUE` - spec 181), `source_error`,
-`unavailable`, `write_policy`, `policy_error`) plus the refusal text.
-
-- **Levels** - `SET GLOBAL acl_audit_level = 'off' | 'denied' | 'decisions' | 'all'` (default
-  `decisions`): refusals only (and the warnings that refuse nothing: spec 146's `role_union_widens`, spec 154's
-  `record_not_undone`); every statement/admin/ingest decision (and a session seated on a draining
-  node, spec 066's exception); plus the session, door, policy and keys lifecycle. `acl_session_audit_level(<ops id>, <level>)` overrides it for one live session
-  (the operator's call, never the principal's). Whatever the level, the **counters count**: metrics
-  are a state of the node, audit is a record of it.
-- **Profiles** (spec 074) - `SET GLOBAL acl_profile_level = 'off' | 'sampled' | 'all'` (default
-  `off`): one `profile` event per decided statement executed, with the time, rows, bytes, memory,
-  the per-source rollup and the plan - never the statement's text. `acl_session_profile(<ops id>,
-  <level>)` or the management form `PROFILE SESSION CURRENT | '<ops id>' ON | SAMPLED | OFF`
-  overrides it for one live session from its next statement; `SET SESSION acl_profile_level` does
-  it for an operator's own connection; `acl_sessions()` shows the level in force and its source.
-- **Where it goes** - a ring of the last `acl_audit_buffer` events (default 10000), read with
-  `acl_audit_events()`; optionally one JSON line per event appended to `acl_audit_sink` (a path or
-  URI through duckdb's filesystem, so an object store rides httpfs); and any sink an extension
-  registers through `acl_audit.hpp` (the [`acl_otel`](https://github.com/hugr-lab/acl-otel) extension
-  ships OTel logs and metrics; loaded beside `acl`, either order). Delivery
-  is off the decision path: a bounded queue (`acl_audit_queue`) and one audit thread; when a sink is
-  slow the queue drops and **counts** (`acl_audit_dropped()`, `acl.audit.dropped`) - a statement is
-  never slowed by its own audit.
-- **Its memory** (spec 190) - what the queue and the ring keep is counted in duckdb's buffer pool (the `EXTENSION`
-  tag of `duckdb_memory()`, gauge `acl.audit.held_bytes`), so `memory_limit` sees it, and bounded in bytes beside
-  the counts: `acl_audit_queue_bytes` and `acl_audit_buffer_bytes` (GLOBAL, 64 MiB each; 0 = the count alone) - past
-  the queue's bytes an event is dropped, past the ring's the oldest go. An event is reserved in the pool where it is
-  emitted: when the pool has no room for it (nothing left to evict), it is dropped and counted
-  (`acl.audit.dropped{where=pool}`) - the audit never takes the memory a query needs.
-- **Metrics** - `acl_metrics()` answers every counter and gauge with its attributes as JSON:
-  `acl.decisions{verdict,kind,door,statement}`, `acl.denials{reason_code,door}`,
-  `acl.sessions.opened/refused/closed`, `acl.sessions.moved/move_refused` (spec 135), `acl.sessions.live`,
-  `acl.door.handshakes`,
-  `acl.door.tickets{outcome}`, `acl.door.streams{door,outcome}` (result streams ended, by outcome,
-  plus `ingest_cancelled` - the stream in the other direction) and the gauge
-  `acl.door.streams_open{door}` (result streams pulling right now) - spec 070,
-  `acl.ingest.statements`, `acl.admin.statements{scope}`,
-  `acl.policy.version/staleness/reloads/writes/source_errors`, `acl.listing.sources_unreadable{class}` (a
-  source schema a listing could not read, by the exception's class - spec 136), `acl.jwks.refreshes/age`,
-  `acl.audit.events/dropped/sink_errors/queue_fill/ring_fill/held_bytes`, `acl.registries.held_bytes` (what the
-  node's principal texts and write guards keep in the buffer pool, spec 190), `acl.node.draining/uptime/info`.
-  Attribute values come from bounded sets only - never a role, a subject or an object name.
-  `acl.door.observe{door,surface,result}` (reads of the load report and the metrics, spec 097).
-  `acl.lineage.events{event_type}`, `acl.lineage.approximate`, `acl.lineage.dropped`,
-  `acl.lineage.errors`, `acl.lineage.parent_invalid{door}` (see [Lineage](lineage.md)).
-  `SET GLOBAL acl_metrics_endpoint = true` adds `GET /metrics` (Prometheus text) to the quack door's
-  listener, for a bearer token holding `observe` (spec 097; see the load report above); 404 while off.
-  A node running `acl_otel` exports the same counters and gauges over OTLP and needs neither.
-- **Tracing** - a statement's trace is `TRACE '<correlation id>'` and `PARENT '<W3C traceparent>'`:
-  in a gateway's prefix (a gateway calling `acl_session_sql` sets `acl_correlation_id` /
-  `acl_traceparent` on its connection first), and on a door's bound connection the door's call
-  context - a Flight client's `x-correlation-id` and `traceparent` headers, else what the client set on
-  its session (`SetSessionOptions`, a quack client's `SET` - spec 068's allowlist), else the session's
-  record (spec 200). Every event of that statement carries both.
-- **Node identity** - `acl_node_id` (default `<hostname>:<pid>`) is on every event and metric row, so
-  a fleet's streams merge without ambiguity. Nodes never share audit state; a central view is the
-  collector's job (spec 069, "In a fleet"). The routing name a front reads, `acl_node_label`, is a
-  separate setting (spec 134; see [deployment.md](deployment.md)).
-- **What a refusal's text may carry** - our own message, which names virtual objects and nothing
-  else, with three exceptions the audit closes itself: a `parse` refusal is a fixed sentence (the
-  parser would echo the statement's text, and a literal in it could be a secret); a `principal`
-  refusal has its quoted values blanked (the issuer or algorithm of a token nobody verified is the
-  caller's to make up); an `ingest` failure that is the physical source's keeps only the error's
-  class (`acl: the source refused the write (Constraint Error)`), never the row it refused. Reasons
-  are cut to 512 bytes, trace ids to 128.
-- **One source cannot drown the others** - at most `acl_audit_denials_per_second` (default 100)
-  refusals per second per source (a session, else a principal, else a door) are recorded; the rest
-  are counted exactly like the recorded ones (`acl.denials` stays true) and show as
-  `acl.audit.dropped{where=rate_limit}`. Allowed decisions are not limited. `0` disables the limit.
-- **Each trace marker once** - a second `TRACE` or `PARENT` written in the SQL text behind a gateway's
-  prefix is a parse refusal, not a replacement of the one the gateway composed; on a bound connection the
-  markers are the door's call context and no statement of the client's text.
-
-The whole surface - `acl_audit_events()`, `acl_metrics()`, `acl_session_audit_level`,
-`acl_session_profile`, `acl_audit_flush`, `acl_audit_dropped`, the settings - is the operator's:
-denied to a principal.
-
-## Deployment invariants and hardening checklist
-
-- **One of two shapes: gateway-only, or doors.** In the gateway deployment only the gateway connects
-  to DuckDB. With doors, clients connect to the node and every door binds the connection it serves a
-  client on to that client's session (spec 200); a client never names a principal.
-- **acl's grammar is every connection's** (spec 200): a door's connection parses with `acl_bound` and runs only
-  what acl decided on it (a statement another parser took is refused before it is planned); any other connection
-  parses with `acl`, put back after a statement that cleared it. DuckDB's `allow_parser_override_extension` is no
-  switch of acl's - leave it `DEFAULT`, so no other extension's parser override reads a text before acl's grammar.
-- **Anonymous admin off before serving.** `acl_allow_anonymous_admin=true` is the bootstrap's escape
-  hatch; end the admin block with `SET GLOBAL acl_allow_anonymous_admin=false;` and only then serve.
-- **TLS on a non-local address.** A cleartext door binds loopback only. To leave the machine, pass a
-  cert and key (either door) or terminate TLS upstream and use quack's `'plain'` mode. The password
-  handshake exists only on a TLS Flight door.
-- **The control functions are `acl_`-prefixed and denied to principals.** `acl_*_serve`/`_stop`,
-  the session contract, the ops listing and kill, drain/resume - a client cannot reach any of them.
-  The operator's path over a door is a `passthrough` admin's `ACL NATIVE <sql>` (spec 009); a
-  `manage` admin administers policy through `ACL <mgmt>` but does not leave the virtual catalog.
-- **Node-local state.** Sessions, reservations, drain state and the door registries live in this
-  process (registries per process, sessions per `DatabaseInstance`). There is no shared session store:
-  behind a load balancer, stickiness is the front's cookie, and each node drains on its own.
-- **Bound the sessions.** Keep the idle reaper on (`acl_session_idle_timeout` > 0 is mandatory under
-  `connect`), size `acl_max_sessions` for held connections, and know that the cap refuses rather than
-  evicts - an authenticated attacker can fill it until idle drains it.
-- **Choose the token binding knowingly.** `connect` (default) means disabling a user at the IdP ends
-  new sessions, not open ones; `every_use` ends them at the next statement at the price of long tokens
-  or reconnects.
-- **Explicit capabilities only where meant.** `temp` (session temp tables), `explain` (a plan names
-  physical objects), `create`/`drop` (ingest create/replace, staging), `secrets` (the attached secrets
-  service, spec 082) and `ingest` (a bulk load through either door, spec 173) are never in the unstated default;
-  grant them by name.
-- **Stop before close.** Drain, watch, kill stragglers, stop the doors, then close duckdb.
-- **A ready node to look at**: `test/live/serve.sh [flight|quack|all] [--tls]` seeds a demo policy
-  and prints URIs and tokens; `test/live/RUNBOOK.md` walks DBeaver, ADBC and a quack client through it
-  (`make serve-flight` / `serve-quack` / `serve-live`). It is a validation rig, not a deployment
-  template - its issuer is a fixture under `test/idp/` signed with a key committed to the repository.
+Every decision a door makes - a session opened, refused or moved, a ticket, a result stream's end, an ingest, the
+password handshake - is an audit event, and the node's counters and gauges are derived from them; the load report and
+`GET /metrics` answer an `observe` token ([above](#seats-and-the-load-report)). The events, the levels, the sinks and
+the metrics are in [Observability](observability.md#the-audit).
 
 ## Troubleshooting
 

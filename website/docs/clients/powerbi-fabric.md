@@ -19,4 +19,4 @@ workload identity is the acquiring layer.
 A custom connector (`.mez`) over the Arrow Flight SQL ODBC/ADBC driver, with OAuth done by Power
 BI's own connector runtime (browser sign-in, secure storage, silent refresh). The connector exposes
 exactly the auth kinds the deployment permits - OAuth / UsernamePassword / Key - which is the
-admin's flow menu in Power BI's idiom. Tracked in design/016 §3d.
+admin's flow menu in Power BI's idiom.

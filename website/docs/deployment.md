@@ -5,7 +5,7 @@ A node is a DuckDB instance with the acl extension loaded, a policy catalog, and
 ```sql
 LOAD acl;
 SELECT acl_use_db('store', 'acl', true);          -- the policy catalog
--- ... issuers, virtual catalog, roles, grants (see CLAUDE.md / specs) ...
+-- ... issuers, virtual catalog, roles, grants (see Management SQL) ...
 SELECT acl_flight_serve('grpc://localhost:32700');            -- Arrow Flight SQL door
 SELECT acl_flight_serve('grpc://0.0.0.0:32700', cert, key);   -- ... over TLS (spec 053)
 SELECT acl_quack_serve('quack:localhost:31700', server_token); -- quack door (cleartext; proxy-terminate TLS)
@@ -22,9 +22,11 @@ SELECT acl_quack_serve('quack:localhost:31700', server_token); -- quack door (cl
   [serving.md](serving.md).
 - Sessions: each held session is a duckdb connection; `acl_max_sessions` (default 1000) bounds them,
   `acl_session_idle_timeout` (default 900s) reaps abandoned ones, `acl_sessions()` /
-  `acl_session_kill(id)` are the ops surface.
+  `acl_session_kill(id)` are the ops surface ([authentication](authentication.md#sessions-and-token-binding)).
 - A ready-made demo node with seeded policy and tokens: `test/live/serve.sh [flight|quack|all]
-  [--tls]` and the walk-through in `test/live/RUNBOOK.md`.
+  [--tls]` and the walk-through in `test/live/RUNBOOK.md` - a validation rig, not a deployment template.
+- Before a node serves anyone, go through the security model's
+  [hardening checklist](security.md#9-hardening-checklist): the deployment invariants and the settings to check.
 
 ## A node from one file
 
@@ -69,14 +71,16 @@ SELECT acl_flight_stop('grpc+tls://0.0.0.0:31337');   -- end the sessions, relea
 - A build from a GitHub release instead of community-extensions is unsigned: `duckdb -unsigned -init node.sql`, and
   `LOAD '/path/to/acl.<version>.<platform>.duckdb_extension'` in place of the first two lines.
 
+## Several nodes behind a front
+
 **The fleet** (many nodes behind a front that routes, reconciles configuration, and can terminate
 authentication) is a separate product; nodes are identical either way, which is the point.
 
-**Several nodes behind a front.** What a front must keep:
+What a front must keep:
 
 - **A session stays on one node while that node serves it.** Its connection, its transaction, its temp
   tables and its Flight tickets live on the node that opened it. When the node goes away, the session
-  moves (below).
+  moves ([below](#a-session-moves-to-another-node)).
   - `GetFlightInfo` and its `DoGet` must reach the **same node**. A front that spreads one session
     over nodes breaks the ticket (`acl: unknown or already fetched ticket`).
   - A quack client opens several HTTP connections per logical connection, one per FETCH in flight,
@@ -104,34 +108,42 @@ authentication) is a separate product; nodes are identical either way, which is 
   - Any DML RPC whose answer is lost after the commit is in the same position, `DoPut` included.
   - Writes a client may retry must be idempotent (MERGE, a key) or held in the client's own
     transaction (`BeginTransaction`), which the node rolls back with the session.
-- **A session can move to another node** (spec 135) when its node goes away (a roll, a drain, a
-  scale-down) or its session died there. The Flight door sets a third cookie, `acl_session_state`,
-  holding the session's `USE` and the client-local settings the client `SET` (`TimeZone`, `Calendar`,
-  `acl_metadata_max_rows`, the trace and lineage context), a tag of its principal, and whether something
-  cannot move: an open transaction, a temp table, the view-as mode.
-  - On a node that does not know the session, its context is restored before the call runs. Each item
-    is judged again as if the client sent it now, so a `USE` of a catalog the principal no longer holds is
-    refused. A long-lived read-only connection simply carries on.
-  - Anything not carried refuses the call once and names all of it: `acl: the session moved to another
-    node and lost its temp tables; the statement did not run, the connection works on`. The next call
-    works on the new session, with whatever context did carry.
-  - A lost transaction stays aborted on the new node until the client's `ROLLBACK` (or `EndTransaction`). The
-    catalog records its DDL wrote stay in the policy store until the old node ends that session and takes
-    them back (spec 154) - a created record then goes, but a dropped one usually stays dropped: other
-    writes reached the store meanwhile.
-    Every statement in between is refused (`… ROLLBACK to go on`), the catalog RPCs that run SQL on the
-    connection fail too, and a `COMMIT` is answered `… nothing of it was committed`. No part of it runs in
-    autocommit. A cookie the node cannot read is treated the same way.
-  - A session that was in the view-as mode is not seated afresh, unless the call declares the mode
-    (`x-acl-view-as`).
-  - Another principal's token with the cookie carries nothing of it (a pin it states still refuses once).
-  - A session that carries a full lineage context and a USE can pass the cookie's 1 KiB; its moves then
-    refuse once, honestly.
-  - The move verifies the token again, as any new session does: a connection that has lived for months
-    must present a valid token.
-  - A front needs nothing for this. It routes by the label, and a label that is gone goes to any node of
-    the group.
-  - quack authenticates only at CONNECT, so a connection never moves by itself. A node that does not
-    know a connection id answers `acl: this connection is not known on this node - connect again`.
 - **Draining** (`acl_drain()`) keeps established sessions, unfetched tickets included, until they end
   or their idle timeout passes. The orchestrator owns the deadline.
+
+### A session moves to another node
+
+A session can move to another node (spec 135) when its node goes away (a roll, a drain, a scale-down) or its
+session died there. The Flight door sets a third cookie, `acl_session_state`, holding the session's `USE` and the
+client-local settings the client `SET` (`TimeZone`, `Calendar`, `acl_metadata_max_rows`, the trace and lineage
+context), a tag of its principal, and whether something cannot move: an open transaction, a temp table, the view-as
+mode. The cookie is the client's own context, not a credential: it is unsigned on purpose, because it grants nothing.
+
+- On a node that does not know the session, its context is restored before the call runs. Each item
+  is judged again as if the client sent it now, so a `USE` of a catalog the principal no longer holds is
+  refused, and a setting goes through the same allowlist and validators as a `SET`. A long-lived read-only
+  connection simply carries on.
+- The decoder admits only the client-local settings (spec 068's eight), each once, within 4 KiB: anything else is
+  refused, never read partly.
+- Anything not carried refuses the call once and names all of it: `acl: the session moved to another
+  node and lost its temp tables; the statement did not run, the connection works on`. The next call
+  works on the new session, with whatever context did carry. Dropping a pin loses only the client's own transaction
+  or temp tables.
+- A lost transaction stays aborted on the new node until the client's `ROLLBACK` (or `EndTransaction`). The
+  catalog records its DDL wrote stay in the policy store until the old node ends that session and takes
+  them back (spec 154) - a created record then goes, but a dropped one usually stays dropped: other
+  writes reached the store meanwhile.
+  Every statement in between is refused (`… ROLLBACK to go on`), the catalog RPCs that run SQL on the
+  connection fail too, and a `COMMIT` is answered `… nothing of it was committed`. No part of it runs in
+  autocommit. A cookie the node cannot read is treated the same way.
+- A session that was in the view-as mode is not seated afresh, unless the call declares the mode
+  (`x-acl-view-as`).
+- Another principal's token with the cookie carries nothing of it (a pin it states still refuses once).
+- A session that carries a full lineage context and a USE can pass the cookie's 1 KiB; its moves then
+  refuse once, honestly.
+- The move verifies the token again, as any new session does: a connection that has lived for months
+  must present a valid token.
+- A front needs nothing for this. It routes by the label, and a label that is gone goes to any node of
+  the group.
+- quack authenticates only at CONNECT, so a connection never moves by itself. A node that does not
+  know a connection id answers `acl: this connection is not known on this node - connect again`.

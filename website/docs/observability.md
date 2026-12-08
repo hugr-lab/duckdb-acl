@@ -9,14 +9,126 @@ Three questions an operator asks about a node, and the signal that answers each:
 | *what then happened* when the statement ran, and where the time went | the **execution profile** (spec 074): one `profile` event per decided statement executed | a per-connection hook duckdb calls when the query ends |
 
 All three are the operator's. No function hands any of it to a principal; the ring, the file sink and
-the registered sinks (acl_otel) are the only readers. This page is about the third signal and how
-it fits the first two; the audit and the metrics themselves are described in
-[serving.md](serving.md#audit-and-metrics-spec-069).
+the registered sinks (acl_otel) are the only readers. This page describes the three in that order.
 
-## What a profile is
+## The audit
 
-The base decides a statement, hands it to duckdb, and duckdb runs it. duckdb's own profiler measures
-that run, per connection, and throws the measurement away when the query ends. The base keeps it:
+Every decision the node makes about a principal is one **event** (spec 069): a statement admitted or refused
+(with the objects it touched and the capability judged for each), a management statement, a session
+opened / closed / refused / moved / refused a move (spec 135: the items it carried or lost, by name - never a value,
+reason codes `session_pinned`, `session_unrestorable`, `session_unreadable`), an ingest completed with its row count, a Flight ticket issued / redeemed /
+expired / presented by somebody else, a Flight result stream ended (consumed, cancelled, superseded,
+capped, failed - with the rows that went out) or an ingest its client cancelled, the password
+handshake, a policy reload or source error, a source a listing could not read (`source_unreadable`, spec 136), a
+principal's roles uniting into cells none of them reads (`role_union_widens`, spec 146 - see
+[security](security.md)), a record a client's `ROLLBACK` could not take back (`record_not_undone`, spec 154 - see
+[management SQL](management-sql.md#a-record-follows-the-clients-rollback)), a keys refresh. An event carries who (subject, roles - never a claim value), where (`door`, the session's ops
+id - never the handle), what (the statement class - never the text), the verdict, and on a refusal
+one `reason_code` from a bounded taxonomy (`no_access`, `capability`, `read_only`, `function_denied`,
+`statement_type`, `unchecked_predicate`, `setting_denied`, `parse`, `principal`,
+`mgmt_unauthorized`, `ddl_home`, `draining`, `at_capacity`, `wrong_resource_group`, `session_script` (a session
+script refused the session, or failed under `CONTINUE` - spec 181), `source_error`,
+`unavailable`, `write_policy`, `policy_error`) plus the refusal text.
+
+- **Levels** - `SET GLOBAL acl_audit_level = 'off' | 'denied' | 'decisions' | 'all'` (default
+  `decisions`): refusals only (and the warnings that refuse nothing: spec 146's `role_union_widens`, spec 154's
+  `record_not_undone`); every statement/admin/ingest decision (and a session seated on a draining
+  node, spec 066's exception); plus the session, door, policy and keys lifecycle. `acl_session_audit_level(<ops id>, <level>)` overrides it for one live session
+  (the operator's call, never the principal's). Whatever the level, the **counters count**: metrics
+  are a state of the node, audit is a record of it.
+- **Profiles** - one `profile` event per decided statement executed, under `acl_profile_level` (default `off`),
+  carrying what the execution cost - see [the execution profile](#the-execution-profile).
+- **Where it goes** - a ring of the last `acl_audit_buffer` events (default 10000), read with
+  `acl_audit_events()`; optionally one JSON line per event appended to `acl_audit_sink` (a path or
+  URI through duckdb's filesystem, so an object store rides httpfs); and any sink an extension
+  registers through `acl_audit.hpp` (the [`acl_otel`](https://github.com/hugr-lab/acl-otel) extension
+  ships OTel logs and metrics; loaded beside `acl`, either order). Delivery
+  is off the decision path: a bounded queue (`acl_audit_queue`) and one audit thread; when a sink is
+  slow the queue drops and **counts** (`acl_audit_dropped()`, `acl.audit.dropped`) - a statement is
+  never slowed by its own audit.
+- **Its memory** (spec 190) - what the queue and the ring keep is counted in duckdb's buffer pool (the `EXTENSION`
+  tag of `duckdb_memory()`, gauge `acl.audit.held_bytes`), so `memory_limit` sees it, and bounded in bytes beside
+  the counts: `acl_audit_queue_bytes` and `acl_audit_buffer_bytes` (GLOBAL, 64 MiB each; 0 = the count alone) - past
+  the queue's bytes an event is dropped, past the ring's the oldest go. An event is reserved in the pool where it is
+  emitted: when the pool has no room for it (nothing left to evict), it is dropped and counted
+  (`acl.audit.dropped{where=pool}`) - the audit never takes the memory a query needs.
+- **Tracing** - a statement's trace is `TRACE '<correlation id>'` and `PARENT '<W3C traceparent>'`:
+  in a gateway's prefix (a gateway calling `acl_session_sql` sets `acl_correlation_id` /
+  `acl_traceparent` on its connection first), and on a door's bound connection the door's call
+  context - a Flight client's `x-correlation-id` and `traceparent` headers, else what the client set on
+  its session (`SetSessionOptions`, a quack client's `SET` - spec 068's allowlist), else the session's
+  record (spec 200). Every event of that statement carries both.
+- **Node identity** - `acl_node_id` (default `<hostname>:<pid>`) is on every event and metric row, so
+  a fleet's streams merge without ambiguity. Nodes never share audit state; a central view is the
+  collector's job (spec 069, "In a fleet"). The routing name a front reads, `acl_node_label`, is a
+  separate setting (spec 134; see [deployment.md](deployment.md)).
+- **What a refusal's text may carry** - our own message, which names virtual objects and nothing
+  else, with three exceptions the audit closes itself: a `parse` refusal is a fixed sentence (the
+  parser would echo the statement's text, and a literal in it could be a secret); a `principal`
+  refusal has its quoted values blanked (the issuer or algorithm of a token nobody verified is the
+  caller's to make up); an `ingest` failure that is the physical source's keeps only the error's
+  class (`acl: the source refused the write (Constraint Error)`), never the row it refused. Reasons
+  are cut to 512 bytes, trace ids to 128.
+- **One source cannot drown the others** - at most `acl_audit_denials_per_second` (default 100)
+  refusals per second per source (a session, else a principal, else a door) are recorded; the rest
+  are counted exactly like the recorded ones (`acl.denials` stays true) and show as
+  `acl.audit.dropped{where=rate_limit}`. Allowed decisions are not limited. `0` disables the limit.
+- **Each trace marker once** - a second `TRACE` or `PARENT` written in the SQL text behind a gateway's
+  prefix is a parse refusal, not a replacement of the one the gateway composed; on a bound connection the
+  markers are the door's call context and no statement of the client's text.
+
+### What the audit guarantees
+
+- **Emitted after the decision, off its path.** acl's grammar emits one event per statement it decides (or one for
+  its refusal), the store one per session opened / closed / refused, the doors one per ingest completed, ticket and
+  password handshake, the catalog backend one per reload, write and source error. A slow or throwing sink costs
+  dropped events, counted, never a slower statement; a level of `off` still counts.
+- **No secret in an event.** An event never carries a claim value, a session handle or statement text - the subject
+  and roles, the session's ops id and the statement class stand in for them - and the JSON-lines file sink writes
+  exactly those fields.
+- **Bounded.** A refusal names one code of a bounded taxonomy: every refusal site names its own, and a failure nobody
+  noted falls to the phase it escaped from (`parse`, `principal`, `mgmt_unauthorized`, `policy_error`). Metric
+  attributes are drawn from bounded sets, so a metric row can never name a role, a subject or an object
+  (`acl_audit.test` pins it). With reasons cut to 512 bytes and trace ids to 128, a caller cannot grow the ring.
+- **No flood pushes the others out.** With at most `acl_audit_denials_per_second` refusals recorded per source (all
+  are counted), a flood of cheap refusals cannot push other principals' records out of the ring, the queue or a
+  sink.
+- **The operator's alone.** The audit surface is refused to a principal like every other operator function; the
+  Prometheus route and the load report are opt-in (`acl_metrics_endpoint`) and answer only a bearer token whose
+  roles hold the `observe` scope (spec 097) - `acl_observe_unauthenticated` is the operator's explicit opt-out for a
+  private address. They publish counts and states, never a principal, a handle or an object name.
+
+## The metrics
+
+`acl_metrics()` answers every counter and gauge with its attributes as JSON:
+`acl.decisions{verdict,kind,door,statement}`, `acl.denials{reason_code,door}`,
+`acl.sessions.opened/refused/closed`, `acl.sessions.moved/move_refused` (spec 135), `acl.sessions.live`,
+`acl.door.handshakes`,
+`acl.door.tickets{outcome}`, `acl.door.streams{door,outcome}` (result streams ended, by outcome,
+plus `ingest_cancelled` - the stream in the other direction) and the gauge
+`acl.door.streams_open{door}` (result streams pulling right now) - spec 070,
+`acl.ingest.statements`, `acl.admin.statements{scope}`,
+`acl.policy.version/staleness/reloads/writes/source_errors`, `acl.listing.sources_unreadable{class}` (a
+source schema a listing could not read, by the exception's class - spec 136), `acl.jwks.refreshes/age`,
+`acl.audit.events/dropped/sink_errors/queue_fill/ring_fill/held_bytes`, `acl.registries.held_bytes` (what the
+node's principal texts and write guards keep in the buffer pool, spec 190), `acl.node.draining/uptime/info`.
+Attribute values come from bounded sets only - never a role, a subject or an object name.
+`acl.door.observe{door,surface,result}` (reads of the load report and the metrics, spec 097).
+`acl.lineage.events{event_type}`, `acl.lineage.approximate`, `acl.lineage.dropped`,
+`acl.lineage.errors`, `acl.lineage.parent_invalid{door}` (see [Lineage](lineage.md)).
+`SET GLOBAL acl_metrics_endpoint = true` adds `GET /metrics` (Prometheus text) to the quack door's
+listener, for a bearer token holding `observe` (spec 097; see
+[the load report](serving.md#seats-and-the-load-report)); 404 while off.
+A node running `acl_otel` exports the same counters and gauges over OTLP and needs neither.
+
+The whole surface - `acl_audit_events()`, `acl_metrics()`, `acl_session_audit_level`,
+`acl_session_profile`, `acl_audit_flush`, `acl_audit_dropped`, the settings - is the operator's:
+denied to a principal.
+
+## The execution profile
+
+duckdb-acl decides a statement, hands it to duckdb, and duckdb runs it. duckdb's own profiler measures
+that run, per connection, and throws the measurement away when the query ends. The extension keeps it:
 a `ClientContextState` on every connection of the instance reads the profiler's tree in `QueryEnd`
 once and emits one event, kind `profile`, through the same bounded audit pipeline as every other
 event. Nothing on the decision path changes; the walk runs after the query, on the ending thread,
@@ -44,7 +156,7 @@ The event carries:
 - `plan[]` - the whole tree, preorder, each node with `id`, `parent`, `depth`, `type` (duckdb's
   operator type), the same numbers, and `peak_memory_observed` - the pool's peak seen while that
   operator ran, named so because it is not the operator's own allocation.
-- `truncated` - the plan was cut at the base's limits (256 nodes, depth 32); the rollup is always
+- `truncated` - the plan was cut at the extension's limits (256 nodes, depth 32); the rollup is always
   over the whole tree.
 - `error` - the execution failed; `detail` carries the error's **class** (`Conversion`, `Binder`,
   `IO`, ...), never its text. A result closed before it ended (a stream superseded or cancelled) is
@@ -77,7 +189,7 @@ A result closed before anything ended it - a client that stops reading, a stream
 statement supersedes - is aborted by duckdb: in autocommit it is rolled back, so its profile is like
 a failure's (outcome, wall time, its tree) with `detail` = `aborted`.
 
-## Switching it on
+## Switching the profile on
 
 Profiling costs the profiler's own bookkeeping per chunk, measured as noise on a 30M-row join and a
 400M-row pipeline, and one event per statement into the bounded pipeline. It is off by default: a
@@ -107,7 +219,7 @@ in force (`profile_level`) and which of the four decided it (`profile_source` = 
 A statement nobody decided - the operator's own reads, a door's `BEGIN` - is never profiled, so
 `acl_audit_events()` cannot feed itself and a gateway's unprefixed traffic costs nothing.
 
-## Where it goes
+## Where a profile goes
 
 - **The ring**: `acl_audit_events()` carries the profile's numbers as columns (`decision_seq`,
   `exec_us`, `cpu_us`, `rows_scanned`, `rows_out`, `bytes_read`, `bytes_written`, `peak_memory`,
