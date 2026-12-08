@@ -41,7 +41,8 @@
 #include <arrow/array/builder_primitive.h>
 #include <arrow/util/byte_size.h>
 #include <arrow/util/config.h>
-#include <arrow/device.h> // default_cpu_memory_manager: made before the exit handler (spec 084)
+#include <arrow/device.h>     // default_cpu_memory_manager: made before the exit handler (spec 084)
+#include <arrow/ipc/writer.h> // SerializeRecordBatch: the writer's statics, made before the exit handler too
 
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
@@ -4005,13 +4006,21 @@ void StopDoorsAtExit() {
 //! reverse order of their registration, so a static made after the handler (Arrow's default memory pool, made
 //! at its first use) is destroyed BEFORE the handler stops the doors, while a call may still use it ("cannot
 //! create default memory pool", abort). The server is up by then, and what a call uses is made here first: the
-//! pool, and the CPU memory manager every DoGet batch is serialized through (`Buffer::ViewOrCopy`) - made at the
-//! first DoGet, it was gone while a stream still wrote (SIGSEGV in CPUMemoryManager::ViewBufferFrom at exit).
+//! pool, the CPU memory manager every DoGet batch is serialized through (`Buffer::ViewOrCopy`), and the IPC
+//! writer's null buffer (a function-static of `RecordBatchSerializer::VisitArray`, put in every array without a
+//! validity bitmap) - made at the first DoGet, both were gone while a stream still wrote: a SIGSEGV at exit in
+//! CPUMemoryManager::ViewBufferFrom, or in ~FlightPayload releasing the null buffer's copy.
 void RegisterDoorsExitStop() {
 	static std::once_flag once;
 	std::call_once(once, [] {
 		(void)arrow::default_memory_pool();
 		(void)arrow::default_cpu_memory_manager();
+		arrow::Int64Builder column;
+		std::shared_ptr<arrow::Array> values;
+		if (column.Append(0).ok() && column.Finish(&values).ok()) {
+			auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("x", arrow::int64())}), 1, {values});
+			(void)arrow::ipc::SerializeRecordBatch(*batch, arrow::ipc::IpcWriteOptions::Defaults());
+		}
 		std::atexit(StopDoorsAtExit);
 	});
 }

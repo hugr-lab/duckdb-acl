@@ -101,10 +101,13 @@ clean, then under load on every core (`stress-ng`) run 32 crashed. The core's cr
 DoGet writing its next batch - `FlightDataSerialize` → `Buffer::ViewOrCopy(buf, default_cpu_memory_manager())` →
 `CPUMemoryManager::ViewBufferFrom` - while the main thread stood in the exit handler's `Shutdown`.
 
-The same order as the pool's: `default_cpu_memory_manager()` returns a copy of a function-static made at its first use
-- the first DoGet, after the handler was registered - so at exit it was destroyed before the handler stopped the doors,
-and a stream still writing copied a destroyed `shared_ptr`. It is now made beside the pool, before the handler is
-registered (`RegisterDoorsExitStop`).
+The same order as the pool's, twice. `default_cpu_memory_manager()` returns a copy of a function-static made at its
+first use, and the IPC writer puts a function-static null buffer (`RecordBatchSerializer::VisitArray`'s `kNullBuffer`)
+into every array without a validity bitmap: both are made at the first DoGet, after the handler was registered, so at
+exit they were destroyed before the handler stopped the doors, and a stream still writing copied a destroyed
+`shared_ptr` - the second crash site, `~FlightPayload` releasing that copy, showed in the loop's cores once the first
+was gone. Both are now made beside the pool before the handler is registered (`RegisterDoorsExitStop`: the manager
+asked for, one batch serialized).
 
 Tests: `stream.sh`'s exit scenario adds a client reading the 200M-row result as fast as it can (`stream_client.py
 reading`) beside the one holding its stream, so a DoGet serializes batches while the process exits. The loop on the
