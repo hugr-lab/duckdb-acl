@@ -1,6 +1,6 @@
 # Spec 203: a role set resolved from cached policy chunks, and acl's memory in the pool, measured
 
-- **Status**: accepted (the owner, 2026-12-08); phase 1 implemented
+- **Status**: accepted (the owner, 2026-12-08); phase 1 implemented; phase 2 designed
 - **Date**: 2026-12-08
 - **Author**: hugr lab (the owner, 2026-12-08: "keep them as duckdb chunks (tables) in the cache, already built, so
   they can be selected directly with duckdb's vectorized operations; the memory for 2,000 roles is acceptable, but it
@@ -140,6 +140,88 @@ Then the SQL path goes.
   temporary blocks of the resolver's SQL until the buffer pool purges them. Phase 2 runs no SQL per role set, so they
   go with it.
 
+## Phase 2, designed
+
+What the resolver's SQL computes today was mapped line by line (`LookupRelation`, `LookupSchemaAlias`,
+`ResolveFunction`, `ApplyGrantVersions`, `ReadWriteValueRows`, and the small reads on `ResolveTable`'s path); phase 2
+answers the same rows from chunks, in C++, and hands them to the same assembly.
+
+### The chunks
+
+Each a duckdb `ColumnDataCollection` (the standard allocator) kept as an `ObjectCache` entry whose weight is the
+collection's `AllocationSize()` plus its index - its bytes, reserved in the pool through the object cache, evicted by
+it; keyed by the epoch; built by ONE query the first time it is needed, never ahead:
+
+| chunk | key | rows | built when |
+|---|---|---|---|
+| a role | role (exact) | every grant of the role: its `role_catalogs` rows (vcat, is_main, caps, rls, columns, rls_checked, versions), its `role_schemas` rows (vcat, schema_path, caps - blank caps kept: they still win the longest prefix) and its `role_object_caps` rows (vcat, vname, caps, rls, columns, masks, rls_checked, versions) | a principal holding the role is first resolved on this node |
+| the names | - | the (vcat, vname, kind) of every relation and function, indexed by the folded name | the first resolution of the version |
+| an object | (vcat, vname) exact | its `relations` row, `relation_columns` (pos order), `relation_types`, `relation_write_values` (verb, pos order) - no role | the object is first resolved |
+| a function | (vcat, vname, kind) | its `functions` row | the function is first resolved |
+
+Everything a role holds is the role's chunk, and nothing in an object's chunk depends on a role: a role that never
+reaches the node (its resource group places it elsewhere) costs nothing, and no product of objects and roles is ever
+built. The catalog-wide answers other paths read from the same rows (`unique_main`, the MAIN catalog,
+`ManageCatalogs`, `PrincipalMainCap`) come from the roles' chunks too (phase 3 moves those readers).
+
+### The variants, measured
+
+On the bench's catalog (20,000 relations, 1,000 roles, 10,000 object grants; the duckdb CLI, wall time with its own
+printing):
+
+| | a query | how often |
+|---|---|---|
+| today: the resolver's SQL, the role set inlined | 6.6 ms | every new role set x object (14 ms a statement with the versions' and write values' reads and the assembly) |
+| the same SQL for every role, kept | 6.7 ms, ~1,000 rows / ~226 KB an object | once an object - 1.8 GB over 8,000 objects; roles that never come to the node included |
+| a role's chunk | 0.5 ms | once a role |
+| an object's chunk (exact key) | 3 ms | once an object |
+| the names | 7 ms (20,000 names) | once a version |
+
+A new role set whose roles and objects were seen before runs no SQL.
+
+### A role set answered
+
+For a written name (`SplitHeadKey`: head, rest; `unqualified` = rest after `main.`), from the name chunk the
+candidates; for each candidate and each role of the set in byte order whose chunk holds the candidate's catalog (`g`):
+
+- the qualified reading (folded vcat = head, folded vname = rest) is prio 1; the MAIN reading - this ROW's `is_main`
+  and the set's `unique_main` (over every catalog the set holds), folded vname = unqualified - prio 2;
+- caps = `coalesce(nullif(sqltrim(oc.caps), ''), <schema caps>, g.caps)` - `oc` the role's object grant on the
+  candidate (exact vcat and vname), `sqltrim` SQL's `trim` (Unicode space separators only, not `\t` / `\n`), the
+  catalog term untrimmed; schema caps = the role's schema row of the catalog with the LONGEST path the name lies under
+  (folded prefix), its own caps `nullif(sqltrim(...), '')` - a blank longest row gives NULL, never a shorter row's
+  caps;
+- the six policy columns as `GrantPolicyExprs` gives them (`oc` absent: the struct of two NULLs, so `ReadColumns("",
+  "")` runs - all columns, no mask);
+- the rows ordered by prio, then role (bytes) - the order the assembly's union, masks and error texts follow.
+
+The rows go to the existing assembly unchanged (the ambiguity check first and never cached; caps over every winning
+row, the policy over the rows holding the capability - `select` for a function; `ApplyGrantPolicy`;
+`NoteUnionWidens` on a miss only), then the versions (the object's versions if non-NULL - `''` counts -, else the
+catalog's, else `''`; the object's row matched FOLDED, as today) and the write values (folded, verb then pos) - from
+the same chunks. The schema alias reading (`LookupSchemaAlias`: an open-ended tail) keeps its SQL in phase 2 and moves
+in phase 3, with `path_case` chosen by `vcat == head` as today.
+
+Function mode (spec 008) keeps its SQL: its slots are callbacks.
+
+### Equivalence
+
+`ACL_RESOLVER_COMPARE=1` (an environment variable read at load; never a SQL setting) resolves every miss both ways and
+fails the statement on a difference of the `TablePolicy` (fields compared whole; the type casts as a set - the SQL's
+list has no order today); the SQL run's audit is suppressed. A CI job runs the whole suite (`test/sql/*`, the C++
+tests) with it. Known: the "exact" joins follow duckdb's `default_collation` in SQL and bytes in C++ - the chunks are
+the rule (roles and policy keys compare exactly, spec 116 / 152); the job runs the default collation.
+
+### Its tests
+
+- The suite under `ACL_RESOLVER_COMPARE=1` (CI).
+- `acl_policy_chunks.test`: a new role set's answer equals the same role set's after a policy write; blank / whitespace
+  caps at each level (SQL's trim, not C++'s); the longest schema prefix with blank caps; the MAIN reading with two main
+  catalogs (none) and per row's `is_main`; an object grant's `versions` of `''` vs NULL; case-sibling names refused as
+  ambiguous; a function and a relation sharing an object grant row.
+- The bench: a new role set's first statement on known roles and objects (14 ms today), RSS outside the pool flat in
+  role sets.
+
 ## Enforcement & security
 
 The rows are the same rows: the chunks hold what the queries read, at the same version, and the assembly after them is
@@ -173,5 +255,7 @@ absent from the query. The comparison mode proves it on the whole suite before t
 
 1. The memory accounting of what exists - the per-role-set maps as `ObjectCache` entries with a weight, the TTL on
    the entries that read the source or the node, the idle sweep - and the bench's memory section. Built.
-2. The chunks and the C++ assembly for `LookupRelation` / `ResolveFunction`, with the comparison mode.
-3. `LookupSchemaAlias` and the small reads; the SQL path removed after a release under the comparison job.
+2. The chunks and the C++ assembly for `LookupRelation` / `ResolveFunction`, their versions and write values, with the
+   comparison mode and its CI job.
+3. `LookupSchemaAlias`, the small reads (known roles, rights, claims, the MAIN catalog, `GrantDecisions`) from the
+   same chunks; the SQL path removed after a release under the comparison job.
