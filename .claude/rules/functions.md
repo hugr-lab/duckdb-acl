@@ -1,0 +1,51 @@
+---
+paths:
+  - "src/acl_function_categories.cpp"
+  - "src/acl_function_seed.hpp"
+  - "src/include/acl_function_categories.hpp"
+  - "src/acl_principal_functions.cpp"
+  - "schema/function_categories/**"
+  - "test/sql/**/acl_function*.test"
+  - "test/sql/**/acl_principal_functions.test"
+  - "test/sql/**/acl_serialized_sql_gate.test"
+  - "test/sql/**/acl_scalar_stability.test"
+  - "test/cpp/test_acl_never_set_prefix.cpp"
+---
+
+# Function gating: categories, grants, the never set, a principal's functions
+
+How a call is admitted under a principal (`PolicyStore::ResolveFunction`, spec 072's categories and grants by name, the
+never set) and what `duckdb_functions()` answers a principal. The rewriter's side of a call (arguments, templates,
+probes) is in rewriter.md.
+
+**Where categories live** (spec 072): in the policy catalog (`function_categories` / `function_category_members` /
+`function_grants`, seeded ONCE at creation from `schema/function_categories/*.txt` - nothing is ever added automatically
+after that) or, in memory mode, in the seed (`src/acl_function_seed.hpp`, generated). The model
+(`acl_function_categories.hpp`) is built when the policy loads and never reads the source on the query path. Result
+columns keep the names duckdb gives them (`KeepItemNames`). `acl_function_status([role])` is the operator's screen:
+every function of the node with its categories and status (`never` / `categorized` / `uncategorized` - the last is what
+a freshly loaded extension shows).
+
+**Spec 072 — function categories**, the admin functions: `acl_create_function_category(name[, comment])`,
+`acl_drop_function_category(name)`, `acl_function_category_add/remove(category, members)` (a list or a csv of
+`[db.schema.]name [TABLE]`), `acl_grant_function_category(role, category[, allowed])` /
+`acl_revoke_function_category(role, category)`, `acl_grant_function(role, spec[, allowed])` / `acl_revoke_function(role,
+spec)`; role `''` is every role; the never set is refused where the grant is written, and a member or an admitting grant
+must name a function the node has unless its kind is written. The SQL forms: `CREATE | ALTER … ADD|DROP (…) | DROP [IF
+EXISTS] FUNCTION CATEGORY c`, `GRANT | DENY | REVOKE FUNCTION [CATEGORY] … TO | FROM ROLE r | ALL ROLES` (unrestricted
+`manage` only; see website/docs/management-sql.md).
+
+**Spec 098 — a principal's functions**: `duckdb_functions()` (bare or qualified; also the bare name in FROM - duckdb has
+no such view) is a metadata surface (`MetadataSurfaceOf`): under a principal it answers
+`PolicyStore::PrincipalFunctionsSql` (`acl_principal_functions.cpp`) - (a) `system.main.duckdb_functions()` filtered by
+a constant list of the keys `FunctionCategoryModel::AdmittedKeys(roles)` admits (the gate's own `Judge`, never set
+dropped, a non-system key only when its bare name resolves to it; such a row loses
+database/schema/definition/oid/comment), (b) the virtual functions a call reaches (`CatalogBackend::VisibleFunctions`:
+flat names of the unique MAIN catalog, then each confirmed with `Resolve*Function` + `select`; params split at depth 0,
+synthesized oids, no definition). Parsed outside the template cache (`InstantiateSelect(…, false)`); metadata surfaces
+honour column alias lists. A `meta` grant no longer hands out the engine's listing.
+
+**Spec 178 — the platform part's never set**: `RegisterNeverCallablePrefix(prefix)` (acl_function_categories.hpp) - a
+linked module (hugr-node: `hugr_node_`) adds its operator-only functions to the never set at load; every never-set
+judgment reads it. A compiled `acl_cluster_*` table-function call is audited by its name (`ClusterAuditObject`). Test
+`test_acl_never_set_prefix.cpp`.

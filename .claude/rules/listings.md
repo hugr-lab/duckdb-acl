@@ -1,0 +1,85 @@
+---
+paths:
+  - "src/acl_metadata_listing.cpp"
+  - "src/acl_platform_sources.cpp"
+  - "src/acl_introspection.cpp"
+  - "src/include/acl_introspection.hpp"
+  - "test/sql/**/acl_listing_*.test"
+  - "test/sql/**/acl_metadata*.test"
+  - "test/sql/**/acl_show_*.test"
+  - "test/sql/**/acl_tool_metadata.test"
+  - "test/sql/**/acl_tree_budget.test"
+  - "test/sql/**/acl_catalog_scale.test"
+  - "test/sql/**/acl_column_comments.test"
+  - "test/sql/**/acl_physical_tags_ducklake.test"
+  - "test/sql/**/acl_introspection.test"
+  - "test/cpp/test_acl_physical_tags.cpp"
+  - "test/bench/metadata_scale.py"
+  - "test/bench/catalog_scale.py"
+---
+
+# Metadata listings: what a principal's catalog surfaces answer
+
+`information_schema`, `duckdb_*`, `SHOW`, `DESCRIBE` and the tool surfaces under a principal: `MetadataListingSql`, the
+physical readers, scale limits, unread sources, listing / read parity, a big catalog.
+
+**Spec 115 — metadata for tools**: GetSqlInfo carries quoting/terms/catalog-at-start/keywords/
+`SQL_TRANSACTIONS_SUPPORTED`; every Arrow field the door describes carries `ARROW:FLIGHT:SQL:TYPE_NAME`
+(`WithTypeNames`); GetXdbcTypeInfo answers the system types. A virtual function of ANY held catalog is callable
+qualified (`c.f`, `c.a.b.f`, `c.main.f`; `AclRewriter::ResolveVirtualFunction` - the rewriter used to drop the
+qualifier), a short name under `USE` is read in the session's catalog first; bare = MAIN only. `duckdb_functions()`
+lists every held catalog's (schema path, `TABLE(…)` result type), `acl_function_columns([c[, s[, f]]])` their
+params/columns/return; `duckdb_schemas` gives `parent_schema` and functions-only schemas.
+
+**Spec 119 — metadata at scale** (measured first: specs/119's tables): a listing reads the physical facts only of the
+sources it answers about - `acl_physical_tables / _columns(keys)` (acl_platform_sources.cpp: duckdb_tables / _views /
+_columns' rows of the named `<db>.<schema>[.<object>]`, each read directly, a failing source left out) inlined where
+`MetadataListingSql` used to join duckdb's node-wide `information_schema` (as subqueries, never CTEs - a CTE under
+correlated subqueries is materialized and the planner blew up); the keys come from the policy (relations' phys, aliases'
+phys_path), narrowed by `ListingScope` - the constant `=` / `IN` / wildcard-free `LIKE` conjuncts on catalog / schema /
+name of the WHERE above the surface (`AclRewriter::ScopeOf`, `listing_where` set in RewriteSelectNode before the FROM is
+rewritten; the WHERE stays as written); the broken-list mark (`physcols`) only over relations that declare a list; the
+admin's `platform.attached` read narrowed the same way; the Flight catalog RPCs write their filters as quoted literals
+(`acl_catalog_rpc.cpp` Bind). `acl_metadata_max_rows` (1,000,000 - a quack client loads a catalog whole; 0 = unlimited;
+SESSION-default scope, the validator refuses a session raise, a RESET's default passes) wraps each substituted surface:
+a constant `LIMIT node+1`, then `least(session, node)` judged where it runs, above it `error()` - refused, never cut
+(duckdb segfaulted on a LIMIT with a subquery). A narrowed listing is parsed outside the template cache. Bench:
+`test/bench/metadata_scale.py`.
+
+**Spec 136 — a listing says which source it could not read**: the readers share a per-statement `PhysicalReadCache` (a
+`ClientContextState`, cleared at QueryBegin/End, its lock held across a reader's init - duckdb inits sources in
+parallel; `acl_platform_attached[_columns]` too): a `<db>.<schema>` that threw is read by no other reader of the
+statement, and a database that failed before it answered anything is not tried for its other schemas (a down source's
+timeout once). `acl_physical_unread(keys)` (probes only) answers `(database_name, schema_name, error_class)` - the
+exception's type (`SourceFailureClass`), never its text; `not attached` for a missing database (marked, never counted
+nor audited - absence, e.g. a group's source); an interrupt, FATAL-like and INTERNAL are rethrown. Only the mark's
+surfaces (tables, SHOW TABLES, duckdb_tables/_views; duckdb_schemas over alias keys) get a non-empty `unread` CTE,
+joined into `relations_marked`: the comment becomes `acl: source <db> could not be read (<class>)[; comment]`
+(`UnreadSourceMark[Sql]`, acl_platform.hpp - before spec 039's broken mark; the `<db>` only when a role's caps admit
+`select`, spec 035), and the tables surface's join to `itables` is a LEFT JOIN kept for an unread object (`BASE TABLE`;
+it used to VANISH, so Flight GetTables lists it again); `duckdb_tables` keeps spec 065's no-columns rule; an alias
+schema over it and the admin's `platform.attached.<alias>` node (SourcesInit's row) carry the mark in `duckdb_schemas`.
+Audit `policy`/`source_unreadable` (`PolicyStore::AuditSourceUnreadable`: once per source + class a minute on a steady
+clock, its own rate bucket `:listing`), counter `acl.listing.sources_unreadable{class}` at every failed read. A DuckLake
+scan in sqllogictest needs `require parquet` (its `GetScanFunctionById` calls a null bind otherwise - DuckLake's
+SIGSEGV).
+
+**Spec 144 — a listing says what the read returns**: a live alias's columns follow the read's two levels (the catalog
+grant's list, the role's object grant on `alias.table` as a joined `aoc` column - `alias_visible`, only when the
+principal holds such lists, read in C++: `catalog_lists` / `alias_object_lists`; spec 145: of the roles whose caps chain
+admits `select`, else - write-only - of every role), and an object a relation names under the alias path is the
+relation's (since spec 158 a mask keeps its column's type - spec 144's path typing is gone); positions close up per
+object where a list narrowed; a separators-only list narrows nothing; `KeepItemNames` leaves an item with an expanding
+star (`* LIKE`, `COLUMNS()` inside an expression; not `count(t.*)`) to duckdb. Test `acl_listing_read_parity.test`.
+
+**Spec 147 — a big virtual catalog** (partly built: the write side - the catalog grant's probe per chunk, a physical
+name looked up, a folded key column - is its PR 2, not built) (bench `test/bench/catalog_scale.py`: 10,000 tables /
+views / table functions, 1,000 roles; build its catalog grants BEFORE the objects - each RLS grant probes every
+relation). The read side: `KnownRoles` cached per policy version (`known_roles_cache`; a gateway statement asked per
+claimed role); the functions listing - `ResolveFunctions` (256 stored keys a query, `FunctionPolicyFrom` =
+ResolveFunction's per-row step, never written to the per-name cache), rows from `acl_principal_function_rows(roles,
+quack_door, columns)` (never set, 2,048 a chunk, oids by `Hash<string_t>` as `OidOf` writes them), `NarrowedColumns`
+from `TablePolicy::granted_items` (no DESCRIBE but for a mask that reads a column, once per shape), `callable_cache` per
+role set + version, `VisibleFunctions` grouped before its per-function reads; the relation listings - `objects` by a
+semi-join, `greaders` / `glists` instead of per-role self-joins, `PrincipalCapsLevels` leaves out a caps-chain level the
+roles hold no row of. Test `acl_catalog_scale.test`.

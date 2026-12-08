@@ -1,6 +1,6 @@
 # Spec 138: the source gate judges what a body names, by catalog entry
 
-- **Status**: accepted (the owner, 2026-10-19: «138 да»; Q1 extended to views; first moved after the release, then
+- **Status**: implemented (2026-10-19, #241; accepted by the owner, 2026-10-19: «138 да»; Q1 extended to views; first moved after the release, then
   «давай уже разберемся до конца и если уже почти все сделали то давай» - done before it, kept proportionate: in the
   main scenario one policy admin builds every catalog, and the source gate judges only catalog admins)
 - **Date**: 2026-10-19

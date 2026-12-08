@@ -1,6 +1,7 @@
 # Spec 118: node and cluster management - operate / cluster, drift, the physical tree
 
-- **Status**: accepted (by the owner 2026-10-10); **118.1, 118.2 and 118.3 implemented** (see *As built*); aligned after the comparison with Trino, Snowflake, Databricks UC,
+- **Status**: implemented - 118.1, 118.2 and 118.3 (2026-10-10, #200 / #201 / #202; see *As built*; accepted by the owner
+  2026-10-10); aligned after the comparison with Trino, Snowflake, Databricks UC,
   ClickHouse, PostgreSQL, SQL Server - design/079 App. A)
 - **Date**: 2026-10-10
 - **Author**: Claude (design/079 with the owner)

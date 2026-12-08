@@ -1,6 +1,7 @@
 # Spec 107: lineage - what the node defines and what it writes, as facts for OpenLineage
 
-- **Status**: accepted (2026-10-08, the owner)
+- **Status**: implemented (2026-10-08, #188; accepted by the owner the same day) - what it left is *As built*'s "Not
+  yet"
 - **Date**: 2026-10-08
 - **Author**: owner + Claude
 - **Follows**: the owner's discussion of 2026-10-08 (design/021-lineage, local). The specs it builds on:
