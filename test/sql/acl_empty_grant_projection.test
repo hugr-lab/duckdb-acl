@@ -27,7 +27,13 @@ statement ok
 SELECT acl_use_db('store', 'acl', true);
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE r; CREATE ROLE o;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN CREATE ROLE o;
 
 # `narrow` declares k and b, `wide` declares id
 statement ok
@@ -51,7 +57,10 @@ ACL ADMIN GRANT TABLE c.wide TO ROLE r COLUMNS (* EXCLUDE (id));
 the grant's COLUMNS leaves no column of "wide"
 
 statement ok
-ACL ADMIN GRANT TABLE c.narrow TO ROLE r COLUMNS (k); GRANT TABLE c.wide TO ROLE r COLUMNS (id);
+ACL ADMIN GRANT TABLE c.narrow TO ROLE r COLUMNS (k);
+
+statement ok
+ACL ADMIN GRANT TABLE c.wide TO ROLE r COLUMNS (id);
 
 # the object's list changes under the grant: nothing re-judges the grant, and the read must not widen
 statement ok
@@ -78,7 +87,10 @@ statement ok
 ACL ADMIN CREATE VIRTUAL TABLE c.ren AS phys.main.t COLUMNS (id AS i, b AS k);
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE r MAIN RLS 'id > 0'; GRANT TABLE c.ren TO ROLE r COLUMNS (i);
+ACL ADMIN GRANT CATALOG c TO ROLE r MAIN RLS 'id > 0';
+
+statement ok
+ACL ADMIN GRANT TABLE c.ren TO ROLE r COLUMNS (i);
 
 statement ok
 ACL ADMIN ALTER VIRTUAL TABLE c.ren SET COLUMNS (id AS i2, b AS k);
@@ -103,7 +115,10 @@ statement ok
 ACL ADMIN CREATE VIRTUAL TABLE c.g AS phys.main.t COLUMNS (id, b);
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE o MAIN; GRANT TABLE c.g TO ROLE o COLUMNS (id) RLS (id > 0);
+ACL ADMIN GRANT CATALOG c TO ROLE o MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.g TO ROLE o COLUMNS (id) RLS (id > 0);
 
 query I
 ACL ROLE "o" SELECT * FROM g;
@@ -130,10 +145,16 @@ ACL ROLE "o" SELECT * FROM g;
 # a writable object (a rename-only list, no RLS) whose grants leave no column: every column set of a write was empty,
 # which read as "no column policy" - the whole physical row written, read in WHERE and returned. No write at all now
 statement ok
-ACL ADMIN CREATE ROLE wr; CREATE VIRTUAL TABLE c.w AS phys.main.t COLUMNS (b AS k);
+ACL ADMIN CREATE ROLE wr;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE wr MAIN; GRANT TABLE c.w TO ROLE wr COLUMNS (k);
+ACL ADMIN CREATE VIRTUAL TABLE c.w AS phys.main.t COLUMNS (b AS k);
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE wr MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.w TO ROLE wr COLUMNS (k);
 
 statement ok
 ACL ADMIN ALTER VIRTUAL TABLE c.w SET COLUMNS (b AS k2);
@@ -199,10 +220,16 @@ statement ok
 INSERT INTO phys.main.pt VALUES (1, 'secret', 2);
 
 statement ok
-ACL ADMIN CREATE ROLE ix; CREATE VIRTUAL TABLE c.p AS phys.main.pt;
+ACL ADMIN CREATE ROLE ix;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE ix MAIN RLS 'id > 0'; GRANT TABLE c.p TO ROLE ix COLUMNS (b);
+ACL ADMIN CREATE VIRTUAL TABLE c.p AS phys.main.pt;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE ix MAIN RLS 'id > 0';
+
+statement ok
+ACL ADMIN GRANT TABLE c.p TO ROLE ix COLUMNS (b);
 
 statement ok
 ALTER TABLE phys.main.pt DROP COLUMN b;
@@ -229,7 +256,10 @@ statement ok
 CREATE TABLE phys.main.d (id INTEGER, old INTEGER);
 
 statement ok
-ACL ADMIN CREATE ROLE dr; CREATE VIRTUAL TABLE c.dt AS phys.main.d COLUMNS (id AS i, old);
+ACL ADMIN CREATE ROLE dr;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.dt AS phys.main.d COLUMNS (id AS i, old);
 
 statement ok
 ACL ADMIN GRANT TABLE c.dt TO ROLE dr COLUMNS (old);
@@ -270,10 +300,19 @@ SELECT acl_define_issuer('test/idp/rs', '{"url": "test/idp/rs", "client": {"audi
 # the token carries analyst (insert) and auditor (update, its list left with nothing of kp once the source lost the
 # column it names)
 statement ok
-ACL ADMIN CREATE ROLE analyst; CREATE ROLE auditor; ADD TABLE phys.main.k AS c.kp;
+ACL ADMIN CREATE ROLE analyst;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (insert) MAIN; GRANT CATALOG c TO ROLE auditor WITH (update) MAIN;
+ACL ADMIN CREATE ROLE auditor;
+
+statement ok
+ACL ADMIN ADD TABLE phys.main.k AS c.kp;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (insert) MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE auditor WITH (update) MAIN;
 
 statement ok
 ACL ADMIN GRANT TABLE c.kp TO ROLE auditor COLUMNS (b);
@@ -302,10 +341,19 @@ statement ok
 CREATE TABLE phys.main.m (id INTEGER, old INTEGER, ssn VARCHAR, b INTEGER);
 
 statement ok
-ACL ADMIN CREATE ROLE mr; CREATE VIRTUAL TABLE c.only AS phys.main.m COLUMNS (old); CREATE VIRTUAL TABLE c.mk AS phys.main.m COLUMNS (id AS i, old, b);
+ACL ADMIN CREATE ROLE mr;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE mr MAIN; GRANT TABLE c.mk TO ROLE mr COLUMNS (old) MASK (old AS 0) RLS (id > 0);
+ACL ADMIN CREATE VIRTUAL TABLE c.only AS phys.main.m COLUMNS (old);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.mk AS phys.main.m COLUMNS (id AS i, old, b);
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE mr MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.mk TO ROLE mr COLUMNS (old) MASK (old AS 0) RLS (id > 0);
 
 statement ok
 ALTER TABLE phys.main.m DROP COLUMN old;
@@ -335,7 +383,13 @@ statement ok
 CREATE TABLE phys.main.f (id INTEGER, flag INTEGER);
 
 statement ok
-ACL ADMIN CREATE ROLE er; CREATE VIRTUAL TABLE c.ft AS phys.main.f COLUMNS (id, flag); GRANT TABLE c.ft TO ROLE er RLS (flag > 0);
+ACL ADMIN CREATE ROLE er;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.ft AS phys.main.f COLUMNS (id, flag);
+
+statement ok
+ACL ADMIN GRANT TABLE c.ft TO ROLE er RLS (flag > 0);
 
 statement ok
 ALTER TABLE phys.main.f DROP COLUMN flag;

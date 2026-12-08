@@ -7,9 +7,8 @@ make                 # build duckdb + the extension (from the repo root)
 test/harness/run.sh  # loads the built extension and runs demo.sql
 ```
 
-`demo.sql` attaches a physical database, registers policy via the admin stub functions, enables the
-parser override (`SET allow_parser_override_extension='fallback'`), and then runs `ACL ROLE` / `ACL
-TOKEN` queries that show:
+`demo.sql` attaches a physical database, registers policy via the admin stub functions, and then runs `ACL ROLE` /
+`ACL TOKEN` queries - one statement each, read by acl's grammar (spec 200) - that show:
 
 - row-level security and column masking on a read-only relation,
 - denial of a direct physical name and of a data-reading function,

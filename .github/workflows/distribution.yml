@@ -60,8 +60,7 @@ jobs:
       # WASM is out (owner's decision 2026-09-14, superseding specs/045): the extension builds there,
       # but what it would enforce is nothing. The model needs a boundary the query's author cannot
       # cross - a gateway process, or a door - and a browser tab has none: the page composes the
-      # prefix itself, and can equally not load acl or set `allow_parser_override_extension` to
-      # DEFAULT. Both doors are absent there anyway (Arrow carries `"platform": "!wasm32"`, and the
+      # prefix itself, and can equally not load acl or switch its grammar off. Both doors are absent there anyway (Arrow carries `"platform": "!wasm32"`, and the
       # embedded quack server has nothing to listen on), so the artifact would be a rewriter with no
       # boundary behind it - an invitation to a use that cannot be secure. The virtual catalog as a
       # convenience layer in a browser is a real but unrequested idea; design/BACKLOG.md holds it.

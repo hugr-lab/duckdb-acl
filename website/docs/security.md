@@ -32,24 +32,29 @@ for one statement each. A binding is never changed nor cleared (`acl_bind_role` 
 refused under any prefix), so the class of a forged prefix on such a connection is gone, not guarded.
 What DuckDB parses while a statement runs (a type string, a column list) is its own, never a statement.
 
-**The prefix is read by a grammar rule (spec 150).** The prefix's head - the principal, the markers (`TRACE`, `PARENT`,
-`LINEAGE …`) and the client's `ACL` / `ACL NATIVE` - is read by a rule of DuckDB's own PEG parser, with DuckDB's
-tokenizer: no hand scanner reads the prefix, so there is no second reading of where it ends. The management statements
-are rules too, and so are a linked module's (hugr-node's `CLUSTER`), on the same tokens; a statement no rule reads is
-refused, never read by hand (the lists inside a statement - REQUIRE, ATTRIBUTES, a column list, limits - are still split
-by a scanner of ours until they become rules too). The rest of the statement is then parsed as its own text the way its mode parses it - a
-query by DuckDB's parser with the connection's grammar extensions, `ACL NATIVE` as DuckDB's own SQL, management by
-the management rules. Each value in the head is
-one quoted literal written plainly (`'…'` or `"…"`, never empty): a string the tokenizer would join across a line break
-(`'ana'` then `'lyst'` on the next line) is refused, so a client writing after a gateway's prefix cannot finish the
-principal's name. Comments among the markers are comments. The rules are also registered as the grammar extension
-`acl`, for completion only: `SET active_grammar_extensions = ['acl']` makes the CLI offer `ACL`, the kinds and the
-statements after them; a prefixed text that reaches DuckDB's own parser with that grammar on - the override turned off -
-is refused at bind, never run. A prefix on a `CONNECT`-ed connection or under a dialect is refused. An error in the
-statement is drawn against the statement, never under the prefix - a token or a session handle is not echoed back.
+**The prefix is a statement of acl's grammar (specs 150, 200).** Every connection parses with the grammar extension
+`acl` (switched on as it opens, and again after a statement that cleared it): `ACL <principal> <markers> [ACL [NATIVE]]
+<statement>` is one top-level statement of DuckDB's PEG parser, on DuckDB's tokenizer - no hand scanner reads where the
+prefix or its statement ends. **A prefix covers one statement, the last of its text**: a text holding another statement
+after it is refused whole, before any of it runs - the statement after it would run as whoever runs the text. What the
+prefix stands before is read by rules too - a query by DuckDB's own statement rules (the connection's grammar extensions
+included), `ACL NATIVE` as DuckDB's SQL, management by the management rules (a linked module's - hugr-node's `CLUSTER` -
+among them); one no rule reads is read by DuckDB's parser as its own text, so it is refused in its own words, never
+handed to another extension's parser with the prefix in front. Each value in the head is one quoted literal written
+plainly (`'…'` or `"…"`, never empty): a string the tokenizer would join across a line break (`'ana'` then `'lyst'` on
+the next line) is refused, so a client writing after a gateway's prefix cannot finish the principal's name. A prefix
+inside a prefixed statement is no second principal (DuckDB's syntax error, or `one ACL prefix per statement`). Under a
+dialect or on a `CONNECT`-ed connection the grammar is the owner's, and a prefix is its syntax error.
 
-**The rewrite happens before bind.** The extension is a `parser_override`: it rewrites the parsed
-AST and "returns real `SQLStatement`s to the normal execution path" (spec 001). Enforcement is
+**What an error shows.** DuckDB draws an error under the statement's text, its prefix included; on the lines a token or
+a session handle stands on the location is cut (`LINE n: …` and its caret), so neither is echoed back. Two classes
+DuckDB refuses before any statement is read, drawn under the whole text: bytes that are not UTF-8 and a text its
+tokenizer refuses (an unclosed literal, comment or quoted name, `""`). The doors write no prefix into a text (their
+connections are bound), and `acl_session_sql` refuses such a text before it composes the prefix; a gateway composing a
+prefix itself checks the client's text first.
+
+**The rewrite happens before bind.** The prefixed statement is decided where DuckDB's parser reads it (spec 200): the
+parsed AST is rewritten and "returns real `SQLStatement`s to the normal execution path" (spec 001). Enforcement is
 structural, not a filter: "a denied column is absent from the safe subquery, so the binder rejects
 it; RLS claim values are baked as constants (pool-safe, no session state)". Two replacement forms
 exist - **RENAME** (virtual name to physical name in place, writable) and **SUBQUERY** (a wrapped
@@ -66,10 +71,9 @@ picks per object.
   (`src/acl_rewriter.cpp`): an AST form the rewriter does not enumerate is refused, which is what
   makes a co-loaded extension's opaque `ExtensionStatement` refused under the prefix (spec 067).
 - Denials are **thrown, never returned**: "Refusals are security output; they do not get a channel
-  a neighbour can mute" (spec 017). The extension sets `allow_parser_override_extension='STRICT'`
-  on load unless a value was set explicitly before loading; at `DEFAULT` "no `ACL …` statement
-  parses" - loud, not silent - and `acl_use_db` / `acl_use_functions` refuse to configure a policy
-  that cannot be enforced (spec 017).
+  a neighbour can mute" (spec 017) - and never as a parse error DuckDB could offer to another extension's parser.
+  A connection whose owner cleared its grammar extensions gets `acl` back for its next statement; one that reads no
+  prefix (a dialect) makes a prefixed text a syntax error - loud, not silent.
 
 **The golden rule.** "The rewriter adds **no query parameters** - a user's `$1`/`?` is the only
 parameter and binds normally" (spec 001). User-supplied values "are inserted as AST nodes (no text
@@ -391,11 +395,11 @@ spec 040 addendum for `acl_jwt_clock_skew`).
 
 `RefuseUnlessServable` (`src/acl_door_common.cpp`) refuses to open either door when: no policy
 source is configured; `acl_allow_anonymous_admin` is on ("a served client could administer the ACL
-with a bare `ACL ADMIN`"); the parser override is not `STRICT` ("a served statement that failed to
-parse as ACL would fall through to plain SQL"); or there is no TLS certificate and the address is
+with a bare `ACL ADMIN`"); or there is no TLS certificate and the address is
 not loopback ("without a TLS certificate the door serves in the clear, so it binds only localhost").
-Only the last is lifted by a certificate or by quack's explicit `mode := 'plain'`; "the three above
-stand regardless". The quack door additionally demands a server token ("a default-configured quack
+Only the last is lifted by a certificate or by quack's explicit `mode := 'plain'`; the two above
+stand regardless. A served connection is bound to its session and parses with `acl_bound`: what acl did not decide
+on it is refused before it is planned (spec 200). The quack door additionally demands a server token ("a default-configured quack
 accepts whatever a caller sends, and this is the outer fence around that") and refuses `plain` mode
 combined with a certificate. Both doors require cert **and** key together.
 
@@ -490,8 +494,8 @@ combined with a certificate. Both doors require cert **and** key together.
 
 ### Audit (spec 069)
 
-Every decision is an event emitted **after** it is made, off the decision path: the parser override
-emits one per statement it decides (or one for the refusal that ended the batch), the store one per
+Every decision is an event emitted **after** it is made, off the decision path: acl's grammar
+emits one per statement it decides (or one for its refusal), the store one per
 session opened / closed / refused, the doors one per ingest completed, ticket, and password handshake,
 the catalog backend one per reload, write and source error. An event never carries a claim value, a
 session handle, or statement text - the subject and roles, the session's ops id, and the statement
@@ -876,12 +880,13 @@ Before a node serves anyone:
 
 - [ ] Nothing but the gateway or the doors can open a connection to the DuckDB instance. Every
       unprefixed statement is unrestricted; this is the perimeter.
-- [ ] `allow_parser_override_extension` is `STRICT` (set on load; verify nobody set it before
-      loading, and nobody runs `SET GLOBAL … = 'DEFAULT'`).
-- [ ] A gateway validates a client's text as UTF-8 before it composes the prefix: DuckDB checks the
-      whole text before any extension sees it and draws that error under the whole text, the
-      prefix - a token - included (spec 150). The doors are not exposed: Flight and quack refuse
-      such bytes before they compose.
+- [ ] `current_setting('active_grammar_extensions')` lists `acl` on a gateway's connection (it is put there as the
+      connection opens); `allow_parser_override_extension` stays `DEFAULT`, so no other extension's parser override
+      reads a text before acl's grammar.
+- [ ] A gateway checks a client's text before it composes the prefix - valid UTF-8, one statement, accepted by DuckDB's
+      tokenizer: DuckDB refuses either kind of text before any extension sees it and draws that error under the whole
+      text, the prefix - a token - included (specs 150, 200). `acl_session_sql` makes the tokenizer's check itself; the
+      doors write no prefix into a text.
 - [ ] A policy catalog is configured (`acl_use_db`); memory mode is the dev stub.
 - [ ] `acl_allow_anonymous_admin` is **off** once the first `passthrough` admin exists; the doors
       refuse to open while it is on.

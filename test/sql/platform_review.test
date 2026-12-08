@@ -378,43 +378,75 @@ ACL ROLE "pol" ALTER ISSUER 'TEST/IDP/D' SET AUDIENCES ('api://any');
 ----
 <REGEX>:.*carries a mapping to "root".*
 
-# spec 152: a batch is judged with what it maps and grants itself - map then grant, grant then map
+# spec 152: a mapping and a manage grant to one role are judged together - map then grant, grant then map; one statement
+# each (spec 200), so the second is judged against what the first stored
 statement ok
-ACL ADMIN CREATE ROLE r_both; CREATE ROLE r_rev; CREATE ROLE r_map; CREATE ROLE r_grant;
+ACL ADMIN CREATE ROLE r_both;
+
+statement ok
+ACL ADMIN CREATE ROLE r_rev;
+
+statement ok
+ACL ADMIN CREATE ROLE r_map;
+
+statement ok
+ACL ADMIN CREATE ROLE r_grant;
+
+statement ok
+ACL ROLE "pol" MAP CLAIM 'x' FROM CLIENT pc TO ROLE r_both;
 
 statement error
-ACL ROLE "pol" MAP CLAIM 'x' FROM CLIENT pc TO ROLE r_both; GRANT CATALOG sales TO ROLE r_both WITH (select, manage);
+ACL ROLE "pol" GRANT CATALOG sales TO ROLE r_both WITH (select, manage);
 ----
-<REGEX>:.*"r_both" is given a catalog's manage by this batch, so mapping a claim to it.*
+<REGEX>:.*"r_both" is reached by a role mapping.*
+
+statement ok
+ACL ROLE "pol" GRANT CATALOG sales TO ROLE r_rev WITH (select, manage);
 
 statement error
-ACL ROLE "pol" GRANT CATALOG sales TO ROLE r_rev WITH (select, manage); MAP CLAIM 'y' FROM CLIENT pc TO ROLE r_rev;
+ACL ROLE "pol" MAP CLAIM 'y' FROM CLIENT pc TO ROLE r_rev;
 ----
-<REGEX>:.*"r_rev" is reached by a role mapping.*
+<REGEX>:.*"r_rev" holds administration, so mapping a claim to it.*
+
+# ... and an altered grant: a mapped role is given no catalog's manage that way either
+statement ok
+ACL ROLE "pol" ALTER GRANT CATALOG sales TO ROLE reader SET CAPS '{"select": true}';
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE r_both WITH (select);
 
 statement error
-ACL ROLE "pol" ALTER GRANT CATALOG sales TO ROLE reader SET CAPS '{"select": true}'; MAP CLAIM 'z' FROM CLIENT pc TO ROLE r_rev; ALTER GRANT CATALOG sales TO ROLE r_rev SET CAPS '{"manage": true}';
+ACL ROLE "pol" ALTER GRANT CATALOG sales TO ROLE r_both SET CAPS '{"manage": true}';
 ----
-<REGEX>:.*"r_rev" is given a catalog's manage by this batch.*
+<REGEX>:.*"r_both" is reached by a role mapping.*
 
 query I
 SELECT count(*) FROM acl_role_mappings() WHERE role IN ('r_both', 'r_rev');
 ----
-0
+1
 
-# a mapping and a manage grant to different roles stay one batch
+# a mapping and a manage grant to different roles
 statement ok
-ACL ROLE "pol" MAP CLAIM 'm' FROM CLIENT pc TO ROLE r_map; GRANT CATALOG sales TO ROLE r_grant WITH (select, manage);
+ACL ROLE "pol" MAP CLAIM 'm' FROM CLIENT pc TO ROLE r_map;
+
+statement ok
+ACL ROLE "pol" GRANT CATALOG sales TO ROLE r_grant WITH (select, manage);
 
 # ... and a mapping with a grant that is no manage, to one role
 statement ok
-ACL ROLE "pol" MAP CLAIM 'n' FROM CLIENT pc TO ROLE r_map; GRANT CATALOG sales TO ROLE r_map WITH (select);
+ACL ROLE "pol" MAP CLAIM 'n' FROM CLIENT pc TO ROLE r_map;
 
-# the calls' batch is judged the same
+statement ok
+ACL ROLE "pol" GRANT CATALOG sales TO ROLE r_map WITH (select);
+
+# the calls are judged the same
+statement ok
+ACL ROLE "pol" SELECT platform.map_role('client', 'pc', 'group', 'c1', 'r_both');
+
 statement error
-ACL ROLE "pol" SELECT platform.map_role('client', 'pc', 'group', 'c1', 'r_both'); SELECT platform.grant_catalog('r_both', 'sales', '{"manage": true}');
+ACL ROLE "pol" SELECT platform.grant_catalog('r_both', 'sales', '{"manage": true}');
 ----
-<REGEX>:.*"r_both" is given a catalog's manage by this batch.*
+<REGEX>:.*"r_both" is reached by a role mapping.*
 
 # a name in another case with nothing privileged behind it is changed as before
 statement ok
@@ -612,12 +644,12 @@ t2	tenant
 statement error
 ACL ADMIN CREATE ROLE b1; ACL ADMIN CREATE ROLE b2;
 ----
-<REGEX>:.*one ACL prefix per batch.*
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 statement error
 ACL ROLE "pol" CREATE ROLE b1; ACL ROLE "pol" CREATE ROLE b2;
 ----
-<REGEX>:.*one ACL prefix per batch.*
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 # --- the grammar and the call, audited alike ----------------------------------------------------------------
 

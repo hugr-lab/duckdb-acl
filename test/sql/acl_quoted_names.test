@@ -1151,7 +1151,10 @@ SELECT repair FROM acl_check_catalog('c') WHERE problem = 'case_sibling' AND det
 DROP VIRTUAL TABLE c."Raw Data".MOVER; ALTER VIRTUAL SCHEMA c."Raw Data" REFRESH  -- or rename the source object
 
 statement ok
-ACL ADMIN DROP VIRTUAL TABLE c."Raw Data".MOVER; ALTER VIRTUAL SCHEMA c."Raw Data" REFRESH;
+ACL ADMIN DROP VIRTUAL TABLE c."Raw Data".MOVER;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL SCHEMA c."Raw Data" REFRESH;
 
 query I
 ACL ROLE "r" SELECT i FROM c."Raw Data".mover;

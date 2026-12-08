@@ -1,4 +1,6 @@
 #include "acl_admin_functions.hpp"
+#include "duckdb/parser/peg/compiled_grammar.hpp"
+#include "duckdb/parser/peg/tokenizer/parser_tokenizer.hpp"
 #include "acl_binding.hpp"
 #include "acl_profile.hpp"
 #include "acl_mgmt_answer.hpp"
@@ -82,23 +84,8 @@ string CapsCsvToJson(const vector<string> &caps) {
 //===--------------------------------------------------------------------===//
 
 //! acl_use_db(db_name [, schema [, init]]): switch the store to the catalog backend reading policy
-//! Configuring a policy that cannot be enforced is worth saying out loud. The extension turns the
-//! override on when it loads, so this fires when something turned it off again - and it fires here,
-//! in the admin functions, because they are the only acl_* path duckdb still runs in that state (an
-//! `ACL …` statement does not even parse).
-void RequireEnforcementEnabled(PolicyStore &store) {
-	auto mode = store.ParserOverrideMode();
-	if (!StringUtil::CIEquals(mode, "DEFAULT")) {
-		return;
-	}
-	throw BinderException("acl: allow_parser_override_extension is DEFAULT, so no `ACL …` statement is parsed and "
-	                      "nothing is enforced - SET GLOBAL allow_parser_override_extension='STRICT' before "
-	                      "configuring a policy");
-}
-
 //! from the ATTACHed database; init=true creates/migrates the managed schema first.
 void AclUseDbFunc(DataChunk &args, ExpressionState &state, Vector &result) {
-	RequireEnforcementEnabled(StoreOf(state));
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto db_name = RequiredArg(args, 0, row, "acl_use_db", "database name");
 		auto schema = OptionalArg(args, 1, row, "acl");
@@ -115,7 +102,6 @@ void AclUseDbFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 //! acl_use_functions(slot_map_json): switch the store to the function-driver policy source - the
 //! contract slots name registered table functions; arguments carry the selection keys (spec 008)
 void AclUseFunctionsFunc(DataChunk &args, ExpressionState &state, Vector &result) {
-	RequireEnforcementEnabled(StoreOf(state));
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto map_json = RequiredArg(args, 0, row, "acl_use_functions", "slot map");
 		StoreOf(state).EnableFunctions(DbOf(state), map_json);
@@ -2233,6 +2219,20 @@ void AclSessionOpenFunc(DataChunk &args, ExpressionState &state, Vector &result)
 	}
 }
 
+//! spec 200 stage 4b: a text duckdb's tokenizer refuses (an unclosed literal, comment or quoted name, `""`) is refused
+//! before it is composed, its error drawn against the caller's text: behind the prefix, duckdb refuses the whole text
+//! before any statement of it is read and draws the error under it - the session handle included
+void RequireTokenizes(const string &sql) {
+	try {
+		ParserTokenizerBehavior behavior(sql);
+		CompiledGrammar::DefaultGrammar()->GetTokenizer().TokenizeInput(behavior);
+	} catch (ParserException &ex) {
+		ErrorData error(ex);
+		error.AddErrorLocation(sql);
+		throw ParserException(error.ExtraInfo(), error.RawMessage());
+	}
+}
+
 //! acl_session_sql(handle, sql): the statement to run, with the session's prefix in front of it.
 //! NULL when the session is not usable, which is the whole of a door's decision.
 void AclSessionSqlFunc(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -2240,6 +2240,7 @@ void AclSessionSqlFunc(DataChunk &args, ExpressionState &state, Vector &result) 
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto handle = RequiredArg(args, 0, row, "acl_session_sql", "handle");
 		auto sql = RequiredArg(args, 1, row, "acl_session_sql", "sql");
+		RequireTokenizes(sql);
 		// SessionSql, not SessionPrincipal: the latter erases a dead session on read, which would
 		// leave the follow-up acl_session_reason nothing to report but "unknown" (spec 054). SessionSql
 		// composes for a live session (bumping it) and returns "" for a dead one without erasing it.

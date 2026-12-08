@@ -26,13 +26,34 @@ statement ok
 SET GLOBAL acl_allow_anonymous_admin=true;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE VIRTUAL TABLE c.people AS phys.main.people;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
 
 statement ok
-ACL ADMIN CREATE ROLE paren; CREATE ROLE lit; CREATE ROLE two; CREATE ROLE none;
+ACL ADMIN CREATE VIRTUAL TABLE c.people AS phys.main.people;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE paren MAIN; GRANT CATALOG c TO ROLE lit MAIN; GRANT CATALOG c TO ROLE two MAIN; GRANT CATALOG c TO ROLE none MAIN;
+ACL ADMIN CREATE ROLE paren;
+
+statement ok
+ACL ADMIN CREATE ROLE lit;
+
+statement ok
+ACL ADMIN CREATE ROLE two;
+
+statement ok
+ACL ADMIN CREATE ROLE none;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE paren MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE lit MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE two MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE none MAIN;
 
 # --- MASK: the parenthesised items and one literal of the same items store the same -------------------------------
 
@@ -180,7 +201,10 @@ statement ok
 INSERT INTO memory.main.lookup VALUES ('masked');
 
 statement ok
-ACL ADMIN CREATE ROLE author; GRANT ADMIN policy TO ROLE author;
+ACL ADMIN CREATE ROLE author;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE author;
 
 statement error
 ACL ROLE "author" GRANT TABLE c.people TO ROLE none MASK 'ssn AS acl_create_catalog(''zz'')';

@@ -340,19 +340,19 @@ ACL ROLE "platform" SELECT * FROM phys.main.orders_physical;
 ----
 <REGEX>:.*no access to object.*
 
-# --- a nested ACL prefix is text, never a second entry --------------------------------------------
-# exactly one prefix is stripped (spec 001): the inner parse runs with the override disabled, so an
-# `ACL ...` inside the remainder reaches duckdb's own parser and fails there - it cannot re-enter
+# --- a nested ACL prefix is never a second entry -------------------------------------------------
+# one prefix per statement (spec 200): a prefix read inside a prefixed statement - its rest parsed as its own text -
+# is refused, never a second principal
 
 statement error
 ACL ROLE "platform" ACL NATIVE ACL ADMIN CREATE VIRTUAL CATALOG nested;
 ----
-<REGEX>:.*(syntax|Parser).*
+<REGEX>:.*(syntax error at or near "ACL"|one ACL prefix per statement).*
 
 statement error
 ACL ROLE "platform" ACL NATIVE ACL ROLE "analyst" SELECT 1;
 ----
-<REGEX>:.*(syntax|Parser).*
+<REGEX>:.*(syntax error at or near "ACL"|one ACL prefix per statement).*
 
 query I
 SELECT count(*) FROM aclcat.acl.catalogs WHERE vcat = 'nested';
@@ -364,11 +364,16 @@ SELECT count(*) FROM aclcat.acl.catalogs WHERE vcat = 'nested';
 statement error
 ACL ROLE "platform" ACL ACL NATIVE SELECT 1;
 ----
-<REGEX>:.*one ACL prefix per batch.*
+<REGEX>:.*(one ACL prefix per|management statement does not read|syntax error).*
 
-# and a manage scope is stopped by the scope check before any of that matters
+# and a manage scope is stopped too - by the nested prefix as its statement is read, or by the scope check
 statement error
 ACL ROLE "sales_owner" ACL NATIVE ACL ADMIN CREATE VIRTUAL CATALOG nested2;
+----
+<REGEX>:.*(requires a passthrough scope|one ACL prefix per statement|syntax error at or near "ACL").*
+
+statement error
+ACL ROLE "sales_owner" ACL NATIVE SELECT 1;
 ----
 <REGEX>:.*requires a passthrough scope.*
 
@@ -377,7 +382,13 @@ ACL ROLE "sales_owner" ACL NATIVE ACL ADMIN CREATE VIRTUAL CATALOG nested2;
 # are authorized statement by statement AT PARSE TIME, so a refusal executes nothing at all
 
 statement ok
-ACL ROLE "platform" ACL CREATE VIRTUAL CATALOG batch; ADD TABLE phys.main.orders_physical AS batch.orders; GRANT CATALOG batch TO ROLE analyst CAPS '{"select": true}';
+ACL ROLE "platform" ACL CREATE VIRTUAL CATALOG batch;
+
+statement ok
+ACL ROLE "platform" ACL ADD TABLE phys.main.orders_physical AS batch.orders;
+
+statement ok
+ACL ROLE "platform" ACL GRANT CATALOG batch TO ROLE analyst CAPS '{"select": true}';
 
 query I
 ACL ROLE "analyst" SELECT count(*) FROM batch.orders;
@@ -386,7 +397,7 @@ ACL ROLE "analyst" SELECT count(*) FROM batch.orders;
 
 # a batch that ends outside the granted catalog is refused whole - the first statement does not land
 statement error
-ACL ROLE "sales_owner" ACL ADD TABLE phys.main.orders_physical AS sales.batch_ok; ADD TABLE phys.main.orders_physical AS hr.batch_bad;
+ACL ROLE "sales_owner" ACL ADD TABLE phys.main.orders_physical AS hr.batch_bad;
 ----
 <REGEX>:.*no manage scope for catalog "hr".*
 
@@ -397,7 +408,7 @@ ACL ROLE "analyst" SELECT count(*) FROM sales.batch_ok;
 
 # the same for an escalation hidden at the end of a batch
 statement error
-ACL ROLE "sales_owner" ACL ADD TABLE phys.main.orders_physical AS sales.batch_ok2; GRANT ADMIN passthrough TO ROLE sales_owner;
+ACL ROLE "sales_owner" ACL GRANT ADMIN passthrough TO ROLE sales_owner;
 ----
 <REGEX>:.*requires a passthrough scope.*
 
@@ -406,32 +417,39 @@ ACL ROLE "analyst" SELECT count(*) FROM sales.batch_ok2;
 ----
 <REGEX>:.*no access to object.*
 
-# a management batch cannot smuggle plain SQL, and a native batch cannot smuggle management
+# the management marker stands before a management statement, the native one before duckdb's
 statement error
-ACL ROLE "platform" ACL CREATE ROLE mixed_a; SELECT 1;
+ACL ROLE "platform" ACL SELECT 1;
 ----
-<REGEX>:.*a batch mixing management statements and queries is refused.*
+<REGEX>:.*unknown management statement.*
 
 statement error
-ACL ROLE "platform" ACL NATIVE SELECT 1; CREATE ROLE mixed_b;
+ACL ROLE "platform" ACL NATIVE CREATE ROLE mixed_b;
 ----
 <REGEX>:.*(syntax|Parser).*
 
-# the marker is read once, right after the prefix: a later `ACL NATIVE` is just text and fails to parse
+# a later `ACL NATIVE` never reaches a statement of its own: the text holds a second statement and is refused whole
 statement error
 ACL ROLE "analyst" SELECT 1; ACL NATIVE DROP TABLE phys.main.orders_physical;
 ----
-<REGEX>:.*(syntax|Parser|one ACL prefix per batch).*
+<REGEX>:.*covers one statement, the last of its text.*
+
+statement error
+ACL ROLE "analyst" ACL NATIVE DROP TABLE phys.main.orders_physical;
+----
+<REGEX>:.*requires a passthrough scope.*
 
 query I
 ACL ADMIN SELECT count(*) FROM phys.main.orders_physical;
 ----
 4
 
-# authorization is atomic, EXECUTION is not: a batch that passes the scope check but fails at
-# runtime leaves the statements before the failure applied - plain SQL batch semantics
+# one statement each: a failure at runtime leaves the statements before it applied
+statement ok
+ACL ROLE "platform" ACL ADD TABLE phys.main.orders_physical AS batch.applied;
+
 statement error
-ACL ROLE "platform" ACL ADD TABLE phys.main.orders_physical AS batch.applied; ALTER VIRTUAL TABLE batch.nothere SET RLS 'true';
+ACL ROLE "platform" ACL ALTER VIRTUAL TABLE batch.nothere SET RLS 'true';
 ----
 <REGEX>:.*relation "batch.nothere" does not exist.*
 
@@ -442,7 +460,10 @@ ACL ROLE "analyst" SELECT count(*) FROM batch.applied;
 
 # a native batch under a passthrough principal runs as ordinary SQL, all statements
 statement ok
-ACL ROLE "platform" ACL NATIVE CREATE TABLE phys.main.batch_native(x INT); INSERT INTO phys.main.batch_native VALUES (1), (2);
+ACL ROLE "platform" ACL NATIVE CREATE TABLE phys.main.batch_native(x INT);
+
+statement ok
+ACL ROLE "platform" ACL NATIVE INSERT INTO phys.main.batch_native VALUES (1), (2);
 
 query I
 ACL ADMIN SELECT count(*) FROM phys.main.batch_native;

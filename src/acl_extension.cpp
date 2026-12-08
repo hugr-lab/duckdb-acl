@@ -35,14 +35,13 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
-// Role/token-scoped access control via a `parser_override` that rewrites the query AST before bind
-// (see specs/001-parser-override-ast-rewrite/spec.md).
+// Role/token-scoped access control by rewriting the query AST before bind (see
+// specs/001-parser-override-ast-rewrite/spec.md; since spec 200 our grammar on duckdb's parser, no override).
 //
-// A trusted gateway prepends `ACL ROLE "<role>"` / `ACL TOKEN '<token>'` / `ACL ADMIN` to every query.
-// The parser override (acl_parser_override.cpp, enabled with
-// `SET allow_parser_override_extension='fallback'`) recognizes that prefix, verifies the principal
-// offline, re-parses the remainder with the native parser, and rewrites the parsed AST in place
-// (acl_rewriter.cpp). The resolver (acl_policy.cpp) picks one of two replacement forms per relation:
+// A trusted gateway prepends `ACL ROLE "<role>"` / `ACL TOKEN '<token>'` / `ACL ADMIN` to a statement, or a door
+// binds its connection to the principal. Every connection parses with our grammar (acl_grammar.cpp): the prefixed
+// statement is decided where duckdb reads it (acl_parser_override.cpp) - the principal verified offline, the AST
+// rewritten in place (acl_rewriter.cpp). The resolver (acl_policy.cpp) picks one of two replacement forms per relation:
 //   * RENAME - swap a virtual name for its physical target in place (full path a.b.c -> pdb.psch.pobj);
 //     it stays a real table, so it is writable (INSERT/UPDATE/DELETE flow through). Used when the whole
 //     physical object is exposed as-is;
@@ -386,19 +385,6 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "that a token is refused rather than verified against keys of unknown age",
 	                          LogicalType::BIGINT, Value::BIGINT(3600), nullptr, SetScope::GLOBAL);
 
-	// Enforcement lives entirely behind the parser override, and duckdb skips every override while
-	// `allow_parser_override_extension` is at its default - so loading acl without it leaves the
-	// extension inert: policy can still be configured through the acl_* functions, but no `ACL …`
-	// statement parses. Turn it on here (duckpgq does the same), and pick STRICT: for us the two
-	// modes are identical - a denial is thrown, never returned - while a co-loaded extension that
-	// does use the error channel keeps its own parse errors under STRICT and loses them under
-	// FALLBACK. An explicit value set before load is left alone.
-	Value current;
-	if (!db.TryGetCurrentSetting("allow_parser_override_extension", current) || current.IsNull() ||
-	    StringUtil::CIEquals(current.ToString(), "DEFAULT")) {
-		Settings::Set<AllowParserOverrideExtensionSetting>(db, SetScope::GLOBAL, Value("STRICT"));
-	}
-
 	// one policy store per database instance, shared by the parser override and the admin functions
 	auto store = make_shared_ptr<acl::PolicyStore>();
 	// spec 190: the registries count what they keep in this instance's pool, from their first entry
@@ -406,7 +392,7 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	store->write_guards.pool.Attach(db);
 	acl::RegisterQuackOidcProvider(loader);   // spec 061: CREATE SECRET (TYPE quack, PROVIDER oidc, ...)
 	acl::RegisterIdentitySecretTypes(loader); // spec 095: the oidc_issuer / oidc_client secret types
-	acl::RegisterAclParser(config, store);
+	acl::RegisterAclParser(loader, store);
 	acl::RegisterAclIntrospection(loader, store);
 	acl::RegisterAclMaintenance(loader, store); // spec 039: acl_check_catalog / acl_repair_relation
 	// the platform part (the cluster profile, node groups, drift, the deployment, the cluster bundle - specs 093 /

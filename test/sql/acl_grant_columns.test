@@ -26,10 +26,34 @@ statement ok
 SET GLOBAL acl_allow_anonymous_admin = true;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE VIRTUAL TABLE c.t AS phys.main.t; CREATE ROLE a; CREATE ROLE h; CREATE ROLE x; CREATE ROLE w;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE a MAIN; GRANT CATALOG c TO ROLE h MAIN; GRANT CATALOG c TO ROLE x MAIN; GRANT CATALOG c TO ROLE w MAIN;
+ACL ADMIN CREATE VIRTUAL TABLE c.t AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE ROLE a;
+
+statement ok
+ACL ADMIN CREATE ROLE h;
+
+statement ok
+ACL ADMIN CREATE ROLE x;
+
+statement ok
+ACL ADMIN CREATE ROLE w;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE a MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE h MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE x MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE w MAIN;
 
 # --- the three forms and a mask ----------------------------------------------------------------------------------
 
@@ -144,10 +168,34 @@ statement ok
 CREATE TABLE phys.main.r (id INTEGER, pub INTEGER, gone INTEGER);
 
 statement ok
-ACL ADMIN CREATE VIRTUAL TABLE c.r AS phys.main.r COLUMNS (id, pub, gone); CREATE ROLE e; CREATE ROLE o; CREATE ROLE p;
+ACL ADMIN CREATE VIRTUAL TABLE c.r AS phys.main.r COLUMNS (id, pub, gone);
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE e MAIN; GRANT TABLE c.r TO ROLE e COLUMNS (* EXCLUDE (gone)); GRANT CATALOG c TO ROLE o MAIN; GRANT TABLE c.r TO ROLE o COLUMNS (gone); GRANT CATALOG c TO ROLE p MAIN; GRANT TABLE c.r TO ROLE p COLUMNS (id, gone) MASK (gone AS 0);
+ACL ADMIN CREATE ROLE e;
+
+statement ok
+ACL ADMIN CREATE ROLE o;
+
+statement ok
+ACL ADMIN CREATE ROLE p;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE e MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.r TO ROLE e COLUMNS (* EXCLUDE (gone));
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE o MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.r TO ROLE o COLUMNS (gone);
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE p MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.r TO ROLE p COLUMNS (id, gone) MASK (gone AS 0);
 
 statement ok
 ALTER TABLE phys.main.r DROP COLUMN gone;

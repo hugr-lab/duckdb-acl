@@ -29,7 +29,16 @@ statement ok
 SET GLOBAL acl_allow_anonymous_admin = true;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE VIRTUAL TABLE c.t AS phys.main.t; CREATE ROLE r; GRANT CATALOG c TO ROLE r MAIN;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.t AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r MAIN;
 
 # a self reference
 statement error
@@ -77,7 +86,10 @@ no access to object "b"
 
 # through a principal's view: its author cannot create one (the name is resolved, and nothing answers it)
 statement ok
-ACL ADMIN CREATE VIRTUAL SCHEMA c.home FROM phys.main; GRANT SCHEMA c.home TO ROLE r WITH (select, create, drop);
+ACL ADMIN CREATE VIRTUAL SCHEMA c.home FROM phys.main;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.home TO ROLE r WITH (select, create, drop);
 
 statement error
 ACL ROLE "r" CREATE VIEW home.leak AS WITH b AS (SELECT * FROM b) SELECT * FROM b;

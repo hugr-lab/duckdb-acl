@@ -31,7 +31,10 @@ statement ok
 SELECT acl_use_db('store', 'acl', true);
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE r;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
 
 statement ok
 ACL ADMIN CREATE VIRTUAL TABLE c.t AS phys.main.t;
@@ -85,7 +88,10 @@ statement ok
 ACL ADMIN CREATE VIRTUAL SCALAR c.vd ALIAS OF pg_get_viewdef;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE r MAIN; GRANT OBJECT c.hs TO ROLE r RLS (id = 1);
+ACL ADMIN GRANT CATALOG c TO ROLE r MAIN;
+
+statement ok
+ACL ADMIN GRANT OBJECT c.hs TO ROLE r RLS (id = 1);
 
 # a name the caller does not have refuses: it never reaches the template's source
 statement error

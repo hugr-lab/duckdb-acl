@@ -362,7 +362,7 @@ ACL ROLE "pol" INSERT INTO platform.roles VALUES ('x', NULL);
 statement error
 ACL ROLE "pol" SELECT platform.create_role('x'); SELECT 1;
 ----
-<REGEX>:.*a batch mixing management statements and queries is refused.*
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 query T
 SELECT count(*) FROM store.acl.roles WHERE "role" IN ('x', 'a', 'b');
@@ -473,9 +473,14 @@ ACL ROLE "obs" SELECT platform.create_role('intruder');
 ----
 <REGEX>:.*the principal has no ACL administration scope.*
 
-# a refusal anywhere in a batch of calls runs none of them
+# a text of two calls runs none of them: a prefix covers one statement, the last of its text (spec 200)
 statement error
 ACL ROLE "cat" SELECT platform.add_relation('sales', 'batch1', 'phys.main.orders', '', ''); SELECT platform.create_role('intruder');
+----
+<REGEX>:.*covers one statement, the last of its text.*
+
+statement error
+ACL ROLE "cat" SELECT platform.create_role('intruder');
 ----
 <REGEX>:.*not catalog-specific.*
 
@@ -502,7 +507,10 @@ statement ok
 SET VARIABLE seq0 = (SELECT coalesce(max(seq), 0) FROM acl_audit_events());
 
 statement ok
-ACL ROLE "pol" SELECT platform.create_role('audited_a'); SELECT platform.create_role('audited_b');
+ACL ROLE "pol" SELECT platform.create_role('audited_a');
+
+statement ok
+ACL ROLE "pol" SELECT platform.create_role('audited_b');
 
 statement ok
 ACL ROLE "pol" ACL CREATE ROLE audited_c;

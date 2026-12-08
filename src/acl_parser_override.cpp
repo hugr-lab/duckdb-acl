@@ -24,13 +24,18 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/main/connection_manager.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/extension_callback_manager.hpp"
+#include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/parser/grammar_extension.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/peg/compiled_grammar.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/attach_statement.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/multi_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 
 #include <algorithm>
@@ -42,19 +47,8 @@ namespace {
 
 struct AclPrefix {
 	enum class Kind { NONE, ROLE, TOKEN, SESSION, ADMIN, INGEST };
-	//! What the remainder is, decided by the marker the CLIENT writes (the gateway only prepends the
-	//! principal, so the client itself asks for anything beyond an ordinary query):
-	//!   <sql>              -> QUERY:  rewritten inside the principal's virtual catalog
-	//!   ACL <mgmt>         -> MANAGE: an ACL management statement (needs a manage/passthrough scope)
-	//!   ACL NATIVE <sql>   -> NATIVE: plain SQL outside the virtual catalog (needs passthrough)
-	//! `ACL ADMIN ...` is the gateway's own anonymous form of the same thing - NATIVE unless it
-	//! carries a marker or a management statement.
-	enum class Mode { QUERY, MANAGE, NATIVE };
 	Kind kind = Kind::NONE;
-	Mode mode = Mode::QUERY;
-	bool marked = false; // an explicit `ACL [NATIVE]` marker was written
 	string value;
-	string rest;
 	//! The statement's trace (spec 069): `TRACE '<correlation id>'` / `PARENT '<traceparent>'`,
 	//! written after the principal by whoever composes the prefix, carried onto every event about it
 	string correlation_id;
@@ -65,20 +59,10 @@ struct AclPrefix {
 	case_insensitive_map_t<string> claims;
 };
 
-//! spec 150: the prefix's head as the rule read it, held to the prefix's rules - each marker once, a
-//! lineage parent a run reference, an INGEST with no mode marker, an ADMIN native unless marked - and its rest.
-//! A text that does not start with the word ACL is nobody's prefix and costs no tokenizing.
-AclPrefix ReadAclPrefix(AclGrammarCache &grammar, const string &query, ParserOptions &options) {
+//! spec 150 / 200: the prefix a head stands for, held to the prefix's rules - each marker once, a lineage parent a run
+//! reference
+AclPrefix PrefixOf(const GrammarPrefix &head) {
 	AclPrefix prefix;
-	idx_t pos = 0;
-	SkipWhitespace(query, pos);
-	if (!StringUtil::CIEquals(ReadWord(query, pos), "acl")) {
-		return prefix; // not our syntax
-	}
-	GrammarPrefix head;
-	if (!grammar.ReadPrefix(query, options, head)) {
-		return prefix; // "ACL <unknown>" -> leave for the native parser (NONE)
-	}
 	switch (head.kind) {
 	case GrammarPrefix::Kind::ROLE:
 		prefix.kind = AclPrefix::Kind::ROLE;
@@ -99,6 +83,7 @@ AclPrefix ReadAclPrefix(AclGrammarCache &grammar, const string &query, ParserOpt
 		break;
 	}
 	prefix.value = head.value;
+	prefix.claims = head.claims;
 	// each marker at most once: the one the door or the gateway composed is the statement's, and a second one
 	// written in the SQL text behind it must not replace it (the 2026-09-04 review)
 	if (head.lineage_written > 1) {
@@ -131,21 +116,6 @@ AclPrefix ReadAclPrefix(AclGrammarCache &grammar, const string &query, ParserOpt
 		}
 		*target = BoundLineage(marker.value);
 	}
-	if (prefix.kind == AclPrefix::Kind::INGEST) {
-		if (head.mode_written) {
-			throw ParserException("acl_rewrite: ACL INGEST carries no mode marker - the remainder is the INSERT");
-		}
-	} else if (prefix.kind == AclPrefix::Kind::ADMIN) {
-		// the gateway's own hatch: native by default, management when marked (or written bare)
-		prefix.marked = head.mode_written;
-		prefix.mode = head.mode_written && !head.native ? AclPrefix::Mode::MANAGE : AclPrefix::Mode::NATIVE;
-	} else {
-		prefix.marked = head.mode_written;
-		prefix.mode = !head.mode_written ? AclPrefix::Mode::QUERY
-		              : head.native      ? AclPrefix::Mode::NATIVE
-		                                 : AclPrefix::Mode::MANAGE;
-	}
-	prefix.rest = query.substr(head.rest_start);
 	return prefix;
 }
 
@@ -179,95 +149,6 @@ struct AclParseGuard {
 	}
 };
 
-//! A statement of a batch parsed on its own: a parse error's position counts in the batch, where duckdb draws it
-void ParseSegment(Parser &parser, const AttachLineageSegment &segment) {
-	try {
-		parser.ParseQuery(segment.text);
-	} catch (ParserException &ex) {
-		ErrorData error(ex);
-		auto extra_info = error.ExtraInfo();
-		auto entry = extra_info.find("position");
-		idx_t at = 0;
-		if (segment.offset == 0 || entry == extra_info.end() ||
-		    !TryCast::Operation(string_t(entry->second), at, false)) {
-			throw;
-		}
-		// `location` is `[start,length]`: the length is kept, the start moves with `position`
-		idx_t length = 0;
-		auto location = extra_info.find("location");
-		if (location != extra_info.end()) {
-			auto &range = location->second;
-			auto comma = range.find(',');
-			if (comma == string::npos || range.size() < comma + 2 ||
-			    !TryCast::Operation(string_t(range.substr(comma + 1, range.size() - comma - 2)), length, false)) {
-				length = 0;
-			}
-		}
-		extra_info.erase("position"); // a location past what QueryLocation holds is none, never the segment's
-		extra_info.erase("location");
-		Exception::SetQueryLocation(QueryLocation(at + segment.offset, length), extra_info);
-		throw ParserException(extra_info, error.RawMessage());
-	}
-}
-
-//! Spec 112 §9: a batch with `ATTACH … LINEAGE '<identity>'` - each marked ATTACH parsed as the native
-//! statement it is, followed by `SELECT acl_lineage_source('<alias>', '<identity>')`. Nothing happens
-//! here: the call runs only if the ATTACH did (a batch stops at its first failure), and every statement is
-//! parsed - an identity judged - before any runs. False = no marker, the text is the native parser's untouched.
-bool ParseAttachLineage(const string &text, ParserOptions &options, vector<unique_ptr<SQLStatement>> &out) {
-	if (!MayCarryAttachLineage(text)) {
-		return false;
-	}
-	if (options.context) {
-		auto &config = ClientConfig::GetConfig(*options.context);
-		if (config.connected_grammar || config.current_dialect) {
-			// a grammar of the connection owner's choosing reads the text by its own rules: the sugar is the default
-			// grammar's, never added to another (as the prefix is not, spec 150)
-			return false;
-		}
-	}
-	bool found = false;
-	auto segments = SplitAttachLineage(text, found);
-	if (!found) {
-		return false;
-	}
-	AclParseGuard guard;
-	for (auto &segment : segments) {
-		Parser parser(options);
-		ParseSegment(parser, segment);
-		if (!segment.marked) {
-			for (auto &statement : parser.statements) {
-				out.push_back(std::move(statement));
-			}
-			continue;
-		}
-		if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::ATTACH_STATEMENT) {
-			throw ParserException("LINEAGE '<identity>' ends an ATTACH statement");
-		}
-		auto &info = *parser.statements[0]->Cast<AttachStatement>().info;
-		auto alias = info.name.GetIdentifierName();
-		if (alias.empty()) {
-			throw ParserException("ATTACH … LINEAGE names the source it describes: write AS <alias>");
-		}
-		// judged as acl_lineage_source judges it, before the ATTACH runs: a refused identity attaches nothing
-		if (segment.identity.empty()) {
-			throw ParserException("ATTACH … LINEAGE: the identity is empty - leave LINEAGE out instead");
-		}
-		auto refusal = LineageIdentityRefusal(segment.identity);
-		if (!refusal.empty()) {
-			throw ParserException("ATTACH … LINEAGE: %s", refusal);
-		}
-		// the ATTACH keeps its text as written: the lineage hook reads the identity back from it, so the
-		// ATTACH's own NAMESPACE event already names the source as itself
-		parser.statements[0]->query = segment.original;
-		out.push_back(std::move(parser.statements[0]));
-		auto call = MakeAdminCall("acl_lineage_source", {Value(alias), Value(segment.identity)});
-		call->query = call->ToString();
-		out.push_back(std::move(call));
-	}
-	return true;
-}
-
 //! A parse error of the rest carries the offset of what was parsed, and duckdb draws it under the whole text - the
 //! prefix, a token or a session handle included, the caret in the wrong place (the 2026-10-24 review). Drawn here
 //! against the text that was parsed, or - a compiler's own segment - not drawn at all.
@@ -295,20 +176,6 @@ void ParseOfRest(const string *parsed, bool errors_as_json, FUNC &&parse) {
 
 bool ErrorsAsJson(const ParserOptions &options) {
 	return options.context && Settings::Get<ErrorsAsJSONSetting>(*options.context);
-}
-
-//! Whatever else leaves the override carrying a position of some text of its own is drawn by duckdb under the whole
-//! text - the prefix included: the position is dropped (a parse of the rest drew its own, ParseOfRest). Called from a
-//! handler, it rethrows what that handler holds.
-[[noreturn]] void RethrowUnlocated(std::exception &ex, bool errors_as_json) {
-	ErrorData error(ex);
-	auto info = error.ExtraInfo();
-	if (errors_as_json || (info.find("position") == info.end() && info.find("location") == info.end())) {
-		throw;
-	}
-	info.erase("position");
-	info.erase("location");
-	throw Exception(info, error.Type(), error.RawMessage());
 }
 
 //! spec 120.3: the one refusal of a view-as session outside the rewriter
@@ -618,20 +485,10 @@ void NoteDrain(PolicyStore &store, const Principal &principal, const AuditTrail 
 //!
 //! Every step that does not succeed throws: the rewrite is the exception here and the refusal is the
 //! rule, which is the opposite of how the rest of the override reads.
-ParserOverrideResult DrainStreamUnderPrincipal(PolicyStore &store, const string &query, ParserOptions &options,
-                                               StatementAudit &audit) {
+ParserOverrideResult DrainUnderPrincipal(PolicyStore &store, vector<unique_ptr<SQLStatement>> statements,
+                                         const string &query, ParserOptions &options, StatementAudit &audit) {
 	static constexpr const char *REFUSED = "acl: a streamed insert carries no principal, so it would be written "
 	                                       "outside the policy";
-	audit.phase = Reason::PARSE;
-	vector<unique_ptr<SQLStatement>> statements;
-	{
-		AclParseGuard guard;
-		ParserOptions inner = options;
-		inner.parser_override_setting = AllowParserOverride::DEFAULT_OVERRIDE;
-		Parser parser(inner);
-		parser.ParseQuery(query);
-		statements = std::move(parser.statements);
-	}
 	audit.phase = Reason::PRINCIPAL;
 	// spec 194: the id is the drain call's constant on duckdb's AST - the INSERT's direct source, nothing else
 	auto stream_id = DrainedStreamId(statements);
@@ -735,311 +592,6 @@ bool OnlyViewAsCalls(vector<unique_ptr<SQLStatement>> &statements) {
 	return !statements.empty();
 }
 
-//! One prefixed batch, decided. Every refusal throws; the caller turns the outcome into the audit's
-//! events, so this only has to say what it is doing (`audit.phase`) and whom it is doing it for.
-ParserOverrideResult Prefixed(PolicyStore &store, const AclPrefix &prefix, ParserOptions &options,
-                              StatementAudit &audit, AclGrammarCache &grammar, const string &query) {
-	if (prefix.kind == AclPrefix::Kind::INGEST) {
-		// spec 200: the Flight door's load is what the door sets on its bound connection - never a text's
-		NoteDenyReason(Reason::PRINCIPAL);
-		throw BinderException("acl_rewrite: ACL INGEST is no text form - a bulk load is the Flight door's own, set on "
-		                      "its session's connection");
-	}
-	auto mode = prefix.mode;
-	bool anonymous = prefix.kind == AclPrefix::Kind::ADMIN;
-	bool principal_prefix = prefix.kind == AclPrefix::Kind::ROLE || prefix.kind == AclPrefix::Kind::TOKEN ||
-	                        prefix.kind == AclPrefix::Kind::SESSION;
-	// the batch's statements by their heads on the routing rules, read once (spec 193): whose statements it holds
-	auto heads = grammar.RouteStatements(prefix.rest);
-	if ((anonymous || principal_prefix) && !prefix.marked && StartsWithMgmt(heads)) {
-		// the trusted gateway may write management statements unmarked, and (spec 117) so may a principal:
-		// under its prefix the leading phrase is ours whatever duckdb's grammar grows - a principal holds no
-		// physical rights for a GRANT of duckdb's to mean. An explicit `ACL NATIVE` means "plain SQL, do not
-		// interpret it" and must never be re-routed here.
-		mode = AclPrefix::Mode::MANAGE;
-	}
-	if (mode == AclPrefix::Mode::MANAGE || (principal_prefix && mode == AclPrefix::Mode::QUERY)) {
-		RefuseRepeatedPrefix(heads);
-	}
-	if (mode != AclPrefix::Mode::QUERY) {
-		// management, or native SQL outside the virtual catalog - an event of its own kind from the first
-		// refusal on, whoever is refused (spec 117: the grammar and the call are audited alike)
-		audit.proto.kind = "admin";
-		audit.refused_statement = mode == AclPrefix::Mode::MANAGE ? "manage" : "native";
-	}
-	if (principal_prefix && mode == AclPrefix::Mode::QUERY && BatchHasMgmtStatement(heads)) {
-		// spec 117: the first statement is a query and a later one management - refused, never split
-		NoteDenyReason(Reason::STATEMENT_TYPE);
-		throw BinderException("acl admin: a batch mixing management statements and queries is refused - send each "
-		                      "kind in a batch of its own");
-	}
-
-	// spec 082: GRANT / REVOKE SECRET manage the node's secrets service, not the ACL - judged by the
-	// explicit `secrets` capability below, never by an administration scope
-	bool secrets = mode == AclPrefix::Mode::MANAGE && IsSecretsStart(heads);
-	// spec 120.3: a session viewed as a role reads that role's metadata; management (but leaving the mode),
-	// secrets and native SQL are refused - judged on the session's own principal, never the viewed role
-	string lost;
-	auto viewing = ViewAsOf(store, prefix, lost);
-	if (!viewing.empty() && (secrets || mode == AclPrefix::Mode::NATIVE || prefix.kind == AclPrefix::Kind::INGEST)) {
-		RefuseInViewAs();
-	}
-
-	Principal principal;
-	PolicyStore::AdminRights rights;
-	rights.passthrough = true; // the anonymous hatch is god mode by definition
-	rights.unrestricted_manage = true;
-	rights.cluster = true;
-	rights.operate = true;
-	rights.observe = true;
-	if (anonymous) {
-		audit.proto.door = "admin";
-		audit.proto.detail = "anonymous";
-		if (!store.AnonymousAdminAllowed()) {
-			NoteDenyReason(Reason::MGMT_UNAUTHORIZED);
-			throw BinderException("acl admin: a bare ACL ADMIN is disabled - authenticate the principal "
-			                      "(ACL TOKEN '<jwt>' ACL ...) or SET GLOBAL acl_allow_anonymous_admin=true");
-		}
-	} else if (secrets) {
-		audit.phase = Reason::PRINCIPAL;
-		ResolvePrincipal(store, prefix, principal);
-		audit.proto.principal = principal;
-		audit.proto.detail = "secrets";
-		if (!store.PrincipalMainCap(principal, "secrets")) {
-			NoteDenyReason(Reason::CAPABILITY);
-			throw BinderException("acl: managing secrets needs the secrets capability - granted by name on the "
-			                      "principal's MAIN catalog grant, never implied");
-		}
-	} else if (mode != AclPrefix::Mode::QUERY) {
-		// leaving the virtual catalog - as management or as native SQL - is a granted capability
-		audit.phase = Reason::PRINCIPAL;
-		ResolvePrincipal(store, prefix, principal);
-		audit.proto.principal = principal;
-		rights = store.AdminRightsOf(principal);
-		audit.proto.detail = RightsDetail(rights);
-		// spec 097 / 117: observe reads and administers nothing - "may administer" is a bundle that writes,
-		// a catalog's manage or a point grant on a platform function, asked of the set, never an order
-		if (!rights.MayAdminister()) {
-			NoteDenyReason(Reason::MGMT_UNAUTHORIZED);
-			throw BinderException("acl admin: the principal has no ACL administration scope");
-		}
-	}
-	if (secrets) {
-		// compiled to the service catalog's own calls, which the service authorizes once more: it
-		// manages only for a principal it knows as an administrator (tresor spec 009)
-		audit.phase = Reason::PARSE;
-		vector<unique_ptr<SQLStatement>> statements;
-		ParseOfRest(nullptr, ErrorsAsJson(options),
-		            [&]() { statements = ParseSecretsBatch(prefix.rest, store, grammar, options); });
-		for (auto &stmt : statements) {
-			// the execution must find its decision (spec 074's note, matched by the text the statement
-			// carries): that note is what puts the session on the connection while the service's call
-			// runs (spec 078) - without it the call reaches the service as the node's own work
-			stmt->query = stmt->ToString();
-			audit.trail.statements.emplace_back();
-			audit.trail.statements.back().statement = "secrets";
-			audit.trail.statements.back().objects.push_back(AuditObject {MgmtCallName(*stmt), "secrets"});
-			audit.trail.statements.back().text_hash = StatementTextHash(stmt->query);
-		}
-		return ParserOverrideResult(std::move(statements));
-	}
-	if (mode == AclPrefix::Mode::MANAGE) {
-		// the management grammar (spec 008): compiled to admin-function calls, no native parse
-		audit.phase = Reason::PARSE;
-		vector<unique_ptr<SQLStatement>> statements;
-		ParseOfRest(nullptr, ErrorsAsJson(options), // CURRENT is this session
-		            [&]() { statements = ParseMgmtBatch(prefix.rest, audit.proto.session, grammar, options); });
-		if (!viewing.empty() && !OnlyViewAsCalls(statements)) {
-			RefuseInViewAs();
-		}
-		NoteManagement(statements, audit);
-		audit.phase = Reason::MGMT_UNAUTHORIZED;
-		AuthorizeMgmt(statements, rights);
-		RefuseWritesOnPartialNode(statements, store); // spec 176
-		AuthorizeRoleTargets(statements, rights, store);
-		WakeLazySourcesForCalls(statements, store); // spec 177
-		QualifyBodies(statements, store);           // spec 160
-		AuthorizeBodies(statements, rights, store, principal);
-		AuthorizeSources(statements, rights, store);
-		AnswerManagement(statements); // spec 179: (ok, message), once every authorizer has judged the call
-		return ParserOverrideResult(std::move(statements));
-	}
-	if (mode == AclPrefix::Mode::NATIVE) {
-		audit.trail.statements.emplace_back();
-		audit.trail.statements.back().statement = "native";
-		if (!rights.passthrough) {
-			// a manage scope administers the ACL; running SQL outside the virtual catalog is god mode
-			NoteDenyReason(Reason::MGMT_UNAUTHORIZED);
-			throw BinderException("acl admin: native SQL outside the virtual catalog requires a passthrough scope");
-		}
-	}
-
-	// Re-parse the remainder. Foreign syntax reaches this parse two ways (spec 067), and both stay
-	// safe by construction. A foreign parser_override runs only in the NATIVE context (the setting
-	// below) - it may hand back arbitrary AST, and NATIVE rewrites nothing and requires passthrough,
-	// so another extension's syntax is no more privileged there than the SQL it already allows. A
-	// foreign parse_function (the PEG peeler) runs in EVERY context - `options` carries the
-	// extension list and the compiled-grammar cache through - but what it claims becomes an opaque
-	// ExtensionStatement planned by its own extension, which the rewriter's statement gate
-	// default-denies in the virtual context: we cannot enumerate what we cannot see. When upstream
-	// lands grammar-extension registration, extended-grammar statements arrive as ordinary AST the
-	// rewriter walks node by node - unknown nodes denied - through this same call, unchanged.
-	// `in_acl_parse` keeps *this* override out of its own inner parse, so a nested `ACL …` prefix
-	// stays unparseable.
-	audit.phase = Reason::PARSE;
-	ParserOptions inner = options;
-	if (mode != AclPrefix::Mode::NATIVE) {
-		inner.parser_override_setting = AllowParserOverride::DEFAULT_OVERRIDE;
-	}
-	vector<unique_ptr<SQLStatement>> statements;
-	bool attach_lineage = false;
-	if (mode == AclPrefix::Mode::NATIVE) {
-		ParseOfRest(&prefix.rest, ErrorsAsJson(options),
-		            [&]() { attach_lineage = ParseAttachLineage(prefix.rest, inner, statements); });
-	}
-	if (!attach_lineage) {
-		AclParseGuard guard;
-		Parser parser(inner);
-		// spec 114: `USE SCHEMA s` - a form duckdb's grammar lacks - is the session's default schema
-		bool one_use = heads.size() == 1 && heads[0].Use();
-		auto rest = mode == AclPrefix::Mode::QUERY && one_use ? UseSchemaAsSet(grammar, prefix.rest) : prefix.rest;
-		ParseOfRest(&rest, ErrorsAsJson(options), [&]() { parser.ParseQuery(rest); });
-		statements = std::move(parser.statements);
-	}
-
-	if (mode == AclPrefix::Mode::QUERY && principal_prefix) {
-		// spec 117: `SELECT platform.f(…)` / `CALL platform.f(…)` at the top level is a management call - the
-		// same acl_* call the grammar compiles to, judged by the same authorizer. Anywhere else in a query the
-		// rewriter refuses it; a batch of calls and queries is refused here.
-		vector<unique_ptr<SQLStatement>> compiled(statements.size());
-		idx_t calls = 0;
-		try {
-			for (idx_t i = 0; i < statements.size(); i++) {
-				if (CompilePlatformCall(*statements[i], compiled[i])) {
-					calls++;
-				}
-			}
-		} catch (std::exception &) {
-			// a call written wrongly (a parameter where authorization is carried, an argument it does not take)
-			// is a management refusal of a known principal - audited as the grammar's would be
-			audit.proto.kind = "admin";
-			audit.refused_statement = "manage";
-			try {
-				ResolvePrincipal(store, prefix, principal);
-				audit.proto.principal = principal;
-			} catch (std::exception &) { // NOLINT: the principal's own refusal is not this one's
-			}
-			NoteDenyReason(Reason::MGMT_UNAUTHORIZED);
-			throw;
-		}
-		if (calls > 0) {
-			if (calls != statements.size()) {
-				NoteDenyReason(Reason::STATEMENT_TYPE);
-				throw BinderException("acl admin: a batch mixing management statements and queries is refused - "
-				                      "send each kind in a batch of its own");
-			}
-			if (!viewing.empty() && !OnlyViewAsCalls(compiled)) {
-				audit.proto.kind = "admin";
-				audit.refused_statement = "manage";
-				RefuseInViewAs();
-			}
-			audit.proto.kind = "admin";
-			audit.refused_statement = "manage";
-			audit.phase = Reason::PRINCIPAL;
-			ResolvePrincipal(store, prefix, principal);
-			audit.proto.principal = principal;
-			if (!principal.session.empty() && store.SessionDoorOf(principal.session) == "quack") {
-				// the platform catalog is absent on the quack door - its functions too; the grammar stays
-				NoteDenyReason(Reason::NO_ACCESS);
-				throw BinderException("acl_rewrite: the platform catalog is not served on the quack door - write the "
-				                      "management statement itself (GRANT ..., CREATE ROLE ...)");
-			}
-			rights = store.AdminRightsOf(principal);
-			audit.proto.detail = RightsDetail(rights);
-			if (!rights.MayAdminister()) {
-				NoteDenyReason(Reason::MGMT_UNAUTHORIZED);
-				throw BinderException("acl admin: the principal has no ACL administration scope");
-			}
-			NoteManagement(compiled, audit);
-			audit.phase = Reason::MGMT_UNAUTHORIZED;
-			AuthorizeMgmt(compiled, rights);
-			RefuseWritesOnPartialNode(compiled, store); // spec 176
-			AuthorizeRoleTargets(compiled, rights, store);
-			WakeLazySourcesForCalls(compiled, store); // spec 177
-			QualifyBodies(compiled, store);           // spec 160
-			AuthorizeBodies(compiled, rights, store, principal);
-			AuthorizeSources(compiled, rights, store);
-			AnswerManagement(compiled); // spec 179
-			return ParserOverrideResult(std::move(compiled));
-		}
-	}
-
-	if (mode == AclPrefix::Mode::NATIVE) {
-		// spec 074 / 078: each statement's execution finds its decision by its text - the note is also
-		// what shows the session on the connection while it runs, so a statement of the batch past the
-		// first must not run as the node's own work (spec 083): one entry per statement
-		for (idx_t i = 0; i < statements.size(); i++) {
-			if (i > 0) {
-				audit.trail.statements.emplace_back();
-				audit.trail.statements.back().statement = "native";
-			}
-			audit.trail.statements.back().text_hash = StatementTextHash(statements[i]->query);
-		}
-		return ParserOverrideResult(std::move(statements)); // no rewrite: the native context
-	}
-
-	audit.phase = Reason::PRINCIPAL;
-	ResolvePrincipal(store, prefix, principal);
-	audit.proto.principal = principal;
-	if (!lost.empty()) {
-		NoteDenyReason(Reason::MGMT_UNAUTHORIZED);
-		throw BinderException("acl: the view-as mode can no longer be kept (%s) - connect again", lost);
-	}
-	if (!viewing.empty()) {
-		// the statements are rewritten as the viewed role would have them - as `ACL ROLE "<r>"` - on this
-		// session's connection; the audit keeps who looked (the session's principal) and says as whom
-		Principal viewed;
-		if (!store.VerifyPrincipal(false, viewing, viewed)) {
-			RefuseInViewAs();
-		}
-		viewed.session = principal.session;
-		viewed.session_connection = principal.session_connection;
-		principal = std::move(viewed);
-		audit.proto.detail = "view_as";
-	}
-
-	if (prefix.kind == AclPrefix::Kind::SESSION && DrainsQuackClientStream(prefix.rest)) {
-		// Since quack f4328c5 the drain of a client's streamed insert is a statement the CLIENT
-		// composes and the door authorizes like any other: `INSERT ... SELECT * FROM
-		// scan_data_from_quack_client('<id>', ...)`, under this very session. The stream registry is
-		// the session's own (quack keeps it on the connection), so the id names a stream only this
-		// principal's connection could fill - the one exemption spec 042 grants, keyed by the exact
-		// id the statement carries, and the rewriter retargets the call to the door's own function.
-		// The id is read on the AST (spec 194): the constant of the drain call that is the one INSERT's direct
-		// source - the rewriter exempts that call, constant-for-constant, and marks the statement's audit entry.
-		// A text that mentions the function in a literal, or calls it in another shape, gets no exemption - the
-		// gate then denies a real call, and a literal is just a literal (the 2026-09-08 review).
-		principal.ingest_stream = DrainedStreamId(statements);
-	}
-	// spec 107: a statement lineage covers is copied as written, before the rewrite renames it
-	vector<shared_ptr<LineageJob>> lineage_jobs;
-	for (auto &statement : statements) {
-		lineage_jobs.push_back(CaptureLineageJob(store, *statement, principal, audit.proto.door, prefix.lineage));
-	}
-	audit.phase = Reason::POLICY_ERROR;                 // an unnoted failure under the rewrite is the policy's
-	audit.trail.origins = audit.proto.door == "flight"; // spec 143
-	RewriteStatements(statements, principal, options, store, &audit.trail, !viewing.empty());
-	NoteDrain(store, principal, audit.trail, query);
-	for (idx_t i = 0; i < audit.trail.statements.size() && i < lineage_jobs.size(); i++) {
-		audit.trail.statements[i].lineage = lineage_jobs[i];
-		if (lineage_jobs[i]) {
-			lineage_jobs[i]->use_catalog = audit.trail.statements[i].use_catalog; // spec 114
-			lineage_jobs[i]->use_schema = audit.trail.statements[i].use_schema;
-		}
-	}
-	return ParserOverrideResult(std::move(statements));
-}
-
 //===--------------------------------------------------------------------===//
 // spec 200: a connection bound to a principal
 //
@@ -1096,26 +648,15 @@ void BoundContext(PolicyStore &store, const AclBinding &binding, ClientContext &
 	prefix.lineage.job = BoundLineage(lj);
 }
 
-//! A bound connection's statements as duckdb read them, ours among them - each decided by its type
-ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, vector<unique_ptr<SQLStatement>> statements,
-                           const string &query, ParserOptions &options, StatementAudit &audit) {
-	bool session = binding.kind == AclBinding::Kind::SESSION;
-	bool ingest = session && binding.Call().ingest;
-	// the binding stands for the prefix a door or a gateway used to write
-	AclPrefix prefix;
-	prefix.kind = !session ? AclPrefix::Kind::ROLE : ingest ? AclPrefix::Kind::INGEST : AclPrefix::Kind::SESSION;
-	prefix.value = binding.value;
-	prefix.claims = binding.claims;
-	BoundContext(store, binding, *options.context, prefix);
-	audit.proto.correlation_id = prefix.correlation_id;
-	audit.proto.traceparent = prefix.traceparent;
-	if (session) {
-		audit.OnSession(store, binding.value);
-	}
-	if (audit.proto.door == "gateway" || !session) {
-		audit.proto.door = binding.door;
-	}
-
+//! spec 200: the statements one principal stands for - a binding's, or a prefix's one - as duckdb read them, ours among
+//! them, each decided by its type. `bound`: the principal is the connection's (a prefix in its text is refused as one
+//! the connection does not take)
+ParserOverrideResult Decide(PolicyStore &store, const AclPrefix &prefix, vector<unique_ptr<SQLStatement>> statements,
+                            const string &query, ParserOptions &options, StatementAudit &audit, bool bound) {
+	bool session = prefix.kind == AclPrefix::Kind::SESSION || prefix.kind == AclPrefix::Kind::INGEST;
+	bool ingest = prefix.kind == AclPrefix::Kind::INGEST;
+	// `ACL ADMIN`: the trusted gateway's own anonymous hatch - native unless a management statement
+	bool anonymous = prefix.kind == AclPrefix::Kind::ADMIN;
 	audit.phase = Reason::PARSE;
 	enum class Kind : uint8_t { QUERY, NATIVE, MANAGE, PLATFORM, SECRETS };
 	vector<Kind> kinds;
@@ -1128,8 +669,12 @@ ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, vector<uniqu
 		auto &statement = statements[i];
 		if (IsPrincipalPrefixStatement(*statement)) {
 			NoteDenyReason(Reason::PRINCIPAL);
-			throw BinderException("acl: this connection is bound to its principal - a statement naming one (ACL ROLE | "
-			                      "TOKEN | SESSION | INGEST | ADMIN) is refused here");
+			if (bound) {
+				throw BinderException("acl: this connection is bound to its principal - a statement naming one (ACL "
+				                      "ROLE | TOKEN | SESSION | INGEST | ADMIN) is refused here");
+			}
+			throw BinderException("acl_rewrite: one ACL prefix per statement - a prefix inside a prefixed statement is "
+			                      "refused");
 		}
 		if (auto native = TakeNativeStatement(*statement)) {
 			if (IsPrincipalPrefixStatement(*native) || ManagementStatementOf(*native) || TakeNativeStatement(*native)) {
@@ -1143,7 +688,7 @@ ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, vector<uniqu
 		}
 		if (auto management = ManagementStatementOf(*statement)) {
 			if (management->secrets) {
-				compiled[i] = CompileSecretsCall(*management, store);
+				// compiled once the capability is judged: the service is looked up only for a principal holding it
 				kinds.push_back(Kind::SECRETS);
 				secrets++;
 			} else {
@@ -1151,6 +696,12 @@ ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, vector<uniqu
 				kinds.push_back(Kind::MANAGE);
 				manages++;
 			}
+			continue;
+		}
+		if (anonymous) {
+			// the anonymous hatch runs duckdb's statement as it is
+			kinds.push_back(Kind::NATIVE);
+			natives++;
 			continue;
 		}
 		try {
@@ -1161,8 +712,18 @@ ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, vector<uniqu
 				continue;
 			}
 		} catch (std::exception &) {
+			// a call written wrongly (a parameter where authorization is carried, an argument it does not take) is a
+			// management refusal of a known principal - audited as the grammar's would be
 			audit.proto.kind = "admin";
 			audit.refused_statement = "manage";
+			if (!anonymous) {
+				try {
+					Principal known;
+					ResolvePrincipal(store, prefix, known);
+					audit.proto.principal = known;
+				} catch (std::exception &) { // NOLINT: the principal's own refusal is not this one's
+				}
+			}
 			NoteDenyReason(Reason::MGMT_UNAUTHORIZED);
 			throw;
 		}
@@ -1198,8 +759,18 @@ ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, vector<uniqu
 	}
 	audit.phase = Reason::PRINCIPAL;
 	Principal principal;
-	ResolvePrincipal(store, prefix, principal);
-	audit.proto.principal = principal;
+	if (anonymous) {
+		audit.proto.door = "admin";
+		audit.proto.detail = "anonymous";
+		if (!store.AnonymousAdminAllowed()) {
+			NoteDenyReason(Reason::MGMT_UNAUTHORIZED);
+			throw BinderException("acl admin: a bare ACL ADMIN is disabled - authenticate the principal "
+			                      "(ACL TOKEN '<jwt>' ACL ...) or SET GLOBAL acl_allow_anonymous_admin=true");
+		}
+	} else {
+		ResolvePrincipal(store, prefix, principal);
+		audit.proto.principal = principal;
+	}
 	// said before the rights: the door serves no platform catalog to anyone
 	for (idx_t i = 0; i < statements.size(); i++) {
 		if (kinds[i] == Kind::PLATFORM && !principal.session.empty() &&
@@ -1213,13 +784,25 @@ ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, vector<uniqu
 	PolicyStore::AdminRights rights;
 	if (secrets > 0) {
 		audit.proto.detail = "secrets";
-		if (!store.PrincipalMainCap(principal, "secrets")) {
+		// the anonymous gateway's call reaches the service, which authorizes it once more (tresor spec 009)
+		if (!anonymous && !store.PrincipalMainCap(principal, "secrets")) {
 			NoteDenyReason(Reason::CAPABILITY);
 			throw BinderException("acl: managing secrets needs the secrets capability - granted by name on the "
 			                      "principal's MAIN catalog grant, never implied");
 		}
+		for (idx_t i = 0; i < statements.size(); i++) {
+			if (kinds[i] == Kind::SECRETS) {
+				compiled[i] = CompileSecretsCall(*ManagementStatementOf(*statements[i]), store);
+			}
+		}
 	}
-	if (manages > 0 || natives > 0) {
+	if (anonymous) {
+		rights.passthrough = true; // the anonymous hatch is god mode by definition
+		rights.unrestricted_manage = true;
+		rights.cluster = true;
+		rights.operate = true;
+		rights.observe = true;
+	} else if (manages > 0 || natives > 0) {
 		rights = store.AdminRightsOf(principal);
 		audit.proto.detail = RightsDetail(rights);
 		if (!rights.MayAdminister()) {
@@ -1361,6 +944,78 @@ ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, vector<uniqu
 	return ParserOverrideResult(std::move(result));
 }
 
+//! A bound connection's statements: the binding stands for the prefix a door or a gateway used to write
+ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, vector<unique_ptr<SQLStatement>> statements,
+                           const string &query, ParserOptions &options, StatementAudit &audit) {
+	bool session = binding.kind == AclBinding::Kind::SESSION;
+	bool ingest = session && binding.Call().ingest;
+	AclPrefix prefix;
+	prefix.kind = !session ? AclPrefix::Kind::ROLE : ingest ? AclPrefix::Kind::INGEST : AclPrefix::Kind::SESSION;
+	prefix.value = binding.value;
+	prefix.claims = binding.claims;
+	BoundContext(store, binding, *options.context, prefix);
+	audit.proto.correlation_id = prefix.correlation_id;
+	audit.proto.traceparent = prefix.traceparent;
+	if (session) {
+		audit.OnSession(store, binding.value);
+	}
+	if (audit.proto.door == "gateway" || !session) {
+		audit.proto.door = binding.door;
+	}
+	return Decide(store, prefix, std::move(statements), query, options, audit, true);
+}
+
+} // namespace
+
+namespace {
+
+//! The parser of the connection without our grammar (`acl`, `acl_bound`): duckdb's own and the grammar extensions the
+//! connection owner switched on
+ParserOptions WithoutAclGrammar(const ParserOptions &options) {
+	ParserOptions inner = options;
+	if (!options.context) {
+		return inner;
+	}
+	auto &config = ClientConfig::GetConfig(*options.context);
+	vector<string> names;
+	for (auto &name : config.active_grammar_extensions) {
+		if (!StringUtil::CIEquals(name, "acl") && !StringUtil::CIEquals(name, AclBinding::GRAMMAR)) {
+			names.push_back(name);
+		}
+	}
+	inner.compiled_grammar = CompiledGrammar::Create(*options.context, names);
+	return inner;
+}
+
+//! One statement's text read by duckdb's parser as its own text - the client's, past a prefix (a parse error drawn
+//! against it); a parser override of another extension only where `native`
+unique_ptr<SQLStatement> ParseOneStatement(const ParserOptions &options, const string &text, bool native) {
+	auto inner = WithoutAclGrammar(options);
+	if (!native) {
+		inner.parser_override_setting = AllowParserOverride::DEFAULT_OVERRIDE;
+	}
+	Parser parser(inner);
+	ParseOfRest(&text, ErrorsAsJson(options), [&]() { parser.ParseQuery(text); });
+	if (parser.statements.size() != 1) {
+		throw BinderException("acl_rewrite: the ACL prefix stands before one statement");
+	}
+	return std::move(parser.statements[0]);
+}
+
+//! spec 193: a statement the management rules read but the routing rules call duckdb's (`DROP FUNCTION category
+//! CASCADE` drops a macro named category) is duckdb's - unless the client's `ACL` marker stood in front of it
+unique_ptr<SQLStatement> RouteManagement(PolicyStore &store, const ParserOptions &options,
+                                         unique_ptr<SQLStatement> statement, const string &text, bool native) {
+	if (!ManagementStatementOf(*statement) || MarkedManagementStatement(*statement) || !store.grammar) {
+		return statement;
+	}
+	auto routes = store.grammar->RouteStatements(text);
+	if (!routes.empty() && routes[0].Mgmt()) {
+		return statement;
+	}
+	return ParseOneStatement(options, text, native);
+}
+
 } // namespace
 
 unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr<SQLStatement> statement,
@@ -1381,6 +1036,12 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 	}
 	AclParseGuard guard;
 	StatementAudit audit(store->audit.get(), store->principal_texts);
+	try {
+		statement = RouteManagement(*store, options, std::move(statement), text, false);
+	} catch (std::exception &ex) {
+		audit.Denied(ex);
+		throw BinderException(ErrorData(ex).RawMessage());
+	}
 	// what duckdb will give the statement once it is decided: its decision's note is found by it
 	statement->query = text;
 	vector<unique_ptr<SQLStatement>> statements;
@@ -1410,72 +1071,232 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 
 namespace {
 
-ParserOverrideResult AclParserOverride(ParserExtensionInfo *info, const string &query, ParserOptions &options) {
-	if (InAclParse()) {
-		return ParserOverrideResult(); // our own inner parse: decline, and let the others try
+//! spec 200 stage 4b: what follows a prefix's head when no rule read it - refused in its own words, or read by
+//! duckdb's parser as its own text (another extension's statement, which the rewriter refuses unless NATIVE): the
+//! statement the prefix stands before
+unique_ptr<SQLStatement> ReadUnreadRest(PolicyStore &store, const AclPrefix &prefix, const string &rest,
+                                        ParserOptions &options, const string &session) {
+	auto heads = ReadStatementHeads(rest, 3);
+	if (heads.empty() || heads[0].empty()) {
+		NoteDenyReason(Reason::PARSE);
+		throw BinderException("acl_rewrite: the ACL prefix stands before a statement - none follows it");
 	}
-	auto &store = *info->Cast<AclParserInfo>().store;
-	auto binding = options.context ? AclBinding::Get(*options.context) : nullptr;
-	if (binding && !binding->Internal()) {
-		// spec 200 stage 4: a bound connection parses with its own grammar (acl_bound), statement by statement - each
-		// decided when duckdb reaches it (DecideBoundStatement); nothing of it is this override's
-		return ParserOverrideResult();
-	}
-	AclPrefix prefix;
-	try {
-		prefix = ReadAclPrefix(*info->Cast<AclParserInfo>().grammar, query, options);
-	} catch (std::exception &ex) {
-		// a prefix that does not read (an unterminated quote, a bare ACL TOKEN) is a refusal too, and
-		// counted as one: nobody is known yet, so it is the gateway's, and a parse
-		StatementAudit audit(store.audit.get(), store.principal_texts);
-		audit.Denied(ex);
-		RethrowUnlocated(ex, ErrorsAsJson(options));
-	}
-	if (prefix.kind == AclPrefix::Kind::NONE) {
-		// The one thing we do to a statement nobody prefixed - and only while a door of ours is open.
-		// The refusal exists because a client *we serve* caused the statement; with no door open, a
-		// plain quack server's ingest is its own business, and taking it would mean anyone who merely
-		// loads this extension loses quack's bulk loading (spec 043, found by the throughput benchmark,
-		// whose un-ACL'd baseline could not load at all).
-		if (store.DoorOpen() && DrainsQuackClientStream(query)) {
-			StatementAudit audit(store.audit.get(), store.principal_texts);
-			audit.proto.detail = "drain";
-			try {
-				auto result = DrainStreamUnderPrincipal(store, query, options, audit);
-				audit.Allowed();
-				return result;
-			} catch (std::exception &ex) {
-				audit.Denied(ex);
-				throw;
+	auto &first = heads[0];
+	auto word = [&](idx_t i) {
+		return i < first.size() && first[i].kind == HeadToken::Kind::WORD ? first[i].word : string();
+	};
+	bool json = ErrorsAsJson(options);
+	auto &grammar = *store.grammar;
+	auto parse_rest = [&](const string &text, bool native) {
+		return ParseOneStatement(options, text, native);
+	};
+	if (word(0) == "acl") {
+		auto next = word(1);
+		if (next == "role" || next == "token" || next == "session" || next == "ingest" || next == "admin") {
+			NoteDenyReason(Reason::PRINCIPAL);
+			throw BinderException("acl_rewrite: one ACL prefix per statement - a prefix inside a prefixed statement is "
+			                      "refused");
+		}
+		if (next == "native") {
+			// `ACL NATIVE <statement>` whose statement no rule reads: duckdb's parser reads it, another
+			// extension's included (spec 067) - gated on the passthrough scope, never on the syntax
+			auto at = first.size() > 2 ? first[2].offset : rest.size();
+			auto text = rest.substr(at);
+			return MakeNativeStatement(parse_rest(text, true), text);
+		}
+		// `ACL <management statement>` no rule reads: refused in its form's words (the secrets service's in its)
+		auto at = first.size() > 1 ? first[1].offset : rest.size();
+		auto marked = rest.substr(at);
+		auto marked_routes = grammar.RouteStatements(marked);
+		ParseOfRest(nullptr, json, [&]() {
+			if (!marked_routes.empty() && marked_routes[0].Secrets()) {
+				ParseSecretsBatch(marked, store, grammar, options);
+			} else {
+				ParseMgmtBatch(marked, session, grammar, options);
 			}
-		}
-		PushProfileBoundary(); // spec 074: nobody's statement follows on this thread
-		vector<unique_ptr<SQLStatement>> attach;
-		if (ParseAttachLineage(query, options, attach)) {
-			return ParserOverrideResult(std::move(attach)); // spec 112 §9: the operator's ATTACH, named
-		}
-		return ParserOverrideResult(); // fall through to the native parser
+		});
+		throw BinderException("acl admin: the management statement does not read");
 	}
+	auto routes = grammar.RouteStatements(rest);
+	if (!routes.empty() && routes[0].Mgmt()) {
+		ParseOfRest(nullptr, json, [&]() {
+			if (routes[0].Secrets()) {
+				ParseSecretsBatch(rest, store, grammar, options);
+			} else {
+				ParseMgmtBatch(rest, session, grammar, options);
+			}
+		});
+		throw BinderException("acl admin: the management statement does not read");
+	}
+	// a marker word where the head's markers end, whose value did not read: said in the words a client knows, rather
+	// than as the statement's syntax error
+	auto lead = word(0);
+	bool after_lineage =
+	    !prefix.lineage.parent.empty() || !prefix.lineage.root_parent.empty() || !prefix.lineage.job.empty();
+	if (lead == "trace" || (lead == "parent" && !after_lineage)) {
+		throw BinderException("acl_rewrite: ACL %s requires a quoted value", StringUtil::Upper(lead));
+	}
+	if (lead == "lineage") {
+		auto next = word(1);
+		if (next == "parent" || next == "root" || next == "job") {
+			throw BinderException("acl_rewrite: ACL LINEAGE %s requires a quoted value", StringUtil::Upper(next));
+		}
+		throw BinderException("acl_rewrite: ACL LINEAGE needs PARENT, ROOT or JOB");
+	}
+	if (after_lineage && (lead == "parent" || lead == "root" || lead == "job")) {
+		throw BinderException("acl_rewrite: ACL LINEAGE %s requires a quoted value", StringUtil::Upper(lead));
+	}
+	if (prefix.kind == AclPrefix::Kind::ADMIN) {
+		// the anonymous hatch is native: whatever duckdb's parser reads
+		return parse_rest(rest, true);
+	}
+	return parse_rest(rest, false);
+}
 
-	// the decision is audited whatever happens to it (spec 069): one event per statement decided, or
-	// one for the refusal - the events are emitted here, after the decision, never on its path
-	StatementAudit audit(store.audit.get(), store.principal_texts);
-	audit.proto.correlation_id = prefix.correlation_id;
-	audit.proto.traceparent = prefix.traceparent;
-	if (prefix.kind == AclPrefix::Kind::SESSION || prefix.kind == AclPrefix::Kind::INGEST) {
-		audit.OnSession(store, prefix.value); // known before anything is judged: a parse error names it too
+//! A refusal of the prefixed statement's decision: never a parse error (duckdb would offer the text after it to
+//! another extension's parser), and never a position counted in the whole text - drawn under it, the head (a token, a
+//! session handle) would be shown. Called from a handler, it rethrows what that handler holds.
+[[noreturn]] void RethrowDecisionRefusal(std::exception &ex, bool errors_as_json) {
+	ErrorData error(ex);
+	auto info = error.ExtraInfo();
+	if (!errors_as_json) {
+		info.erase("position");
+		info.erase("location");
 	}
-	try {
-		auto result = Prefixed(store, prefix, options, audit, *info->Cast<AclParserInfo>().grammar, query);
-		audit.Allowed();
-		return result;
-	} catch (std::exception &ex) {
-		audit.Denied(ex);
-		RethrowUnlocated(ex, ErrorsAsJson(options));
+	auto type = error.Type() == ExceptionType::PARSER ? ExceptionType::BINDER : error.Type();
+	if (type == error.Type() && info == error.ExtraInfo()) {
+		throw;
 	}
+	throw Exception(info, type, error.RawMessage());
 }
 
 } // namespace
+
+unique_ptr<SQLStatement> DecidePrefixedStatement(ParserOptions &options, PrefixedRead read) {
+	if (InAclParse() || !options.context) {
+		// a prefix inside the decision's own parse (the rest of another prefix, a policy text): nobody's statement
+		throw BinderException("acl_rewrite: one ACL prefix per statement - a prefix inside a prefixed statement is "
+		                      "refused");
+	}
+	auto &context = *options.context;
+	auto store = PolicyStore::Of(DatabaseInstance::GetDatabase(context));
+	if (!store) {
+		throw BinderException("acl: the policy store is gone - the statement is refused");
+	}
+	bool json = ErrorsAsJson(options);
+	AclParseGuard guard;
+	// the decision is audited whatever happens to it (spec 069): one event for the statement decided, or one for the
+	// refusal - emitted here, after the decision, never on its path
+	StatementAudit audit(store->audit.get(), store->principal_texts);
+	try {
+		if (!read.head_refusal.empty()) {
+			NoteDenyReason(Reason::PARSE);
+			throw BinderException(read.head_refusal);
+		}
+		auto prefix = PrefixOf(read.head);
+		audit.proto.correlation_id = prefix.correlation_id;
+		audit.proto.traceparent = prefix.traceparent;
+		if (prefix.kind == AclPrefix::Kind::SESSION) {
+			audit.OnSession(*store, prefix.value); // known before anything is judged: a refusal names it too
+		}
+		if (read.more_statements) {
+			// a statement after it would run as whoever runs the text: the text is refused whole, before any of it
+			NoteDenyReason(Reason::STATEMENT_TYPE);
+			throw BinderException("acl_rewrite: an ACL prefix covers one statement, the last of its text - write each "
+			                      "statement under a prefix of its own");
+		}
+		if (prefix.kind == AclPrefix::Kind::INGEST) {
+			// spec 200: the Flight door's load is what the door sets on its bound connection - never a text's
+			NoteDenyReason(Reason::PRINCIPAL);
+			throw BinderException("acl_rewrite: ACL INGEST is no text form - a bulk load is the Flight door's own, "
+			                      "set on its session's connection");
+		}
+		auto statement = std::move(read.statement);
+		if (!statement) {
+			audit.phase = Reason::PARSE;
+			statement = ReadUnreadRest(*store, prefix, read.rest, options, audit.proto.session);
+		} else {
+			auto rest = read.text.substr(MinValue<idx_t>(read.rest_offset, read.text.size()));
+			statement =
+			    RouteManagement(*store, options, std::move(statement), rest, prefix.kind == AclPrefix::Kind::ADMIN);
+		}
+		// what duckdb gives the statement once it is decided: its decision's note is found by it
+		statement->query = read.text;
+		vector<unique_ptr<SQLStatement>> statements;
+		statements.push_back(std::move(statement));
+		auto client_text = read.text.substr(MinValue<idx_t>(read.rest_offset, read.text.size()));
+		audit.trail.client_text = &client_text;
+		auto result = Decide(*store, prefix, std::move(statements), read.text, options, audit, false);
+		audit.trail.client_text = nullptr;
+		if (result.statements.size() != 1) {
+			throw InternalException("acl: a prefixed statement was decided into %llu statements",
+			                        result.statements.size());
+		}
+		auto hash = StatementTextHash(read.text);
+		for (auto &entry : audit.trail.statements) {
+			entry.text_hash = hash;
+		}
+		audit.Allowed();
+		auto decided = std::move(result.statements[0]);
+		decided->query = read.text; // what its note is found by, whatever the rewrite made of it
+		if (decided->type == StatementType::CREATE_STATEMENT) {
+			// duckdb keeps a CREATE's text in its catalog (`duckdb_tables().sql`): the statement's own, never the head
+			// in front of it - a token is written nowhere. Carried by a statement duckdb does not write it on.
+			auto &info = *decided->Cast<CreateStatement>().info;
+			if (info.sql.empty() || info.sql == read.text) {
+				info.sql = read.text.substr(MinValue<idx_t>(read.rest_offset, read.text.size()));
+			}
+			auto multi = make_uniq<MultiStatement>();
+			multi->statements.push_back(std::move(decided));
+			decided = std::move(multi);
+		}
+		return decided;
+	} catch (std::exception &ex) {
+		audit.Denied(ex);
+		RethrowDecisionRefusal(ex, json);
+	}
+}
+
+unique_ptr<SQLStatement> DecideTopStatement(ParserOptions &options, unique_ptr<SQLStatement> statement,
+                                            const string &text) {
+	if (InAclParse() || !options.context || !statement) {
+		return statement;
+	}
+	PushProfileBoundary(); // spec 074: nobody's statement follows on this thread
+	if (QueryActive(*options.context)) {
+		return statement;
+	}
+	auto store = PolicyStore::Of(DatabaseInstance::GetDatabase(*options.context));
+	// The one thing done to a statement nobody prefixed - and only while a door of ours is open (spec 043): a quack
+	// server's own drain of a client's streamed insert carries no principal - recovered from its stream (spec 042),
+	// else refused
+	if (!store || !store->DoorOpen() || !DrainsQuackClientStream(text)) {
+		return statement;
+	}
+	AclParseGuard guard;
+	StatementAudit audit(store->audit.get(), store->principal_texts);
+	audit.proto.detail = "drain";
+	statement->query = text;
+	vector<unique_ptr<SQLStatement>> statements;
+	statements.push_back(std::move(statement));
+	try {
+		auto result = DrainUnderPrincipal(*store, std::move(statements), text, options, audit);
+		if (result.statements.size() != 1) {
+			throw InternalException("acl: a drain was decided into %llu statements", result.statements.size());
+		}
+		auto hash = StatementTextHash(text);
+		for (auto &entry : audit.trail.statements) {
+			entry.text_hash = hash;
+		}
+		audit.Allowed();
+		return std::move(result.statements[0]);
+	} catch (std::exception &ex) {
+		audit.Denied(ex);
+		throw BinderException(ErrorData(ex).RawMessage());
+	}
+}
+
+namespace {} // namespace
 
 //! spec 114: `USE SCHEMA <name>[;]` as the one statement of the text -> `SET acl_use_schema = '<name>'`,
 //! which the rewriter reads as USE of that schema in the session's catalog; `<name>` may be a nested schema's
@@ -1495,16 +1316,44 @@ string UseSchemaAsSet(AclGrammarCache &grammar, const string &text) {
 	return routes[0].use_schema ? "SET acl_use_schema = " + value : "SET schema = " + value;
 }
 
-void RegisterAclParser(DBConfig &config, shared_ptr<PolicyStore> store) {
-	ParserExtension extension;
-	extension.parser_override = AclParserOverride;
-	auto parser_info = make_shared_ptr<AclParserInfo>(std::move(store));
-	parser_info->grammar = make_shared_ptr<AclGrammarCache>();
-	parser_info->store->grammar = parser_info->grammar; // spec 193: the doors route a client's text on the same rules
-	config.GetCallbackManager().Register(parser_info->grammar->Extension());
-	config.GetCallbackManager().Register(parser_info->grammar->BoundExtension()); // spec 200 stage 4
-	extension.parser_info = std::move(parser_info);
-	ParserExtension::Register(config, extension);
+namespace {
+
+//! spec 200 stage 4b: the grammars are finished when the extension that loads acl has loaded - a module building acl in
+//! registers its management rules after LoadAclCore, and a grammar compiled before would lack them (RegisterMgmtRules
+//! refuses a registration after the first compile)
+struct AclGrammarLoadCallback : ExtensionCallback {
+	AclGrammarLoadCallback(string extension_p, weak_ptr<PolicyStore> store_p)
+	    : extension(std::move(extension_p)), store(std::move(store_p)) {
+	}
+	string extension;
+	weak_ptr<PolicyStore> store;
+
+	void OnExtensionLoaded(DatabaseInstance &db, const string &name) override {
+		auto owner = store.lock();
+		if (!owner || !owner->grammar || owner->grammar->Loaded() || !StringUtil::CIEquals(name, extension)) {
+			return;
+		}
+		// a grammar that does not compile fails the load, never a connection silently
+		owner->grammar->FinishLoad();
+		// the connections open before - the one loading, a gateway's pool
+		for (auto &context : db.GetConnectionManager().GetConnectionList()) {
+			ActivateAclGrammar(*context);
+		}
+	}
+};
+
+} // namespace
+
+void RegisterAclParser(ExtensionLoader &loader, shared_ptr<PolicyStore> store) {
+	// spec 200 stage 4b: no parser override - every connection parses with our grammar (`acl`, switched on as it
+	// opens), a bound one with its own (`acl_bound`); each statement decided when duckdb reaches it
+	auto grammar = make_shared_ptr<AclGrammarCache>();
+	store->grammar = grammar; // spec 193: the doors route a client's text on the same rules
+	auto &callbacks = DBConfig::GetConfig(loader.GetDatabaseInstance()).GetCallbackManager();
+	callbacks.Register(grammar->Extension());
+	callbacks.Register(grammar->BoundExtension());
+	callbacks.Register(make_shared_ptr<AclGrammarLoadCallback>(loader.GetRegisteredExtensionName().GetIdentifierName(),
+	                                                           weak_ptr<PolicyStore>(store)));
 }
 
 } // namespace acl

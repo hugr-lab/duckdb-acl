@@ -31,7 +31,10 @@ statement ok
 SELECT acl_use_db('store', 'acl', true);
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE r;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
 
 statement ok
 ACL ADMIN CREATE VIRTUAL TABLE c.t AS phys.main.t;
@@ -43,7 +46,13 @@ statement ok
 ACL ADMIN CREATE VIRTUAL VIEW c.v AS 'SELECT id FROM phys.main.t WHERE id IN (SELECT k FROM main.tenants)';
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE r MAIN WITH (select, temp); GRANT TABLE c.t TO ROLE r RLS (id IN (SELECT k FROM tenants)); GRANT TABLE c.m TO ROLE r COLUMNS (id, note) MASK (note AS (SELECT max(k)::VARCHAR FROM tenants));
+ACL ADMIN GRANT CATALOG c TO ROLE r MAIN WITH (select, temp);
+
+statement ok
+ACL ADMIN GRANT TABLE c.t TO ROLE r RLS (id IN (SELECT k FROM tenants));
+
+statement ok
+ACL ADMIN GRANT TABLE c.m TO ROLE r COLUMNS (id, note) MASK (note AS (SELECT max(k)::VARCHAR FROM tenants));
 
 # stored whole; what was written whole stays as written
 query T
@@ -126,7 +135,13 @@ ACL ROLE "r" SELECT id FROM t ORDER BY id;
 1
 
 statement ok
-ACL ADMIN CREATE ROLE r2; GRANT CATALOG c TO ROLE r2; ALTER GRANT CATALOG c TO ROLE r2 SET RLS 'id IN (SELECT y.k FROM tenants y)';
+ACL ADMIN CREATE ROLE r2;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r2;
+
+statement ok
+ACL ADMIN ALTER GRANT CATALOG c TO ROLE r2 SET RLS 'id IN (SELECT y.k FROM tenants y)';
 
 query T
 SELECT rls FROM store.acl.role_catalogs WHERE role = 'r2';

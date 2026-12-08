@@ -1,15 +1,22 @@
 # name: test/sql/acl_override_setting.test
-# description: enforcement lives behind the parser override, so the extension turns it on when it
-#   loads (spec 017) - and says so loudly if something turned it off again
+# description: spec 200 stage 4b - enforcement is the grammar every connection parses with (`acl`, switched on as it
+#   opens), no parser override: duckdb's `allow_parser_override_extension` is left as it is and changes nothing, and a
+#   connection whose owner clears its grammar extensions reads the prefix again from its next statement (spec 017's
+#   switch is gone)
 # group: [sql]
 
 require acl
 
-# loading the extension enabled the override: nothing had to be SET by hand
+# loading the extension sets nothing of duckdb's
 query I
 SELECT current_setting('allow_parser_override_extension');
 ----
-STRICT
+DEFAULT
+
+query I
+SELECT list_contains(current_setting('active_grammar_extensions'), 'acl');
+----
+true
 
 statement ok
 ATTACH ':memory:' AS phys;
@@ -23,7 +30,6 @@ INSERT INTO phys.main.t VALUES (1, 'acme'), (2, 'globex');
 statement ok
 ATTACH ':memory:' AS aclcat;
 
-# an ACL statement parses without any SET of our own
 statement ok
 SELECT acl_use_db('aclcat', 'acl', true);
 
@@ -47,21 +53,7 @@ ACL ROLE "analyst" SELECT count(*) FROM t;
 ----
 1
 
-# turning it off again makes every ACL statement unparseable - the failure is loud, not silent
-statement ok
-SET GLOBAL allow_parser_override_extension='DEFAULT';
-
-statement error
-ACL ROLE "analyst" SELECT count(*) FROM t;
-----
-<REGEX>:.*syntax error.*
-
-# and configuring a policy that cannot be enforced says so, in the one path duckdb still runs
-statement error
-SELECT acl_use_db('aclcat', 'acl', false);
-----
-<REGEX>:.*nothing is enforced.*
-
+# duckdb's override setting is no switch of ours: either value, the prefix reads the same
 statement ok
 SET GLOBAL allow_parser_override_extension='STRICT';
 
@@ -70,12 +62,34 @@ ACL ROLE "analyst" SELECT count(*) FROM t;
 ----
 1
 
-# --- the native context may use another extension's syntax; the virtual one may not ----------------
-# `ACL NATIVE` rewrites nothing and needs a passthrough scope, so parsing its remainder with the other
-# extensions' overrides enabled grants nothing new. The virtual context keeps duckdb's own parser: a
-# node the rewriter cannot walk has to be refused anyway, and a foreign AST in the rewrite path is how
-# a reference gets missed. Neither half can be tested against a real second extension here, so what is
-# pinned is the re-entrancy guard that makes it safe.
+statement ok
+SET GLOBAL allow_parser_override_extension='DEFAULT';
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM t;
+----
+1
+
+# a RESET clears every grammar extension - ours is switched on again for the statement after it
+statement ok
+RESET active_grammar_extensions;
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM t;
+----
+1
+
+statement ok
+CALL remove_grammar_extension('acl');
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM t;
+----
+1
+
+# --- a nested prefix is never a second principal ---------------------------------------------------------
+# `ACL NATIVE` rewrites nothing and needs a passthrough scope; what it stands before is read by duckdb's parser without
+# our grammar, so a prefix there is the syntax error it is
 
 statement ok
 ACL ADMIN CREATE ROLE platform;
@@ -86,8 +100,7 @@ SELECT acl_grant_admin('platform', 'passthrough');
 statement ok
 ACL ROLE "platform" ACL NATIVE SELECT count(*) FROM phys.main.t;
 
-# a nested prefix must stay unparseable: the inner parse declines our own override, so `ACL ROLE`
-# reaches duckdb's parser as the syntax error it is - it never verifies a second principal
+# a nested prefix stays unparseable - it never verifies a second principal
 statement error
 ACL ROLE "platform" ACL NATIVE ACL ROLE "analyst" SELECT 1;
 ----
@@ -96,7 +109,7 @@ ACL ROLE "platform" ACL NATIVE ACL ROLE "analyst" SELECT 1;
 statement error
 ACL ROLE "analyst" ACL ROLE "platform" SELECT 1;
 ----
-<REGEX>:.*(syntax error|no ACL administration scope).*
+<REGEX>:.*(syntax error|no ACL administration scope|one ACL prefix per statement).*
 
 # the virtual context is unchanged: what the rewriter cannot resolve is refused
 statement error

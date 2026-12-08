@@ -440,8 +440,8 @@ int main(int argc, char *argv[]) {
 		                                 "('bare_over_session', 'called_over_session')");
 		Check(!listed->HasError() && listed->Collection().GetValue(0, 0).GetValue<int64_t>() == 2,
 		      "...and reads both back from platform.roles");
-		refused_with("CREATE ROLE mixed_over_session; SELECT 1", "a batch mixing management statements and queries",
-		             "a mixed batch is refused over a session too");
+		refused_with("CREATE ROLE mixed_over_session; SELECT 1", "covers one statement",
+		             "a text of two is refused over a session too");
 		refused_with("USE platform", "platform is the system catalog of administration",
 		             "USE platform is refused - a session's default catalog is a data catalog");
 		auto use = con.Query(prefix + "USE c");

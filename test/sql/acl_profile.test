@@ -159,7 +159,10 @@ SELECT count(*) FROM acl_audit_events() WHERE kind = 'profile' AND (reason LIKE 
 # --- a batch: one profile per statement, each linked to its own decision, in order -------------------
 
 statement ok
-ACL ROLE "analyst" SELECT count(*) FROM payroll; SELECT count(*) FROM lookup;
+ACL ROLE "analyst" SELECT count(*) FROM payroll;
+
+statement ok
+ACL ROLE "analyst" SELECT count(*) FROM lookup;
 
 statement ok
 SELECT acl_audit_flush();

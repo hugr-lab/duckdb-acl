@@ -248,13 +248,6 @@ void RefuseUnlessServable(ClientContext &context, PolicyStore &store, const char
 		                      "ACL with a bare `ACL ADMIN` - turn it off before opening the door",
 		                      fn);
 	}
-	Value override_setting;
-	if (context.TryGetCurrentSetting("allow_parser_override_extension", override_setting) &&
-	    !StringUtil::CIEquals(override_setting.ToString(), "strict")) {
-		throw BinderException("%s: the parser override is \"%s\", not STRICT - a served statement that failed "
-		                      "to parse as ACL would fall through to plain SQL",
-		                      fn, override_setting.ToString());
-	}
 	// TLS is what lets a door leave the machine (spec 053). Without a certificate it serves in the
 	// clear, so it binds only an address that cannot leave the machine; with one, any address is the
 	// operator's call - as is an explicit cleartext mode, which says a proxy terminates TLS upstream.

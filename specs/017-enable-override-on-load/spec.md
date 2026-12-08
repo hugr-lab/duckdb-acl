@@ -1,6 +1,7 @@
 # Spec 017: the extension enables its own parser override
 
-- **Status**: implemented
+- **Status**: superseded by spec 200 stage 4b (2026-12-07): no parser override is registered - every connection parses
+  with acl's grammar, and the setting is left as it is
 - **Date**: 2026-08-20
 - **Author**: hugr-lab
 

@@ -37,7 +37,10 @@ statement ok
 SELECT acl_use_db('store', 'acl', true);
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE r;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
 
 # an RLS, a mask, an RLS with a subquery, a view - each over a column the source drops below
 statement ok
@@ -53,7 +56,16 @@ statement ok
 ACL ADMIN CREATE VIRTUAL VIEW c.v AS 'SELECT id, msg FROM phys.main.logs WHERE region = ''eu''';
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE r MAIN; GRANT TABLE c.logs TO ROLE r RLS (region = 'eu'); GRANT TABLE c.sub TO ROLE r RLS (id IN (SELECT k FROM phys.main.allow WHERE region = 'eu')); GRANT TABLE c.pm TO ROLE r COLUMNS (id, secret) MASK (secret AS note);
+ACL ADMIN GRANT CATALOG c TO ROLE r MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.logs TO ROLE r RLS (region = 'eu');
+
+statement ok
+ACL ADMIN GRANT TABLE c.sub TO ROLE r RLS (id IN (SELECT k FROM phys.main.allow WHERE region = 'eu'));
+
+statement ok
+ACL ADMIN GRANT TABLE c.pm TO ROLE r COLUMNS (id, secret) MASK (secret AS note);
 
 query III
 ACL ROLE "r" SELECT * FROM logs;
@@ -115,7 +127,10 @@ statement ok
 INSERT INTO phys.main.w VALUES (1, 'x'), (2, 'x'), (3, 'x');
 
 statement ok
-ACL ADMIN CREATE VIRTUAL TABLE c.w AS phys.main.w; GRANT TABLE c.w TO ROLE r;
+ACL ADMIN CREATE VIRTUAL TABLE c.w AS phys.main.w;
+
+statement ok
+ACL ADMIN GRANT TABLE c.w TO ROLE r;
 
 statement error
 ACL ROLE "r" DELETE FROM w USING (SELECT 'eu' AS region) s, logs WHERE w.id = logs.id;
@@ -177,7 +192,10 @@ UPDATE phys.main.w SET region = 'x';
 # a table function called with closed arguments is bound alone first like a relation's read: its template and its
 # grant's RLS
 statement ok
-ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.lf AS 'SELECT * FROM phys.main.logs'; GRANT OBJECT c.lf TO ROLE r RLS (region = 'eu');
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.lf AS 'SELECT * FROM phys.main.logs';
+
+statement ok
+ACL ADMIN GRANT OBJECT c.lf TO ROLE r RLS (region = 'eu');
 
 statement error
 ACL ROLE "r" SELECT l.* FROM (SELECT 'eu' AS region) s, lf() l;
@@ -197,7 +215,10 @@ statement ok
 INSERT INTO phys.main.ok VALUES (1, 'eu'), (2, 'us');
 
 statement ok
-ACL ADMIN CREATE VIRTUAL TABLE c.ok AS phys.main.ok; GRANT TABLE c.ok TO ROLE r RLS (region = 'eu');
+ACL ADMIN CREATE VIRTUAL TABLE c.ok AS phys.main.ok;
+
+statement ok
+ACL ADMIN GRANT TABLE c.ok TO ROLE r RLS (region = 'eu');
 
 query II
 ACL ROLE "r" SELECT ok.* FROM (SELECT 'us' AS region) s, ok;

@@ -84,8 +84,8 @@ int main(int argc, char *argv[]) {
 			    ErrorOf(con, principal + "SELECT * FROM platform.check_grant('analyst', 'c', 't', NULL, NULL)");
 			Check(check_grant.find(REFUSAL) != std::string::npos,
 			      "a grant's check against the sources: " + check_grant);
-			auto mixed = ErrorOf(con, "ACL ADMIN RESUME NODE; CREATE ROLE refused_mixed");
-			Check(mixed.find(REFUSAL) != std::string::npos, "a batch with one write among exempt calls: " + mixed);
+			auto mixed = ErrorOf(con, "ACL ADMIN CREATE ROLE refused_mixed");
+			Check(mixed.find(REFUSAL) != std::string::npos, "a write after an exempt call: " + mixed);
 			auto written = con.Query("SELECT count(*) FROM store.acl.roles WHERE \"role\" LIKE 'refused%'");
 			Check(!written->HasError() && written->Collection().GetValue(0, 0).GetValue<int64_t>() == 0,
 			      "nothing written");

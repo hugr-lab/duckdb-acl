@@ -3,6 +3,7 @@
 //===----------------------------------------------------------------------===//
 #include "acl_profile.hpp"
 #include "acl_binding.hpp"
+#include "acl_grammar.hpp"
 #include "acl_admin_functions.hpp"
 #include "duckdb/main/valid_checker.hpp"
 #include "duckdb/main/connection.hpp"
@@ -387,6 +388,58 @@ string ConstraintKind(const string &text) {
 //!   (an entry's name; every quoted name of another catalog error), else they become a sentence that names nothing.
 //! The location duckdb appended ("LINE 1: ...") is the client's own text and stays; under errors_as_json the JSON is
 //! read and written again. Answers whether it changed anything.
+//! spec 200 stage 4b: the lines of `text` a prefix naming a token or a session handle stands on (`ACL TOKEN '…'`,
+//! `ACL SESSION '…'` - the value's last line), 0 when the text has no such prefix. Read on duckdb's tokens, from the
+//! head only: the value is the third token
+idx_t SecretHeadLines(const string &text) {
+	idx_t pos = 0;
+	while (pos < text.size() && StringUtil::CharacterIsSpace(text[pos])) {
+		pos++;
+	}
+	bool comment = text.compare(pos, 2, "/*") == 0 || text.compare(pos, 2, "--") == 0;
+	if (!comment && (text.size() < pos + 3 || !StringUtil::CIEquals(text.substr(pos, 3), "acl"))) {
+		return 0;
+	}
+	static constexpr idx_t HEAD_BYTES = 65536;
+	auto head = text.size() > HEAD_BYTES ? text.substr(0, HEAD_BYTES) : text;
+	auto heads = ReadStatementHeads(head, 3);
+	if (heads.empty() || heads[0].size() < 2 || !heads[0][0].IsWord("acl") ||
+	    !(heads[0][1].IsWord("token") || heads[0][1].IsWord("session"))) {
+		return 0;
+	}
+	idx_t end = heads[0].size() > 2 ? heads[0][2].offset + heads[0][2].text.size() : head.size();
+	if (heads[0].size() > 2 && heads[0][2].unterminated) {
+		end = text.size();
+	}
+	idx_t lines = 1;
+	for (idx_t i = 0; i < end && i < text.size(); i++) {
+		lines += text[i] == '\n' ? 1 : 0;
+	}
+	return lines;
+}
+
+//! spec 200 stage 4b: the location duckdb appended to an error ("LINE n: …" and its caret) cut when it is on one of the
+//! first `lines` lines; JSON is left alone (its position is a number)
+void CutLocationOnLines(ErrorData &error, idx_t lines) {
+	auto text = error.RawMessage();
+	auto at = text.find("\n\nLINE ");
+	if (at == string::npos) {
+		return;
+	}
+	idx_t line = 0;
+	auto digits = at + 7;
+	while (digits < text.size() && StringUtil::CharacterIsDigit(text[digits])) {
+		line = line * 10 + idx_t(text[digits] - '0');
+		digits++;
+	}
+	if (line == 0 || line > lines) {
+		return;
+	}
+	ErrorData rebuilt(Exception(error.ExtraInfo(), error.Type(), text.substr(0, at)));
+	rebuilt.FinalizeError();
+	error = std::move(rebuilt);
+}
+
 bool ScrubPrincipalError(ErrorData &error, const string &query, const PrincipalText &info, bool as_json) {
 	auto working =
 	    as_json && !error.RawMessage().empty() && error.RawMessage()[0] == '{' ? ErrorData(error.RawMessage()) : error;
@@ -550,6 +603,7 @@ public:
 		}
 		// spec 200 stage 3: the records this execution writes at its end - the note's, each time its text runs
 		statement_records = has_note ? note.records : vector<RecordCall>();
+		secret_lines = SecretHeadLines(query);
 		// spec 155: a principal's statement - decided now, or a text the instance decided for a principal before (a
 		// gateway's prepared statement, a statement parsed on another connection) - has its error judged on its own
 		// text, which QueryEnd cannot read. Only a note that says NATIVE or the operator makes it the operator's.
@@ -629,6 +683,12 @@ public:
 
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		query_active = false;
+		// spec 200 stage 4b: an ordinary connection reads the ACL prefix with our grammar whatever its owner set (a
+		// RESET of active_grammar_extensions clears every extension) - switched on again for its next statement
+		try {
+			ActivateAclGrammar(context);
+		} catch (...) {
+		}
 		if (published_session) {
 			// spec 078: whatever ended the statement - done, failed, interrupted - its session comes off
 			WithdrawStatementSession(context);
@@ -646,6 +706,15 @@ public:
 		}
 		if (error) {
 			batch.clear(); // an error ends the batch: the statements after it never run
+			if (secret_lines > 0 && error->HasError()) {
+				// spec 200 stage 4b: duckdb drew the error under the statement's text, its prefix's head included - a
+				// token or a session handle is never shown back
+				try {
+					CutLocationOnLines(*error, secret_lines);
+				} catch (...) {
+					*error = ErrorData(error->Type(), "acl: the statement failed");
+				}
+			}
 			// spec 155: a principal's statement (not NATIVE, not the anonymous operator) reads no name it was not
 			// shown in its error - this is the result's own error, the one the client reads (a Prepare's too: it
 			// runs as a PREPARE statement and throws its result's error)
@@ -750,6 +819,8 @@ public:
 	//! spec 200 stage 3: the catalog records the running statement writes at its end (its note's), and those its
 	//! autocommit writes after the commit
 	vector<RecordCall> statement_records;
+	//! spec 200 stage 4b: the lines of the statement's text its prefix's secret (a token, a session handle) is on
+	idx_t secret_lines = 0;
 	vector<RecordCall> commit_records;
 
 	//! spec 200 stage 4: what runs on a bound connection is what acl decided - this statement's note, or a text decided
@@ -940,6 +1011,12 @@ struct AclProfileCallback : ExtensionCallback {
 	void OnConnectionOpened(ClientContext &context) override {
 		try {
 			StateOf(context, pipeline);
+		} catch (...) {
+		}
+		// spec 200 stage 4b: every connection reads the ACL prefix with our grammar - a failure leaves it reading
+		// none, so a prefixed text is a syntax error there (fail closed)
+		try {
+			ActivateAclGrammar(context);
 		} catch (...) {
 		}
 	}

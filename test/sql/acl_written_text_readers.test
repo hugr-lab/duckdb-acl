@@ -25,7 +25,10 @@ statement ok
 SET GLOBAL acl_allow_anonymous_admin = true;
 
 statement ok
-ACL ADMIN CREATE ROLE boss; GRANT ADMIN passthrough TO ROLE boss;
+ACL ADMIN CREATE ROLE boss;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE boss;
 
 statement ok
 ACL ADMIN CREATE VIRTUAL CATALOG c;

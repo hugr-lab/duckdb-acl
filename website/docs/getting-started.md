@@ -40,8 +40,8 @@ GEN=ninja make            # duckdb + the extension, release build
 build/release/duckdb      # a CLI with acl built in
 ```
 
-`LOAD acl` (implicit in the source-built CLI) switches DuckDB's parser override to `STRICT`. From then
-on every `ACL …` statement is the extension's. A setting you made before loading is left alone.
+`LOAD acl` (implicit in the source-built CLI) puts the extension's grammar (`acl`) on every connection: from then
+on every `ACL …` statement is the extension's. It sets nothing of DuckDB's.
 
 ## 2. A policy catalog
 

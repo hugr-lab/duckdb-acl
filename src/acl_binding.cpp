@@ -1,4 +1,6 @@
 #include "acl_binding.hpp"
+#include "acl_grammar.hpp"
+#include "acl_policy.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -70,6 +72,27 @@ void Bind(ClientContext &context, shared_ptr<AclBinding> binding) {
 }
 
 } // namespace
+
+void ActivateAclGrammar(ClientContext &context) {
+	if (AclBinding::Get(context)) {
+		return; // a bound connection parses with its own (acl_bound)
+	}
+	auto &config = ClientConfig::GetConfig(context);
+	for (auto &name : config.active_grammar_extensions) {
+		if (StringUtil::CIEquals(name, "acl")) {
+			return;
+		}
+	}
+	// not before the load that registered the grammar ended (a module's rules come after LoadAclCore)
+	auto store = PolicyStore::Of(*context.db);
+	if (!store || !store->grammar || !store->grammar->Loaded()) {
+		return;
+	}
+	auto names = config.active_grammar_extensions;
+	names.push_back("acl");
+	config.cached_grammar = CompiledGrammar::Create(context, names);
+	config.active_grammar_extensions = std::move(names);
+}
 
 void BindSession(ClientContext &context, const string &handle, const string &door, const string &door_connection) {
 	Bind(context, make_shared_ptr<AclBinding>(AclBinding::Kind::SESSION, handle, door, case_insensitive_map_t<string>(),

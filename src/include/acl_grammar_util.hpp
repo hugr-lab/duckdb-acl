@@ -144,6 +144,8 @@ shared_ptr<GrammarExtension> MakeMgmtGrammar();
 shared_ptr<GrammarExtension> MakeMgmtStatementsGrammar();
 //! spec 200: a statement MakeMgmtStatementsGrammar's rules read - what the batch reader makes of it - or nullptr
 optional_ptr<const MgmtParsed> ManagementStatementOf(SQLStatement &statement);
+//! spec 200: a management statement the client's `ACL` marker stood in front of (`ACL <management statement>`)
+bool MarkedManagementStatement(SQLStatement &statement);
 //! spec 193: the routing rules (`Statement <- AclRoute`) - or, with `forms`, the forms a statement is written in
 //! (`Statement <- AclFormStatement`) - and a batch / a statement read by them
 shared_ptr<GrammarExtension> MakeRouteGrammar(bool forms);
@@ -157,6 +159,9 @@ vector<string> SplitMgmtStatements(shared_ptr<CompiledGrammar> compiled, const s
 string JudgeListText(shared_ptr<CompiledGrammar> compiled, const string &text);
 //! An instance compiles its management grammar: a module registering after this is refused (spec 150 3g-3)
 void NoteMgmtGrammarCompiled();
+//! spec 200 stage 4b: `AclClaimItems` (`(name = value, …)`) read as a role's claims are - the gateway's `ACL ROLE "r"
+//! CLAIMS (…)`
+case_insensitive_map_t<string> ClaimItemsOf(PEGTransformer &transformer, ParseResult &result);
 
 } // namespace acl
 } // namespace duckdb

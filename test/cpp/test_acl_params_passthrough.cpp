@@ -209,11 +209,12 @@ void VersionsAtParameter() {
 	Exec(con, "ATTACH ':memory:' AS store");
 	Exec(con, "SELECT acl_use_db('store', 'acl', true)");
 	Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
-	Exec(con, "ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE VIRTUAL TABLE c.t AS lk.main.t; CREATE ROLE rls; "
-	          "CREATE ROLE win; CREATE ROLE every");
+	ExecEach(con, "ACL ADMIN ",
+	         "CREATE VIRTUAL CATALOG c; CREATE VIRTUAL TABLE c.t AS lk.main.t; CREATE ROLE rls; CREATE ROLE win; "
+	         "CREATE ROLE every");
 	Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE every MAIN VERSIONS ANY");
-	Exec(con,
-	     "ACL ADMIN GRANT CATALOG c TO ROLE rls MAIN VERSIONS ANY; GRANT TABLE c.t TO ROLE rls RLS (region = 'eu')");
+	ExecEach(con, "ACL ADMIN ",
+	         "GRANT CATALOG c TO ROLE rls MAIN VERSIONS ANY; GRANT TABLE c.t TO ROLE rls RLS (region = 'eu')");
 	Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE win MAIN VERSIONS BETWEEN TIMESTAMP '2000-01-01' AND TIMESTAMP "
 	          "'2100-01-01'");
 

@@ -25,7 +25,13 @@ statement ok
 SET GLOBAL acl_allow_anonymous_admin = true;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE r; GRANT CATALOG c TO ROLE r MAIN;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r MAIN;
 
 # --- a body an earlier build stored is known by its root CTEs, never by a word anywhere in its text ------------------
 
@@ -93,7 +99,13 @@ statement ok
 CREATE TABLE phys.main.gone (id INTEGER, lost INTEGER);
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG """vcat"""; CREATE ROLE v; GRANT CATALOG """vcat""" TO ROLE v MAIN;
+ACL ADMIN CREATE VIRTUAL CATALOG """vcat""";
+
+statement ok
+ACL ADMIN CREATE ROLE v;
+
+statement ok
+ACL ADMIN GRANT CATALOG """vcat""" TO ROLE v MAIN;
 
 statement ok
 ACL ADMIN CREATE VIRTUAL TABLE """vcat""".g AS phys.main.gone COLUMNS (id, lost);
@@ -109,7 +121,10 @@ g	acl: broken - declared column(s) lost no longer exist in the source
 # --- a client's stored lists are JSON arrays: another text is refused, and listed whole ------------------------------
 
 statement ok
-ACL ADMIN CREATE ROLE boss; GRANT ADMIN passthrough TO ROLE boss;
+ACL ADMIN CREATE ROLE boss;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE boss;
 
 statement ok
 ACL ADMIN CREATE ISSUER 'test/idp/a' AUDIENCES ('api://a', 'api://b') ROLE CLAIM 'roles';

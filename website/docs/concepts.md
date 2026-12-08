@@ -11,11 +11,13 @@ flowchart LR
   G[trusted gateway] -- "ACL ROLE / ACL TOKEN &lt;sql&gt;" --> R
   C[client: ADBC, JDBC, DuckDB] -- token once --> D[door: Flight SQL / quack]
   D -- "&lt;sql&gt; on a connection bound to its session" --> R
-  R[parser override: verify, resolve, rewrite] --> E[bind → optimize → execute]
+  R[acl's grammar: verify, resolve, rewrite] --> E[bind → optimize → execute]
 ```
 
-- **A gateway** verifies the caller itself and puts the principal in front of each statement:
-  - `ACL ROLE "<role>"` when the gateway already resolved the role;
+- **A gateway** verifies the caller itself and puts the principal in front of each statement - one statement each, the
+  last of its text (spec 200):
+  - `ACL ROLE "<role>"` when the gateway already resolved the role (`ACL CLAIMS (k = v, …) ROLE "<role>"` with the
+    claims it chose - before the role, since what follows the head is the client's text);
   - `ACL TOKEN '<jwt>'` when the extension should verify the token offline;
   - `ACL ADMIN` for the gateway's own management statements.
 

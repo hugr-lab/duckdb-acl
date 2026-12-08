@@ -133,7 +133,6 @@ SELECT acl_use_functions('{"policy_version": "pol_version", "role_catalogs": "po
   category slots (spec 072) - `function_categories()`, `function_category_members()`,
   `function_grants()`, listings with no arguments and the columns the tables have - are declared
   together or not at all; without them the shipped seed decides what a principal may call.
-- Both refuse while `allow_parser_override_extension` is `DEFAULT`, because nothing would be enforced.
 
 ## Virtual catalogs
 
@@ -1581,18 +1580,19 @@ takes those of its expanded records too. A relation whose name is also an object
 kept by name and cannot say which of the two it was written for, so revoke them first and grant the alias's object
 what it should read (spec 170). A principal's own `DROP TABLE | VIEW` takes its grants with it.
 
-## Batches and authorization
+## Statements and authorization
 
-- **One prefix per batch.** The prefix names one principal (or the anonymous gateway) and one mode
-  for every statement after it; a second `ACL …` inside the text is not a prefix.
-- **A batch is all management or all queries** (spec 117): `CREATE ROLE r; SELECT 1;` and `SELECT 1;
-  CREATE ROLE r;` are refused for mixing, under a principal prefix and under `ACL ADMIN` alike, and so is
-  a batch of `platform.<op>(…)` calls beside a query (`a batch mixing management statements and queries
-  is refused`).
-- **Parsed and authorized statement by statement, before anything runs.** A management batch compiles
-  to one function call per statement; each call is checked against the principal's rights at parse
-  time, and a refusal anywhere executes nothing. Execution itself is not atomic: a batch that passes
-  and then fails at runtime leaves the earlier statements applied, like any SQL batch.
+- **One prefix, one statement** (spec 200). The prefix names one principal (or the anonymous gateway) and the mode
+  of the statement after it - the last of its text: `ACL ADMIN CREATE ROLE a; CREATE ROLE b` is refused whole
+  (`an ACL prefix covers one statement, the last of its text`), nothing of it run. Write each statement under a prefix
+  of its own - one call each, or one line each in a file the CLI reads. A second `ACL …` inside a prefixed statement is
+  no prefix (`one ACL prefix per statement`, or DuckDB's syntax error).
+- **Bound connections keep their batches.** A door's session or a connection bound by `acl_bind_role` names its
+  principal once; each statement of a batch there is decided when DuckDB reaches it, a management statement beside a
+  query included.
+- **Authorized where it is read.** A management statement compiles to one function call, checked against the
+  principal's rights before it runs. A marked one (`ACL <principal> ACL <statement>`) is always management; an unmarked
+  one is management when the routing rules say so (`DROP FUNCTION category CASCADE` drops a macro named category).
 - **What each scope may do** (spec 009):
 
   | Scope                                                               | May run                                                                                                                                                         |

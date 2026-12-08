@@ -1,4 +1,4 @@
-// The policy store lives on the parser extension (AclParserInfo) per database instance, not in a
+// The policy store lives per database instance (the object cache's entry, PolicyStore::Of), not in a
 // process global - so grants AND principals registered in one instance must be invisible to another,
 // and must survive the other instance's lifecycle. Needs two DuckDB instances in one process, which
 // sqllogictest cannot express. Build + run via `GEN=ninja make test-cpp`.

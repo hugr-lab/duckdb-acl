@@ -1,13 +1,11 @@
 //===----------------------------------------------------------------------===//
 // acl_grammar.hpp
 //
-// Spec 150: our grammar as rules of duckdb's PEG parser. Stage 2: the ACL prefix's head -
-// `ACL <ROLE|TOKEN|SESSION|INGEST> '<value>' | ACL ADMIN`, its markers (TRACE, PARENT, LINEAGE …) and
-// the client's mode marker (`ACL`, `ACL NATIVE`) - is read by a rule, which passes the rest of the
-// statement through as tokens and says where it starts. The rest is then parsed as its own text, the
-// way each mode parses it, by the standard parser with the connection's grammar extensions. The
-// rules are compiled inside the override (the connection's extensions, ours behind them) and also
-// registered as the grammar extension `acl` - for completion only.
+// Spec 150 / 200: our grammar as rules of duckdb's PEG parser. Every ordinary connection parses with `acl`: a prefixed
+// statement (`ACL <ROLE|TOKEN|SESSION> '<value>' | ACL [CLAIMS (…)] ROLE … | ACL ADMIN`, its markers - TRACE, PARENT,
+// LINEAGE … - and the statement it stands before: ACL NATIVE, a management statement, duckdb's) is one top-level
+// statement, the last of its text, decided when duckdb reaches it; a bound connection parses with `acl_bound`. The
+// management, routing and forms rules are compiled here for their readers.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -39,11 +37,8 @@ struct GrammarPrefix {
 	vector<Marker> markers;
 	//! how many times LINEAGE was written (more than once is refused by the reader)
 	idx_t lineage_written = 0;
-	//! the client's mode marker: `ACL` after the head, and whether `NATIVE` follows it
-	bool mode_written = false;
-	bool native = false;
-	//! where the rest starts: past the head and the whitespace after it
-	idx_t rest_start = 0;
+	//! spec 200: `ACL CLAIMS (k = v, …) ROLE "r"` - the claims that replace the role's defaults of those names
+	case_insensitive_map_t<string> claims;
 };
 
 //! spec 150, stage 3: a management statement as the grammar read it - a call of an acl_* function a rule compiled, or
@@ -83,6 +78,8 @@ struct MgmtParsed {
 bool IsPrincipalPrefixStatement(const SQLStatement &statement);
 //! spec 200: the statement `ACL NATIVE` stands in front of, taken out with its own text - nullptr for any other
 unique_ptr<SQLStatement> TakeNativeStatement(SQLStatement &statement);
+//! spec 200 stage 4b: `ACL NATIVE` in front of `statement`, its own text `text` - what TakeNativeStatement takes out
+unique_ptr<SQLStatement> MakeNativeStatement(unique_ptr<SQLStatement> statement, string text);
 
 //! A marker's words as a client writes them: `TRACE`, `LINEAGE JOB`, ...
 const char *MarkerWords(GrammarPrefix::MarkerKind kind);
@@ -165,15 +162,12 @@ bool MgmtRulesKeyword(const string &word, string *usage = nullptr, const string 
 //! spec 193: the registered modules' keywords - the routing rules' `AclRouteModule`
 vector<string> MgmtRulesKeywords();
 
-//! The grammars the override compiles, one per set of the caller's grammar extensions
+//! acl's grammars and the ones its readers compile: every ordinary connection's (`acl`), a bound one's (`acl_bound`),
+//! the management, routing and forms rules
 class AclGrammarCache {
 public:
 	AclGrammarCache();
 	~AclGrammarCache();
-
-	//! Reads `query`'s ACL prefix head. False when the text has none of ours (it does not start with
-	//! `ACL <kind>`) - the override leaves it. Throws a ParserException for a head the rule refuses.
-	bool ReadPrefix(const string &query, const ParserOptions &options, GrammarPrefix &out);
 
 	//! spec 150, stage 3: a management batch's statements, each by its rule or as text. Throws a ParserException for a
 	//! text the grammar refuses.
@@ -191,9 +185,15 @@ public:
 	//! spec 200 stage 4: the grammar a bound connection parses with (AclBinding::GRAMMAR), registered at load
 	shared_ptr<GrammarExtension> BoundExtension() const;
 
-	//! The rules as a grammar extension, registered so a connection may switch them on for completion
-	//! (`SET active_grammar_extensions = ['acl']`); the override never depends on it being on
+	//! spec 200 stage 4b: every ordinary connection's grammar (`acl`), registered at load and switched on as a
+	//! connection opens
 	shared_ptr<GrammarExtension> Extension() const;
+
+	//! spec 200 stage 4b: both grammars compiled when the load that registered them ends - after a module that builds
+	//! acl in registered its rules (hugr-node registers CLUSTER after LoadAclCore); a grammar that does not compile
+	//! fails that load. No connection is switched to `acl` before it
+	void FinishLoad();
+	bool Loaded() const;
 
 private:
 	shared_ptr<CompiledGrammar> ManagementGrammar();

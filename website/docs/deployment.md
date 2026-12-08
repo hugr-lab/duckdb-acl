@@ -52,9 +52,9 @@ SELECT acl_drain();                                   -- then whatever the file 
 SELECT acl_flight_stop('grpc+tls://0.0.0.0:31337');   -- end the sessions, release the port
 ```
 
-- **Each `ACL …` statement starts its own line.** The CLI sends a line's statements together, and a prefix is read
-  only at the start of what it sends: `SET x = 1; ACL ADMIN …` on one line is a syntax error. `ACL ADMIN a; b; c` on
-  one line is one prefixed batch.
+- **Each `ACL …` statement is a line of its own.** The CLI sends a line's statements together, and a prefix covers one
+  statement, the last of its text (spec 200): `ACL ADMIN a; b; c` on one line is refused whole - write `ACL ADMIN a;`,
+  `ACL ADMIN b;`, `ACL ADMIN c;` on lines of their own.
 - **`PRAGMA acl_wait_term`** blocks until the process gets SIGTERM (it answers `sigterm`) or Ctrl-C (it ends as an
   interrupted statement). It does nothing else; the lines after it run, and the CLI exits. A door still serving then
   stops at exit (spec 084). The SIGTERM handler is the wait's alone - outside it SIGTERM terminates as before - and one

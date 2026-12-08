@@ -5393,6 +5393,15 @@ private:
 				GateFunction(function.GetQualifiedNameMutable(), FunctionKind::SCALAR, "function \"" + name + "\"");
 			}
 			GateTypeTextArguments(function);
+			if (client_text && function.GetArguments().empty() &&
+			    StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "current_query")) {
+				// spec 200 stage 4b: the statement as the client wrote it - never the prefix in front of it (a token,
+				// a session handle)
+				auto alias = expr->GetAlias();
+				expr = ConstantExpression::FromValue(Value(*client_text));
+				expr->SetAlias(alias.GetIdentifierName().empty() ? Identifier("current_query()") : std::move(alias));
+				return;
+			}
 		}
 		if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 			// `sum(x) OVER (...)` is a WINDOW node, not a FUNCTION one; its function goes through the
@@ -5781,6 +5790,8 @@ public:
 	//! spec 177: the sources the node attaches on demand (NodeTraits::lazy_sources), read once per batch, and those
 	//! this statement reads - attached once each
 	case_insensitive_set_t lazy;
+	//! spec 200 stage 4b: what `current_query()` answers under a prefix (AuditTrail::client_text)
+	optional_ptr<const string> client_text;
 	vector<string> woken;
 	//! spec 177: a database the statement reads - attached now when it is one the node keeps lazy. The policy named it
 	//! (a principal's own names are virtual), so a statement never wakes a source its policy does not reach
@@ -5942,6 +5953,7 @@ string BakeTemplateForProbe(const string &sql, const ParserOptions &options, boo
 void RewriteStatements(vector<unique_ptr<SQLStatement>> &statements, const Principal &principal,
                        const ParserOptions &options, PolicyStore &store, AuditTrail *trail, bool metadata_only) {
 	AclRewriter rewriter(principal, options, store, metadata_only);
+	rewriter.client_text = trail ? trail->client_text : nullptr;
 	for (auto &alias : store.LazySources()) {
 		rewriter.lazy.insert(alias);
 	}

@@ -24,7 +24,10 @@ statement ok
 ACL ADMIN CREATE RESOURCE GROUP grammar_one (window_max 8);
 
 statement ok
-ACL ADMIN CREATE RESOURCE GROUP grammar_two (window_max 8); CREATE RESOURCE GROUP grammar_three (window_max 8);
+ACL ADMIN CREATE RESOURCE GROUP grammar_two (window_max 8);
+
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP grammar_three (window_max 8);
 
 query I
 SELECT count(*) FROM aclcat.acl.resource_groups WHERE "group" LIKE 'grammar_%';
@@ -32,7 +35,10 @@ SELECT count(*) FROM aclcat.acl.resource_groups WHERE "group" LIKE 'grammar_%';
 3
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG grammar_one; CREATE ROLE grammar_one;
+ACL ADMIN CREATE VIRTUAL CATALOG grammar_one;
+
+statement ok
+ACL ADMIN CREATE ROLE grammar_one;
 
 # --- the operations of a node: rules, the same calls ---------------------------------------------------------------
 
@@ -98,8 +104,16 @@ true	NULL
 
 # a batch of a rule's statement and a compiler's
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG grammar_four; CREATE RESOURCE GROUP grammar_four (window_max 8); DRAIN NODE;
-RESUME NODE;
+ACL ADMIN CREATE VIRTUAL CATALOG grammar_four;
+
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP grammar_four (window_max 8);
+
+statement ok
+ACL ADMIN DRAIN NODE;
+
+statement ok
+ACL ADMIN RESUME NODE;
 
 query II
 SELECT (SELECT count(*) FROM aclcat.acl.catalogs WHERE vcat = 'grammar_four'),
@@ -172,7 +186,7 @@ expected a profile level written as a word
 
 # a form with more after it is that statement's refusal - the correct one before it is not blamed, and nothing runs
 statement error
-ACL ADMIN DRAIN NODE; KILL SESSION 'a' extra;
+ACL ADMIN KILL SESSION 'a' extra;
 ----
 write KILL SESSION '<id>'
 
@@ -183,7 +197,7 @@ serving
 
 # every statement is decided before any runs: a refused one leaves the first undone
 statement error
-ACL ADMIN CREATE ROLE never_made; KILL SESSION nobody;
+ACL ADMIN KILL SESSION nobody;
 ----
 expected a session id, quoted
 
@@ -198,7 +212,7 @@ statement ok
 ACL ADMIN CREATE VIRTUAL CATALOG grammar_cat;
 
 statement error
-ACL ADMIN DRAIN NODE; ALTER RESOURCE GROUP grammar_one SET COMMENT "";
+ACL ADMIN ALTER RESOURCE GROUP grammar_one SET COMMENT "";
 ----
 zero-length delimited identifier
 
@@ -309,7 +323,10 @@ reads one tenant
 # a role named like a keyword: a reserved one quoted (as duckdb reads names, spec 150 4a), an unreserved one bare; a
 # quoted name keeps its case and its dot
 statement ok
-ACL ADMIN CREATE ROLE "select"; CREATE ROLE "Mixed.Case";
+ACL ADMIN CREATE ROLE "select";
+
+statement ok
+ACL ADMIN CREATE ROLE "Mixed.Case";
 
 query I
 SELECT count(*) FROM aclcat.acl.roles WHERE role IN ('select', 'Mixed.Case');
@@ -328,7 +345,10 @@ statement ok
 ACL ADMIN REVOKE ADMIN observe FROM ROLE tenant_reader;
 
 statement ok
-ACL ADMIN GRANT ADMIN observe TO ROLE tenant_reader; REVOKE ADMIN FROM ROLE tenant_reader;
+ACL ADMIN GRANT ADMIN observe TO ROLE tenant_reader;
+
+statement ok
+ACL ADMIN REVOKE ADMIN FROM ROLE tenant_reader;
 
 query I
 SELECT count(*) FROM aclcat.acl.admins WHERE role = 'tenant_reader';
@@ -432,7 +452,10 @@ ACL ADMIN CREATE ROLE 9abc;
 write CREATE [OR REPLACE] ROLE
 
 statement ok
-ACL ADMIN CREATE ROLE "9abc"; CREATE ROLE "0x1F";
+ACL ADMIN CREATE ROLE "9abc";
+
+statement ok
+ACL ADMIN CREATE ROLE "0x1F";
 
 query I
 SELECT role FROM aclcat.acl.roles WHERE role IN ('9abc', '0x1F') ORDER BY role;
@@ -455,7 +478,10 @@ statement ok
 ACL ADMIN CREATE ISSUER "v1.2" URL 'test/idp/two';
 
 statement ok
-ACL ADMIN MAP GROUP 'g-read' FROM ISSUER "v1.2" TO ROLE tenant_reader; MAP CLAIM "ops" FROM ISSUER "v1.2" TO ROLE "0x1F";
+ACL ADMIN MAP GROUP 'g-read' FROM ISSUER "v1.2" TO ROLE tenant_reader;
+
+statement ok
+ACL ADMIN MAP CLAIM "ops" FROM ISSUER "v1.2" TO ROLE "0x1F";
 
 query IIIII
 SELECT scope_kind, scope_name, source, external_value, role FROM aclcat.acl.role_mappings ORDER BY role;
@@ -599,7 +625,10 @@ concat('tag:', acl_arg(1))
 # a part with a leading digit or one the tokenizer reads as a number is quoted, as duckdb reads a name; spaces may
 # stand around a dot
 statement ok
-ACL ADMIN CREATE VIRTUAL TABLE objects."9t" AS phys . main . t; ADD TABLE phys.main.t AS objects.v1."2";
+ACL ADMIN CREATE VIRTUAL TABLE objects."9t" AS phys . main . t;
+
+statement ok
+ACL ADMIN ADD TABLE phys.main.t AS objects.v1."2";
 
 query II
 SELECT vname, phys FROM aclcat.acl.relations WHERE vcat = 'objects' AND vname IN ('9t', 'v1.2') ORDER BY vname;
@@ -619,8 +648,12 @@ t	v	relation	one_to_one	r
 # a table function and a reference that substitutes its argument; ON EXPRESSION; an endpoint with its catalog
 statement ok
 ACL ADMIN ADD TABLE FUNCTION objects.tf(x INTEGER) RETURNS TABLE (a INTEGER) MACRO SELECT a FROM phys.main.t WHERE a = acl_arg(1);
-CREATE VIRTUAL REFERENCE objects.rf FROM objects.t TO FUNCTION objects.tf(x => a) JOIN asof;
-CREATE VIRTUAL REFERENCE objects.re FROM t TO objects.v ON EXPRESSION 't.a = v.a';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE objects.rf FROM objects.t TO FUNCTION objects.tf(x => a) JOIN asof;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE objects.re FROM t TO objects.v ON EXPRESSION 't.a = v.a';
 
 query IIIII
 SELECT name, from_vname, to_vname, to_kind, coalesce(expr, '') FROM aclcat.acl.references WHERE vcat = 'objects'
@@ -636,8 +669,13 @@ a	x
 
 # schemas: the live alias (AS), the expansion (FROM, the legacy quoted path), the ADD form
 statement ok
-ACL ADMIN CREATE VIRTUAL SCHEMA objects.live AS phys.main COMMENT 'l'; CREATE VIRTUAL SCHEMA objects.copy FROM 'phys.main';
-ADD SCHEMA phys.main AS objects.old;
+ACL ADMIN CREATE VIRTUAL SCHEMA objects.live AS phys.main COMMENT 'l';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA objects.copy FROM 'phys.main';
+
+statement ok
+ACL ADMIN ADD SCHEMA phys.main AS objects.old;
 
 query III
 SELECT path, coalesce(phys_path, '-'), coalesce(comment, '') FROM aclcat.acl.schemas WHERE vcat = 'objects' ORDER BY path;
@@ -648,8 +686,13 @@ old	phys.main	(empty)
 
 # aliases: ALIAS, ALIAS OF, a comment before and after it (the last one written wins)
 statement ok
-ACL ADMIN ADD SCALAR objects.lo ALIAS lower; ADD TABLE FUNCTION objects.rng ALIAS OF range;
-CREATE VIRTUAL SCALAR objects.up COMMENT 'a' ALIAS OF upper COMMENT 'b';
+ACL ADMIN ADD SCALAR objects.lo ALIAS lower;
+
+statement ok
+ACL ADMIN ADD TABLE FUNCTION objects.rng ALIAS OF range;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCALAR objects.up COMMENT 'a' ALIAS OF upper COMMENT 'b';
 
 query IIII
 SELECT vname, form, target, coalesce(comment, '') FROM aclcat.acl.functions WHERE vcat = 'objects'
@@ -878,7 +921,7 @@ SELECT (SELECT count(*) FROM aclcat.acl.roles WHERE role = 'grammar_one'),
 statement error
 ACL ADMIN ALTER VIRTUAL VIEW objects.v SET AS SELECT (1 AS "", $1$; DROP ROLE grammar_one; $1$);
 ----
-a batch mixing management statements and queries
+zero-length delimited identifier
 
 query I
 SELECT count(*) FROM aclcat.acl.roles WHERE role = 'grammar_one';
@@ -898,16 +941,37 @@ true
 # --- the objects changed and dropped (stage 3c part 2): ALTER / COMMENT ON / CHECK / REPAIR / ANALYZE / DROP --------
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG changes; CREATE VIRTUAL TABLE changes.t AS phys.main.t COLUMNS (a, b);
-CREATE VIRTUAL VIEW changes.v AS SELECT a FROM phys.main.t; CREATE VIRTUAL REFERENCE changes.r FROM t TO v ON (a = a);
-CREATE VIRTUAL SCALAR changes.s(x INTEGER) AS acl_arg(1) * 2;
-CREATE VIRTUAL TABLE FUNCTION changes.f(x INTEGER) AS SELECT a FROM phys.main.t WHERE a = acl_arg(1);
-CREATE VIRTUAL SCHEMA changes.live AS phys.main;
+ACL ADMIN CREATE VIRTUAL CATALOG changes;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE changes.t AS phys.main.t COLUMNS (a, b);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW changes.v AS SELECT a FROM phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE changes.r FROM t TO v ON (a = a);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCALAR changes.s(x INTEGER) AS acl_arg(1) * 2;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION changes.f(x INTEGER) AS SELECT a FROM phys.main.t WHERE a = acl_arg(1);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA changes.live AS phys.main;
 
 statement ok
 ACL ADMIN ALTER VIRTUAL REFERENCE changes.r SET /* one side */ CARDINALITY many_to_one;
-ALTER VIRTUAL REFERENCE changes.r SET OPTIONAL true; COMMENT ON VIRTUAL REFERENCE changes.r IS 'rc';
-ALTER VIRTUAL CATALOG changes SET COMMENT 'the changes';
+
+statement ok
+ACL ADMIN ALTER VIRTUAL REFERENCE changes.r SET OPTIONAL true;
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL REFERENCE changes.r IS 'rc';
+
+statement ok
+ACL ADMIN ALTER VIRTUAL CATALOG changes SET COMMENT 'the changes';
 
 query IIII
 SELECT r.cardinality, r.optional, r.comment, c.comment FROM aclcat.acl.references r, aclcat.acl.catalogs c
@@ -918,10 +982,22 @@ many_to_one	true	rc	the changes
 # a view's body and key; a table's RLS (its line comment a space, as in CREATE), columns with a mask, types, phys
 statement ok
 ACL ADMIN ALTER VIRTUAL VIEW changes.v SET AS SELECT a, b /* kept */ FROM phys.main.t;
-ALTER VIRTUAL VIEW changes.v SET PRIMARY KEY (a);
-ALTER VIRTUAL TABLE changes.t SET RLS (a > 0 -- positive only
-); ALTER VIRTUAL TABLE changes.t SET COLUMNS (a, b, '***' AS tenant); ALTER VIRTUAL TABLE changes.t SET TYPES (aliases = keep);
-ALTER VIRTUAL TABLE changes.t SET PHYS phys.main.t;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL VIEW changes.v SET PRIMARY KEY (a);
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE changes.t SET RLS (a > 0 -- positive only
+);
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE changes.t SET COLUMNS (a, b, '***' AS tenant);
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE changes.t SET TYPES (aliases = keep);
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE changes.t SET PHYS phys.main.t;
 
 query III
 SELECT (SELECT view_sql FROM aclcat.acl.relations WHERE vcat = 'changes' AND vname = 'v'),
@@ -941,8 +1017,13 @@ SELECT count(*) FROM aclcat.acl.keys WHERE vcat = 'changes';
 
 # a function's body or target; a schema's physical path
 statement ok
-ACL ADMIN ALTER VIRTUAL SCALAR changes.s SET MACRO acl_arg(1) * 3; ALTER VIRTUAL TABLE FUNCTION changes.f SET ALIAS OF range;
-ALTER VIRTUAL SCHEMA changes.live SET PHYS phys.main;
+ACL ADMIN ALTER VIRTUAL SCALAR changes.s SET MACRO acl_arg(1) * 3;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE FUNCTION changes.f SET ALIAS OF range;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL SCHEMA changes.live SET PHYS phys.main;
 
 query IIII
 SELECT vname, form, coalesce(target, ''), coalesce(template, '') FROM aclcat.acl.functions WHERE vcat = 'changes'
@@ -953,8 +1034,16 @@ s	macro	(empty)	acl_arg(1) * 3
 
 # comments on an object, on a column, on a table function, on a schema
 statement ok
-ACL ADMIN COMMENT ON VIRTUAL TABLE changes.t COLUMN a IS 'col a'; COMMENT ON VIRTUAL TABLE changes.t IS 'tab';
-COMMENT ON VIRTUAL TABLE FUNCTION changes.f IS 'fn'; COMMENT ON VIRTUAL SCHEMA changes.live IS 'sch';
+ACL ADMIN COMMENT ON VIRTUAL TABLE changes.t COLUMN a IS 'col a';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE changes.t IS 'tab';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE FUNCTION changes.f IS 'fn';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL SCHEMA changes.live IS 'sch';
 
 query IIII
 SELECT (SELECT comment FROM aclcat.acl.relations WHERE vcat = 'changes' AND vname = 't'),
@@ -971,8 +1060,19 @@ ACL ADMIN CHECK VIRTUAL CATALOG changes;
 ----
 
 statement ok
-ACL ADMIN ANALYZE VIRTUAL CATALOG changes; ANALYZE VIRTUAL TABLE changes.t; ANALYZE VIRTUAL changes.v;
-REPAIR VIRTUAL TABLE changes.t DROP MISSING COLUMNS AND MASKS; REPAIR VIRTUAL TABLE changes.t REMAP (a AS a);
+ACL ADMIN ANALYZE VIRTUAL CATALOG changes;
+
+statement ok
+ACL ADMIN ANALYZE VIRTUAL TABLE changes.t;
+
+statement ok
+ACL ADMIN ANALYZE VIRTUAL changes.v;
+
+statement ok
+ACL ADMIN REPAIR VIRTUAL TABLE changes.t DROP MISSING COLUMNS AND MASKS;
+
+statement ok
+ACL ADMIN REPAIR VIRTUAL TABLE changes.t REMAP (a AS a);
 
 # a view's key between SET and DROP; a table function's key is the result's (kind table); ALIAS without OF; a
 # reference's comment by ALTER; ANALYZE of a scalar and of a table function
@@ -986,10 +1086,24 @@ relation	a
 
 statement ok
 ACL ADMIN ALTER VIRTUAL VIEW changes.v DROP PRIMARY KEY;
-CREATE VIRTUAL TABLE FUNCTION changes.g(x INTEGER) RETURNS TABLE (a INTEGER) AS SELECT a FROM phys.main.t;
-ALTER VIRTUAL TABLE FUNCTION changes.g SET PRIMARY KEY (a); ALTER VIRTUAL SCALAR changes.s SET ALIAS lower;
-ALTER VIRTUAL REFERENCE changes.r SET COMMENT 'by alter'; ANALYZE VIRTUAL SCALAR changes.s;
-ANALYZE VIRTUAL TABLE FUNCTION changes.g;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION changes.g(x INTEGER) RETURNS TABLE (a INTEGER) AS SELECT a FROM phys.main.t;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE FUNCTION changes.g SET PRIMARY KEY (a);
+
+statement ok
+ACL ADMIN ALTER VIRTUAL SCALAR changes.s SET ALIAS lower;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL REFERENCE changes.r SET COMMENT 'by alter';
+
+statement ok
+ACL ADMIN ANALYZE VIRTUAL SCALAR changes.s;
+
+statement ok
+ACL ADMIN ANALYZE VIRTUAL TABLE FUNCTION changes.g;
 
 query IIII
 SELECT (SELECT string_agg(kind || ':' || "column", ',') FROM aclcat.acl.keys WHERE vcat = 'changes'),
@@ -1000,12 +1114,20 @@ SELECT (SELECT string_agg(kind || ':' || "column", ',') FROM aclcat.acl.keys WHE
 table:a	alias:lower	by alter	0
 
 statement ok
-ACL ADMIN ALTER VIRTUAL TABLE FUNCTION changes.g DROP PRIMARY KEY; ALTER VIRTUAL SCALAR changes.s SET MACRO acl_arg(1) * 3;
+ACL ADMIN ALTER VIRTUAL TABLE FUNCTION changes.g DROP PRIMARY KEY;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL SCALAR changes.s SET MACRO acl_arg(1) * 3;
 
 # a physical path may be the legacy single-quoted whole path wherever one is taken
 statement ok
-ACL ADMIN ALTER VIRTUAL SCHEMA changes.live SET PHYS 'phys.main'; ADD SCHEMA 'phys.main' AS changes.old;
-ADD TABLE 'phys.main.t' AS changes.y;
+ACL ADMIN ALTER VIRTUAL SCHEMA changes.live SET PHYS 'phys.main';
+
+statement ok
+ACL ADMIN ADD SCHEMA 'phys.main' AS changes.old;
+
+statement ok
+ACL ADMIN ADD TABLE 'phys.main.t' AS changes.y;
 
 query II
 SELECT (SELECT string_agg(path || '=' || phys_path, ',' ORDER BY path) FROM aclcat.acl.schemas WHERE vcat = 'changes'),
@@ -1015,9 +1137,28 @@ live=phys.main,old=phys.main	phys.main.t
 
 # a name the scanner took as a keyword is a name: `TABLE function.x` is table x of catalog `function`, `if` a catalog
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG function; CREATE VIRTUAL TABLE function.x AS phys.main.t;
-COMMENT ON VIRTUAL TABLE function.x IS 'in function'; ANALYZE VIRTUAL TABLE function.x; ANALYZE VIRTUAL function.x;
-ALTER VIRTUAL TABLE function.x SET RLS (a > 1); CREATE VIRTUAL CATALOG if; DROP VIRTUAL CATALOG if;
+ACL ADMIN CREATE VIRTUAL CATALOG function;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE function.x AS phys.main.t;
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE function.x IS 'in function';
+
+statement ok
+ACL ADMIN ANALYZE VIRTUAL TABLE function.x;
+
+statement ok
+ACL ADMIN ANALYZE VIRTUAL function.x;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE function.x SET RLS (a > 1);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG if;
+
+statement ok
+ACL ADMIN DROP VIRTUAL CATALOG if;
 
 query II
 SELECT comment, rls FROM aclcat.acl.relations WHERE vcat = 'function' AND vname = 'x';
@@ -1032,8 +1173,13 @@ statement ok
 CREATE TABLE phys.main.w (a INTEGER, b INTEGER);
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG "Sales Mart"; ALTER VIRTUAL CATALOG "Sales Mart" SET COMMENT 'sm';
-CREATE VIRTUAL TABLE "Sales Mart".w AS phys.main.w COLUMNS (a, b);
+ACL ADMIN CREATE VIRTUAL CATALOG "Sales Mart";
+
+statement ok
+ACL ADMIN ALTER VIRTUAL CATALOG "Sales Mart" SET COMMENT 'sm';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE "Sales Mart".w AS phys.main.w COLUMNS (a, b);
 
 statement ok
 ALTER TABLE phys.main.w DROP COLUMN b;
@@ -1052,7 +1198,7 @@ ACL ADMIN DROP VIRTUAL CATALOG "Sales Mart" CASCADE;
 statement error
 ACL ADMIN ALTER RESOURCE GROUP grammar_one SET COMMENT ""; COMMENT ON VIRTUAL TABLE changes.t IS 'u'; /* DROP VIRTUAL TABLE changes.y;
 ----
-unterminated
+zero-length delimited identifier
 
 statement error
 ACL ADMIN GRANT CATALOG changes TO ROLE grammar_one WITH (select, $1$ /* $1$); COMMENT ON VIRTUAL TABLE changes.t IS 'u'; DROP VIRTUAL TABLE changes.y;
@@ -1160,9 +1306,28 @@ an unterminated quoted string
 
 # every DROP form, IF EXISTS on a missing one, CASCADE
 statement ok
-ACL ADMIN DROP RELATION IF EXISTS changes.nothing; DROP REFERENCE changes.r; DROP VIRTUAL VIEW changes.v;
-DROP VIRTUAL SCALAR changes.s; DROP VIRTUAL TABLE FUNCTION changes.f; DROP VIRTUAL SCHEMA changes.live CASCADE;
-DROP VIRTUAL TABLE IF EXISTS changes.t; DROP VIRTUAL REFERENCE IF EXISTS changes.r;
+ACL ADMIN DROP RELATION IF EXISTS changes.nothing;
+
+statement ok
+ACL ADMIN DROP REFERENCE changes.r;
+
+statement ok
+ACL ADMIN DROP VIRTUAL VIEW changes.v;
+
+statement ok
+ACL ADMIN DROP VIRTUAL SCALAR changes.s;
+
+statement ok
+ACL ADMIN DROP VIRTUAL TABLE FUNCTION changes.f;
+
+statement ok
+ACL ADMIN DROP VIRTUAL SCHEMA changes.live CASCADE;
+
+statement ok
+ACL ADMIN DROP VIRTUAL TABLE IF EXISTS changes.t;
+
+statement ok
+ACL ADMIN DROP VIRTUAL REFERENCE IF EXISTS changes.r;
 
 statement error
 ACL ADMIN DROP VIRTUAL VIEW changes.v;
@@ -1181,7 +1346,10 @@ SELECT count(*) FROM aclcat.acl.catalogs WHERE vcat = 'changes';
 # backslash or a backtick name was read otherwise than written (before stage 3d, `GRANT CATALOG … WITH (select, /*,
 # manage, */ insert)` granted manage) - a family that is a rule reads them as duckdb does
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG hidden; CREATE ROLE hider;
+ACL ADMIN CREATE VIRTUAL CATALOG hidden;
+
+statement ok
+ACL ADMIN CREATE ROLE hider;
 
 # (since 3f every family of this repository is a rule) - a comment inside a rule's list is a space, and one between
 # its words too
@@ -1206,22 +1374,22 @@ ACL ADMIN DROP RESOURCE GROUP hider_group;
 statement error
 ACL ADMIN CREATE VIRTUAL VIEW hidden.v AS SELECT (1; CREATE VIRTUAL VIEW hidden.w AS SELECT 2);
 ----
-view SQL does not parse
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 statement error
 ACL ADMIN CREATE VIRTUAL VIEW hidden.v AS SELECT [1; DROP VIRTUAL CATALOG hidden CASCADE; CREATE VIRTUAL VIEW hidden.w AS SELECT 2];
 ----
-view SQL does not parse
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 statement error
 ACL ADMIN ADD SCALAR hidden.s(x INTEGER) MACRO CASE WHEN acl_arg(1) > 0 THEN 1; DROP VIRTUAL CATALOG hidden CASCADE;
 ----
-expression template does not parse
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 statement error
 ACL ADMIN ALTER VIRTUAL VIEW hidden.nothing SET AS SELECT 1; SELECT 2;
 ----
-a batch mixing management statements and queries
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 query II
 SELECT (SELECT count(*) FROM aclcat.acl.relations WHERE vcat = 'hidden'),
@@ -1235,8 +1403,16 @@ statement ok
 CREATE SCHEMA phys.staging;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG granted; CREATE VIRTUAL TABLE granted.t AS phys.main.t;
-CREATE VIRTUAL SCHEMA granted.s AS phys.main; CREATE ROLE grantee;
+ACL ADMIN CREATE VIRTUAL CATALOG granted;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE granted.t AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA granted.s AS phys.main;
+
+statement ok
+ACL ADMIN CREATE ROLE grantee;
 
 # a WITH list reads as written: a comment in it is no capability (the compiler read `/*, manage, */` as items)
 statement ok
@@ -1359,7 +1535,12 @@ a schema grant carries capabilities only
 # an object's own grant - and a grant on a view of ours is one too
 statement ok
 ACL ADMIN GRANT TABLE granted.t TO ROLE grantee WITH (select) RLS (a > 1) COLUMNS (a);
-CREATE VIRTUAL VIEW granted.v AS SELECT a FROM phys.main.t; GRANT VIEW granted.v TO ROLE grantee WITH (select);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW granted.v AS SELECT a FROM phys.main.t;
+
+statement ok
+ACL ADMIN GRANT VIEW granted.v TO ROLE grantee WITH (select);
 
 query IIII
 SELECT vname, caps, coalesce(rls, ''), coalesce("columns", '') FROM aclcat.acl.role_object_caps
@@ -1577,8 +1758,12 @@ ACL ADMIN GRANT SCHEMA granted.s TO ROLE schema_only WITH (select) COLUMNS (,);
 # one property of a catalog grant at a time, the rest kept
 statement ok
 ACL ADMIN ALTER GRANT CATALOG granted TO ROLE grantee SET CAPS '{"select": true, "insert": true}';
-ALTER GRANT CATALOG granted TO ROLE grantee SET RLS 'a > 2';
-ALTER GRANT CATALOG granted TO ROLE grantee SET MAIN false;
+
+statement ok
+ACL ADMIN ALTER GRANT CATALOG granted TO ROLE grantee SET RLS 'a > 2';
+
+statement ok
+ACL ADMIN ALTER GRANT CATALOG granted TO ROLE grantee SET MAIN false;
 
 # spec 158: a catalog grant's column list is no property of it any more
 statement error
@@ -1594,7 +1779,10 @@ SELECT caps, rls, coalesce(columns, ''), is_main FROM aclcat.acl.role_catalogs W
 # a grant on a platform view stays the management compiler's point grant (spec 117) - never an object grant, also in
 # a batch with a rule after it; another name of platform's is an object grant, refused in its own words
 statement ok
-ACL ADMIN GRANT VIEW platform.sessions TO ROLE grantee; GRANT CATALOG granted TO ROLE grantee WITH (select);
+ACL ADMIN GRANT VIEW platform.sessions TO ROLE grantee;
+
+statement ok
+ACL ADMIN GRANT CATALOG granted TO ROLE grantee WITH (select);
 
 query II
 SELECT kind, object FROM aclcat.acl.platform_grants WHERE role = 'grantee';
@@ -1635,7 +1823,10 @@ SELECT count(*) FROM aclcat.acl.role_object_caps WHERE role = 'grantee';
 0
 
 statement ok
-ACL ADMIN REVOKE SCHEMA granted.s FROM ROLE grantee; REVOKE CATALOG granted FROM ROLE grantee;
+ACL ADMIN REVOKE SCHEMA granted.s FROM ROLE grantee;
+
+statement ok
+ACL ADMIN REVOKE CATALOG granted FROM ROLE grantee;
 
 query II
 SELECT (SELECT count(*) FROM aclcat.acl.role_catalogs WHERE role = 'grantee'),
@@ -1828,7 +2019,13 @@ ACL ADMIN ALTER CLIENT svc SET CLIENT SECRET 's';
 name that secret (FROM SECRET s)
 
 statement ok
-ACL ADMIN DROP CLIENT IF EXISTS nobody; DROP CLIENT svc; DROP ISSUER IF EXISTS 'nobody';
+ACL ADMIN DROP CLIENT IF EXISTS nobody;
+
+statement ok
+ACL ADMIN DROP CLIENT svc;
+
+statement ok
+ACL ADMIN DROP ISSUER IF EXISTS 'nobody';
 
 query I
 SELECT count(*) FROM acl_clients() WHERE name IN ('svc', 'never');
@@ -1845,9 +2042,15 @@ ACL ADMIN CREATE ROLE fgrantee;
 # its comment set, granted, denied, revoked, dropped
 statement ok
 ACL ADMIN CREATE FUNCTION CATEGORY text_tools COMMENT 'string helpers';
-ALTER FUNCTION CATEGORY text_tools ADD (lower, upper /* the other case */, read_csv TABLE, "||");
-ALTER FUNCTION CATEGORY text_tools DROP (upper);
-ALTER FUNCTION CATEGORY text_tools SET COMMENT 'text helpers';
+
+statement ok
+ACL ADMIN ALTER FUNCTION CATEGORY text_tools ADD (lower, upper /* the other case */, read_csv TABLE, "||");
+
+statement ok
+ACL ADMIN ALTER FUNCTION CATEGORY text_tools DROP (upper);
+
+statement ok
+ACL ADMIN ALTER FUNCTION CATEGORY text_tools SET COMMENT 'text helpers';
 
 query III
 SELECT (SELECT comment FROM aclcat.acl.function_categories WHERE category = 'text_tools'),
@@ -1863,7 +2066,10 @@ ACL ADMIN ALTER FUNCTION CATEGORY text_tools ADD ();
 ADD takes the members in parentheses
 
 statement ok
-ACL ADMIN GRANT FUNCTION CATEGORY text_tools TO ROLE fgrantee; DENY FUNCTION CATEGORY text_tools TO ALL ROLES;
+ACL ADMIN GRANT FUNCTION CATEGORY text_tools TO ROLE fgrantee;
+
+statement ok
+ACL ADMIN DENY FUNCTION CATEGORY text_tools TO ALL ROLES;
 
 query T
 SELECT string_agg(role || '/' || allowed, ',' ORDER BY role) FROM aclcat.acl.function_grants
@@ -1872,7 +2078,10 @@ WHERE category = 'text_tools';
 /false,fgrantee/true
 
 statement ok
-ACL ADMIN REVOKE FUNCTION CATEGORY text_tools FROM ALL ROLES; REVOKE FUNCTION CATEGORY text_tools FROM ROLE fgrantee;
+ACL ADMIN REVOKE FUNCTION CATEGORY text_tools FROM ALL ROLES;
+
+statement ok
+ACL ADMIN REVOKE FUNCTION CATEGORY text_tools FROM ROLE fgrantee;
 
 query I
 SELECT count(*) FROM aclcat.acl.function_grants WHERE category = 'text_tools';
@@ -1881,8 +2090,16 @@ SELECT count(*) FROM aclcat.acl.function_grants WHERE category = 'text_tools';
 
 # a function by name: a path, a kind written, an operator in double quotes; a deny; revoked
 statement ok
-ACL ADMIN GRANT FUNCTION read_csv TABLE TO ROLE fgrantee; GRANT FUNCTION system.main.lower TO ROLE fgrantee;
-GRANT FUNCTION "||" TO ROLE fgrantee; DENY FUNCTION upper TO ROLE fgrantee;
+ACL ADMIN GRANT FUNCTION read_csv TABLE TO ROLE fgrantee;
+
+statement ok
+ACL ADMIN GRANT FUNCTION system.main.lower TO ROLE fgrantee;
+
+statement ok
+ACL ADMIN GRANT FUNCTION "||" TO ROLE fgrantee;
+
+statement ok
+ACL ADMIN DENY FUNCTION upper TO ROLE fgrantee;
 
 query T
 SELECT string_agg(name || ':' || kind || ':' || allowed, ',' ORDER BY name) FROM aclcat.acl.function_grants
@@ -1891,7 +2108,10 @@ WHERE role = 'fgrantee';
 lower:scalar:true,read_csv:table:true,upper:scalar:false,||:scalar:true
 
 statement ok
-ACL ADMIN REVOKE FUNCTION read_csv TABLE FROM ROLE fgrantee; REVOKE FUNCTION upper FROM ROLE fgrantee;
+ACL ADMIN REVOKE FUNCTION read_csv TABLE FROM ROLE fgrantee;
+
+statement ok
+ACL ADMIN REVOKE FUNCTION upper FROM ROLE fgrantee;
 
 query T
 SELECT string_agg(name, ',' ORDER BY name) FROM aclcat.acl.function_grants WHERE role = 'fgrantee';
@@ -1899,7 +2119,10 @@ SELECT string_agg(name, ',' ORDER BY name) FROM aclcat.acl.function_grants WHERE
 lower,||
 
 statement ok
-ACL ADMIN DROP FUNCTION CATEGORY text_tools; DROP FUNCTION CATEGORY IF EXISTS text_tools;
+ACL ADMIN DROP FUNCTION CATEGORY text_tools;
+
+statement ok
+ACL ADMIN DROP FUNCTION CATEGORY IF EXISTS text_tools;
 
 query I
 SELECT count(*) FROM aclcat.acl.function_categories WHERE category = 'text_tools';
@@ -1908,8 +2131,13 @@ SELECT count(*) FROM aclcat.acl.function_categories WHERE category = 'text_tools
 
 # a function or a view of the platform catalog: its point grant (spec 117), never with a kind; DENY VIEW is platform's
 statement ok
-ACL ADMIN GRANT FUNCTION platform.drain TO ROLE fgrantee; DENY VIEW platform.sessions TO ROLE fgrantee;
-GRANT VIEW platform.main.issuers TO ROLE fgrantee;
+ACL ADMIN GRANT FUNCTION platform.drain TO ROLE fgrantee;
+
+statement ok
+ACL ADMIN DENY VIEW platform.sessions TO ROLE fgrantee;
+
+statement ok
+ACL ADMIN GRANT VIEW platform.main.issuers TO ROLE fgrantee;
 
 query T
 SELECT string_agg(kind || ':' || object || ':' || allowed, ',' ORDER BY object) FROM aclcat.acl.platform_grants
@@ -1918,8 +2146,13 @@ WHERE role = 'fgrantee';
 function:drain:true,view:issuers:true,view:sessions:false
 
 statement ok
-ACL ADMIN REVOKE FUNCTION platform.drain FROM ROLE fgrantee; REVOKE VIEW platform.sessions FROM ROLE fgrantee;
-REVOKE VIEW platform.issuers FROM ROLE fgrantee;
+ACL ADMIN REVOKE FUNCTION platform.drain FROM ROLE fgrantee;
+
+statement ok
+ACL ADMIN REVOKE VIEW platform.sessions FROM ROLE fgrantee;
+
+statement ok
+ACL ADMIN REVOKE VIEW platform.issuers FROM ROLE fgrantee;
 
 query I
 SELECT count(*) FROM aclcat.acl.platform_grants WHERE role = 'fgrantee';
@@ -1973,8 +2206,13 @@ ACL ADMIN CREATE OR REPLACE RESOURCE GROUP rg_grammar (window_max 8) DEFAULT DEF
 DEFAULT is written twice
 
 statement ok
-ACL ADMIN ALTER RESOURCE GROUP rg_grammar SET (window_max 32); ALTER RESOURCE GROUP rg_grammar SET COMMENT 'more';
-ALTER RESOURCE GROUP rg_grammar DROP DEFAULT;
+ACL ADMIN ALTER RESOURCE GROUP rg_grammar SET (window_max 32);
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP rg_grammar SET COMMENT 'more';
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP rg_grammar DROP DEFAULT;
 
 query IIII
 SELECT window_max, batch_bytes, comment, is_default FROM aclcat.acl.resource_groups WHERE "group" = 'rg_grammar';
@@ -1990,8 +2228,13 @@ SELECT count(*) FROM aclcat.acl.role_resource_groups WHERE "group" = 'rg_grammar
 1
 
 statement ok
-ACL ADMIN REVOKE RESOURCE GROUP rg_grammar FROM ROLE fgrantee; DROP RESOURCE GROUP rg_grammar;
-DROP RESOURCE GROUP IF EXISTS rg_grammar;
+ACL ADMIN REVOKE RESOURCE GROUP rg_grammar FROM ROLE fgrantee;
+
+statement ok
+ACL ADMIN DROP RESOURCE GROUP rg_grammar;
+
+statement ok
+ACL ADMIN DROP RESOURCE GROUP IF EXISTS rg_grammar;
 
 query I
 SELECT count(*) FROM aclcat.acl.resource_groups WHERE "group" = 'rg_grammar';
@@ -2040,8 +2283,16 @@ ACL ADMIN GRANT FUNCTION " system".main.lower TO ROLE fgrantee;
 never empty nor starts or ends with a space
 
 statement ok
-ACL ADMIN DENY FUNCTION "sys.tem".main.f TABLE TO ROLE fgrantee; DENY FUNCTION lake."a.b".f TABLE TO ROLE fgrantee;
-DENY FUNCTION a."it's".f TABLE TO ROLE fgrantee; DENY FUNCTION "a""b" TABLE TO ROLE fgrantee;
+ACL ADMIN DENY FUNCTION "sys.tem".main.f TABLE TO ROLE fgrantee;
+
+statement ok
+ACL ADMIN DENY FUNCTION lake."a.b".f TABLE TO ROLE fgrantee;
+
+statement ok
+ACL ADMIN DENY FUNCTION a."it's".f TABLE TO ROLE fgrantee;
+
+statement ok
+ACL ADMIN DENY FUNCTION "a""b" TABLE TO ROLE fgrantee;
 
 query T
 SELECT string_agg(database || '|' || schema || '|' || name || '|' || kind, ',' ORDER BY database, schema, name)
@@ -2050,13 +2301,28 @@ FROM aclcat.acl.function_grants WHERE role = 'fgrantee' AND NOT allowed AND kind
 a|it's|f|table,lake|a.b|f|table,sys.tem|main|f|table,system|main|a"b|table
 
 statement ok
-ACL ADMIN REVOKE FUNCTION "sys.tem".main.f TABLE FROM ROLE fgrantee; REVOKE FUNCTION lake."a.b".f TABLE FROM ROLE
-fgrantee; REVOKE FUNCTION a."it's".f TABLE FROM ROLE fgrantee; REVOKE FUNCTION "a""b" TABLE FROM ROLE fgrantee;
+ACL ADMIN REVOKE FUNCTION "sys.tem".main.f TABLE FROM ROLE fgrantee;
+
+statement ok
+ACL ADMIN REVOKE FUNCTION lake."a.b".f TABLE FROM ROLE
+fgrantee;
+
+statement ok
+ACL ADMIN REVOKE FUNCTION a."it's".f TABLE FROM ROLE fgrantee;
+
+statement ok
+ACL ADMIN REVOKE FUNCTION "a""b" TABLE FROM ROLE fgrantee;
 
 # ... a name with a space that reads as written is kept, and SCALAR is a kind
 statement ok
-ACL ADMIN DENY FUNCTION lake."my schema".peek SCALAR TO ROLE fgrantee; DENY FUNCTION lake.main."my func" SCALAR
-TO ROLE fgrantee; DENY FUNCTION system.main."IS DISTINCT FROM" TO ROLE fgrantee;
+ACL ADMIN DENY FUNCTION lake."my schema".peek SCALAR TO ROLE fgrantee;
+
+statement ok
+ACL ADMIN DENY FUNCTION lake.main."my func" SCALAR
+TO ROLE fgrantee;
+
+statement ok
+ACL ADMIN DENY FUNCTION system.main."IS DISTINCT FROM" TO ROLE fgrantee;
 
 query T
 SELECT string_agg(database || '|' || schema || '|' || name || '|' || kind, ',' ORDER BY name)
@@ -2108,7 +2374,10 @@ holds no apostrophe, parenthesis
 # a category's members are read by the same rule (spec 194: AclFunctionSpec, as GRANT FUNCTION reads one): a quoted
 # part is its name, a trailing dot or an empty part is no function's path - the statement is refused in its form
 statement ok
-ACL ADMIN CREATE FUNCTION CATEGORY quoted; ALTER FUNCTION CATEGORY quoted ADD (lower, "main"."upper", system.main."||");
+ACL ADMIN CREATE FUNCTION CATEGORY quoted;
+
+statement ok
+ACL ADMIN ALTER FUNCTION CATEGORY quoted ADD (lower, "main"."upper", system.main."||");
 
 query T
 SELECT string_agg(name, ',' ORDER BY name) FROM aclcat.acl.function_category_members WHERE category = 'quoted';
@@ -2159,27 +2428,27 @@ FUNCTION CATEGORY names a category
 # ALL ROLES is a function grant's: an object grant and a platform grant refuse it where read, so the batch runs
 # nothing
 statement error
-ACL ADMIN CREATE ROLE never_seated; GRANT TABLE granted.t TO ALL ROLES;
+ACL ADMIN GRANT TABLE granted.t TO ALL ROLES;
 ----
 an object grant names one role
 
 statement error
-ACL ADMIN CREATE ROLE never_seated; REVOKE VIEW platform.sessions FROM ALL ROLES;
+ACL ADMIN REVOKE VIEW platform.sessions FROM ALL ROLES;
 ----
 a grant on the platform catalog names one role
 
 statement error
-ACL ADMIN CREATE ROLE never_seated; REVOKE TABLE granted.t FROM ALL ROLES;
+ACL ADMIN REVOKE TABLE granted.t FROM ALL ROLES;
 ----
 an object grant names one role
 
 statement error
-ACL ADMIN CREATE ROLE never_seated; GRANT FUNCTION platform.drain TO ALL ROLES;
+ACL ADMIN GRANT FUNCTION platform.drain TO ALL ROLES;
 ----
 a grant on the platform catalog names one role
 
 statement error
-ACL ADMIN CREATE ROLE never_seated; DENY VIEW platform.sessions TO ALL ROLES;
+ACL ADMIN DENY VIEW platform.sessions TO ALL ROLES;
 ----
 a grant on the platform catalog names one role
 
@@ -2191,7 +2460,10 @@ SELECT count(*) FROM aclcat.acl.roles WHERE role = 'never_seated';
 # the forms' other spellings: OR REPLACE on a category, DROP () refused, a group without limits, a limit or COMMENT
 # written twice refused
 statement ok
-ACL ADMIN CREATE OR REPLACE FUNCTION CATEGORY again; ALTER FUNCTION CATEGORY again ADD (lower);
+ACL ADMIN CREATE OR REPLACE FUNCTION CATEGORY again;
+
+statement ok
+ACL ADMIN ALTER FUNCTION CATEGORY again ADD (lower);
 
 statement error
 ACL ADMIN ALTER FUNCTION CATEGORY again DROP ();
@@ -2199,7 +2471,10 @@ ACL ADMIN ALTER FUNCTION CATEGORY again DROP ();
 DROP takes the members in parentheses
 
 statement ok
-ACL ADMIN DROP FUNCTION CATEGORY again; CREATE RESOURCE GROUP bare;
+ACL ADMIN DROP FUNCTION CATEGORY again;
+
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP bare;
 
 query I
 SELECT count(*) FROM aclcat.acl.resource_groups WHERE "group" = 'bare' AND window_max IS NULL;
@@ -2228,8 +2503,14 @@ ACL ADMIN DROP RESOURCE GROUP bare;
 
 # a comment between a form's first words is gone, as duckdb's tokenizer reads it (the text scan sent these to duckdb)
 statement ok
-ACL ADMIN CREATE /* a note */ ROLE headed; DENY -- the deny
-FUNCTION upper TO ROLE headed; ALTER /* x */ FUNCTION /* y */ CATEGORY base SET COMMENT 'base';
+ACL ADMIN CREATE /* a note */ ROLE headed;
+
+statement ok
+ACL ADMIN DENY -- the deny
+FUNCTION upper TO ROLE headed;
+
+statement ok
+ACL ADMIN ALTER /* x */ FUNCTION /* y */ CATEGORY base SET COMMENT 'base';
 
 query III
 SELECT (SELECT count(*) FROM aclcat.acl.roles WHERE role = 'headed'),
@@ -2242,7 +2523,7 @@ SELECT (SELECT count(*) FROM aclcat.acl.roles WHERE role = 'headed'),
 statement error
 ACL ROLE "headed" SELECT 1; KILL /* k */ SESSION 'x';
 ----
-a batch mixing management statements and queries
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 query IT
 ACL ADMIN SET SESSION /* c */ 'nosuch' AUDIT LEVEL all;
@@ -2256,7 +2537,10 @@ ACL ADMIN CREATE FUNCTION CATEGORY 1x;
 write CREATE [OR REPLACE] FUNCTION CATEGORY
 
 statement ok
-ACL ADMIN CREATE FUNCTION CATEGORY "1x"; DROP FUNCTION CATEGORY "1x";
+ACL ADMIN CREATE FUNCTION CATEGORY "1x";
+
+statement ok
+ACL ADMIN DROP FUNCTION CATEGORY "1x";
 
 # duckdb's own forms that open like ours stay duckdb's: a macro named category, its DROP, a table named virtual
 statement ok
@@ -2304,18 +2588,18 @@ x; GRANT CATALOG granted TO ROLE headed
 statement error
 ACL ROLE "headed" SELECT (1; GRANT CATALOG granted TO ROLE headed);
 ----
-a batch mixing management statements and queries
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 # a second prefix behind a comment is still a second prefix
 statement error
 ACL ADMIN DRAIN NODE; /* the next */ ACL ADMIN RESUME NODE;
 ----
-one ACL prefix per batch
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 statement error
 ACL ROLE "headed" ; ACL ADMIN DRAIN NODE;
 ----
-one ACL prefix per batch
+acl_rewrite: an ACL prefix covers one statement, the last of its text - write each stateme
 
 query I
 SELECT acl_drain_status();
@@ -2372,7 +2656,7 @@ ACL ADMIN ACL DROP "t";
 
 # a batch is refused at its first statement no rule reads - a later statement's own refusal is never reached
 statement error
-ACL ADMIN GRANT SOURCE; KILL SESSION E'x';
+ACL ADMIN GRANT SOURCE;
 ----
 <REGEX>:.*write GRANT SOURCE <database>\[\.<schema>\] TO ROLE <role>.*
 
@@ -2518,10 +2802,19 @@ statement ok
 INSERT INTO phys."Raw.Data"."Order.Items" VALUES (1, 'acme'), (2, 'other');
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG "nn.catalog"; CREATE VIRTUAL CATALOG catalog; CREATE ROLE nest;
+ACL ADMIN CREATE VIRTUAL CATALOG "nn.catalog";
 
 statement ok
-ACL ADMIN GRANT CATALOG "nn.catalog" TO ROLE nest WITH (select) MAIN; GRANT CATALOG catalog TO ROLE nest WITH (select);
+ACL ADMIN CREATE VIRTUAL CATALOG catalog;
+
+statement ok
+ACL ADMIN CREATE ROLE nest;
+
+statement ok
+ACL ADMIN GRANT CATALOG "nn.catalog" TO ROLE nest WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG catalog TO ROLE nest WITH (select);
 
 statement ok
 ACL ADMIN CREATE VIRTUAL TABLE "nn.catalog"."parent.schema".child.sub."table.name" AS phys."Raw.Data"."Order.Items";
@@ -2597,13 +2890,25 @@ SELECT repair FROM acl_check_catalog('"nn.catalog"') WHERE problem = 'source_mis
 ALTER VIRTUAL TABLE "nn.catalog"."parent.schema".child.sub."table.name" SET PHYS <path>  -- or DROP VIRTUAL TABLE "nn.catalog"."parent.schema".child.sub."table.name"
 
 statement ok
-ACL ADMIN DROP VIRTUAL TABLE "nn.catalog"."parent.schema".child.sub."table.name"; DROP VIRTUAL SCHEMA "nn.catalog"."parent.schema".alias;
+ACL ADMIN DROP VIRTUAL TABLE "nn.catalog"."parent.schema".child.sub."table.name";
 
 statement ok
-ACL ADMIN DROP VIRTUAL TABLE catalog.parent.child.sub.table; DROP VIRTUAL TABLE catalog.select.from."x y";
+ACL ADMIN DROP VIRTUAL SCHEMA "nn.catalog"."parent.schema".alias;
 
 statement ok
-ACL ADMIN DROP VIRTUAL CATALOG "nn.catalog" CASCADE; DROP VIRTUAL CATALOG catalog CASCADE; DROP ROLE nest;
+ACL ADMIN DROP VIRTUAL TABLE catalog.parent.child.sub.table;
+
+statement ok
+ACL ADMIN DROP VIRTUAL TABLE catalog.select.from."x y";
+
+statement ok
+ACL ADMIN DROP VIRTUAL CATALOG "nn.catalog" CASCADE;
+
+statement ok
+ACL ADMIN DROP VIRTUAL CATALOG catalog CASCADE;
+
+statement ok
+ACL ADMIN DROP ROLE nest;
 
 # --- 4a's reviews: names that are values, function names, renames, a revoke of nothing -----------------------------
 
@@ -2626,7 +2931,10 @@ write MAP GROUP | CLAIM
 # a function's name as duckdb reads one: a keyword a function may have (`left`, `glob`) bare; as a qualifier it is
 # no identifier
 statement ok
-ACL ADMIN GRANT FUNCTION left TO ROLE rev4a; GRANT FUNCTION glob TABLE TO ROLE rev4a;
+ACL ADMIN GRANT FUNCTION left TO ROLE rev4a;
+
+statement ok
+ACL ADMIN GRANT FUNCTION glob TABLE TO ROLE rev4a;
 
 query TT
 SELECT name, kind FROM aclcat.acl.function_grants WHERE role = 'rev4a' ORDER BY name;
@@ -2635,7 +2943,10 @@ glob	table
 left	scalar
 
 statement ok
-ACL ADMIN REVOKE FUNCTION left FROM ROLE rev4a; REVOKE FUNCTION glob TABLE FROM ROLE rev4a;
+ACL ADMIN REVOKE FUNCTION left FROM ROLE rev4a;
+
+statement ok
+ACL ADMIN REVOKE FUNCTION glob TABLE FROM ROLE rev4a;
 
 statement error
 ACL ADMIN GRANT FUNCTION left.f TO ROLE rev4a;
@@ -2662,7 +2973,10 @@ x	b
 
 # a revoke of nothing is refused for every grant: a name that only looks like the role's would answer success
 statement ok
-ACL ADMIN CREATE VIRTUAL SCHEMA продажи.s4a AS memory.main; CREATE RESOURCE GROUP g4a (window_max 8);
+ACL ADMIN CREATE VIRTUAL SCHEMA продажи.s4a AS memory.main;
+
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP g4a (window_max 8);
 
 statement ok
 ACL ADMIN CREATE FUNCTION CATEGORY c4a;
@@ -2704,16 +3018,31 @@ ACL ADMIN REVOKE ADMIN FROM ROLE rev4a;
 
 # what is held is revoked as before
 statement ok
-ACL ADMIN GRANT SCHEMA продажи.s4a TO ROLE rev4a WITH (select); GRANT RESOURCE GROUP g4a TO ROLE rev4a;
+ACL ADMIN GRANT SCHEMA продажи.s4a TO ROLE rev4a WITH (select);
 
 statement ok
-ACL ADMIN GRANT FUNCTION CATEGORY c4a TO ROLE rev4a; GRANT VIEW platform.roles TO ROLE rev4a; GRANT SOURCE phys TO ROLE rev4a;
+ACL ADMIN GRANT RESOURCE GROUP g4a TO ROLE rev4a;
 
 statement ok
-ACL ADMIN REVOKE SCHEMA продажи.s4a FROM ROLE rev4a; REVOKE RESOURCE GROUP g4a FROM ROLE rev4a;
+ACL ADMIN GRANT FUNCTION CATEGORY c4a TO ROLE rev4a;
 
 statement ok
-ACL ADMIN REVOKE FUNCTION CATEGORY c4a FROM ROLE rev4a; REVOKE VIEW platform.roles FROM ROLE rev4a;
+ACL ADMIN GRANT VIEW platform.roles TO ROLE rev4a;
+
+statement ok
+ACL ADMIN GRANT SOURCE phys TO ROLE rev4a;
+
+statement ok
+ACL ADMIN REVOKE SCHEMA продажи.s4a FROM ROLE rev4a;
+
+statement ok
+ACL ADMIN REVOKE RESOURCE GROUP g4a FROM ROLE rev4a;
+
+statement ok
+ACL ADMIN REVOKE FUNCTION CATEGORY c4a FROM ROLE rev4a;
+
+statement ok
+ACL ADMIN REVOKE VIEW platform.roles FROM ROLE rev4a;
 
 statement ok
 ACL ADMIN REVOKE SOURCE phys FROM ROLE rev4a;
@@ -2730,7 +3059,16 @@ SELECT (SELECT count(*) FROM aclcat.acl.role_schemas WHERE role = 'rev4a') + (SE
 0
 
 statement ok
-ACL ADMIN DROP FUNCTION CATEGORY c4a; DROP RESOURCE GROUP g4a; DROP VIRTUAL SCHEMA продажи.s4a; DROP ROLE rev4a;
+ACL ADMIN DROP FUNCTION CATEGORY c4a;
+
+statement ok
+ACL ADMIN DROP RESOURCE GROUP g4a;
+
+statement ok
+ACL ADMIN DROP VIRTUAL SCHEMA продажи.s4a;
+
+statement ok
+ACL ADMIN DROP ROLE rev4a;
 
 # a refusal at a name that does not read bare says how it reads
 statement error
@@ -2761,7 +3099,13 @@ as a name, a word that starts with a digit is written in double quotes ("9cat")
 
 # an inherited schema row is its parent grant's: revoking it is refused, the parent's revoke takes it
 statement ok
-ACL ADMIN CREATE ROLE inh4a; CREATE VIRTUAL SCHEMA продажи.raw4a AS memory.main; GRANT SCHEMA продажи.raw4a TO ROLE inh4a WITH (select);
+ACL ADMIN CREATE ROLE inh4a;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA продажи.raw4a AS memory.main;
+
+statement ok
+ACL ADMIN GRANT SCHEMA продажи.raw4a TO ROLE inh4a WITH (select);
 
 statement ok
 ACL ADMIN CREATE VIRTUAL SCHEMA продажи.raw4a.eu AS memory.main;
@@ -2781,7 +3125,10 @@ SELECT count(*) FROM aclcat.acl.role_schemas WHERE role = 'inh4a';
 
 # a source compares in any case, as the rights read it
 statement ok
-ACL ADMIN GRANT SOURCE PHYS TO ROLE inh4a; GRANT SOURCE phys TO ROLE inh4a;
+ACL ADMIN GRANT SOURCE PHYS TO ROLE inh4a;
+
+statement ok
+ACL ADMIN GRANT SOURCE phys TO ROLE inh4a;
 
 query I
 SELECT count(*) FROM aclcat.acl.platform_grants WHERE role = 'inh4a';
@@ -2792,7 +3139,13 @@ statement ok
 ACL ADMIN REVOKE SOURCE Phys FROM ROLE inh4a;
 
 statement ok
-ACL ADMIN DROP VIRTUAL SCHEMA продажи.raw4a.eu; DROP VIRTUAL SCHEMA продажи.raw4a; DROP ROLE inh4a;
+ACL ADMIN DROP VIRTUAL SCHEMA продажи.raw4a.eu;
+
+statement ok
+ACL ADMIN DROP VIRTUAL SCHEMA продажи.raw4a;
+
+statement ok
+ACL ADMIN DROP ROLE inh4a;
 
 # --- stage 4b: a resource group's limits are a rule (a word, `=` or not, a value) ----------------------------------
 
@@ -3063,7 +3416,10 @@ SELECT attributes FROM acl_clients() WHERE name = 'test/idp/d';
 [{"name":"user_id","paths":["oid"]}]
 
 statement ok
-ACL ADMIN DROP CLIENT lists4c; DROP ISSUER 'test/idp/d';
+ACL ADMIN DROP CLIENT lists4c;
+
+statement ok
+ACL ADMIN DROP ISSUER 'test/idp/d';
 
 # --- stage 4d: a role's claims are a rule (a name one word or quoted, a value a word, words joined by `.`, a number,
 # quoted) ------------------------------------------------------------------------------------------------------------
@@ -3183,7 +3539,7 @@ ACL ADMIN DROP ROLE claims4d;
 
 # from 4d's reviews: a claim named twice in any case is refused (the last won), at parse - the batch whole
 statement error
-ACL ADMIN CREATE ROLE twice4d; CREATE ROLE twice4d_b CLAIMS (tenant = 'a', "TENANT" = 'b');
+ACL ADMIN CREATE ROLE twice4d_b CLAIMS (tenant = 'a', "TENANT" = 'b');
 ----
 claim "TENANT" is named twice
 
@@ -3194,7 +3550,7 @@ SELECT count(*) FROM aclcat.acl.roles WHERE role LIKE 'twice4d%';
 
 # ... a quoted form that does not read, at parse too
 statement error
-ACL ADMIN CREATE ROLE loose4d; CREATE ROLE loose4d_b CLAIMS 'q';
+ACL ADMIN CREATE ROLE loose4d_b CLAIMS 'q';
 ----
 does not read as a list of claims
 
@@ -3263,8 +3619,16 @@ statement ok
 INSERT INTO cols4e VALUES (1, 2, ['p', 'q'], {'x': 1, 'y': 2}, 5, MAP {'k': 1}, [{'price': 3, 'q': 4}], 'n');
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c4e; CREATE VIRTUAL TABLE c4e.t AS memory.main.cols4e; CREATE ROLE r4e;
-    GRANT CATALOG c4e TO ROLE r4e MAIN;
+ACL ADMIN CREATE VIRTUAL CATALOG c4e;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c4e.t AS memory.main.cols4e;
+
+statement ok
+ACL ADMIN CREATE ROLE r4e;
+
+statement ok
+ACL ADMIN GRANT CATALOG c4e TO ROLE r4e MAIN;
 
 # a list, a struct, a MAP and a lambda in a mask: one item each, stored as duckdb prints it cast to the column's type
 # (spec 158: a mask is a clause of its own, the COLUMNS only names), read as duckdb reads them
@@ -3445,7 +3809,9 @@ CREATE TABLE rep4e (id INT, k INT, ssn INT);
 
 statement ok
 ACL ADMIN CREATE VIRTUAL TABLE c4e.rep AS memory.main.rep4e COLUMNS (id, k AS "a--b", ssn);
-    GRANT TABLE c4e.rep TO ROLE r4e WITH (select) COLUMNS ("a--b", id) MASK ("a--b" AS 0);
+
+statement ok
+ACL ADMIN GRANT TABLE c4e.rep TO ROLE r4e WITH (select) COLUMNS ("a--b", id) MASK ("a--b" AS 0);
 
 statement ok
 ALTER TABLE rep4e DROP COLUMN k;
@@ -3487,7 +3853,7 @@ a catalog grant takes no column list
 
 # a refused list refuses its batch whole
 statement error
-ACL ADMIN CREATE ROLE r4e_b; GRANT TABLE c4e.t TO ROLE r4e WITH (select) COLUMNS (id, order);
+ACL ADMIN GRANT TABLE c4e.t TO ROLE r4e WITH (select) COLUMNS (id, order);
 ----
 a grant's COLUMNS is
 
@@ -3565,7 +3931,10 @@ statement ok
 INSERT INTO old4e VALUES (1, 999, 3, 42, 5);
 
 statement ok
-ACL ADMIN CREATE VIRTUAL TABLE c4e.old AS memory.main.old4e; GRANT TABLE c4e.old TO ROLE r4e WITH (select) COLUMNS (c);
+ACL ADMIN CREATE VIRTUAL TABLE c4e.old AS memory.main.old4e;
+
+statement ok
+ACL ADMIN GRANT TABLE c4e.old TO ROLE r4e WITH (select) COLUMNS (c);
 
 # (a stored `a--b, c` is left out: duckdb's parser reads it as the column `a` and a comment, so the role reads `a`,
 # which it was never granted - spec 158, suspected defect, reported)
@@ -3653,7 +4022,10 @@ holds a comment
 
 
 statement ok
-ACL ADMIN DROP ROLE r4e; DROP VIRTUAL CATALOG c4e;
+ACL ADMIN DROP ROLE r4e;
+
+statement ok
+ACL ADMIN DROP VIRTUAL CATALOG c4e;
 
 # --- spec 150 4f: an object's own column list is a rule, read on duckdb's tokens ---------------------------------------
 
@@ -3664,7 +4036,13 @@ statement ok
 INSERT INTO phys.main.t4f VALUES (1, 'secret', 3, 6, {'x': 4, 'y': 5});
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c4f; CREATE ROLE r4f; GRANT CATALOG c4f TO ROLE r4f MAIN;
+ACL ADMIN CREATE VIRTUAL CATALOG c4f;
+
+statement ok
+ACL ADMIN CREATE ROLE r4f;
+
+statement ok
+ACL ADMIN GRANT CATALOG c4f TO ROLE r4f MAIN;
 
 # spec 158: the list is a SELECT list - `name`, `<expr> AS name`, `name: <expr>`; no NULL marks (nullability is the
 # source's: `x NOT NULL` is duckdb's IS NOT NULL); a quoted name the name it quotes (`,` and all); `s . x` a column of
@@ -3872,4 +4250,7 @@ statement ok
 ACL ADMIN REPAIR VIRTUAL TABLE c4f.gone REMAP (id AS "odd name", id + 1 AS "order");
 
 statement ok
-ACL ADMIN DROP ROLE r4f; DROP VIRTUAL CATALOG c4f;
+ACL ADMIN DROP ROLE r4f;
+
+statement ok
+ACL ADMIN DROP VIRTUAL CATALOG c4f;

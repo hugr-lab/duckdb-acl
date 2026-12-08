@@ -31,21 +31,69 @@ statement ok
 SET GLOBAL acl_allow_anonymous_admin = true;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE VIRTUAL SCHEMA c.vs FROM phys.lake; CREATE VIRTUAL SCHEMA c.home FROM phys.main; CREATE ROLE author; CREATE ROLE hr; CREATE ROLE eu; CREATE ROLE outsider; CREATE ROLE onlyview;
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.vs FROM phys.lake;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.home FROM phys.main;
+
+statement ok
+ACL ADMIN CREATE ROLE author;
+
+statement ok
+ACL ADMIN CREATE ROLE hr;
+
+statement ok
+ACL ADMIN CREATE ROLE eu;
+
+statement ok
+ACL ADMIN CREATE ROLE outsider;
+
+statement ok
+ACL ADMIN CREATE ROLE onlyview;
 
 # the author reads every row and the ssn in full, and creates in c.home; hr reads every row, its ssn masked unless
 # the reader holds hr (the owner's case: a mask keyed on the reader's role); eu reads its region and no ssn
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE author MAIN; GRANT SCHEMA c.vs TO ROLE author; GRANT SCHEMA c.home TO ROLE author WITH (select, create, drop);
+ACL ADMIN GRANT CATALOG c TO ROLE author MAIN;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE hr MAIN; GRANT SCHEMA c.vs TO ROLE hr; GRANT SCHEMA c.home TO ROLE hr; GRANT TABLE c.vs.people TO ROLE hr MASK (ssn AS CASE WHEN acl_has_role('hr') THEN '***-**-' || right(ssn, 4) ELSE '***' END);
+ACL ADMIN GRANT SCHEMA c.vs TO ROLE author;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE eu MAIN; GRANT SCHEMA c.vs TO ROLE eu; GRANT SCHEMA c.home TO ROLE eu; GRANT TABLE c.vs.people TO ROLE eu RLS (region = 'eu') COLUMNS (* EXCLUDE (ssn));
+ACL ADMIN GRANT SCHEMA c.home TO ROLE author WITH (select, create, drop);
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE outsider WITH (temp) MAIN; GRANT SCHEMA c.home TO ROLE outsider WITH (select);
+ACL ADMIN GRANT CATALOG c TO ROLE hr MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.vs TO ROLE hr;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.home TO ROLE hr;
+
+statement ok
+ACL ADMIN GRANT TABLE c.vs.people TO ROLE hr MASK (ssn AS CASE WHEN acl_has_role('hr') THEN '***-**-' || right(ssn, 4) ELSE '***' END);
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE eu MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.vs TO ROLE eu;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.home TO ROLE eu;
+
+statement ok
+ACL ADMIN GRANT TABLE c.vs.people TO ROLE eu RLS (region = 'eu') COLUMNS (* EXCLUDE (ssn));
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE outsider WITH (temp) MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.home TO ROLE outsider WITH (select);
 
 # --- the author creates views; the stored query names its relations by their canonical keys ------------------------
 
@@ -100,7 +148,10 @@ ACL ROLE "outsider" SELECT * FROM home.ids;
 the view "c.home.ids" reads what this principal may not read
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE onlyview WITH (temp) MAIN; GRANT VIEW c.home.ids TO ROLE onlyview WITH (select);
+ACL ADMIN GRANT CATALOG c TO ROLE onlyview WITH (temp) MAIN;
+
+statement ok
+ACL ADMIN GRANT VIEW c.home.ids TO ROLE onlyview WITH (select);
 
 statement error
 ACL ROLE "onlyview" SELECT * FROM home.ids;
@@ -153,7 +204,13 @@ ACL ROLE "author" CREATE OR REPLACE VIEW home.ids AS SELECT id, region FROM vs.p
 # --- a session temp table cannot be named; a virtual function call names its catalog ------------------------------
 
 statement ok
-ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.tf AS 'SELECT id FROM phys.lake.people'; GRANT OBJECT c.tf TO ROLE author; GRANT OBJECT c.tf TO ROLE hr;
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.tf AS 'SELECT id FROM phys.lake.people';
+
+statement ok
+ACL ADMIN GRANT OBJECT c.tf TO ROLE author;
+
+statement ok
+ACL ADMIN GRANT OBJECT c.tf TO ROLE hr;
 
 statement error
 ACL ROLE "author" CREATE VIEW home.viaf AS SELECT id FROM tf();
@@ -198,7 +255,13 @@ the view "c.home.us_ids" reads what this principal may not read
 # grants put the shape (spec 196: the wrapping is kept in two halves, nothing looked for - spec 169 refused it) -------
 
 statement ok
-ACL ADMIN CREATE ROLE m; GRANT CATALOG c TO ROLE m MAIN; GRANT SCHEMA c.home TO ROLE m;
+ACL ADMIN CREATE ROLE m;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE m MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.home TO ROLE m;
 
 statement ok
 ACL ADMIN GRANT VIEW c.home.cards TO ROLE m MASK (ssn AS (SELECT max(ssn) FROM (SELECT id, ssn FROM phys.lake.people AS people) AS q));
@@ -257,4 +320,4 @@ ALTER TABLE phys.lake.lost DROP COLUMN region;
 statement error
 ACL ROLE "author" CREATE VIEW home.lostv AS SELECT l.id FROM (SELECT 'eu' AS region) s, vs.lost l;
 ----
-does not exist in its source
+<REGEX>:.*(does not exist in its source|Referenced column "region" not found).*

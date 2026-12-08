@@ -226,10 +226,12 @@ int main(int argc, char *argv[]) {
 			          seen[1] == "revoke_secret(lake, group:Data Team)",
 			      "the service heard: " + (seen.empty() ? std::string("nothing") : seen[0]) +
 			          (seen.size() > 1 ? " | " + seen[1] : ""));
-			Check(One(con, "ACL ROLE \"keeper\" ACL GRANT SECRET lake TO ROLE a; GRANT SECRET lake TO ROLE b") ==
-			              "true" &&
-			          TakeCalls().size() == 2,
-			      "a batch of them runs each");
+			// a prefix covers one statement (spec 200 stage 4b): a text of two is refused whole, nothing reaches the
+			// service
+			Check(One(con, "ACL ROLE \"keeper\" ACL GRANT SECRET lake TO ROLE a; GRANT SECRET lake TO ROLE b")
+			                  .find("covers one statement") != std::string::npos &&
+			          TakeCalls().empty(),
+			      "a text of two runs neither");
 			Refused(con, "ACL ROLE \"plain\" ACL GRANT SECRET lake TO ROLE analysts", "needs the secrets capability");
 			Check(TakeCalls().empty(), "a refused grant reaches nothing");
 			// spec 150 3g-2a: the forms are rules - a comment between the words, a name quoted either way (a doubled
@@ -323,14 +325,14 @@ int main(int argc, char *argv[]) {
 			Check(One(con, "ACL ROLE \"keeper\" ACL GRANT SECRET lake TO ROLE analysts") == "true" &&
 			          TakeCalls() == std::vector<std::string> {"grant_secret(lake, role:analysts, [use])"},
 			      "and a gateway's per-statement prefix names no session");
-			// a passthrough administrator's native batch: every statement of it runs as the session
+			// a passthrough administrator's native statements: each runs as the session
 			Exec(con, "ACL ADMIN GRANT ADMIN passthrough TO ROLE analyst");
-			Exec(con, under("ACL NATIVE SELECT * FROM corp.main.grant_secret('a', 'role:r', ['use']); "
-			                "SELECT * FROM corp.main.grant_secret('b', 'role:r', ['use'])"));
+			Exec(con, under("ACL NATIVE SELECT * FROM corp.main.grant_secret('a', 'role:r', ['use'])"));
+			Exec(con, under("ACL NATIVE SELECT * FROM corp.main.grant_secret('b', 'role:r', ['use'])"));
 			seen = TakeCalls();
 			Check(seen.size() == 2 && seen[0].find(" as session ") != std::string::npos &&
 			          seen[1].find(" as session ") != std::string::npos,
-			      "both statements of a native batch went as the session: " +
+			      "both native statements went as the session: " +
 			          (seen.size() > 1 ? seen[0] + " | " + seen[1] : std::string("fewer calls")));
 			Exec(con, "ACL ADMIN REVOKE ADMIN FROM ROLE analyst");
 			auto refused = One(con, under("ACL GRANT SECRET missing TO ROLE analysts"));

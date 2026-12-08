@@ -1734,10 +1734,6 @@ struct PolicyStore {
 	//! Memory mode's writers: edit a copy of the model and swap it in. With a catalog, write rows instead.
 	void EditMemoryFunctions(const std::function<void(FunctionCategoryModel &)> &edit);
 
-	//! The current `allow_parser_override_extension` value. DEFAULT means duckdb skips every parser
-	//! override, so no `ACL …` statement parses and nothing is enforced (spec 017).
-	string ParserOverrideMode();
-
 private:
 	//! Everything SessionOpen does, including what can throw against the policy source. Split out so
 	//! the caller is one try and this stays readable; `principal` is filled as far as verification
@@ -1807,15 +1803,6 @@ private:
 //! spec 095: the `oidc_issuer` and `oidc_client` secret types an issuer's and a client's connection
 //! is kept in (acl_identity_store.cpp)
 void RegisterIdentitySecretTypes(ExtensionLoader &loader);
-
-//! Carried on the parser extension (parser_info); the override reads the store from it.
-struct AclParserInfo : ParserExtensionInfo {
-	explicit AclParserInfo(shared_ptr<PolicyStore> store_p) : store(std::move(store_p)) {
-	}
-	shared_ptr<PolicyStore> store;
-	//! spec 150: the grammars the override compiles (its rules plus the caller's grammar extensions)
-	shared_ptr<AclGrammarCache> grammar;
-};
 
 //! spec 150 4a: a revoke that finds nothing to remove is refused, naming the role and what it held not
 [[noreturn]] void ThrowNothingToRevoke(const string &role, const string &what);

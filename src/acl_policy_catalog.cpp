@@ -2930,13 +2930,6 @@ void PolicyStore::CatalogKnownRoles(const vector<string> &values, case_insensiti
 	catalog->KnownRoles(values, known_roles);
 }
 
-string PolicyStore::ParserOverrideMode() {
-	if (!catalog) {
-		return "STRICT"; // the memory store has no database handle; it is a dev/test path
-	}
-	return catalog->SettingString("allow_parser_override_extension", "DEFAULT");
-}
-
 //! spec 095: a setting of the instance the store belongs to - what the memory mode reads now that it
 //! verifies through discovery like any other (the catalog reads its own the same way)
 static bool InstanceSetting(const weak_ptr<DatabaseInstance> &instance, const char *name, Value &out) {

@@ -86,6 +86,9 @@ struct AuditTrail {
 	vector<Statement> statements;
 	//! spec 143: note each statement's result origins - a Flight session's batch, the one door that writes them
 	bool origins = false;
+	//! spec 200 stage 4b: a prefixed statement as the client wrote it - its text past the prefix's head, what
+	//! `current_query()` answers (duckdb's statement text holds the head: a token, a session handle); unset otherwise
+	optional_ptr<const string> client_text;
 };
 
 //! Rewrite every statement of one ACL batch in place, under one verified principal

@@ -23,10 +23,19 @@ statement ok
 SET GLOBAL acl_allow_anonymous_admin = true;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c; CREATE ROLE w CLAIMS (tenant = 'acme'); CREATE ROLE other CLAIMS (tenant = 'globex');
+ACL ADMIN CREATE VIRTUAL CATALOG c;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE w MAIN; GRANT CATALOG c TO ROLE other MAIN;
+ACL ADMIN CREATE ROLE w CLAIMS (tenant = 'acme');
+
+statement ok
+ACL ADMIN CREATE ROLE other CLAIMS (tenant = 'globex');
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE w MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE other MAIN;
 
 statement ok
 ACL ADMIN CREATE VIRTUAL TABLE c.orders AS phys.main.o ON INSERT SET (tenant_id = acl_claim('tenant'), created_at = now(), discount = new.amount * new.discount_rate) ON UPDATE SET (updated_at = now(), discount = new.amount * new.discount_rate, changes = changes + 1);
@@ -155,7 +164,10 @@ ACL ADMIN ALTER VIRTUAL TABLE c.orders SET ON INSERT (tenant_id = acl_claim('ten
 # --- a grant's predicate is satisfied by the computed tenant: the client never sends it ----------------------------
 
 statement ok
-ACL ADMIN CREATE ROLE t CLAIMS (tenant = 'acme'); GRANT CATALOG c TO ROLE t MAIN RLS (tenant_id = acl_claim('tenant'));
+ACL ADMIN CREATE ROLE t CLAIMS (tenant = 'acme');
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE t MAIN RLS (tenant_id = acl_claim('tenant'));
 
 statement ok
 ACL ROLE "t" INSERT INTO orders (id, amount) VALUES (6, 1);
@@ -215,7 +227,10 @@ email	lower("trim"("new".email))
 # --- the operator's screens: platform.write_values, and the check when a value stops binding -----------------------
 
 statement ok
-ACL ADMIN CREATE ROLE boss; GRANT ADMIN policy TO ROLE boss;
+ACL ADMIN CREATE ROLE boss;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE boss;
 
 query TTTT
 ACL ROLE "boss" SELECT relation, verb, "column", expr FROM platform.write_values ORDER BY relation, verb, pos;
@@ -324,7 +339,10 @@ statement ok
 CREATE SCHEMA phys.lake;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL SCHEMA c.vs FROM phys.lake; GRANT SCHEMA c.vs TO ROLE w WITH (select, insert, update, create, drop);
+ACL ADMIN CREATE VIRTUAL SCHEMA c.vs FROM phys.lake;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.vs TO ROLE w WITH (select, insert, update, create, drop);
 
 statement ok
 ACL ROLE "w" CREATE TABLE vs.t1(id INTEGER, tenant VARCHAR);

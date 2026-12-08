@@ -96,7 +96,7 @@ struct MgmtParseData : ParserExtensionParseData {
 };
 
 ParserExtensionPlanResult RefuseMgmtPlan(ParserExtensionInfo *, ClientContext &, unique_ptr<ParserExtensionParseData>) {
-	throw BinderException("acl: a management statement is compiled only through the acl override (spec 150)");
+	throw BinderException("acl: a management statement is compiled only as acl decided it (spec 200)");
 }
 
 arena_ptr<TransformResultValue> MgmtResult(PEGTransformer &transformer, unique_ptr<MgmtParseData> data) {
@@ -4801,6 +4801,13 @@ shared_ptr<GrammarExtension> MakeMgmtGrammar() {
 	return make_shared_ptr<AclMgmtGrammar>();
 }
 
+case_insensitive_map_t<string> ClaimItemsOf(PEGTransformer &transformer, ParseResult &result) {
+	auto data = Call("claims");
+	data->args.emplace_back();
+	ClaimsInto(transformer, result, 0, *data);
+	return ReadClaims(data->args[0].IsNull() ? string() : data->args[0].ToString());
+}
+
 shared_ptr<GrammarExtension> MakeMgmtStatementsGrammar() {
 	return make_shared_ptr<AclMgmtGrammar>(vector<MgmtRulesEntry>(), true);
 }
@@ -5031,6 +5038,11 @@ arena_ptr<TransformResultValue> FinalizeMarkedMgmt(PEGTransformer &transformer, 
 }
 
 } // namespace
+
+bool MarkedManagementStatement(SQLStatement &statement) {
+	auto data = MgmtDataOf(statement);
+	return data && data->marked;
+}
 
 optional_ptr<const MgmtParsed> ManagementStatementOf(SQLStatement &statement) {
 	auto data = MgmtDataOf(statement);

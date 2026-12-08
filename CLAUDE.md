@@ -1,7 +1,8 @@
 # duckdb-acl — Development Guidelines
 
-Role/token-scoped access control for DuckDB, implemented as a **`parser_override`** that rewrites the
-query AST **before bind**. A trusted gateway prepends an `ACL` prefix to every query; the extension
+Role/token-scoped access control for DuckDB, implemented as **our grammar on DuckDB's PEG parser** (spec 200; a
+`parser_override` until its stage 4b) that rewrites the query AST **before bind**. A trusted gateway prepends an `ACL`
+prefix to a statement - one statement each, the last of its text - or a door binds its connection; the extension
 verifies the principal, resolves virtual names to physical objects, applies row-level security and
 column masking, gates functions, and returns real `SQLStatement`s to the normal
 bind → optimize → execute path.
@@ -126,9 +127,9 @@ macOS job builds neither and runs the plain suite.
 
 Build outputs: CLI `build/release/duckdb`, loadable
 `build/release/extension/acl/acl.duckdb_extension`, test binary `build/release/test/unittest`.
-The extension enables its own parser override on load (`allow_parser_override_extension='STRICT'`,
-spec 017); an explicit value set before loading is left alone, and `SET GLOBAL ...='DEFAULT'` turns
-enforcement off — the `acl_*` functions still configure policy, but no `ACL …` statement parses.
+The extension registers no parser override (spec 200 stage 4b): every connection parses with its grammar `acl` (put on
+as the connection opens, and again after a statement that cleared it), a bound one with `acl_bound`; DuckDB's
+`allow_parser_override_extension` is no switch of acl's - spec 017's is gone.
 
 ## Code style
 
@@ -460,7 +461,16 @@ statement's error); a view / VIRTUAL ONLY is still its record alone. Stage 4a (b
 `acl_bound` (`AclBoundGrammar`; switched on by the binding): `TopLevelStatement <- AclBoundStatement? …`, its transform
 (`FinalizeBoundStatement`: PIVOT steps first, `StatementSlice`) calls `DecideBoundStatement` - one statement decided
 when duckdb reaches it, its note found by its slice; the gate `AclProfileState::StatementBegin` refuses what acl did not
-decide there. Stage 4b (an ordinary connection's `acl`, the override gone) is the spec's. Tests `acl_bind_role.test`, `test_acl_ingest_prefix.cpp`, the door e2e.
+decide there. Stage 4b (built): an ordinary connection's `acl` (`AclOrdinaryGrammar`, `ActivateAclGrammar`; both
+grammars compiled when the load of the extension loading acl ends - `OnExtensionLoaded`, after a module's rules), the
+override gone: `AclTopStatement <- AclPrefixedTop / AclAttachLineage / Statement`; a prefix covers ONE statement, the
+last of its text (`DecidePrefixedStatement` - `HeadOf`, `ReadUnreadRest` / `ParseOneStatement` for what no rule read,
+`RouteManagement` by the routing rules, `Decide` shared with the binding's `Bound`); `ACL CLAIMS (…) ROLE "r"` (claims before the role: what follows the head is the client's); a
+decided CREATE in a one-part MultiStatement (its `info->sql` without the head), `current_query()` the client's text
+(`AuditTrail::client_text`), a token's / handle's lines cut from a drawn error (`CutLocationOnLines`), `acl_session_sql`
+refuses a text the tokenizer refuses (`RequireTokenizes`); `ATTACH … LINEAGE` a rule (a MultiStatement with
+`acl_lineage_source`); the drain fence and the profile boundary in `DecideTopStatement`. Tests `acl_bind_role.test`,
+`acl_prefix_grammar.test`, `acl_override_setting.test`, `test_acl_ingest_prefix.cpp`, the door e2e.
 **Spec 192 - native users**: a user the node checks itself - a secret of type `acl_user` (`acl_users.{hpp,cpp}`: the
 login, an argon2id verifier - OpenSSL's, never the password -, a random key, the roles and claims a token would carry)
 in the secrets service, or a standalone node's `local_file`. `CREATE USER <login> PASSWORD | VERIFIER '…' [ROLES (…)]

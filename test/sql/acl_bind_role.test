@@ -100,6 +100,32 @@ SELECT count(*), sum(amount) FROM orders;
 ----
 2	400
 
+# spec 200 stage 4b: a gateway sharing its connection says the same per statement - ACL CLAIMS (…) ROLE "r", the
+# claims BEFORE the role: what follows the head is the client's text
+query II
+ACL CLAIMS (tenant = 'acme') ROLE "analyst" SELECT count(*), sum(amount) FROM orders;
+----
+2	400
+
+# ... the role's own claims where it names none
+query I
+ACL ROLE "analyst" SELECT count(*) FROM orders;
+----
+1
+
+# ... claims after the role are the client's text, never the principal's - a negative test of the gate: a client
+# writing CLAIMS behind a gateway's `ACL ROLE "analyst" ` reads no other tenant's rows
+statement error
+ACL ROLE "analyst" CLAIMS (tenant = 'acme') SELECT count(*) FROM orders;
+----
+syntax error
+
+# ... a claim list read as a role's: a name twice is refused
+statement error
+ACL CLAIMS (tenant = 'acme', TENANT = 'x') ROLE "analyst" SELECT 1;
+----
+named twice
+
 # a batch: each statement rewritten - natively there is no table `orders`
 statement ok con1
 SELECT 1 FROM orders LIMIT 0; SELECT count(*) FROM orders;
