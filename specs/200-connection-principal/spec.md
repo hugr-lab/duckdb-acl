@@ -1,6 +1,7 @@
 # Spec 200: the principal on the connection; a prefix in the text is one statement
 
-- **Status**: in progress - stage 1 implemented (the owner, 2026-12-07: "let's try to make it before the release")
+- **Status**: implemented - stages 1, 2, 3, 4a and 4b (2026-12-08; the owner, 2026-12-07: "let's try to make it before
+  the release")
 - **Date**: 2026-12-07
 - **Author**: hugr-lab (the owner, 2026-12-07: "look at how the connection was opened: through our doors - ACL ROLE,
   ACL TOKEN, ACL SESSION … in a statement are refused; through duckdb's general mechanism - one statement per prefix,

@@ -260,7 +260,10 @@ Keep specs short and honest. When a decision changes, update the spec or superse
 (`.github/workflows/dco.yml`, `CONTRIBUTING.md`) fails an outside PR whose commits lack `Signed-off-by`; the
 maintainer's and bots' PRs are exempt.
 
-## Gateway
+## Gateways and doors
 
-Deployment invariant: **only the gateway connects to DuckDB.** A reference Arrow Flight SQL gateway
-(embedding DuckDB, doing JWT introspection → role/claims, prefixing, token-masking) is a separate repo.
+Deployment invariant: **only a gateway or a door connects to DuckDB** (website/docs/concepts.md). A gateway verifies
+the caller itself and prefixes each statement (`ACL ROLE` / `ACL TOKEN` / `ACL ADMIN`, one statement each) or binds a
+connection of its own per user (`acl_bind_role`); a door - the built-in Flight SQL server, the embedded quack server -
+verifies a client's token once, opens a session and binds the connection it serves that client on to it (spec 200). A
+statement with no prefix on a connection nobody bound is DuckDB's own: the operator's.
