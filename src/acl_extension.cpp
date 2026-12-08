@@ -392,7 +392,7 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	store->write_guards.pool.Attach(db);
 	acl::RegisterQuackOidcProvider(loader);   // spec 061: CREATE SECRET (TYPE quack, PROVIDER oidc, ...)
 	acl::RegisterIdentitySecretTypes(loader); // spec 095: the oidc_issuer / oidc_client secret types
-	acl::RegisterAclParser(config, store);
+	acl::RegisterAclParser(loader, store);
 	acl::RegisterAclIntrospection(loader, store);
 	acl::RegisterAclMaintenance(loader, store); // spec 039: acl_check_catalog / acl_repair_relation
 	// the platform part (the cluster profile, node groups, drift, the deployment, the cluster bundle - specs 093 /

@@ -1,4 +1,6 @@
 #include "acl_binding.hpp"
+#include "acl_grammar.hpp"
+#include "acl_policy.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -80,6 +82,11 @@ void ActivateAclGrammar(ClientContext &context) {
 		if (StringUtil::CIEquals(name, "acl")) {
 			return;
 		}
+	}
+	// not before the load that registered the grammar ended (a module's rules come after LoadAclCore)
+	auto store = PolicyStore::Of(*context.db);
+	if (!store || !store->grammar || !store->grammar->Loaded()) {
+		return;
 	}
 	auto names = config.active_grammar_extensions;
 	names.push_back("acl");

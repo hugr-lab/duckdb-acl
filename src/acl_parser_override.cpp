@@ -24,7 +24,10 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/main/connection_manager.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/extension_callback_manager.hpp"
+#include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/parser/grammar_extension.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/peg/compiled_grammar.hpp"
@@ -1313,16 +1316,44 @@ string UseSchemaAsSet(AclGrammarCache &grammar, const string &text) {
 	return routes[0].use_schema ? "SET acl_use_schema = " + value : "SET schema = " + value;
 }
 
-void RegisterAclParser(DBConfig &config, shared_ptr<PolicyStore> store) {
+namespace {
+
+//! spec 200 stage 4b: the grammars are finished when the extension that loads acl has loaded - a module building acl in
+//! registers its management rules after LoadAclCore, and a grammar compiled before would lack them (RegisterMgmtRules
+//! refuses a registration after the first compile)
+struct AclGrammarLoadCallback : ExtensionCallback {
+	AclGrammarLoadCallback(string extension_p, weak_ptr<PolicyStore> store_p)
+	    : extension(std::move(extension_p)), store(std::move(store_p)) {
+	}
+	string extension;
+	weak_ptr<PolicyStore> store;
+
+	void OnExtensionLoaded(DatabaseInstance &db, const string &name) override {
+		auto owner = store.lock();
+		if (!owner || !owner->grammar || owner->grammar->Loaded() || !StringUtil::CIEquals(name, extension)) {
+			return;
+		}
+		// a grammar that does not compile fails the load, never a connection silently
+		owner->grammar->FinishLoad();
+		// the connections open before - the one loading, a gateway's pool
+		for (auto &context : db.GetConnectionManager().GetConnectionList()) {
+			ActivateAclGrammar(*context);
+		}
+	}
+};
+
+} // namespace
+
+void RegisterAclParser(ExtensionLoader &loader, shared_ptr<PolicyStore> store) {
 	// spec 200 stage 4b: no parser override - every connection parses with our grammar (`acl`, switched on as it
 	// opens), a bound one with its own (`acl_bound`); each statement decided when duckdb reaches it
 	auto grammar = make_shared_ptr<AclGrammarCache>();
 	store->grammar = grammar; // spec 193: the doors route a client's text on the same rules
-	config.GetCallbackManager().Register(grammar->Extension());
-	config.GetCallbackManager().Register(grammar->BoundExtension());
-	// compiled once here: a grammar that does not compile fails the load, never a connection silently
-	CompiledGrammar::Create({*grammar->Extension()});
-	CompiledGrammar::Create({*grammar->BoundExtension()});
+	auto &callbacks = DBConfig::GetConfig(loader.GetDatabaseInstance()).GetCallbackManager();
+	callbacks.Register(grammar->Extension());
+	callbacks.Register(grammar->BoundExtension());
+	callbacks.Register(make_shared_ptr<AclGrammarLoadCallback>(loader.GetRegisteredExtensionName().GetIdentifierName(),
+	                                                           weak_ptr<PolicyStore>(store)));
 }
 
 } // namespace acl

@@ -189,6 +189,12 @@ public:
 	//! connection opens
 	shared_ptr<GrammarExtension> Extension() const;
 
+	//! spec 200 stage 4b: both grammars compiled when the load that registered them ends - after a module that builds
+	//! acl in registered its rules (hugr-node registers CLUSTER after LoadAclCore); a grammar that does not compile
+	//! fails that load. No connection is switched to `acl` before it
+	void FinishLoad();
+	bool Loaded() const;
+
 private:
 	shared_ptr<CompiledGrammar> ManagementGrammar();
 	shared_ptr<CompiledGrammar> RoutingGrammar();

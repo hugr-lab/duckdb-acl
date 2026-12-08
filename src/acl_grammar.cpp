@@ -25,6 +25,7 @@
 #include "duckdb/parser/statement/multi_statement.hpp"
 #include "duckdb/parser/token_iterator.hpp"
 
+#include <atomic>
 #include <mutex>
 
 namespace duckdb {
@@ -680,6 +681,7 @@ struct AclGrammarCache::Impl {
 	//! the forms a statement no rule reads is refused in - compiled when one first is
 	shared_ptr<GrammarExtension> forms = MakeRouteGrammar(true);
 	shared_ptr<CompiledGrammar> forms_compiled;
+	std::atomic<bool> loaded {false};
 	std::mutex lock;
 };
 
@@ -695,6 +697,16 @@ shared_ptr<GrammarExtension> AclGrammarCache::Extension() const {
 
 shared_ptr<GrammarExtension> AclGrammarCache::BoundExtension() const {
 	return impl->bound;
+}
+
+void AclGrammarCache::FinishLoad() {
+	CompiledGrammar::Create({*impl->registered});
+	CompiledGrammar::Create({*impl->bound});
+	impl->loaded = true;
+}
+
+bool AclGrammarCache::Loaded() const {
+	return impl->loaded;
 }
 
 bool IsPrincipalPrefixStatement(const SQLStatement &statement) {

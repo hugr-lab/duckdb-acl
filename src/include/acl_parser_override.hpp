@@ -11,6 +11,7 @@
 
 namespace duckdb {
 class DBConfig;
+class ExtensionLoader;
 class SQLStatement;
 struct ParserOptions;
 
@@ -19,8 +20,9 @@ namespace acl {
 class AclGrammarCache;
 
 //! Register acl's grammars (`acl`, `acl_bound`) on the database config; the store keeps their cache (spec 200 stage 4b:
-//! no parser override)
-void RegisterAclParser(DBConfig &config, shared_ptr<PolicyStore> store);
+//! no parser override). They are compiled, and the open connections switched to `acl`, when the extension loading acl
+//! (`acl`, or a module that builds it in) has loaded
+void RegisterAclParser(ExtensionLoader &loader, shared_ptr<PolicyStore> store);
 
 //! spec 114: `USE SCHEMA <path>[;]` as the one statement of the text -> `SET acl_use_schema = '<path>'` (no duckdb
 //! grammar has it), `USE <catalog>.<schema path>` of three parts or more -> `SET schema = '…'`; any other text

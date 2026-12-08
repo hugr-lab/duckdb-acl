@@ -461,7 +461,8 @@ statement's error); a view / VIRTUAL ONLY is still its record alone. Stage 4a (b
 `acl_bound` (`AclBoundGrammar`; switched on by the binding): `TopLevelStatement <- AclBoundStatement? …`, its transform
 (`FinalizeBoundStatement`: PIVOT steps first, `StatementSlice`) calls `DecideBoundStatement` - one statement decided
 when duckdb reaches it, its note found by its slice; the gate `AclProfileState::StatementBegin` refuses what acl did not
-decide there. Stage 4b (built): an ordinary connection's `acl` (`AclOrdinaryGrammar`, `ActivateAclGrammar`), the
+decide there. Stage 4b (built): an ordinary connection's `acl` (`AclOrdinaryGrammar`, `ActivateAclGrammar`; both
+grammars compiled when the load of the extension loading acl ends - `OnExtensionLoaded`, after a module's rules), the
 override gone: `AclTopStatement <- AclPrefixedTop / AclAttachLineage / Statement`; a prefix covers ONE statement, the
 last of its text (`DecidePrefixedStatement` - `HeadOf`, `ReadUnreadRest` / `ParseOneStatement` for what no rule read,
 `RouteManagement` by the routing rules, `Decide` shared with the binding's `Bound`); `ACL CLAIMS (…) ROLE "r"` (claims before the role: what follows the head is the client's); a

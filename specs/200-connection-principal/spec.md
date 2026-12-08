@@ -231,9 +231,13 @@ Each stage is a PR of its own, mergeable alone; the release can be cut after any
      syntax error there. Tests: `acl_bind_role.test` (the batch, the mix), the door e2e and the Flight e2e.
    - **4b - an ordinary connection on its grammar, the override gone** (implemented). No `parser_override` is
      registered and `allow_parser_override_extension` is left as it is; `acl` (`AclOrdinaryGrammar`) is put on every
-     connection as it opens (`ActivateAclGrammar` from the profile callback, the open ones at load) and again after a
-     statement that cleared it (QueryEnd - a `RESET active_grammar_extensions` clears every extension); both grammars
-     are compiled once at load, so one that does not compile fails the load.
+     connection as it opens (`ActivateAclGrammar` from the profile callback) and again after a statement that cleared
+     it (QueryEnd - a `RESET active_grammar_extensions` clears every extension); both grammars are compiled when the
+     load of the extension that loads acl ends (`AclGrammarLoadCallback::OnExtensionLoaded` -
+     `AclGrammarCache::FinishLoad`), so one that does not compile fails the load, and the connections open then are
+     switched to `acl` there; none is before. Found re-pinning hugr-node: compiled inside `LoadAclCore`, the grammar
+     froze the module registry before hugr-node registered CLUSTER after it, and its load failed
+     (`test_acl_module_after_core.cpp`).
      `TopLevelStatement <- AclTopStatement? (';'+ / EndOfInput)`, `AclTopStatement <- AclPrefixedTop /
      AclAttachLineage / Statement`:
      - `AclPrefixedTop <- 'ACL' AclPrincipal AclMarker* AclPrefixBody` (`AclPrincipal` adds `CLAIMS (k = v, …) ROLE
