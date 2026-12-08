@@ -188,19 +188,49 @@ ACL NATIVE SELECT 1; SELECT count(*) FROM phys.main.orders_physical;
 ----
 <REGEX>:.*no access to object.*
 
+# ACL NATIVE stands before one statement of duckdb's grammar - a marker of ours is none
 statement error con2
 ACL NATIVE ACL NATIVE SELECT 1;
 ----
-<REGEX>:.*ACL NATIVE stands before one statement of duckdb's.*
+<REGEX>:.*syntax error at or near "ACL".*
 
 # management statements, bare or marked, one statement each; a batch of them is judged together
 statement ok con2
 CREATE ROLE helper; ACL GRANT CATALOG sales TO ROLE helper WITH (select) MAIN;
 
-statement error con2
+# spec 200 stage 4: each statement of a batch is decided by its type when duckdb reaches it - a management statement
+# beside a query runs as management, the query as the role's query
+statement ok con2
 CREATE ROLE mixed; SELECT 1;
+
+# --- spec 200 stage 4: a batch's next statement is decided after the one before it ran ----------------------
+
+statement ok
+CREATE SCHEMA phys.lake;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA sales.lake FROM phys.lake;
+
+statement ok
+ACL ADMIN CREATE ROLE builder;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE builder CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA sales.lake TO ROLE builder WITH (select, insert, create, drop);
+
+statement ok con3
+SELECT acl_bind_role('builder');
+
+# the INSERT reads the table the CREATE before it made - and the record the CREATE wrote at its end
+statement ok con3
+CREATE TABLE lake.made(i INTEGER); INSERT INTO lake.made VALUES (1), (2);
+
+query I con3
+SELECT count(*) FROM lake.made;
 ----
-<REGEX>:.*a batch mixing management statements and queries is refused.*
+2
 
 # --- what duckdb parses while a statement runs is its own ---------------------------------------------
 # acl_exposed_type parses a type's text on the caller's connection: read as the role's, an ENUM a table exposes as

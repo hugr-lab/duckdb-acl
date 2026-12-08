@@ -2,6 +2,7 @@
 // acl_profile.cpp - spec 074: the execution profile
 //===----------------------------------------------------------------------===//
 #include "acl_profile.hpp"
+#include "acl_binding.hpp"
 #include "acl_admin_functions.hpp"
 #include "duckdb/main/valid_checker.hpp"
 #include "duckdb/main/connection.hpp"
@@ -750,6 +751,21 @@ public:
 	//! autocommit writes after the commit
 	vector<RecordCall> statement_records;
 	vector<RecordCall> commit_records;
+
+	//! spec 200 stage 4: what runs on a bound connection is what acl decided - this statement's note, or a text decided
+	//! on it before (a prepared statement's later execution). Anything else - a text another extension's parser took
+	//! after ours refused it, a statement parsed before the binding - is refused before it is planned
+	void StatementBegin(ClientContext &context) override {
+		auto binding = AclBinding::Get(context);
+		if (!binding || binding->Internal() || has_note) {
+			return;
+		}
+		if (binding->Decided(StatementTextHash(context.GetCurrentQuery()))) {
+			return;
+		}
+		throw BinderException(
+		    "acl: this connection is bound to its principal - a statement acl did not decide is refused");
+	}
 
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		if (statement_records.empty() || !context.ActiveQueryIsLastStatement()) {

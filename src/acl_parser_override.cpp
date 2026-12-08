@@ -1096,39 +1096,9 @@ void BoundContext(PolicyStore &store, const AclBinding &binding, ClientContext &
 	prefix.lineage.job = BoundLineage(lj);
 }
 
-//! A text duckdb's grammar - ours among it - does not read: a statement headed as a management statement is refused in
-//! its form's words, as a batch of them is (the routing rules find it, spec 193); any other as duckdb refused it
-void RefuseUnreadManagement(PolicyStore &store, AclGrammarCache &grammar, const string &query,
-                            const ParserException &refusal, const string &current_session, ParserOptions &options) {
-	ErrorData error(refusal);
-	auto position = error.ExtraInfo().find("position");
-	idx_t at = 0;
-	if (position == error.ExtraInfo().end() || !TryCast::Operation(string_t(position->second), at, false)) {
-		return;
-	}
-	auto routes = grammar.RouteStatements(query);
-	for (idx_t i = 0; i < routes.size(); i++) {
-		auto start = routes[i].start;
-		auto end = i + 1 < routes.size() ? routes[i + 1].start : query.size();
-		if (at < start || (at >= end && i + 1 < routes.size())) {
-			continue;
-		}
-		auto &route = routes[i];
-		if (route.mode && !route.native && route.rest.IsValid()) {
-			// `ACL <management statement>`: what the marker stands before
-			ParseMgmtBatch(query.substr(route.rest.GetIndex(), end - route.rest.GetIndex()), current_session, grammar,
-			               options);
-		} else if (route.Secrets()) {
-			ParseSecretsBatch(query.substr(start, end - start), store, grammar, options);
-		} else if (route.Mgmt()) {
-			ParseMgmtBatch(query.substr(start, end - start), current_session, grammar, options);
-		}
-		return;
-	}
-}
-
-ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, const string &query, ParserOptions &options,
-                           StatementAudit &audit, AclGrammarCache &grammar) {
+//! A bound connection's statements as duckdb read them, ours among them - each decided by its type
+ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, vector<unique_ptr<SQLStatement>> statements,
+                           const string &query, ParserOptions &options, StatementAudit &audit) {
 	bool session = binding.kind == AclBinding::Kind::SESSION;
 	bool ingest = session && binding.Call().ingest;
 	// the binding stands for the prefix a door or a gateway used to write
@@ -1146,17 +1116,7 @@ ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, const string
 		audit.proto.door = binding.door;
 	}
 
-	// the statements as duckdb reads them, ours among them - each decided by its type
 	audit.phase = Reason::PARSE;
-	vector<unique_ptr<SQLStatement>> statements;
-	try {
-		// spec 114: `USE SCHEMA <s>` / `USE <catalog>.<schema path>` - forms duckdb's grammar lacks - as the one
-		// statement of the text are the session's default schema (read by the routing rules, as on a gateway)
-		statements = grammar.ParseStatements(UseSchemaAsSet(grammar, query), options);
-	} catch (ParserException &refusal) {
-		RefuseUnreadManagement(store, grammar, query, refusal, audit.proto.session, options);
-		throw;
-	}
 	enum class Kind : uint8_t { QUERY, NATIVE, MANAGE, PLATFORM, SECRETS };
 	vector<Kind> kinds;
 	vector<unique_ptr<SQLStatement>> compiled(statements.size());
@@ -1401,6 +1361,55 @@ ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, const string
 	return ParserOverrideResult(std::move(result));
 }
 
+} // namespace
+
+unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr<SQLStatement> statement,
+                                              const string &text) {
+	if (InAclParse() || !options.context || !statement) {
+		return statement; // the decision's own parse (a template, a policy text): no statement of the client's
+	}
+	auto &context = *options.context;
+	auto binding = AclBinding::Get(context);
+	if (!binding || binding->Internal() || QueryActive(context)) {
+		// on no bound connection, the door's own statement, or duckdb's own parse inside a statement that runs (a
+		// type, a column list): as duckdb read it
+		return statement;
+	}
+	auto store = PolicyStore::Of(DatabaseInstance::GetDatabase(context));
+	if (!store) {
+		throw BinderException("acl: the policy store is gone - the statement is refused");
+	}
+	AclParseGuard guard;
+	StatementAudit audit(store->audit.get(), store->principal_texts);
+	// what duckdb will give the statement once it is decided: its decision's note is found by it
+	statement->query = text;
+	vector<unique_ptr<SQLStatement>> statements;
+	statements.push_back(std::move(statement));
+	try {
+		auto result = Bound(*store, *binding, std::move(statements), text, options, audit);
+		if (result.statements.size() != 1) {
+			throw InternalException("acl: a bound statement was decided into %llu statements",
+			                        result.statements.size());
+		}
+		auto hash = StatementTextHash(text);
+		for (auto &entry : audit.trail.statements) {
+			entry.text_hash = hash;
+		}
+		audit.Allowed();
+		binding->NoteDecided(hash);
+		return std::move(result.statements[0]);
+	} catch (ParserException &ex) {
+		audit.Denied(ex);
+		// a refusal, never a text another extension's parser may take instead (duckdb's fallback after a parse error)
+		throw BinderException(ErrorData(ex).RawMessage());
+	} catch (std::exception &ex) {
+		audit.Denied(ex);
+		throw;
+	}
+}
+
+namespace {
+
 ParserOverrideResult AclParserOverride(ParserExtensionInfo *info, const string &query, ParserOptions &options) {
 	if (InAclParse()) {
 		return ParserOverrideResult(); // our own inner parse: decline, and let the others try
@@ -1408,23 +1417,9 @@ ParserOverrideResult AclParserOverride(ParserExtensionInfo *info, const string &
 	auto &store = *info->Cast<AclParserInfo>().store;
 	auto binding = options.context ? AclBinding::Get(*options.context) : nullptr;
 	if (binding && !binding->Internal()) {
-		if (QueryActive(*options.context)) {
-			// duckdb's own parse inside a statement already decided (a type, a column list, a pragma's expansion):
-			// nobody's statement - and no prefix is read here either
-			return ParserOverrideResult();
-		}
-		// spec 200: everything on a bound connection is its principal's - and what its decision parses itself (the
-		// rewrite's own SQL) is no statement of the client's
-		AclParseGuard guard;
-		StatementAudit audit(store.audit.get(), store.principal_texts);
-		try {
-			auto result = Bound(store, *binding, query, options, audit, *info->Cast<AclParserInfo>().grammar);
-			audit.Allowed();
-			return result;
-		} catch (std::exception &ex) {
-			audit.Denied(ex);
-			throw; // the text is the client's own: a position in it is drawn where it is
-		}
+		// spec 200 stage 4: a bound connection parses with its own grammar (acl_bound), statement by statement - each
+		// decided when duckdb reaches it (DecideBoundStatement); nothing of it is this override's
+		return ParserOverrideResult();
 	}
 	AclPrefix prefix;
 	try {
@@ -1507,6 +1502,7 @@ void RegisterAclParser(DBConfig &config, shared_ptr<PolicyStore> store) {
 	parser_info->grammar = make_shared_ptr<AclGrammarCache>();
 	parser_info->store->grammar = parser_info->grammar; // spec 193: the doors route a client's text on the same rules
 	config.GetCallbackManager().Register(parser_info->grammar->Extension());
+	config.GetCallbackManager().Register(parser_info->grammar->BoundExtension()); // spec 200 stage 4
 	extension.parser_info = std::move(parser_info);
 	ParserExtension::Register(config, extension);
 }

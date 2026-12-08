@@ -456,8 +456,11 @@ marker that ran refuses), taken off the bound plan by `WriteGuardPreOptimize`; a
 `guards :=` and `RunRecord` binds them first. Stage 3 (built): a DDL's record rides on its decision's note
 (`RecordCall`) and is written at the statement's end - `AclProfileState::StatementEnd` in a client's transaction (a
 failure invalidates it), `TransactionCommit` on a connection of its own after an autocommit (a failure is the
-statement's error); a view / VIRTUAL ONLY is still its record alone. Stage 4 (the grammar with no override) is the
-spec's. Tests `acl_bind_role.test`, `test_acl_ingest_prefix.cpp`, the door e2e.
+statement's error); a view / VIRTUAL ONLY is still its record alone. Stage 4a (built): a bound connection parses with
+`acl_bound` (`AclBoundGrammar`; switched on by the binding): `TopLevelStatement <- AclBoundStatement? …`, its transform
+(`FinalizeBoundStatement`: PIVOT steps first, `StatementSlice`) calls `DecideBoundStatement` - one statement decided
+when duckdb reaches it, its note found by its slice; the gate `AclProfileState::StatementBegin` refuses what acl did not
+decide there. Stage 4b (an ordinary connection's `acl`, the override gone) is the spec's. Tests `acl_bind_role.test`, `test_acl_ingest_prefix.cpp`, the door e2e.
 **Spec 192 - native users**: a user the node checks itself - a secret of type `acl_user` (`acl_users.{hpp,cpp}`: the
 login, an argon2id verifier - OpenSSL's, never the password -, a random key, the roles and claims a token would carry)
 in the secrets service, or a standalone node's `local_file`. `CREATE USER <login> PASSWORD | VERIFIER '…' [ROLES (…)]

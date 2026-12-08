@@ -188,11 +188,8 @@ public:
 	//! spec 193: the form a statement no rule reads is written in (its first statement's head)
 	StatementForm FormOf(const string &text);
 
-	//! spec 200: a bound connection's text, statement by statement as duckdb reads it - the connection's grammar
-	//! extensions, then our statements beside duckdb's: a principal prefix (IsPrincipalPrefixStatement), `ACL NATIVE
-	//! <statement>` (TakeNativeStatement) and the management statements, bare or after `ACL`
-	//! (ManagementStatementOf). Throws a ParserException for a text it does not read.
-	vector<unique_ptr<SQLStatement>> ParseStatements(const string &text, const ParserOptions &options);
+	//! spec 200 stage 4: the grammar a bound connection parses with (AclBinding::GRAMMAR), registered at load
+	shared_ptr<GrammarExtension> BoundExtension() const;
 
 	//! The rules as a grammar extension, registered so a connection may switch them on for completion
 	//! (`SET active_grammar_extensions = ['acl']`); the override never depends on it being on

@@ -1,5 +1,7 @@
 #include "acl_grammar.hpp"
 #include "acl_grammar_util.hpp"
+#include "acl_binding.hpp"
+#include "acl_parser_override.hpp"
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
@@ -174,6 +176,53 @@ arena_ptr<TransformResultValue> FinalizeNative(PEGTransformer &transformer, Pars
 	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(result));
 }
 
+//! spec 200 stage 4: the text duckdb gives the statement it is reading (ParseIterator / Parser::ParseQuery): from where
+//! the statement before it ended to past its own terminators, the last to the end of the text
+string StatementSlice(const TokenIterator &tokens, optional_idx offset) {
+	auto source = tokens.Source();
+	if (!source || !offset.IsValid()) {
+		throw InternalException("acl: a statement read with no text");
+	}
+	auto first = grammar::FirstTokenFrom(tokens, offset.GetIndex());
+	idx_t start = 0;
+	if (first > 0) {
+		auto &before = tokens.GetToken(first - 1);
+		start = before.offset + before.length;
+	}
+	idx_t end = tokens.AtEnd() ? source->size() : tokens.ConsumedEndOffset();
+	return source->substr(start, end - start);
+}
+
+// AclBoundStatement <- AclPrefixedStatement / AclNativeStatement / … / Statement
+arena_ptr<TransformResultValue> FinalizeBoundStatement(PEGTransformer &transformer, ParseResult &parse_result) {
+	reference<ParseResult> node = parse_result;
+	while (true) {
+		auto &current = node.get();
+		if (current.type == ParseResultType::CHOICE) {
+			node = current.Cast<ChoiceParseResult>().GetResult();
+			continue;
+		}
+		if (current.type == ParseResultType::LIST && current.Name() == "AclBoundStatement" &&
+		    current.Cast<ListParseResult>().GetChildren().size() == 1) {
+			node = current.Cast<ListParseResult>().GetChild(0);
+			continue;
+		}
+		break;
+	}
+	auto statement = transformer.Transform<unique_ptr<SQLStatement>>(node.get());
+	if (!transformer.pivot_entries.empty()) {
+		// an implicit PIVOT's ENUM steps are decided with it, never added after the decision (they read its source)
+		statement = transformer.CreatePivotStatement(std::move(statement));
+		transformer.pivot_entries.clear();
+	}
+	if (!transformer.named_parameter_map.empty()) {
+		statement->named_param_map = transformer.named_parameter_map;
+	}
+	auto text = StatementSlice(transformer.token_iterator, parse_result.GetOffset());
+	statement = DecideBoundStatement(transformer.options, std::move(statement), text);
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(statement));
+}
+
 //! The rules. The override's variant passes the rest through as tokens - it is parsed as its own text
 //! afterwards, by whatever reads that mode - the registered one (completion only) offers a statement, and a bound
 //! connection's (spec 200) reads the prefix as a statement - which it refuses by its type - beside `ACL NATIVE
@@ -199,11 +248,17 @@ public:
 		}
 		AddPrefixMarkerRules(changes);
 		if (mode == Mode::BOUND) {
+			// spec 200 stage 4: every top-level statement of a bound connection is read through our rule, decided
+			// when duckdb reaches it; a statement nested in another (EXPLAIN's, PREPARE's) is that statement's
 			changes.push_back(GrammarChange::AddRule("AclTail <- Statement"));
 			changes.push_back(GrammarChange::AddRule("AclNativeStatement <- 'ACL' 'NATIVE' Statement",
 			                                         grammar::Start<FinalizeNative>));
-			changes.push_back(GrammarChange::PrependChoice("Statement", "AclNativeStatement"));
-			changes.push_back(GrammarChange::PrependChoice("Statement", "AclPrefixedStatement"));
+			changes.push_back(GrammarChange::AddRule(
+			    "AclBoundStatement <- AclPrefixedStatement / AclNativeStatement / AclMarkedMgmtStatement / "
+			    "AclMgmtStatement / AclUseSchemaStatement / AclUseLongStatement / Statement",
+			    grammar::Start<FinalizeBoundStatement>));
+			changes.push_back(
+			    GrammarChange::ReplaceRule("TopLevelStatement <- AclBoundStatement? (';'+ / EndOfInput)"));
 			return changes;
 		}
 		if (mode == Mode::OVERRIDE_HEAD) {
@@ -222,6 +277,29 @@ public:
 
 private:
 	Mode mode;
+};
+
+//! spec 200 stage 4: the grammar a bound connection parses with (AclBinding::GRAMMAR) - the prefix rule (refused by its
+//! type), ACL NATIVE, the management statements and USE's forms around each top-level statement of duckdb's
+class AclBoundGrammar final : public GrammarExtension {
+public:
+	AclBoundGrammar()
+	    : GrammarExtension(AclBinding::GRAMMAR, "acl: a connection bound to a principal (spec 200)"),
+	      prefix("acl_bound_prefix", AclPrefixGrammar::Mode::BOUND), management(MakeMgmtStatementsGrammar()) {
+	}
+
+	vector<GrammarChange> GetChanges() const override {
+		NoteMgmtGrammarCompiled(); // the modules' rules are in it: a registration after this is refused
+		auto changes = management->GetChanges();
+		for (auto &change : prefix.GetChanges()) {
+			changes.push_back(change);
+		}
+		return changes;
+	}
+
+private:
+	AclPrefixGrammar prefix;
+	shared_ptr<GrammarExtension> management;
 };
 
 } // namespace
@@ -291,10 +369,7 @@ struct AclGrammarCache::Impl {
 	    make_shared_ptr<AclPrefixGrammar>("acl", AclPrefixGrammar::Mode::COMPLETION);
 	//! spec 200: a bound connection's statements - the prefix (refused by its type), ACL NATIVE, the management
 	//! statements - beside duckdb's own, compiled per set of the connection's grammar extensions
-	shared_ptr<AclPrefixGrammar> bound_prefix =
-	    make_shared_ptr<AclPrefixGrammar>("acl_bound_statements", AclPrefixGrammar::Mode::BOUND);
-	shared_ptr<GrammarExtension> bound_management = MakeMgmtStatementsGrammar();
-	vector<pair<vector<string>, shared_ptr<CompiledGrammar>>> bound_compiled;
+	shared_ptr<GrammarExtension> bound = make_shared_ptr<AclBoundGrammar>();
 	//! spec 150, stage 3: the management statements' grammar - duckdb's own rules for what a statement holds,
 	//! ours for the statements, compiled once
 	shared_ptr<GrammarExtension> management = MakeMgmtGrammar();
@@ -310,7 +385,7 @@ struct AclGrammarCache::Impl {
 	vector<pair<vector<string>, shared_ptr<CompiledGrammar>>> compiled;
 	static constexpr idx_t MAX_COMPILED = 16;
 
-	shared_ptr<CompiledGrammar> For(optional_ptr<ClientContext> context, bool bound = false) {
+	shared_ptr<CompiledGrammar> For(optional_ptr<ClientContext> context) {
 		vector<string> names;
 		vector<reference<GrammarExtension>> extensions;
 		if (context) {
@@ -319,33 +394,24 @@ struct AclGrammarCache::Impl {
 			for (auto &name : config.active_grammar_extensions) {
 				auto extension = callbacks.FindGrammarExtension(name);
 				// the registered rules are ours: the override's own take their place
-				if (extension && extension->Name() != registered->Name()) {
+				if (extension && extension->Name() != registered->Name() && extension->Name() != bound->Name()) {
 					names.push_back(extension->Name());
 					extensions.emplace_back(*extension);
 				}
 			}
 		}
-		if (bound) {
-			extensions.emplace_back(*bound_prefix);
-			extensions.emplace_back(*bound_management);
-		} else {
-			extensions.emplace_back(*grammar);
-		}
-		auto &cache = bound ? bound_compiled : compiled;
+		extensions.emplace_back(*grammar);
 		std::lock_guard<std::mutex> guard(lock);
-		for (auto &entry : cache) {
+		for (auto &entry : compiled) {
 			if (entry.first == names) {
 				return entry.second;
 			}
 		}
-		if (bound) {
-			NoteMgmtGrammarCompiled(); // the modules' rules are in it: a registration after this is refused
-		}
 		auto result = CompiledGrammar::Create(extensions);
-		if (cache.size() >= MAX_COMPILED) {
-			cache.erase(cache.begin());
+		if (compiled.size() >= MAX_COMPILED) {
+			compiled.erase(compiled.begin());
 		}
-		cache.emplace_back(std::move(names), result);
+		compiled.emplace_back(std::move(names), result);
 		return result;
 	}
 };
@@ -360,13 +426,8 @@ shared_ptr<GrammarExtension> AclGrammarCache::Extension() const {
 	return impl->registered;
 }
 
-vector<unique_ptr<SQLStatement>> AclGrammarCache::ParseStatements(const string &text, const ParserOptions &options) {
-	ParserOptions inner = options;
-	inner.parser_override_setting = AllowParserOverride::DEFAULT_OVERRIDE;
-	inner.compiled_grammar = impl->For(options.context, true);
-	Parser parser(inner);
-	parser.ParseQuery(text);
-	return std::move(parser.statements);
+shared_ptr<GrammarExtension> AclGrammarCache::BoundExtension() const {
+	return impl->bound;
 }
 
 bool IsPrincipalPrefixStatement(const SQLStatement &statement) {
