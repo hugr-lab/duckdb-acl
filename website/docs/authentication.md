@@ -17,20 +17,22 @@ configure the issuer as whatever `iss` the token actually carries.
 
 ## The three prefix forms
 
-Every statement a node executes under the ACL starts with a prefix that names the principal. Who
-writes it, and what the node checks, differs per form:
+A statement a node executes under the ACL starts with a prefix that names the principal - one statement each,
+the last of its text - or runs on a connection bound to one (spec 200): a door binds the connection it serves a
+client on to the client's session, a gateway or an embedding binds a connection of its own to a role
+(`acl_bind_role('<role>'[, claims])`). Who writes a prefix, and what the node checks, differs per form:
 
 | prefix | who writes it | what the node verifies |
 | --- | --- | --- |
 | `ACL ROLE "r" <sql>` | a trusted gateway that has already authenticated the caller | nothing - the role name is taken as given; the principal is that one role plus the role's default claims |
 | `ACL TOKEN '<jwt>' <sql>` | a gateway forwarding the caller's bearer | the JWT, offline, against its issuer and the one client that accepts it (below); roles are the union of what that client makes of it |
-| `ACL SESSION '<handle>' <sql>` | a door (quack, Flight SQL) via `acl_session_sql` | that the handle is a live session; the stored principal is replayed verbatim |
+| `ACL SESSION '<handle>' <sql>` | a gateway holding a session, via `acl_session_sql` (a door binds its connection instead) | that the handle is a live session; the stored principal is replayed verbatim |
 
 `ACL ADMIN <mgmt>` is the fourth, anonymous form for the gateway's own administration; once a policy
 source is enabled it needs `acl_allow_anonymous_admin=true`. A principal with the `manage` or
 `passthrough` scope writes its administration after its own prefix instead (`ACL TOKEN '...' ACL
-CREATE ROLE ...`). A client cannot smuggle a second prefix into its statement: a doubled prefix is
-refused as an administration scope it does not hold.
+CREATE ROLE ...`). A client cannot smuggle a second prefix into its statement: a prefix inside a prefixed
+statement is refused (`one ACL prefix per statement`) or is DuckDB's syntax error.
 
 A token that is not JWT-shaped falls to the dev stub `acl_define_token(token, role, claims_csv)`
 (memory-only, never the catalog). A JWT-shaped token *always* takes the real path - it can fail, it
@@ -210,8 +212,9 @@ ACL ADMIN DROP MAP CLAIM 'sales' FROM ISSUER kc TO ROLE analyst;
 SELECT acl_map_role('client' | 'issuer', scope, 'group' | 'claim-value', external_value, role);
 ```
 
-**A role that administers** - one that holds any administration scope: `manage` or `passthrough`
-(spec 009), globally or on a catalog, `observe` (spec 097), or a scope this build does not know - is
+**A role that administers** - one that holds any administration scope: a bundle (`observe`, `operate`, `cluster`,
+`policy` or `passthrough`; a global `manage` reads as `policy` + `observe` - specs 009, 097, 117), the `manage`
+capability on a catalog, any point grant on `platform` (grant or deny), or a scope this build does not know - is
 reached **only through an explicit mapping of the client itself**: an issuer-scope
 mapping to it is refused where written and dropped where used, `UNMAPPED AS ROLE` never yields it,
 `ROLES CONSTANT` cannot name it, and a role that becomes privileged later is dropped at use. So a
@@ -295,8 +298,9 @@ the same token, role defaults included.
 
 ## Sessions (spec 040) and token binding (spec 059)
 
-A door turns a token into a principal **once** and attaches an opaque handle to every statement after
-that, so the raw JWT never travels in query text, `EXPLAIN` output or logs.
+A door turns a token into a principal **once** and binds the connection it serves the client on to that
+session (spec 200); a gateway holding a session puts an opaque handle in front of a statement instead
+(`acl_session_sql`). Either way the raw JWT never travels in query text, `EXPLAIN` output or logs.
 
 ```sql
 acl_session_open(token)        -- 32 hex chars (128 random bits), or NULL if the token does not verify
@@ -305,9 +309,10 @@ acl_session_close(handle)      -- ends it; idempotent
 acl_session_reason(handle)     -- 'live' | 'expired' | 'idle' | 'unknown' - read-only, survives the NULL
 ```
 
-A door's whole job is "call `acl_session_sql`, run what it returns, refuse if it is NULL". All of
-these are the door's, not a principal's: under a prefix each is refused (`... is not allowed`), so a
-client can neither mint a session, compose a prefix, nor close somebody else's. A handle a client
+A gateway's use is "call `acl_session_sql`, run what it returns, refuse if it is NULL"; a door runs the client's
+text as written on the bound connection, refusing once the session is no longer usable. All of
+these are the door's or the gateway's, not a principal's: under a prefix each is refused (`... is not
+allowed`), so a client can neither mint a session, compose a prefix, nor close somebody else's. A handle a client
 invents is refused by the prefix itself: *"acl_rewrite: session unknown"* (or `expired` / `idle`).
 
 **Sessions end when nobody ends them** (spec 044): a session dies after `acl_session_idle_timeout`
@@ -385,8 +390,8 @@ The Handshake RPC answers two pre-auth questions unauthenticated:
   and a driver flow (`authcode`, `device`) - a client id is public even when it is kept in a secret;
   a client secret is never read for it. The document is cached for 10 s within one policy version
   (the callers are unauthenticated); the endpoints come from the IdP's own OIDC discovery, cached
-  process-wide (300 s, a failure 30 s) - an unreachable IdP leaves its issuer named and
-  endpoint-less, and an issuer whose URL is in a secret that cannot be read now is left out.
+  per instance in its object cache (300 s, a failure 30 s; spec 191) - an unreachable IdP leaves its issuer
+  named and endpoint-less, and an issuer whose URL is in a secret that cannot be read now is left out.
 
 - **A native user first** (spec 192): a login the node knows itself is signed in by the node, and the handshake
   answers its ticket; a wrong password goes nowhere else. Only a login the node does not know reaches the grant below.

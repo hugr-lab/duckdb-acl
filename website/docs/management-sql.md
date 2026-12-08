@@ -14,8 +14,8 @@ A statement is administered from behind one of the `ACL` prefixes:
 | --------------------------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ACL ADMIN <management statement>` (or, marker explicit, `ACL ADMIN ACL …`) | the gateway, anonymously | in the in-memory dev store: always allowed; once a policy source is enabled (`acl_use_db` / `acl_use_functions`): `SET GLOBAL acl_allow_anonymous_admin = true` |
 | `ACL ADMIN <plain sql>` / `ACL ADMIN ACL NATIVE <sql>` | the gateway                | native SQL outside the virtual catalog, not rewritten; as above                                                                                                     |
-| `ACL ROLE "r" [ACL] <management statement>`         | a principal                | a bundle that administers (`policy`, `passthrough`), a catalog's `manage`, or a point grant on the function (see *Batches and authorization*) - the `ACL` marker is optional (spec 117) |
-| `ACL TOKEN '<jwt>' [ACL] <management statement>`    | a principal                | the same; `ACL SESSION '<handle>' …` is the door's equivalent                                                                                                       |
+| `ACL ROLE "r" [ACL] <management statement>`         | a principal                | a bundle that administers (`policy`, `passthrough`), a catalog's `manage`, or a point grant on the function (see [Statements and authorization](#statements-and-authorization)) - the `ACL` marker is optional (spec 117) |
+| `ACL TOKEN '<jwt>' [ACL] <management statement>`    | a principal                | the same; `ACL SESSION '<handle>' …` is a gateway's session - a door's client writes the statement bare, on its bound connection (spec 200) |
 | `ACL ROLE "r" ACL NATIVE <sql>`                     | a principal                | `passthrough` only                                                                                                                                                  |
 
 `ACL ADMIN` is the native context: a statement after it that is not a management form (`CREATE
@@ -695,7 +695,8 @@ an object grant that states none takes the catalog grant's, and `ALTER GRANT` ke
   DELETE, MERGE, an upsert) reads: it needs `select`, and is refused where a role whose policy the verb
   unites may not read; a plain INSERT's returns what was written.
 - `CAPS '{"manage": true}'` is the catalog-scoped administration scope: the role may run the
-  management grammar over this catalog's content (and only that - see *Batches and authorization*).
+  management grammar over this catalog's content (and only that - see [Statements and
+  authorization](#statements-and-authorization)).
   Managing a catalog does not imply reading it.
 - `ALTER GRANT` changes one property and keeps the rest; its values are always quoted strings, and
   `MAIN` takes `true` or `false` only.
@@ -711,8 +712,7 @@ ACL ADMIN REVOKE CATALOG sales FROM ROLE auditor;
 Functions: `acl_grant_catalog(role, vcat, caps_json[, is_main[, rls, columns[, versions]]])` (`columns` empty, spec
 158), `acl_alter_grant(role, vcat, field, value)` with `field` = `caps` | `rls` | `main` (and `columns` to clear a
 stored list),
-`acl_revoke_catalog(role, vcat)` - the revoke also removes the role's object grants and probed grant
-columns in that catalog. A role that holds no grant there is refused (`holds no grant on catalog`), as
+`acl_revoke_catalog(role, vcat)` - the revoke also removes the role's object grants in that catalog. A role that holds no grant there is refused (`holds no grant on catalog`), as
 `REVOKE TABLE` and `REVOKE ADMIN` are: a revoke never answers success for a name it did not find.
 
 ## Schema grants
@@ -1426,7 +1426,7 @@ Function: `acl_refresh_schema(vcat[, vname])` (returns BIGINT).
 
 ```
 CHECK VIRTUAL CATALOG <catalog>
-REPAIR VIRTUAL TABLE <catalog>.<name> REMAP (<column> = <expression>, …)
+REPAIR VIRTUAL TABLE <catalog>.<name> REMAP (<expression> AS <column>, …)
 REPAIR VIRTUAL TABLE <catalog>.<name> DROP MISSING COLUMNS [AND MASKS]
 ```
 
@@ -1450,7 +1450,7 @@ against the source and answers **one row per finding** - `vcat`, `kind` (`table`
 | `catalog_columns` | a catalog grant stores a column list (an older build's; spec 158 writes none) - every read under that grant refuses | `acl_alter_grant(role, vcat, 'columns', '')`, then object grants |
 | `columns_unreadable` | an object grant's stored `COLUMNS` or `MASK` does not read (an older build's `name = expr`) - every read of the object by that role refuses | `acl_grant_object(…)` with the new forms |
 | `write_value_broken` | an ON INSERT / ON UPDATE value no longer binds over the object (a column renamed or dropped) - every such write refuses (spec 172) | `ALTER VIRTUAL TABLE … SET ON INSERT (…)` or `DROP ON INSERT` (likewise UPDATE) |
-| `grant_exposes_nothing` | a role's object grant lists columns and its grants leave it none of the object's: the levels intersect to nothing, the object's list changed under the grant, or (an object without a list) the source dropped them - it replaces that grant's `grant_column_missing` rows (spec 157; a catalog-wide list naming nothing of an object is by design) | `acl_grant_object(…, '<columns>')` naming what the role reads |
+| `grant_exposes_nothing` | a role's object grant lists columns and its grants leave it none of the object's: the object's list changed under the grant, or (an object without a list) the source dropped them - it replaces that grant's `grant_column_missing` rows (spec 157) | `acl_grant_object(…, '<columns>')` naming what the role reads |
 | `body_table_unqualified` | a stored body (an RLS, a view, a template, a declared column, a grant's RLS or list) names a table without its database - a principal's CTE or temp table of that name would stand in for it (spec 160) | redefine it; a write through the grammar stores the table whole |
 | `mask_broken` | an object grant's `MASK` names a column the object does not expose, or its expression does not bind - every read of that object by that role refuses (spec 038) | `acl_grant_object(…)` without it |
 | `schema_missing` | a schema alias's or expansion's physical schema has no schema behind it | `ALTER VIRTUAL SCHEMA … SET PHYS` / `DROP VIRTUAL SCHEMA` |
@@ -1473,7 +1473,7 @@ by design (docs/security.md, "a grant on the source's future").
 
 - `REMAP (ssn_v2 AS ssn, …)` gives the named entries new expressions, each probed to bind before
   anything is written (a name the list does not declare, or an expression that does not bind, is
-  refused and nothing changes); the grants' projections on the object are re-probed after.
+  refused and nothing changes); the object's grants (their RLS verdicts, their masks' casts) are re-judged after.
 - `DROP MISSING COLUMNS` removes every entry whose expression no longer binds. It is **refused**
   while an object grant on that object masks one of those names (`… would orphan the mask(s) on
   "ssn" (role "analyst") - REMAP the column, alter those grants, or DROP MISSING COLUMNS AND MASKS`).
@@ -1489,8 +1489,8 @@ While a declared-list object is broken, the tables listings a principal sees (`i
 tables`, `duckdb_tables()`) carry the mark in the object's comment - `acl: broken -
 declared column(s) ssn no longer exist in the source` - rather than quietly describing a narrower
 object; the columns surface keeps the contract as written. A role whose grant *masks* the vanished
-column (`ssn = NULL`) never reads it and keeps its rows; a role whose grant reads it gets the binder
-error spec 065 accepted. The mark judges declared entries that read a bare source column - a
+column (`MASK (ssn AS NULL)`) never reads it and keeps its rows; a role whose grant reads it is refused with
+`acl: a column this statement reads does not exist in its source` (spec 155). The mark judges declared entries that read a bare source column - a
 computed column written as an expression, a constant or one of SQL's bare-word functions
 (`current_user`, `current_date`, …) is not judged; write anything else that is not a column with
 parentheses or a cast so it cannot be mistaken for one.
