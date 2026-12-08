@@ -343,6 +343,61 @@ vector<vector<string>> PhysicalObjectReadings(DatabaseInstance &db, const vector
 	return readings;
 }
 
+namespace {
+
+//! A physical name looked up in duckdb's catalog, part by part (spec 147 fix 3): duckdb_tables() / duckdb_views()
+//! enumerate every table of every attached database before their WHERE, so a relation's write over 10,000 physical
+//! tables cost 50 ms. Answers the parts as the catalog spells them, as far as they are found - a part not found, and
+//! the ones after it, stay as written; `found` = the whole name names an entry (a table or a view). A source that
+//! cannot say answers nothing: the name as written.
+vector<string> LookupPhysical(DatabaseInstance &db, vector<string> parts, bool &found) {
+	found = false;
+	if (parts.empty()) {
+		return parts;
+	}
+	Connection con(db);
+	auto &context = *con.context;
+	try {
+		context.RunFunctionInTransaction([&]() {
+			auto attached = DatabaseManager::Get(context).GetDatabase(context, Identifier(parts[0]));
+			if (!attached) {
+				return;
+			}
+			parts[0] = attached->GetName().GetIdentifierName();
+			if (parts.size() < 2) {
+				found = true;
+				return;
+			}
+			EntryLookupInfo schema_lookup(CatalogType::SCHEMA_ENTRY, QualifiedName(Identifier(parts[1])));
+			auto schema = attached->GetCatalog().GetSchema(context, schema_lookup, OnEntryNotFound::RETURN_NULL);
+			if (!schema) {
+				return;
+			}
+			parts[1] = schema->name.GetIdentifierName();
+			if (parts.size() < 3) {
+				found = true;
+				return;
+			}
+			if (parts.size() > 3) {
+				return;
+			}
+			EntryLookupInfo lookup(CatalogType::TABLE_ENTRY,
+			                       QualifiedName(attached->GetName(), schema->name, Identifier(parts[2])));
+			auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+			if (!entry) {
+				return;
+			}
+			parts[2] = entry->name.GetIdentifierName();
+			found = true;
+		});
+	} catch (std::exception &) { // NOLINT: a source that cannot say answers nothing - the name stays as written
+		found = false;
+	}
+	return parts;
+}
+
+} // namespace
+
 string PolicyStore::SpellRelationPhysical(const string &key) {
 	NamePath path;
 	string error;
@@ -368,42 +423,10 @@ string PolicyStore::SpellPhysical(const string &key) {
 	if (key.empty() || !db || !NamePath::TryFromKey(key, path, error)) {
 		return key;
 	}
-	Connection con(*db);
-	auto parts = path.Parts();
-	// the spelling the engine answers for one part, under the parts already spelled
-	auto adopt = [&](const string &sql, string &part) {
-		auto result = con.Query(sql);
-		if (result->HasError()) {
-			return;
-		}
-		ResultRows rows(*result);
-		vector<string> found;
-		for (idx_t row = 0; row < rows.Count(); row++) {
-			auto value = rows.GetValue(0, row).ToString();
-			if (value == part) {
-				return; // as written: exact wins
-			}
-			found.push_back(value);
-		}
-		if (found.size() == 1) {
-			part = found[0];
-		}
-	};
-	auto fold_eq = [](const char *column, const string &value) {
-		return KeyFoldSql(column) + " = " + KeyFoldSql(Lit(value));
-	};
-	adopt("SELECT database_name FROM duckdb_databases() WHERE " + fold_eq("database_name", parts[0]), parts[0]);
-	if (parts.size() >= 2) {
-		adopt("SELECT DISTINCT schema_name FROM duckdb_schemas() WHERE database_name = " + Lit(parts[0]) + " AND " +
-		          fold_eq("schema_name", parts[1]),
-		      parts[1]);
-	}
-	if (parts.size() == 3) {
-		auto where = " WHERE database_name = " + Lit(parts[0]) + " AND schema_name = " + Lit(parts[1]) + " AND ";
-		adopt("SELECT table_name FROM duckdb_tables()" + where + fold_eq("table_name", parts[2]) +
-		          " UNION SELECT view_name FROM duckdb_views()" + where + fold_eq("view_name", parts[2]),
-		      parts[2]);
-	}
+	// the spelling the catalog answers for each part, under the parts already spelled (a database, its schema, its
+	// object) - looked up, never listed (spec 147)
+	bool found = false;
+	auto parts = LookupPhysical(*db, path.Parts(), found);
 	return NamePath(std::move(parts)).ToKey();
 }
 
@@ -1980,12 +2003,14 @@ bool PolicyStore::PhysicalObjectExists(const string &phys) {
 	}
 	string database, schema;
 	SplitPhysSchema(parent, database, schema);
-	return catalog
-	           ->Query("SELECT 1 FROM duckdb_tables() WHERE database_name = " + Lit(database) +
-	                   " AND schema_name = " + Lit(schema) + " AND table_name = " + Lit(name) +
-	                   " UNION ALL SELECT 1 FROM duckdb_views() WHERE database_name = " + Lit(database) +
-	                   " AND schema_name = " + Lit(schema) + " AND view_name = " + Lit(name))
-	           ->RowCount() > 0;
+	auto db = instance.lock();
+	if (!db) {
+		return false;
+	}
+	// looked up, never listed (spec 147); the name exactly as the catalog spells it, as the listing compared it
+	vector<string> written {database, schema, name};
+	bool found = false;
+	return LookupPhysical(*db, written, found) == written && found;
 }
 
 namespace {

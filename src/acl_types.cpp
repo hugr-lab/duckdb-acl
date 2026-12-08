@@ -12,6 +12,7 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/common/vector_operations/unary_executor.hpp"
 
 namespace duckdb {
 namespace acl {
@@ -36,6 +37,25 @@ bool SettingIs(DatabaseInstance &db, const char *name, const char *value) {
 		return false;
 	}
 	return StringUtil::CIEquals(current.ToString(), value);
+}
+
+//! acl_key_fold(text): a name folded for comparison - the ASCII letters A-Z to a-z, every other byte as it is (spec
+//! 116's one fold: `KeyFoldSql`). Byte-wise is the same fold as by code point: a multi-byte UTF-8 sequence holds no
+//! byte in A-Z. It replaces `translate(x, 'A…Z', 'a…z')`, which builds its character map again for every row - the most
+//! of a policy write's time over a big catalog and of a first resolution's (spec 147).
+void KeyFoldFunc(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
+		auto data = input.GetData();
+		auto size = input.GetSize();
+		auto folded = StringVector::EmptyString(result, size);
+		auto out = folded.GetDataWriteable();
+		for (idx_t i = 0; i < size; i++) {
+			auto c = data[i];
+			out[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+		}
+		folded.Finalize();
+		return folded;
+	});
 }
 
 //! acl_exposed_type(type_text, strip_alias, enums_to_varchar): the text a listing shows. A text that
@@ -257,6 +277,11 @@ void RegisterAclTypes(ExtensionLoader &loader, const shared_ptr<PolicyStore> &st
 	MarkAclScalar(function, store);
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	loader.RegisterFunction(function);
+	// spec 147: the fold every stored name is compared by (KeyFoldSql). Pure - no state, no side effect - so it stays
+	// CONSISTENT, as acl_guard does: a grant's COLUMNS lambda calls it and duckdb folds that lambda at bind
+	// (acl_scalar_stability.test lists the two)
+	ScalarFunction fold(Identifier("acl_key_fold"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, KeyFoldFunc);
+	loader.RegisterFunction(fold);
 }
 
 } // namespace acl

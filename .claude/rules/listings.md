@@ -72,8 +72,11 @@ relation's (since spec 158 a mask keeps its column's type - spec 144's path typi
 object where a list narrowed; a separators-only list narrows nothing; `KeepItemNames` leaves an item with an expanding
 star (`* LIKE`, `COLUMNS()` inside an expression; not `count(t.*)`) to duckdb. Test `acl_listing_read_parity.test`.
 
-**Spec 147 — a big virtual catalog** (partly built: the write side - the catalog grant's probe per chunk, a physical
-name looked up, a folded key column - is its PR 2, not built) (bench `test/bench/catalog_scale.py`: 10,000 tables /
+**Spec 147 — a big virtual catalog** (built; PR 2, 2026-12-08: a catalog grant's RLS probed 200 relations a bind
+(`CatalogPredicateChecked`, a chunk that does not bind judged one by one), a physical name looked up in duckdb's catalog
+(`LookupPhysical`, never `duckdb_tables()`), the name fold `acl_key_fold` - a pure, CONSISTENT extension scalar -
+instead of `translate` in `KeyFoldSql`, and the Flight door's catalog answers sliced to 2 MiB / a chunk's rows
+(`StreamOf`); `test/bench/door_catalog.py` measures the doors' catalog) (bench `test/bench/catalog_scale.py`: 10,000 tables /
 views / table functions, 1,000 roles; build its catalog grants BEFORE the objects - each RLS grant probes every
 relation). The read side: `KnownRoles` cached per policy version (`known_roles_cache`; a gateway statement asked per
 claimed role); the functions listing - `ResolveFunctions` (256 stored keys a query, `FunctionPolicyFrom` =

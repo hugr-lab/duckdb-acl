@@ -275,23 +275,56 @@ bool CatalogBackend::CatalogPredicateChecked(const std::function<unique_ptr<Quer
 	auto rows =
 	    read("SELECT \"form\", \"phys\", \"view_sql\" FROM " + Tbl("relations") + " WHERE \"vcat\" = " + Lit(vcat));
 	ResultRows rows_rows(*rows);
-	bool any = false;
+	vector<string> sources;
 	for (idx_t row = 0; row < rows->RowCount(); row++) {
 		auto text = [&](idx_t column) {
 			auto value = rows_rows.GetValue(column, row);
 			return value.IsNull() ? string() : value.ToString();
 		};
-		auto form = text(0);
-		auto source = form == "view" ? "(" + text(2) + ")" : NamePath::KeyToSql(text(1));
-		bool checked = false;
-		auto error = PredicateError(source, rls, &checked);
-		if (!checked) {
-			continue; // this object cannot be bound here; it judges nothing either way
+		sources.push_back(text(0) == "view" ? "(" + text(2) + ")" : NamePath::KeyToSql(text(1)));
+	}
+	string problem;
+	if (!sources.empty() && !OneExpression(rls, problem)) {
+		return false; // judged, never spliced into a probe (spec 148) - as PredicateError answers for each
+	}
+	// spec 147 fix 2: one bind for a chunk of relations - each source with the predicate over it - instead of two
+	// probe queries a relation (8.8 s a grant at 20,000 relations). A chunk that binds judged every relation in it; one
+	// that does not is judged one by one, as before (a source that does not bind judges nothing; the predicate
+	// failing over one refuses)
+	constexpr idx_t CHUNK = 200;
+	auto instance = Db();
+	Connection con(*instance);
+	auto options = ParserOptions::Builtin();
+	bool any = false;
+	for (idx_t start = 0; start < sources.size(); start += CHUNK) {
+		auto end = MinValue<idx_t>(start + CHUNK, sources.size());
+		vector<string> branches;
+		bool baked = true;
+		for (idx_t i = start; i < end && baked; i++) {
+			try {
+				branches.push_back(
+				    "SELECT 1 FROM (" +
+				    BakeTemplateForProbe("SELECT * FROM " + sources[i] + " WHERE (" + rls + ")", options, false, {}) +
+				    ") WHERE false");
+			} catch (std::exception &) { // NOLINT: judged one by one below, where the error is the answer
+				baked = false;
+			}
 		}
-		if (!error.empty()) {
-			return false;
+		if (baked && !con.Query(StringUtil::Join(branches, " UNION ALL "))->HasError()) {
+			any = true;
+			continue;
 		}
-		any = true;
+		for (idx_t i = start; i < end; i++) {
+			bool checked = false;
+			auto error = PredicateError(sources[i], rls, &checked);
+			if (!checked) {
+				continue; // this object cannot be bound here; it judges nothing either way
+			}
+			if (!error.empty()) {
+				return false;
+			}
+			any = true;
+		}
 	}
 	return any;
 }

@@ -1,7 +1,8 @@
 # name: test/sql/acl_scalar_stability.test
 # description: every acl_* scalar is volatile - none is folded at plan time - but the guards' marker (spec 200),
 #   CONSISTENT and FALLIBLE on purpose: a VOLATILE one changes how a correlated subquery holding it decorrelates, and
-#   it never runs (the pre-optimize hook takes it; one that ran refuses)
+#   it never runs (the pre-optimize hook takes it; one that ran refuses) - and the name fold (spec 147), pure: a grant's
+#   COLUMNS lambda compares names with it, and duckdb folds that lambda at bind
 # group: [acl]
 
 require acl
@@ -21,6 +22,7 @@ WHERE function_type = 'scalar' AND function_name LIKE 'acl\_%' ESCAPE '\' AND st
 ORDER BY 1;
 ----
 acl_guard
+acl_key_fold
 
 # and the listing does see them, so an empty result above means volatile, not absent
 query I

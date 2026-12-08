@@ -1,7 +1,7 @@
 # Spec 147: a big virtual catalog - what it costs, and what that showed
 
-- **Status**: partly implemented - PR 1 (fixes 1, 4, 7; 2026-10-23, #257); PR 2 (fixes 2, 3, 5, 6 - the write side) not
-  built (accepted by the owner, 2026-10-23: "да целиком можно двумя pr" - PR 1: fixes 1, 4, 7; PR 2: 2, 3, 5, 6)
+- **Status**: implemented - PR 1 (fixes 1, 4, 7; 2026-10-23, #257); PR 2 (fixes 2, 3, and 5/6 as a fold function; the
+  doors' catalog measured; 2026-12-08) (accepted by the owner, 2026-10-23: "да целиком можно двумя pr")
 - **Date**: 2026-10-23
 - **Author**: hugr lab (the owner, 2026-10-23: "10к таблиц/функций представлений, причем замер как по памяти так и по
   времени ddl/dml и при запросах данных и при большом количестве ролей")
@@ -179,6 +179,14 @@ projection. Spec 144's follow-up named the struct-path form of it; this is the p
    `relations`, `functions`, `role_object_caps`, `schemas`, kept by the writers - the comparisons read it instead of
    folding every row. (Measured before deciding: if (5) is a schema step, it is the v24 step with `min_reader` 23.)
 6. **`NamesUnder` reads the same folded column.**
+
+   **Built (PR 2) without a column.** A write's profile over the full catalog (`sample`, 600 table writes) had 90% of
+   its time in `NamesUnder`'s query, and that time was duckdb's `translate`: it builds its character map again for every
+   row (a hash map, its allocations). The fold itself is cheap, so `KeyFoldSql` calls `acl_key_fold(x)` instead - an
+   extension scalar folding A-Z to a-z byte by byte (the same fold: a multi-byte UTF-8 sequence holds no byte in A-Z;
+   `test_acl_name_path.cpp` still holds it to `CIEquals`). It is pure, so CONSISTENT, as `acl_guard` - a grant's
+   `COLUMNS` lambda calls it, and duckdb folds that lambda at bind. No schema step; every comparison, the resolver's
+   and the listings' included, gains.
 7. **A listing computes per object what is per object** (PR 1, measured: the profile of a tables listing with 100
    roles had 127 million intermediate rows, 16 GB). Three changes:
    - `objects` is a semi-join (`EXISTS` over the roles' grants), so the comment marks, name parts and type facts are
@@ -193,6 +201,55 @@ projection. Spec 144's follow-up named the struct-path form of it; this is the p
    table function with filter pushdown (the owner's direction: 2,048-row chunks, the WHERE's constants and a join's
    dynamic filters - min/max ranges, bloom - deciding which objects are computed at all) is the next step if a
    catalog outgrows this.
+
+**After PR 2** (2026-12-08; main at c778aa8 + PR 2, the same catalog, macOS arm64; before = main at c778aa8):
+
+| what | 1 role | 10 roles | 100 roles |
+|---|---|---|---|
+| a table write at full size (each) | 54 → 68 ms → 5.3 → 6.5 ms | | |
+| a view / table function / object grant write (each) | 44 / 50 / 49 → 10 / 8 / 7 ms | | |
+| a catalog grant with RLS at full size | 7.3 s → 2.3 s | | |
+| a table, first / warm | 52 / 0 → 19 / 0 ms | 68 / 1 → 28 / 1 ms | 153 / 2 → 107 / 2 ms |
+| a view, first | 27 → 9 ms | 27 → 9 ms | 30 → 11 ms |
+| a table function, first | 14 → 5 ms | 14 → 5 ms | 18 → 8 ms |
+| INSERT under the row filter, first | 59 → 23 ms | 95 → 33 ms | 176 → 117 ms |
+| 2,000 distinct tables, each | 27 → 8.6 ms | 42 → 9.5 ms | 45 → 12.5 ms |
+| a policy write, then the next statement | 44 → 15 ms | 64 → 25 ms | 140 → 112 ms |
+| `information_schema.columns` of one table | 0.14 → 0.08 s | 0.21 → 0.15 s | 0.91 → 0.87 s |
+| `information_schema.tables` | 0.06 → 0.05 s | 0.10 → 0.10 s | 0.40 → 0.40 s |
+
+Building the catalog (30,000 objects, 10,000 object grants) took 45 minutes; it takes 5.
+
+**Per statement, warm** (`test/bench/rewrite_cost.py`, one object, 2,000 statements): the extension loaded and unused
+costs nothing; a RENAME-form grant 10-60 µs; a grant with a row filter and a column test ~210 µs per reference (a
+point read 122 → 330 µs, four references 627 → 1183 µs).
+
+**Through the doors** (`test/bench/door_catalog.py`: the same catalog served by one node; a principal's client; quack's
+own `quack_serve` over the 10,000 physical tables as the comparison):
+
+| | no ACL | 1 role | 10 roles | 100 roles |
+|---|---|---|---|---|
+| quack: ATTACH (the client loads the catalog) | 0.54 s | 1.29 s | 1.35 s | 3.0 s |
+| quack: listings after it (local), a table read first / again | same / 2 / 1 ms | same / 16 / 2 ms | same / 16 / 2 ms | same / 20 / 3 ms |
+| Flight: GetCatalogs (1 row) | | 0.04 s | 0.07 s | 0.33 s |
+| Flight: schemas / all tables | | 0.08 / 0.28 s | 0.14 / 0.37 s | 0.68 / 1.27 s |
+| Flight: one schema's tables / one table's schema | | 0.19 / 0.24 s | 0.27 / 0.32 s | 0.88 / 1.3 s |
+| Flight: every column (220,000) | | 5.0 s | 5.1 s | 7.1 s |
+| Flight: a table read first / again | | 12 / 3 ms | 12 / 3 ms | 16 / 6 ms |
+
+**Found by the door bench, fixed in PR 2**: GetTables with the tables' schemas over 10,000 tables was ONE gRPC message
+of 28 MB - past the 16 MiB a Go ADBC client receives (gRPC's own default is 4 MiB), so a tool building its tree with
+columns failed (`ResourceExhausted`). The door's catalog streams (`StreamOf`) send slices of at most 2 MiB and a
+duckdb chunk's rows. Not a defect: a quack client shows the server's catalogs as schemas of the attached one, so the
+virtual catalog `c`'s `s001.t00001` is `r.c.s001.t00001` there.
+
+**Memory** (one process, 8,000 distinct tables read through the ACL, `duckdb_memory()` at its end): acl's own share is
+in the pool and small - `OBJECT_CACHE` 20 MiB (~2.6 KB an object), `EXTENSION` 10 MiB (the registries). Under
+`memory_limit = 600MB` the pool stays within it (592 MB used); the process's RSS is 985 MiB, ~390 MiB outside the pool,
+where a native process reading the same tables has ~294 MiB (its catalog of 10,000 tables, the binary). The 2 GiB of
+`BASE_TABLE` without a limit is duckdb's block cache of the tables read: a row filter scans the data, where the native
+`count(*)` answers from statistics. 1,000 distinct role sets add ~58 MiB of RSS outside the pool (the per-role-set
+caches) - spec 203's.
 
 ## Enforcement & security
 
@@ -216,8 +273,14 @@ listings' (a test joins them). Tests pin each verdict as written today.
   - A policy write is seen by the next listing.
   - A relation one role reads and another holds `{}` on is listed once, then not at all once the reader goes.
   - A claimed role the policy does not know is no role until a write makes it one.
-- PR 2: a catalog grant's `rls_checked` over relations where some do not bind, one where the predicate fails, a chunk
-  boundary; a physical name spelled in another case adopted; an object grant's mask on a function probed at write.
+- PR 2:
+  - `acl_catalog_predicate_chunks.test`: a catalog grant's `rls_checked` over 251 relations (two chunks) - all binding,
+    one whose source is gone (judged one by one, judges nothing), one without the predicate's column (unchecked).
+  - `acl_scalar_stability.test` lists `acl_key_fold` beside `acl_guard` (pure, CONSISTENT); `test_acl_name_path.cpp`
+    holds the fold to `CIEquals` (Unicode pairs included); the whole suite runs on it.
+  - `test/e2e/flight/adbc.sh`: 400 tables of 100 columns - GetObjects with columns reaches an ADBC client capped at
+    3 MiB (fails without the slices: one 4.9 MB message).
+  - The physical lookup: the existing spelling tests (`acl_quoted_names*.test`, spec 137's).
 
 ## Alternatives considered
 
@@ -225,6 +288,15 @@ listings' (a test joins them). Tests pin each verdict as written today.
 - **Skipping spec 027's probe for catalog grants**: drops a check the model relies on.
 
 ## Follow-ups
+
+- **Listings with many roles** (PR 2's numbers): a narrow listing - one table's columns, one schema's tables, GetCatalogs'
+  single row - costs what the roles x objects of the whole catalog cost (0.24 s with one role, 1.3 s with a hundred for
+  one table's schema over Flight; quack's ATTACH 3 s). The scope the WHERE / the RPC's filters name should bound the
+  pairs, not only the rows answered.
+- **A grant with a row filter costs ~210 µs per reference warm** (the policy reads bound alone per statement, spec 159,
+  are the suspect - measure first).
+- **Memory outside the pool**: the per-role-set caches and the audit floors (spec 203).
+- The object grant's mask on a function probed at write (fix 1's note) - not done in PR 2.
 
 - Spec 148 (security, next): a grant's mask, computed column or RLS text must parse as exactly one expression with nothing
   after it. The write-time check (`ParseExpressionList`, the author's gate, the source gate) drops a `FROM ...` written
