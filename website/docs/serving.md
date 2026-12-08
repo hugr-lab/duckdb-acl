@@ -998,6 +998,6 @@ denied to a principal.
 | client: `... is not permitted under ACL: only the client-local rendering settings ...` | `SET` of anything but `TimeZone`/`Calendar` |
 | client: `SET "<name>" needs a session of the client's own ...` | a `SET` through a gateway prefix; give the client a session |
 | `function "acl_session_open" is not allowed` (any `acl_*` control function) | called under a principal; these are the node's, use the node's own connection or `ACL NATIVE` as a passthrough admin |
-| `acl_rewrite: session unknown|expired|idle` | a handle in an `ACL SESSION` prefix that is dead; the door should reopen (or the client fetch a fresh token when `expired`) |
+| `acl_rewrite: session unknown|expired|idle` | a handle in a gateway's `ACL SESSION` prefix that is dead; a door's client whose session ended connects again (or fetches a fresh token when `expired`) |
 | `acl_session_idle_timeout=0 would leave no automatic session reaper ...` | switch the binding to `every_use` first, or keep idle > 0 |
 | `acl_session_token_binding is global - use SET GLOBAL` | the setting is GLOBAL-only |

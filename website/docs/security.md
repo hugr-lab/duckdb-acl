@@ -104,8 +104,9 @@ share sessions" (spec 040).
 ### Writes
 
 - The per-verb capability (`insert`/`update`/`delete`/`merge`) gates every DML target, and a
-  target must be RENAME-form: "Declaring `COLUMNS` on the *object* makes it a projection, and a
-  projection is read-only by construction" (spec 042).
+  target must be RENAME-form: an object whose own list only names and renames its source's columns
+  (`COLUMNS (id, amount AS total)`) is written through, a list with a computed item makes it a projection,
+  and "a projection is read-only by construction" (specs 042, 171).
 - **A grant's predicate confines what is written** (spec 024): it is AND-ed into the `WHERE` and
   checked per row where the value is written - `CASE WHEN <predicate over the new row> THEN <value>
   ELSE error('… cannot be written') END`. "A violating row fails the whole statement rather than
