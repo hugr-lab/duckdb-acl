@@ -35,6 +35,8 @@ GRANT CATALOG sales TO ROLE analyst WITH (select) MAIN;   -- the same operation,
   is Flight / JDBC). A quack admin manages with the grammar.
 - **Names.** `platform.<x>` and `platform.main.<x>` are the same object, compared case-insensitively.
   The views are read-only: `INSERT` / `UPDATE` / `DELETE` / DDL on them is refused.
+- **A policy catalog of schema v21 or later** - the bundles' `admins` and `platform_grants` (see
+  [schema versions and migration](policy-catalog.md#schema-versions-and-migration)).
 
 In DBeaver (or any JDBC / ADBC tool over the Flight door) an administrator sees `platform` as one more
 catalog in the tree: the views under *Views* (with their column types and comments) and the functions
@@ -115,12 +117,12 @@ what to revoke.
 | `observe`, `operate` | the node views only |
 | none | the catalog is absent - not listed, `no access to object "platform.<x>"` |
 
-### Privileged roles (spec 095, extended)
+### Privileged roles
 
 A role holding any bundle, any point grant on `platform` (grant or deny) or the `manage` capability on a
 catalog is privileged: it is reached only through a client's own mapping (`MAP … FROM CLIENT c TO ROLE
-r`) - never an issuer-wide mapping, `UNMAPPED AS ROLE` or `ROLES CONSTANT`. It is judged at use: a role
-mapped issuer-wide before its grant stops counting at the next token.
+r`) - never an issuer-wide mapping, `UNMAPPED AS ROLE` or `ROLES CONSTANT` (spec 095's rule, extended). It is judged
+at use: a role mapped issuer-wide before its grant stops counting at the next token.
 
 ## The views
 
@@ -263,7 +265,7 @@ back - only an explicit DROP removes them.
   by the same authorizer: the grammar and a direct call give the same result and the same refusal.
 
 - **The answer** is `(ok BOOLEAN, message VARCHAR)`, as the grammar's (spec 179, see [what a statement
-  answers](management-sql.md#what-a-statement-answers-spec-179)); a column alias written on the call names
+  answers](management-sql.md#what-a-statement-answers)); a column alias written on the call names
   nothing.
 
 ```sql
@@ -358,7 +360,7 @@ ESCALATES and INFRASTRUCTURE.
 | `cluster_setting` | verb\*, scope\*, name\*, value | INFRASTRUCTURE |
 
 The parameters mean what the matching `acl_*` function's do - see the
-[management SQL reference](management-sql.md).
+[management SQL reference](management-sql.md) and the [function reference](functions.md).
 
 ### Read functions, in FROM
 
@@ -415,7 +417,7 @@ The parameters mean what the matching `acl_*` function's do - see the
 - `platform.session_scripts(role[, group_name])` (spec 181) - the session scripts a session of the role runs on a
   node of the group (without one: the role's own group, as a session takes it), in run order: `pos`, `level`
   (`group` / `role` / `grant`), `group`, `role`, `on_error`, `sql`. `policy` only. See
-  [Session scripts](management-sql.md#session-scripts-spec-181).
+  [Session scripts](management-sql.md#session-scripts).
 - `platform.try_session_script(group_name, role, sql[, on_error[, session_role[, session_group]]])` (spec 183) -
   tries a script before it is written: what a session of `session_role` (default: the script's role) on a node of
   `session_group` (default: the script's group) would run, with this script in place of the stored one, run as the
@@ -433,32 +435,7 @@ SELECT catalog, object, kind, role, caps FROM platform.exposures('pg', 'public',
 
 ## The grammar without the marker
 
-Under a principal - a prefix (`ACL ROLE`, `ACL TOKEN`, `ACL SESSION`) or a bound connection (every door,
-`acl_bind_role`) - the management grammar
-needs no `ACL` marker: `GRANT CATALOG sales TO ROLE analyst WITH (select)`, `CREATE ROLE r`, `CREATE
-VIRTUAL TABLE …` are written as in any DBMS. A statement is management when its leading phrase is one
-of the grammar's (`GRANT` / `REVOKE` / `DENY`, `CREATE|ALTER|DROP ROLE|ISSUER|CLIENT|VIRTUAL …|FUNCTION
-CATEGORY|RESOURCE GROUP`, `MAP`, `DROP MAP|RELATION`, `ADD`, `CHECK|REPAIR VIRTUAL`, `PROFILE SESSION`,
-`CLUSTER`, `COMMENT ON VIRTUAL`, `ANALYZE VIRTUAL`); everything else is an ordinary query - `CREATE
-TABLE`, `DROP TABLE`, `ALTER TABLE … RENAME`, duckdb's `COMMENT ON TABLE`, `ANALYZE t` and `CREATE
-FUNCTION` are answered as before. `ACL <mgmt>` is still accepted; `ACL ADMIN` and `ACL NATIVE` are
-unchanged.
-
-**A prefix covers one statement**, so a prefixed text is management or a query, never both; on a bound connection
-each statement of a batch is decided when DuckDB reaches it, a management statement beside a query included (spec
-200).
-
-## Schema v21
-
-The platform catalog needs schema version 21 or later (this build's is 29, its `min_reader_version` 28):
-`admins` is keyed `(role, scope, vcat)` (a role holds
-several bundles) and `platform_grants` is new. An older catalog is migrated with
-`SELECT acl_migrate_catalog('<db>'[, '<schema>'])`; the rows spec 009 wrote read as bundles (`manage`
-→ policy + observe, a catalog-scoped `manage` → that catalog, `observe`, `passthrough` as they are) -
-nothing is rewritten. The step refuses while a virtual catalog (or a grant on one) is named `platform`:
-rename or drop it, then migrate. The step set `min_reader_version` to 21 - a build before it does not know the
-bundles and does not serve a v21 catalog.
-
-Schema v22 (spec 120) adds `created_by` and `created_roles` at the end of `relations`, `schemas`, `functions` and
-`references` - nullable, so its `min_reader_version` stays 21: a v21 build serves a v22 catalog and, inside the
-window, never writes it. `acl_migrate_catalog` applies it like any step; objects defined before stay NULL.
+Under a principal - a prefix or a bound connection - the management grammar needs no `ACL` marker: `GRANT CATALOG
+sales TO ROLE analyst WITH (select)` is written as in any DBMS, and a statement is management by its leading phrase.
+Which phrases those are, and what stays an ordinary query, is in
+[management SQL](management-sql.md#without-the-acl-marker).

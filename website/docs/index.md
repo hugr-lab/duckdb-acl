@@ -31,21 +31,28 @@ LOAD acl;
 
 ## Reference
 
-- [Management SQL](management-sql.md): every `ACL ADMIN …` statement and its `acl_*` equivalent,
-  covering catalogs, tables, views, schemas, functions, references, roles, issuers, grants, function
-  categories, resource groups and secrets.
-- [Policy catalog](policy-catalog.md): where policy lives, the tables, schema versions and
-  migrations, staleness, and the function-driver source.
+- Policy:
+  - [Management SQL](management-sql.md): every `ACL ADMIN …` statement and its `acl_*` equivalent,
+    covering catalogs, tables, views, schemas, functions, references, roles, issuers, grants, function
+    categories, resource groups and secrets.
+  - [Function reference](functions.md): every `acl_*` administration function in one place.
+  - [Platform catalog](platform-catalog.md): the administrator's views and `platform.<op>(…)` functions, and who
+    may read and call what.
+  - [Policy catalog](policy-catalog.md): where policy lives, the tables, schema versions and
+    migrations, staleness, and the function-driver source.
 - [Authentication](authentication.md): the prefix forms, issuers and clients, keys by discovery, role mapping, how a token
-  is judged, sessions, and how clients get a token.
-- [Serving clients](serving.md): the Flight SQL and quack doors, sessions and the operator's
-  surface, capacity, drain, and troubleshooting.
-- Clients: [DuckDB + quack](clients/quack.md), [DBeaver / JDBC](clients/dbeaver.md),
-  [ADBC (Python)](clients/adbc.md), [Power BI / Fabric](clients/powerbi-fabric.md).
-- [Security model](security.md): what is enforced and how, accepted risks, the error contract, and a
+  is judged, sessions, native users, and how clients get a token.
+- Clients:
+  - [Serving clients](serving.md): the Flight SQL and quack doors, what each does with its sessions, capacity,
+    drain, and troubleshooting.
+  - [DBeaver / JDBC](clients/dbeaver.md), [ADBC (Python)](clients/adbc.md), [DuckDB + quack](clients/quack.md),
+    [Power BI / Fabric](clients/powerbi-fabric.md).
+- Operations:
+  - [Deployment](deployment.md): one node, a node from one file, several nodes behind a front, a session that moves.
+  - [Observability](observability.md): the audit, the metrics, and the execution profile.
+  - [Lineage](lineage.md): lineage for OpenLineage.
+- [Security model](security.md): what is enforced and how, accepted risks, the error contract, and the
   hardening checklist.
-- [Observability](observability.md): the audit, the metrics, and the execution profile.
-- [Deployment](deployment.md): one node, TLS, behind a proxy.
 - [Development](development.md): building, testing, and the specs.
 
 A section marked *planned* names the spec that will deliver it.

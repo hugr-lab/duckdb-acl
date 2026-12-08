@@ -8,7 +8,7 @@ by running it, the section says so. Specs are cited as `spec NNN` and live in [`
 
 **The trust boundary is the connection.** The extension enforces nothing on a statement nobody
 prefixed: "an unprefixed query runs natively and unrestricted in every mode, which is why only the
-gateway may connect" (spec 017). The deployment invariant from `CLAUDE.md` is therefore the whole
+gateway may connect" (spec 017). The deployment invariant is therefore the whole
 perimeter: **only the gateway connects to DuckDB** - or, when clients are served directly, only the
 doors (section 5), which bind every connection they serve to its client's session.
 
@@ -65,8 +65,8 @@ picks per object.
   physical name is not a mapped virtual name ⇒ denied" (spec 001).
 - The markers `acl_claim('<name>')` and `acl_arg(n)` "are not real functions ⇒ a missed marker fails
   closed at bind" (spec 001).
-- The statement gate, the query-node gate and the table-reference gate each end in `default: Deny`
-  (`src/acl_rewriter.cpp`): an AST form the rewriter does not enumerate is refused, which is what
+- The statement gate, the query-node gate and the table-reference gate each end in `default: Deny`:
+  an AST form the rewriter does not enumerate is refused, which is what
   makes a co-loaded extension's opaque `ExtensionStatement` refused under the prefix (spec 067).
 - Denials are **thrown, never returned**: "Refusals are security output; they do not get a channel
   a neighbour can mute" (spec 017) - and never as a parse error DuckDB could offer to another extension's parser.
@@ -150,14 +150,10 @@ on the view (RLS, COLUMNS, MASK) apply over that read as over any view's output.
   of a DDL that writes a record is refused.
 - In an expansion, `CREATE TABLE IF NOT EXISTS` never adopts a physical table with no record: the
   name is free only if nothing physical holds it (spec 151).
-- The record follows the client's transaction: a `ROLLBACK` takes back the records its DDL wrote - a
-  rolled-back `CREATE` leaves none, a rolled-back `DROP` keeps the record and its grants (spec 154). A
-  dropped record comes back only into a policy store nobody else wrote since the `DROP`: an operator's
-  `REVOKE CATALOG`, `DROP ROLE` or schema drop meanwhile is never undone by it, and the object then stays
-  dropped (fail closed: no grant it had comes back without it). A replaced view or a rename another write
-  touched meanwhile is left as it is. Each is audited (`record_not_undone`). A crash before the `ROLLBACK`
-  leaves the records as written: a created one is reported by `acl_check_catalog` (`source_missing`), a
-  dropped one stays dropped.
+- The record follows the client's transaction (spec 154): a `ROLLBACK` takes back the records its DDL wrote, and a
+  dropped record comes back only into a policy store nobody else wrote since the `DROP` - fail closed: no grant it had
+  comes back without it. What is taken back, and what is left (audited as `record_not_undone`), is in
+  [management SQL](management-sql.md#a-record-follows-the-clients-rollback).
 - A principal's error names nothing it was not shown (spec 155): duckdb's "Did you mean" and candidate lines
   (the closest names in every attached database, the policy store's own tables among them; a rewritten read's
   physical columns) are cut, a record's physical source reads as the record, a constraint error says only its
@@ -177,9 +173,9 @@ on the view (RLS, COLUMNS, MASK) apply over that read as over any view's output.
   "virtual-first" and a miss "keeps today's `Deny("no access")`"; a temp over a granted virtual name
   is refused (spec 050).
 
-### Functions (`PolicyStore::ResolveFunction`, `src/acl_function_categories.cpp`, spec 072)
+### Functions
 
-The gate is **default-deny by category**. A function's key is `(database, schema, name, kind)`; a
+The gate is **default-deny by category** (spec 072). A function's key is `(database, schema, name, kind)`; a
 category is a named set of keys, a row of the policy catalog; a call is admitted when its key is in
 a category granted to one of the principal's roles (or to `''`, every role) or is granted by name;
 a deny anywhere among the roles - by name or on a category - wins; a key in no category is refused.
@@ -251,10 +247,10 @@ mode of default-deny is a refusal, and the refusal names the function.
 - The session-identity functions answer as the principal: `current_database()`,
   `current_catalog()`, `current_schema()`, `current_schemas()` return the MAIN virtual catalog - and
   so do the keyword spellings `current_catalog` / `current_schema`, which the parser hands over as
-  column references (`test/sql/acl_metadata_leak.test`, spec 010 part 3, spec 052 addendum 2026-09-17).
+  column references (`test/sql/acl_metadata_leak.test`, spec 010 part 3, spec 052 addendum).
 - The walker visits every position an expression can sit in - `VALUES` rows included, in FROM and in
   INSERT - so the function gate and the unknown-object refusal hold there as in a select list
-  (`test/sql/acl_expression_positions.test`, spec 052 addendum 2026-09-17).
+  (`test/sql/acl_expression_positions.test`, spec 052 addendum).
 - `PIVOT` / `UNPIVOT` go through the same gate (spec 075): the source is resolved and confined like any
   relation, the aggregates and pivot expressions are gated, and the implicit form's column discovery
   (the parser's `CREATE TEMP TYPE ... AS ENUM (SELECT DISTINCT ...)`) runs under the same RLS, so a
@@ -266,10 +262,10 @@ mode of default-deny is a refusal, and the refusal names the function.
 - References (spec 022) are "a hint an agent reads, never enforced and granting nothing; visible
   only when both ends and every column it names are".
 
-### Names (spec 116)
+### Names
 
 - A virtual catalog, schema, object and function - and the physical name it points at - may be named
-  the way SQL allows (any case, spaces, a `.` or a `"` inside a part). Every stored name is the
+  the way SQL allows (spec 116) (any case, spaces, a `.` or a `"` inside a part). Every stored name is the
   **canonical key** of its parts: joined by `.`, a part quoted only when it holds `.` or `"`, so a key
   reads back as the same parts and a part is never read as two (`"a.b"` is one schema, beside the path
   `a.b`). Prefix matching on keys stays sound: a quoted part delimits itself.
@@ -290,9 +286,9 @@ mode of default-deny is a refusal, and the refusal names the function.
   than split a quoted part as a path; the migration refuses while one name is spelled several ways
   and lists them (`test/sql/acl_quoted_names.test`).
 
-### Types (spec 099)
+### Types
 
-- **Only the system catalog's types can be named** under a principal: a cast, a `NULL::t`, a column
+- **Only the system catalog's types can be named** under a principal (spec 099): a cast, a `NULL::t`, a column
   type of a table the principal creates (with its `DEFAULT`, generated column and `CHECK` gated like
   any expression). A type of another database - a user `CREATE TYPE`, an ENUM whose labels are the
   operator's - is refused before bind with `type "<db>.<schema>.<t>" is not available: only the system
@@ -305,29 +301,16 @@ mode of default-deny is a refusal, and the refusal names the function.
   `LIST`, `MAP`, `UNION`, an inline `ENUM('a', 'b')`) stay.
 - `duckdb_types()` answers the system catalog's types, once - never another database's, a user
   type, or an ENUM's labels, with or without `meta`.
-- **What type a column is exposed as** is the operator's choice, and the read, the listings, the DDL
-  a quack client binds and the Flight schema always agree (the rewriter casts where the source is
-  read; every listing describes the cast type):
-  - an extension's **alias type** (`MSSQL_VARCHAR(n)`) is read as its base type by default
-    (`acl_alias_types = 'base'`) - a quack client without that extension cannot ATTACH a catalog that
-    names it; `keep` exposes it as it is;
-  - an **ENUM** (at any depth of a `STRUCT` / `LIST` / `MAP` / `ARRAY` / `UNION`) is kept by default
-    (`acl_enum_types = 'keep'`) or read as `VARCHAR` (`varchar`). **An ENUM's type carries its whole
-    domain**: whoever sees the column sees every label, whatever RLS leaves visible - `varchar` is the
-    control, and `acl_check_catalog` reports `enum_domain_exposed` where a predicate narrows a table
-    whose ENUMs are kept.
-  - The virtual table overrides the node: `ALTER VIRTUAL TABLE c.t SET TYPES (aliases = …, enums = …)`.
-    A cast changes only the read - the relation stays writable, a string still reaches the ENUM
-    column. The cast sits above the row filter: a predicate (the object's or a grant's) reads the
-    physical values - an ENUM orders by its labels' positions, a VARCHAR lexically, so a predicate
-    over the cast value would change which rows a role sees; the projection and masks read the
-    exposed values, and `acl_check_catalog` names an entry or a mask that no longer binds
-    (`types_incompatible`, e.g. `enum_code(...)`) or that makes a type of its own
-    (`types_mismatch`).
+- **What type a column is exposed as** is the operator's choice - an extension's alias type as its base type or kept,
+  an ENUM kept or read as `VARCHAR`, per node and per virtual table - and the read, the listings, the DDL a quack
+  client binds and the Flight schema always agree ([management SQL: column types](management-sql.md#column-types)).
+  **An ENUM's type carries its whole domain**: whoever sees the column sees every label, whatever RLS leaves
+  visible - `acl_enum_types = 'varchar'` (or `SET TYPES (enums = varchar)`) is the control, and `acl_check_catalog`
+  reports `enum_domain_exposed` where a predicate narrows a table whose ENUMs are kept.
 
-### Values a write computes (spec 172)
+### Values a write computes
 
-- **The object's, never the client's.** `ON INSERT SET` / `ON UPDATE SET` values are written by the rewrite of every
+- **The object's, never the client's.** `ON INSERT SET` / `ON UPDATE SET` values (spec 172) are written by the rewrite of every
   write the node decides, over whatever the client sent: `tenant_id = acl_claim('tenant')` makes every row the
   writer's tenant by construction, so a grant's tenant RLS (spec 024) is satisfied without the client sending it. An
   UPDATE never rewrites a column the object computes on an INSERT unless ON UPDATE computes it too.
@@ -341,9 +324,9 @@ mode of default-deny is a refusal, and the refusal names the function.
 - **Fail closed**: a value that no longer binds refuses every such write (`write_value_broken`); an older build that
   cannot read them cannot open the catalog (schema v28, `min_reader` 28).
 
-### Columns and masks (spec 158)
+### Columns and masks
 
-- **One place shapes a column: the object.** Its list is a SELECT list over the source; a grant never adds, renames
+- **One place shapes a column: the object** (spec 158). Its list is a SELECT list over the source; a grant never adds, renames
   or retypes a column. An object grant's `COLUMNS` is a test on the object's column names (`a, b` / `*` /
   `* EXCLUDE (…)`) and its `MASK` what the role reads in place of a column - an expression over the object's
   columns, stored cast to that column's type. So a listing's types are the object's whatever the role, and the
@@ -364,7 +347,7 @@ mode of default-deny is a refusal, and the refusal names the function.
 - A struct's fields are protected by masking the column with an expression (`struct_update(address, ssn := NULL)`) -
   spec 102's field paths, with their own write rules, are gone.
 
-### Statements (`AclRewriter::RewriteStatement`, `src/acl_rewriter.cpp`)
+### Statements
 
 | statement type | under a principal |
 | --- | --- |
@@ -393,7 +376,7 @@ spec 040 addendum for `acl_jwt_clock_skew`).
 
 ### Doors
 
-`RefuseUnlessServable` (`src/acl_door_common.cpp`) refuses to open either door when: no policy
+`RefuseUnlessServable` refuses to open either door when: no policy
 source is configured; `acl_allow_anonymous_admin` is on ("a served client could administer the ACL
 with a bare `ACL ADMIN`"); or there is no TLS certificate and the address is
 not loopback ("without a TLS certificate the door serves in the clear, so it binds only localhost").
@@ -403,9 +386,9 @@ on it is refused before it is planned (spec 200). The quack door additionally de
 accepts whatever a caller sends, and this is the outer fence around that") and refuses `plain` mode
 combined with a certificate. Both doors require cert **and** key together.
 
-### Administration (spec 009)
+### Administration
 
-- Administering the ACL is a granted capability: `{"manage": true}` on a catalog grant (per
+- Administering the ACL is a granted capability (spec 009): `{"manage": true}` on a catalog grant (per
   catalog), or a global `manage` / `passthrough` row in `acl.admins`. "A `manage` scope never
   leaves the virtual catalog (`ACL NATIVE` is `passthrough` only) and never hands out scopes."
 - The client writes the marker after the principal: `ACL <mgmt>` needs `manage` or `passthrough`;
@@ -423,9 +406,9 @@ combined with a certificate. Both doors require cert **and** key together.
   grammar's `phys` targets are not themselves restricted … manage scopes belong to trusted
   operators".
 
-### The platform catalog (spec 117)
+### The platform catalog
 
-- **The scopes are a set of bundles, never an order.** `observe`, `operate`, `cluster`, `policy` and `passthrough` (spec
+- **The scopes are a set of bundles, never an order** (spec 117). `observe`, `operate`, `cluster`, `policy` and `passthrough` (spec
   009's global `manage` reads as `policy` + `observe`; a catalog's `manage` capability is that catalog's
   administration) are held side by side; every check asks the set ("may administer" = a bundle that
   writes, a catalog's `manage` or a point grant on a platform function - never `observe` alone), so a
@@ -489,36 +472,16 @@ combined with a certificate. Both doors require cert **and** key together.
   v21 migration refuses while a catalog carries it.
 - **Absent on the quack door**: quack loads a catalog whole at `ATTACH`; `platform` is listed and read
   only on the Flight door and under the gateway's prefixes.
-- **The grammar needs no marker under a principal prefix**, recognized by its leading phrase only; a
-  principal holds no physical rights, so a `GRANT` there can only mean ours. Data DDL (`CREATE TABLE`,
-  `DROP TABLE`, `ALTER … RENAME`) and duckdb's `COMMENT ON TABLE` / `ANALYZE` / `CREATE FUNCTION` are not
-  captured.
+- **The grammar needs no marker under a principal prefix**, recognized by its leading phrase only
+  ([management SQL](management-sql.md#without-the-acl-marker)); a principal holds no physical rights, so a `GRANT`
+  there can only mean ours.
 
-### Audit (spec 069)
+### Audit
 
-Every decision is an event emitted **after** it is made, off the decision path: acl's grammar
-emits one per statement it decides (or one for its refusal), the store one per
-session opened / closed / refused, the doors one per ingest completed, ticket, and password handshake,
-the catalog backend one per reload, write and source error. An event never carries a claim value, a
-session handle, or statement text - the subject and roles, the session's ops id, and the statement
-class stand in for them - and the JSON-lines file sink writes exactly those fields. A refusal names
-one code of a bounded taxonomy (the `Reason` enum in `acl_rewriter.hpp`; every `Deny` site names
-its own, and a failure nobody noted falls to the phase it escaped from - `parse`, `principal`,
-`mgmt_unauthorized`, `policy_error`). Metric attributes are drawn from bounded sets, so a metric row
-can never name a role, a subject or an object (`acl_audit.test` pins it). A refusal's `reason` is
-our own text and names virtual objects only; the three places it could carry more are closed: a
-`parse` reason is a fixed sentence (the parser echoes the statement's text), a `principal` reason
-has its quoted values blanked (the issuer or algorithm of a token nobody verified), an ingest
-failure of the physical source keeps only the error's class (the source's text carries the row it
-refused). Reasons are bounded to 512 bytes and trace ids to 128, so a caller cannot grow the ring.
-A slow or throwing sink costs dropped events, counted, never a slower statement; a level of `off`
-still counts. One source - a session, a principal, a door - has at most
-`acl_audit_denials_per_second` refusals recorded per second (all are counted), so a flood of cheap
-refusals cannot push other principals' records out of the ring, the queue or a sink. The audit
-surface is refused to a principal like every other operator function; the Prometheus route and the
-load report are opt-in (`acl_metrics_endpoint`) and answer only a bearer token whose roles hold the
-`observe` scope (spec 097) - `acl_observe_unauthenticated` is the operator's explicit opt-out for a
-private address. They publish counts and states, never a principal, a handle or an object name.
+Every decision is an event, emitted **after** it is made and off the decision path (spec 069). An event never carries
+a claim value, a session handle or statement text, a metric attribute never names a role, a subject or an object, and
+the audit surface is refused to a principal like every other operator function. What is recorded, and how it is
+bounded, is in [Observability](observability.md#what-the-audit-guarantees).
 
 ## 3. Capabilities and scopes
 
@@ -573,7 +536,7 @@ The token model - who verifies, who acquires, the admin's flow menu, session tok
   a catalog (spec 117) - is reached only through the client's own explicit mapping, never an
   issuer-wide mapping, `UNMAPPED AS ROLE` or `ROLES CONSTANT`, judged at use; a `CONSTANT` attribute is
   a ceiling the token cannot pass. "An unverified token never reaches the scope question" (spec 009).
-- A session "carries exactly the prefix's principal, both ways" (spec 040 addendum, 2026-09-03):
+- A session "carries exactly the prefix's principal, both ways" (spec 040 addendum):
   `SessionOpen` now merges role-default claims exactly as `ACL TOKEN` does, so the same token answers
   the same slice through a door and through a gateway. `acl_jwt_clock_skew` is GLOBAL, like every
   sibling setting.
@@ -591,9 +554,9 @@ The token model - who verifies, who acquires, the admin's flow menu, session tok
 ## 5. Doors and sessions
 
 **Handles, tickets and cookies are bearer credentials**, and they come from one minter.
-`MintRandomHex` (`src/acl_policy.cpp`) reads `std::random_device` - the OS CSPRNG on glibc, libc++
+`MintRandomHex` reads `std::random_device` - the OS CSPRNG on glibc, libc++
 and MSVC - and checks the device is not deterministic (MinGW before GCC 9.2 "returned a fixed
-sequence"): "Refusing to mint beats minting that" (spec 040). Since the 2026-09-03 addendum to spec
+sequence"): "Refusing to mint beats minting that" (spec 040). Since an addendum to spec
 045 the session handle, the Flight ticket id and the Flight session cookie are all minted there. A
 handle is "never derived from the token, never logged by us, revocable by `acl_session_close`, and
 useless outside this instance".
@@ -619,41 +582,27 @@ under a per-session lock; temp tables are "per-connection by construction, so no
 reach another session's temp through any surface"; duckdb reclaims everything when the session ends.
 A cookie-less call gets a per-call session closed on the way out.
 - Flight (spec 135): the **session-state cookie** `acl_session_state` is the client's own context, not a
-  credential. It carries the session's `USE`, the client-local settings it SET, why the session cannot move (an
-  open transaction, a temp table, the view-as mode) and a tag of its principal. It is unsigned on purpose: it
-  grants nothing.
-  - On a node that does not know the session, every item is judged again as if the client sent it now: a `USE` of
-    a catalog the principal does not hold is refused, and a setting goes through the same allowlist and validators
-    as a `SET`.
-  - The decoder admits only spec 068's eight settings, each once, within 4 KiB: anything else is refused, never
-    read partly.
-  - A state of another principal (a stolen or shared jar) carries nothing.
-  - Dropping a pin loses only the client's own transaction or temp tables. A session that was in the view-as mode
-    is not seated afresh, unless the call declares the mode.
+  credential - unsigned on purpose, it grants nothing: on a node that does not know the session every item is judged
+  again as if the client sent it now, and a state of another principal carries nothing. How a session moves, and what
+  it carries, is in [Deployment](deployment.md#a-session-moves-to-another-node).
 
 **Bounds** (spec 044): a session dies at idle (`acl_session_idle_timeout`, default 900 s) or - under
 `every_use` - at `exp`; `acl_max_sessions` (default 1000) is a cap at which "a new session is
 **refused**, never an old one evicted"; `SessionOpen` sweeps by itself. Arrow's own session store is
 closed alongside ours so it "cannot grow without bound".
 
-**Drain** (spec 066): `acl_drain()` sets one flag on the store and `SessionOpen` refuses every new session but one:
-a cookie-less Flight call - a session of that one call - of a principal who holds the node's own rights (the
-authorizer's judgement: a view of the node's or one of its operations - `observe`, `operate`, a point grant, a deny
-winning), so the node's operators are never locked out of the node they drain and nothing new holds it (the
-2026-10-20 addendum). A
-connection-long session is refused "before verifying anything", an operator's too (but on spec 135's state-cookie
-path, which matches a verified token first); for the cookie-less call the token is verified and its refusal answers
-draining - but a node of another resource group, which tells an operator so (spec 096). A draining node hands out
-no session cookie, and leaves the calling call's own session out of `acl_drain()`'s count and its listings. It "never ends a session"; established sessions keep
-working; `ACL TOKEN` / `ACL ROLE` statements keep working; the three drain functions are denied to a principal;
-quack's discovery document answers 503 `draining`. Ending a straggler is `acl_session_kill`, an operator's act.
+**Drain** (spec 066): `acl_drain()` sets one flag every new session crosses, so a draining node seats no new client -
+but a cookie-less Flight call of a principal who holds the node's own rights - and never ends a session: established
+sessions and a gateway's `ACL TOKEN` / `ACL ROLE` statements keep working, and the drain functions are denied to a
+principal. What is refused, what keeps working and the stop sequence are in
+[Serving clients: graceful shutdown](serving.md#graceful-shutdown).
 
-**The drain and the unprefixed fence** (spec 042; `src/acl_parser_override.cpp`). A quack client composes its bulk
+**The drain and the unprefixed fence** (spec 042). A quack client composes its bulk
 `INSERT … SELECT * FROM scan_data_from_quack_client('<id>', …)` itself (quack f4328c5); it arrives on the connection
 the door bound to its session, like any statement, and the rewriter retargets the call to `acl_quack_scan_data`. The
 session's principal carries `ingest_stream` set to that exact id, so the never-set scan passes "for that principal and
 nothing else". The fence stays for a stock quack's server-generated drain, which carries no principal: while a door of
-this instance is open (`store.DoorOpen()`), any unprefixed statement that *calls* `acl_quack_scan_data` or
+this instance is open, any unprefixed statement that *calls* `acl_quack_scan_data` or
 `scan_data_from_quack_client` is either rewritten under the principal recovered from the stream id
 (`connection_id:uuid` → session → principal) or refused: "The refusal is the default and the rewrite
 is the exception". With no door open the fence is off - a stock quack's own ingest "is its own business".
@@ -699,10 +648,10 @@ confirms a name to an already-granted principal.
   capability shows `phys.schema.table`; "that a principal who may run a query also learns where it
   lands is acceptable *behavior*, but it belongs to a role that was granted it". A **SECURE view**
   as the physical object (duckdb 2.0) keeps the plan to the view's one name: recommended behind any
-  relation a role reads with `explain` (spec 052, addendum 2026-09-18). It does not keep the
+  relation a role reads with `explain` (spec 052 addendum). It does not keep the
   statistics of a view that only projects: those pass through since duckdb #25969, and our
   row-level predicate is outside the view.
-- **`stats()` answers over rows the role cannot see (spec 052, addendum 2026-09-18).** Over a
+- **`stats()` answers over rows the role cannot see (spec 052 addendum).** Over a
   RENAME or an RLS subquery - and over a secure view that only projects - duckdb's `stats(<column>)`
   reports the physical table's min/max and distinct count. It is in the grant-only `meta` category
   (spec 072): never in a role's default, and a grant of `meta` is the operator saying that role may
@@ -711,7 +660,7 @@ confirms a name to an already-granted principal.
   principal cannot see; where a unique constraint exists "the failure does disclose that *some* row
   with that key exists outside the principal's slice … a deployment that cares should not grant
   `merge` on a table whose key space is shared across tenants".
-- **Concurrency under load is proven the way spec 043 asked for (implemented 2026-09-04).**
+- **Concurrency under load is proven the way spec 043 asked for.**
   Isolation is by construction - identity rides in the statement's prefix or in the connection's binding (a
   door's session, `acl_bind_role`; spec 200), never in state another principal shares; each session executes under
   its own lock on its own
@@ -724,8 +673,6 @@ confirms a name to an already-granted principal.
   that is all or nothing - an ingest is one statement), a fourth client is `SIGKILL`ed mid-load
   (its rows stored all or not at all, the door answering afterwards), and a postgres × ducklake leg
   joins across sources under the load. Every assertion is by `id`, never by the computed `tenant`.
-  The exercise found and fixed one listing bug (an RLS-only relation listed without its columns,
-  invisible to a client that builds its catalog from them).
 - **An ingest is atomic per statement, not per stream (spec 042).** A session that expires
   mid-stream "ends the drain with an error and a partially written table". The fence keys on two
   scan names; "if quack ever drains a stream by another name, an unprefixed write runs natively
@@ -755,7 +702,7 @@ confirms a name to an already-granted principal.
 - **`manage` is trusted-operator territory** (spec 009): its physical targets are unrestricted; "a
   physical allowlist per scope is possible future work".
 - **Management and native SQL through the doors** are the session's scope, exactly (spec 009
-  addendum, 2026-09-03; `test_acl_session.cpp`): no scope is refused both, `manage` administers but
+  addendum; `test_acl_session.cpp`): no scope is refused both, `manage` administers but
   is refused `ACL NATIVE` and cannot grant itself `passthrough`, and `passthrough` runs native SQL
   including the node's control surface - that is the operator path over a door, by decision.
 - **The audit trail is the node's events** (spec 069): every decision is an event, delivered to a ring, a JSON-lines
@@ -765,19 +712,17 @@ confirms a name to an already-granted principal.
 - **`enums = varchar` hides a domain from readers, not from writers (spec 099).** A role that may write
   the ENUM column is told the labels by duckdb's own conversion error (`Could not convert string 'x'
   to ENUM('a', 'b')`) - writing a value is a way to test labels anyway - and its `RETURNING` reads the
-  physical row, ENUM type included. A role that holds no write capability sees neither. The casts are facts probed
-  where the object is written (nothing on the query path reads the source): a source retyped since is
-  reported as `types_stale`, and `ANALYZE VIRTUAL TABLE` probes it again. A live schema alias, a
-  table function and the memory store are not cast: they expose the source's types as they are.
+  physical row, ENUM type included. A role that holds no write capability sees neither. How the types are exposed,
+  probed and checked is in [management SQL: column types](management-sql.md#column-types).
 - **`RETURNING` on a refused row** names the grant, not the row - deliberately, "a row identifier
   in the message … would leak the row to the principal" (spec 024).
-- **Sessions are per node.** There is no shared session backend; a cluster front routes by cookie.
+- **Sessions are per node.** There is no shared session backend; a cluster front routes by cookie, and a Flight
+  session whose node goes away moves with its own context only ([deployment](deployment.md#a-session-moves-to-another-node)).
 
 ## 7. The live-alias decision: what happens when the source grows
 
-This is policy an operator must read. It was verified on today's build
-(`build/release/duckdb`, 2026-09-03) by adding and dropping physical columns and tables under every
-object form, and it agrees with specs 014/026/029/037/038/065.
+This is policy an operator must read. It was verified by adding and dropping physical columns and tables under
+every object form, and it agrees with specs 014/026/029/037/038/065.
 
 **A "live" alias is live and total.** A virtual table that is a plain alias (`CREATE VIRTUAL TABLE
 c.orders AS phys.main.orders`, no `COLUMNS`) read through a **whole-table grant** (no `COLUMNS` on
@@ -837,23 +782,22 @@ own catalog shows - virtual names, virtual columns, the acl prefix" (spec 065). 
 principal are rewritten to the same rule (spec 155); what remains is the accepted-risk cases in section 6, where
 duckdb's binder error echoes a name the statement wrote to an already-granted principal.
 
-Prefixes in use (`grep -rhoE '"acl[a-z_ ]*:' src/ | sort | uniq -c`, 2026-09-03), and what each
-marks:
+Prefixes in use, and what each marks:
 
 | prefix | raised by | what it marks |
 | --- | --- | --- |
-| `acl_rewrite:` | the prefix's reader (`ParserException`), principal resolution (`… token rejected: …`, `… role verification failed`, `… session unknown|expired|idle`), every `Deny()` of the rewriter (`BinderException`), the per-row write check (`InvalidInputException` via `error()`: `the row does not satisfy the grant on "<name>", so it cannot be written`), template errors | **a principal's statement was refused** - the class a client sees most |
-| `acl admin:` | the management grammar (`acl_mgmt_grammar.cpp`) and the one authorizer (`acl_platform.cpp`), the admin functions, the catalog writers | a management statement or admin function was malformed or not authorized (`a bare ACL ADMIN is disabled - …`) |
-| `acl catalog:` | `acl_policy_catalog.cpp` | the policy-catalog backend: malformed caps/claim JSON, a failed catalog read/write/transaction, the read-only function driver |
-| `acl:` | the drain fence (`a streamed insert carries no principal, so it would be written outside the policy (…)`), door runtime refusals returned as `arrow::Status` (`node is draining - not accepting new sessions`, transaction and ticket errors, the password handshake), the multi-relation predicate check, join-expression checks, internal errors (`this build's std::random_device is deterministic, …`) | the door or the store refused something that is not one statement's rewrite; **also** the description text of every `acl_*` setting, which the grep counts |
-| `acl_flight_serve:`, `acl_quack_serve:`, `acl_flight_stop:`, `acl_quack_stop:` | the serve/stop functions (`RefuseUnlessServable` substitutes the function name) | a door could not be opened or closed: preconditions, TLS arguments, an occupied uri, `belongs to another database instance` |
+| `acl_rewrite:` | the prefix's reader (`ParserException`), principal resolution (`… token rejected: …`, `… role verification failed`, `… session unknown|expired|idle`), every refusal of the rewriter (`BinderException`), the per-row write check (`InvalidInputException` via `error()`: `the row does not satisfy the grant on "<name>", so it cannot be written`), template errors | **a principal's statement was refused** - the class a client sees most |
+| `acl admin:` | the management grammar and the one authorizer, the admin functions, the catalog writers | a management statement or admin function was malformed or not authorized (`a bare ACL ADMIN is disabled - …`) |
+| `acl catalog:` | the policy-catalog backend | malformed caps/claim JSON, a failed catalog read/write/transaction, the read-only function driver |
+| `acl:` | the drain fence (`a streamed insert carries no principal, so it would be written outside the policy (…)`), door runtime refusals returned as `arrow::Status` (`node is draining - not accepting new sessions`, transaction and ticket errors, the password handshake), the multi-relation predicate check, join-expression checks, internal errors (`this build's std::random_device is deterministic, …`) | the door or the store refused something that is not one statement's rewrite; **also** the start of the description text of every `acl_*` setting |
+| `acl_flight_serve:`, `acl_quack_serve:`, `acl_flight_stop:`, `acl_quack_stop:` | the serve/stop functions (the precondition check substitutes the function name) | a door could not be opened or closed: preconditions, TLS arguments, an occupied uri, `belongs to another database instance` |
 | `acl_define_issuer:`, `acl_use_functions:` | that function | its own argument validation |
-| `acl oidc secret:` | `src/oidc/acl_oidc_secret.cpp` | the **client-side** OIDC secret provider (spec 061), not the node |
+| `acl oidc secret:` | the quack provider secret | the **client-side** OIDC secret provider (spec 061), not the node |
 | `acl_quack_scan_data:` | the embedded door's drain | internal (`no active stream`) |
 
-Two counted matches are not prefixes: `acl embedded door:` is the description of the embedded
+Two other texts are not prefixes: `acl embedded door:` is the description of the embedded
 server's settings, and `acl_references takes at most one argument: …` / `acl_keys takes …` are
-`Deny()` bodies that reach a client as `acl_rewrite: acl_references takes …`.
+rewriter refusals that reach a client as `acl_rewrite: acl_references takes …`.
 
 What a client may rely on:
 
@@ -866,7 +810,7 @@ What a client may rely on:
   draining, `Invalid`, `KeyError`, …) with the same text; through quack, an authentication or
   authorization refusal is quack's own "Authentication failed" / "Authorization failed" (spec 041).
 
-The rule (release plan 4.4): **the prefix is the contract; the exception class says which kind of
+The rule: **the prefix is the contract; the exception class says which kind of
 thing went wrong; the wording after the prefix is not promised.** A client matches on the prefix and,
 if it needs more, on a keyword (`no access`, `not allowed`, `read-only`, `draining`) - never on the
 whole sentence. duckdb prints the class in front of every message:
@@ -884,37 +828,48 @@ path (`ACL TOKEN '…'`); a door never sees that text - `acl_session_open` answe
 
 ## 9. Hardening checklist
 
-Before a node serves anyone:
+The deployment invariants and what to check before a node serves anyone:
 
-- [ ] Nothing but the gateway or the doors can open a connection to the DuckDB instance. Every
-      unprefixed statement is unrestricted; this is the perimeter.
-- [ ] `current_setting('active_grammar_extensions')` lists `acl` on a gateway's connection (it is put there as the
-      connection opens); `allow_parser_override_extension` stays `DEFAULT`, so no other extension's parser override
-      reads a text before acl's grammar.
+- [ ] **One of two shapes: gateway-only, or doors.** Nothing but the gateway or the doors can open a connection to the
+      DuckDB instance. Every unprefixed statement is unrestricted; this is the perimeter. With doors, clients connect
+      to the node and every door binds the connection it serves a client on to that client's session (spec 200); a
+      client never names a principal.
+- [ ] **acl's grammar is every connection's** (spec 200): a door's connection parses with `acl_bound` and runs only
+      what acl decided on it (a statement another parser took is refused before it is planned); any other connection
+      parses with `acl`, put there as the connection opens and put back after a statement that cleared it -
+      `current_setting('active_grammar_extensions')` lists `acl` on a gateway's connection. DuckDB's `allow_parser_override_extension` is no switch of acl's: it
+      stays `DEFAULT`, so no other extension's parser override reads a text before acl's grammar.
 - [ ] A gateway checks a client's text before it composes the prefix - valid UTF-8, one statement, accepted by DuckDB's
       tokenizer: DuckDB refuses either kind of text before any extension sees it and draws that error under the whole
       text, the prefix - a token - included (specs 150, 200). `acl_session_sql` makes the tokenizer's check itself; the
       doors write no prefix into a text.
 - [ ] A policy catalog is configured (`acl_use_db`); memory mode is the dev stub.
 - [ ] `acl_allow_anonymous_admin` is **off** once the first `passthrough` admin exists; the doors
-      refuse to open while it is on.
+      refuse to open while it is on. It is the bootstrap's escape hatch: end the admin block with
+      `SET GLOBAL acl_allow_anonymous_admin=false;` and only then serve.
 - [ ] The audit goes somewhere that outlives the node (`acl_audit_sink`, or a registered sink) and
       `acl.audit.dropped` is watched; the load report and `/metrics` answer only an `observe` token
       (spec 097) - `acl_observe_unauthenticated` stays off unless the listener's address is private.
 - [ ] Admin scopes are minimal: catalog-scoped `manage` for operators of one catalog, `passthrough`
       for the platform only - it is "the actual god mode" and the only scope that runs `ACL NATIVE`.
+- [ ] The control functions are `acl_`-prefixed and denied to principals: `acl_*_serve` / `_stop`, the session
+      contract, the ops listing and kill, drain / resume - a client cannot reach any of them. The operator's path
+      over a door is a `passthrough` admin's `ACL NATIVE <sql>` (spec 009); a `manage` admin administers policy
+      through `ACL <mgmt>` but does not leave the virtual catalog.
 - [ ] The `policy` bundle is given as `passthrough` is: it writes session scripts (spec 181), SQL the node runs
       with its own rights on a principal's connection - read them in `platform.session_scripts`. Through one, a
       `policy` holder acts as the node and so steps past the guards its own management writes pass: the role-target
       check (no mapping a claim to a privileged role, no repointing an issuer behind one), the policy store's tables
       no definition may name, the source gate, the bodies judged by their author's function gate - and the rule
-      that a scope never escalates itself. That is the owner's decision: roles and groups are the policy's, and so
-      are the scripts.
+      that a scope never escalates itself. That is by design: roles and groups are the policy's, and so are the
+      scripts.
 - [ ] Sensitive objects declare `COLUMNS (…)`; no whole-table grant sits on a live alias whose
       source may grow (section 7). Schema aliases are used only where "everything, forever" is
       intended; otherwise expand with `FROM` and `REFRESH` deliberately.
-- [ ] Explicit-only capabilities are granted by name and reviewed: `create`, `drop`, `temp`,
-      `explain`, `manage`. `EXPLAIN` shows physical names to whoever holds `explain`.
+- [ ] Explicit-only capabilities are granted by name and reviewed: `create` / `drop` (DDL, ingest create /
+      replace, staging), `temp` (session temp tables), `explain` (a plan names physical objects), `secrets` (the
+      attached secrets service, spec 082), `ingest` (a bulk load through either door, spec 173), `manage`. None is in
+      the unstated default. `EXPLAIN` shows physical names to whoever holds `explain`.
 - [ ] `merge` is not granted on tables whose key space is shared across tenants (spec 020).
 - [ ] Every loaded extension's functions have been placed in a category or deliberately left out:
       `SELECT * FROM acl_function_status() WHERE status = 'uncategorized'` is the review list
@@ -924,30 +879,30 @@ Before a node serves anyone:
       (spec 027).
 - [ ] Doors leave the machine only over TLS (`acl_flight_serve(uri, cert, key)`;
       `acl_quack_serve(uri, token, cert, key)`), or `mode := 'plain'` sits behind a TLS-terminating
-      proxy on purpose. The quack server token is set explicitly.
-- [ ] Session bounds fit the deployment: `acl_max_sessions`, `acl_session_idle_timeout` (never `0`
-      under `connect` binding), `acl_session_token_binding` (`every_use` where revocation latency
-      matters), `acl_max_ingest_rows` where a ceiling is wanted.
+      proxy on purpose: a cleartext door binds loopback only, and the password handshake exists only on a TLS
+      Flight door. The quack server token is set explicitly.
+- [ ] Session bounds fit the deployment: keep the idle reaper on (`acl_session_idle_timeout` > 0 is mandatory under
+      `connect` binding); size `acl_max_sessions` for held connections, knowing the cap refuses rather than evicts -
+      an authenticated attacker can fill it until idle drains it; `acl_max_ingest_rows` where a ceiling is wanted.
+- [ ] The token binding is chosen knowingly: `connect` (default) means disabling a user at the IdP ends new
+      sessions, not open ones; `every_use` ends them at the next statement at the price of long tokens or
+      reconnects - choose it where revocation latency matters.
+- [ ] Node-local state is planned for: sessions, reservations, drain state and the door registries live in this
+      process (registries per process, sessions per `DatabaseInstance`). There is no shared session store: behind a
+      load balancer, stickiness is the front's cookie, and each node drains on its own
+      ([deployment](deployment.md#several-nodes-behind-a-front)).
 - [ ] Issuers and clients (spec 095): every client names the audiences its tokens carry; a client of
       an IdP you do not run is `UNMAPPED IGNORE` (the explicit default) and maps what it grants;
       a role that administers is mapped `FROM CLIENT` only; `acl_jwks_max_stale` is `0` if a failed
       key read must be fatal at once; `acl_jwks_locations` names the origins keys may be read from
       (the default admits https only; a local directory is listed by name - spec 071).
 - [ ] Stopping a node follows spec 066: `acl_drain()` → watch the count → `acl_session_kill` for
-      stragglers → `acl_flight_stop` / `acl_quack_stop` → close duckdb. Stop the Flight door before
-      closing the instance.
+      stragglers → `acl_flight_stop` / `acl_quack_stop` → close duckdb. Stop the doors before
+      closing the instance ([graceful shutdown](serving.md#graceful-shutdown)).
+- [ ] The node is not built from the demo: `test/live/serve.sh [flight|quack|all] [--tls]` (`make serve-flight` /
+      `serve-quack` / `serve-live`) seeds a demo policy and prints URIs and tokens, and `test/live/RUNBOOK.md` walks
+      DBeaver, ADBC and a quack client through it. It is a validation rig, not a deployment template - its issuer is
+      a fixture under `test/idp/` signed with a key committed to the repository.
 - [ ] The accepted risks of section 6 are known to whoever owns the policy: a binder error echoes a
       column name the statement wrote, and a constraint error tells a writer something about rows it
       cannot read - both only to an already-granted principal.
-
-## Unverified
-
-Listed so nobody takes them for facts:
-
-- The "drift matrix" that spec 065 rests on is in the local, gitignored `design/BACKLOG.md`
-  ("probed 2026-08-21"); section 7 re-ran it on today's build and reports what that run showed. Not
-  probed: DML under drift, a catalog-level alias (which does not exist).
-- Spec 043's harness assertions are taken from the spec text; the run itself was not repeated here.
-- The gRPC status classes per Flight refusal are read from `src/flight/acl_flight_door.cpp`; not
-  every status was enumerated.
-- Spec 028 (DML in a CTE) was not read for this document.

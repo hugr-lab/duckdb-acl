@@ -119,7 +119,8 @@ Doors add capacity controls on top:
 - a node-wide stream memory budget;
 - resource groups per role.
 
-[Serving clients](serving.md) covers all of it.
+[Authentication](authentication.md#sessions-and-token-binding) covers the sessions, and
+[Serving clients](serving.md) the doors and their capacity.
 
 ## Where it is written down
 

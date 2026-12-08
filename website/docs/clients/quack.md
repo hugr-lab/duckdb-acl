@@ -18,10 +18,10 @@ INSERT INTO remote.main.orders SELECT * FROM payload;  -- bulk SEND_DATA drain, 
   positional on the wire.
 - The client's own `CREATE TEMP TABLE` is local to the client and never reaches the server.
 
-## OIDC without hand-carried tokens (spec 061)
+## OIDC without hand-carried tokens
 
 The `oidc` provider runs a real flow at `CREATE SECRET` and stores the minted token where quack
-already looks - `ATTACH` then needs no TOKEN at all:
+already looks - `ATTACH` then needs no TOKEN at all (spec 061):
 
 ```sql
 CREATE SECRET kc (TYPE quack, PROVIDER oidc, SCOPE 'quack:<host>:<port>',
@@ -33,10 +33,21 @@ CREATE SECRET kc (TYPE quack, PROVIDER oidc, SCOPE 'quack:<host>:<port>',
 ATTACH 'quack:<host>:<port>' AS remote (TYPE quack);   -- rides the secret
 ```
 
-`CREATE OR REPLACE SECRET` re-mints - silently, off the cached refresh token, so a device flow does
-not re-prompt. Passwords and client secrets are consumed by the flow and never stored; the secret
+The full form is `CREATE SECRET s (TYPE quack, PROVIDER oidc, SCOPE 'quack:<host>:<port>', ISSUER '...',
+CLIENT_ID '...', FLOW 'token' | 'client_credentials' | 'password' | 'device' [, CLIENT_SECRET ...]
+[, USERNAME ...] [, PASSWORD ...] [, TOKEN ...] [, OAUTH_SCOPE ...])`.
+
+Every `CREATE` (`OR REPLACE`) mints fresh. Only the device flow keeps its refresh token, keyed by issuer, client and
+scope, so `CREATE OR REPLACE SECRET` re-mints it silently, off the cached refresh token, without asking its user
+again - in that database instance alone: another instance in the same process runs its own flow (spec 191). A password
+or a client secret is written in the statement, so its grant runs every time and the IdP judges it: a replace with a
+wrong password is refused. Passwords and client secrets are consumed by the flow and never stored; the secret
 carries only the minted token (redacted) and the visible issuer/client/flow. `OAUTH_SCOPE` passes an
 OAuth scope through (plain `SCOPE` is the secret's own matching clause).
+
+Refusals are named: a missing FLOW with guidance (*"name a FLOW ('token', 'client_credentials', 'password' or
+'device')"*), a flow missing its credential with *"FLOW 'x' needs Y"*, and an IdP refusal verbatim (*"the password
+flow was refused: ..."*).
 
 Worth knowing:
 
@@ -49,9 +60,9 @@ Worth knowing:
 - The `CREATE SECRET` statement itself carries the password/client secret as ordinary SQL text -
   run it locally, never through a gateway or shell that logs statements.
 
-## Discovery: ISSUER is optional (spec 062)
+## Discovery: ISSUER is optional
 
-A served door advertises the issuers the node trusts on `GET /.well-known/quack-auth`, so a secret
+A served door advertises the issuers the node trusts on `GET /.well-known/quack-auth` (spec 062), so a secret
 whose `SCOPE` names a concrete door needs no IdP configuration at all:
 
 ```sql
@@ -59,6 +70,8 @@ CREATE SECRET kc (TYPE quack, PROVIDER oidc, SCOPE 'quack:<host>:<port>',
                   CLIENT_ID 'acl-cli', FLOW 'device');   -- ISSUER discovered from the door
 ```
 
-A door advertising several issuers refuses the omission by count - name `ISSUER` then. The door
+The secret refuses the omission by count when the door advertises none or several issuers (*"name ISSUER
+explicitly"*) - name `ISSUER` then. A native user of the node (spec 192) signs in the same way, with
+`FLOW 'password'` against the door itself ([Authentication: native users](../authentication.md#native-users)). The door
 itself serves TLS when given a cert/key (`acl_quack_serve(uri, token, cert, key)`); a remote quack
 client speaks https by default, a loopback one stays plain.
