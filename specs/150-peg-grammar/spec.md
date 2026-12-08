@@ -1,6 +1,7 @@
 # Spec 150: our grammar on the PEG parser - no statement text parsed by hand
 
-- **Status**: accepted; stages 1-3 implemented (stage 3: 3a-3g), stage 4 in progress (4a-4f implemented)
+- **Status**: implemented - stages 1-3 (stage 3: 3a-3g) and 4 (4a-4f, the last 2026-11-12, #289); the hand-written
+  readers it left were specs 193-196's
 - **Date**: 2026-10-23
 - **Author**: hugr lab (the owner, 2026-10-23: "отдельная спека с переделкой всей нашей семантики (грамматики) в
   рерайтере на peg парсер ... вообще не будем разбирать текст запроса вручную")

@@ -1,6 +1,7 @@
 # Spec 120: maintenance - the missing forms, effective rights, exposures, view-as, export, created_by
 
-- **Status**: accepted, **120.1, 120.2, 120.3, 120.5 implemented** (see *As built*; 120.4 after the release) (by the owner 2026-10-11: the order 120.1 → 120.5; export after the release; view-as for
+- **Status**: implemented - 120.1, 120.2, 120.3, 120.5 (2026-10-11, #204 - #209; see *As built*); 120.4 (export) after the
+  release (by the owner 2026-10-11: the order 120.1 → 120.5; export after the release; view-as for
   policy / passthrough first; created_by as written)
 - **Date**: 2026-10-11
 - **Author**: Claude (design/079 with the owner)

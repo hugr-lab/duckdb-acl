@@ -4,7 +4,7 @@
 Each specs/NNN-slug/spec.md starts with `# Spec NNN: <title>` and carries a `- **Status**: ...` line in its
 header. The index is the table between the `<!-- spec-index:begin -->` and `<!-- spec-index:end -->`
 markers of specs/README.md: one row per spec - its number (a link), its title and the first words of its
-status (implemented / accepted / superseded by NNN / in progress / draft).
+status (implemented / partly implemented / accepted / superseded by NNN / in progress / draft).
 
     scripts/spec_index.py           rewrite the table in place
     scripts/spec_index.py --check   exit 1 if the table is not what the specs say (CI, a pre-commit)
@@ -27,7 +27,7 @@ def short_status(text):
     superseded = re.match(r"superseded by (?:spec )?(\d+)", lowered)
     if superseded:
         return "superseded by " + superseded.group(1)
-    for word in ("implemented", "accepted", "in progress", "draft", "proposed"):
+    for word in ("partly implemented", "implemented", "accepted", "in progress", "draft", "proposed"):
         if lowered.startswith(word):
             return word
     return re.split(r"[(;,—]", text)[0].strip() or "?"

@@ -1,6 +1,6 @@
 # Spec 169: a principal's view reads under its reader's grants
 
-- **Status**: accepted (the owner, 2026-11-16: "a mask is the reader's")
+- **Status**: implemented (2026-11-16, #303; accepted by the owner, 2026-11-16: "a mask is the reader's")
 - **Date**: 2026-11-16
 - **Author**: duckdb-acl
 - **Supersedes**: spec 018's "the body is resolved with its author's rights", spec 162 (the policy reads hoisted to a

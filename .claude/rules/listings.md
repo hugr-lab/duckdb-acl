@@ -72,13 +72,14 @@ relation's (since spec 158 a mask keeps its column's type - spec 144's path typi
 object where a list narrowed; a separators-only list narrows nothing; `KeepItemNames` leaves an item with an expanding
 star (`* LIKE`, `COLUMNS()` inside an expression; not `count(t.*)`) to duckdb. Test `acl_listing_read_parity.test`.
 
-**Spec 147 — a big virtual catalog** (bench `test/bench/catalog_scale.py`: 10,000 tables / views / table functions,
-1,000 roles; build its catalog grants BEFORE the objects - each RLS grant probes every relation). The read side:
-`KnownRoles` cached per policy version (`known_roles_cache`; a gateway statement asked per claimed role); the functions
-listing - `ResolveFunctions` (256 stored keys a query, `FunctionPolicyFrom` = ResolveFunction's per-row step, never
-written to the per-name cache), rows from `acl_principal_function_rows(roles, quack_door, columns)` (never set, 2,048 a
-chunk, oids by `Hash<string_t>` as `OidOf` writes them), `NarrowedColumns` from `TablePolicy::granted_items` (no
-DESCRIBE but for a mask that reads a column, once per shape), `callable_cache` per role set + version,
-`VisibleFunctions` grouped before its per-function reads; the relation listings - `objects` by a semi-join, `greaders` /
-`glists` instead of per-role self-joins, `PrincipalCapsLevels` leaves out a caps-chain level the roles hold no row of.
-Test `acl_catalog_scale.test`.
+**Spec 147 — a big virtual catalog** (partly built: the write side - the catalog grant's probe per chunk, a physical
+name looked up, a folded key column - is its PR 2, not built) (bench `test/bench/catalog_scale.py`: 10,000 tables /
+views / table functions, 1,000 roles; build its catalog grants BEFORE the objects - each RLS grant probes every
+relation). The read side: `KnownRoles` cached per policy version (`known_roles_cache`; a gateway statement asked per
+claimed role); the functions listing - `ResolveFunctions` (256 stored keys a query, `FunctionPolicyFrom` =
+ResolveFunction's per-row step, never written to the per-name cache), rows from `acl_principal_function_rows(roles,
+quack_door, columns)` (never set, 2,048 a chunk, oids by `Hash<string_t>` as `OidOf` writes them), `NarrowedColumns`
+from `TablePolicy::granted_items` (no DESCRIBE but for a mask that reads a column, once per shape), `callable_cache` per
+role set + version, `VisibleFunctions` grouped before its per-function reads; the relation listings - `objects` by a
+semi-join, `greaders` / `glists` instead of per-role self-joins, `PrincipalCapsLevels` leaves out a caps-chain level the
+roles hold no row of. Test `acl_catalog_scale.test`.
