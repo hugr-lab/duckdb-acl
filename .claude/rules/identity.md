@@ -1,0 +1,89 @@
+---
+paths:
+  - "src/acl_identity.cpp"
+  - "src/acl_identity_store.cpp"
+  - "src/acl_token.cpp"
+  - "src/acl_users.cpp"
+  - "src/acl_door_auth.cpp"
+  - "src/oidc/**"
+  - "src/include/acl_identity.hpp"
+  - "src/include/acl_token.hpp"
+  - "src/include/acl_users.hpp"
+  - "src/include/acl_door_auth.hpp"
+  - "src/include/acl_oidc_secret.hpp"
+  - "src/include/acl_quack_auth.hpp"
+  - "duckdb-ext-common/oidc/**"
+  - "test/idp/**"
+  - "test/scripts/idp_fixtures.py"
+  - "test/sql/acl_identity.test"
+  - "test/sql/acl_jwt.test"
+  - "test/sql/acl_jwks*.test"
+  - "test/sql/acl_native_users.test"
+  - "test/sql/acl_role_claims_values.test"
+  - "test/cpp/test_acl_identity_*.cpp"
+  - "test/cpp/test_acl_native_users.cpp"
+  - "test/cpp/test_acl_oidc_provider.cpp"
+---
+
+# Identity: issuers, clients, JWT, keys, native users
+
+How a token becomes a principal: offline JWT verification, issuers and clients (spec 095), role mappings, key documents
+and their locations, the OIDC core's own client, native users and their tickets.
+
+**JWT** (spec 007): a JWT-shaped `ACL TOKEN` verifies offline (RS256/ES256/HS256; mbedtls + vendored p256-m), roles
+resolve as a multi-role union. **Spec 095 - issuers and clients** (`acl_identity.{hpp,cpp}` the pure model and
+decisions, `acl_identity_store.cpp` the store's side): an `ISSUER` is the trust anchor - a name, a URL (unique; a
+token's `iss` routes to it), its keys by OIDC discovery (`<url>/.well-known/openid-configuration` → `jwks_uri`, algs ∩
+{RS256, ES256}) or by an `oidc_issuer` secret (`URL`, `KEYS`, `KEYS_FROM`, `ALGS`; HS256 only from pasted `KEYS` with
+`ALGS` naming it). A `CLIENT` is which of its tokens count and what they become: `AUDIENCES` (required), `AZP`,
+`REQUIRE` (`=`, `IN`, contains, `LIKE`), `ROLES FROM` / `ROLES CONSTANT`, `UNMAPPED IGNORE|AS ROLE`, `ATTRIBUTES` (paths
+or `CONSTANT` - the claims RLS reads), `SUBJECT`, `TOKEN TYPE`, `CLIENT ID`, `FLOWS`, or an `oidc_client` secret
+(`AUDIENCES`, `CLIENT_ID`, `CLIENT_SECRET`). A token goes to the MOST SPECIFIC accepting client (AZP/REQUIRE 2 >
+explicit 1 > implicit 0); a tie is refused, never unioned; overlap visible at write is refused there. Role mappings are
+scoped `FROM CLIENT|ISSUER`; a role holding an admin scope is reached ONLY through the client's own mapping (never
+issuer-scope, `AS ROLE` or a constant). The short form `CREATE ISSUER '<url>' AUDIENCES … ROLE CLAIM … [CLAIM MAP]
+[CLIENT ID]` = issuer + implicit client named after it (`UNMAPPED AS ROLE`, flows `authcode, device` for a public id /
+`password` for a confidential one, set at creation only); an explicit client defaults to `IGNORE`. The door's password
+handshake runs as THE ONE client with `FLOWS (password)` (several are refused - a password never goes to a second IdP);
+a write judges only what it touches. **No key and no credential in the policy**: they live in the secrets service (spec
+082's tresor), named by `FROM SECRET s [IN c]`, read at use on the store's own connection (the node as the caller),
+never from the node's memory/local_file storage; a service that goes away fails only its issuers closed; a
+resolved-connection change is a `policy` event `connection_changed`. Functions `acl_define_issuer(name, spec_json[,
+mode])`, `acl_define_client(name, issuer, spec_json[, mode])`, `acl_alter_*`, `acl_drop_*`, `acl_map_role(scope_kind,
+scope, source, value, role)`; listings `acl_issuers()` / `acl_clients()` / `acl_role_mappings()`; schema v17 (strict).
+The memory store keeps the same model and reads discovery, documents, secrets and the `acl_jwks_*` settings through its
+instance. Tests: issuers are fixtures under `test/idp/<x>/` read relative to the repository root (`SET GLOBAL
+acl_jwks_locations = 'test/idp/'`), tokens minted by `test/scripts/idp_fixtures.py`.
+
+**Spec 023**: the discovery document and the JWKS are read through duckdb's own filesystem (an https IdP needs httpfs)
+and cached by location: `acl_jwks_refresh_interval` (300s), a re-read when a token names an unknown `kid`, and
+`acl_jwks_max_stale` (3600s; `0` = a failed read is fatal at once).
+
+**Spec 071**: `acl_jwks_locations` (GLOBAL only, default `https://`) lists the prefixes every location the node reads
+keys from may start with (discovery, JWKS, a secret's `KEYS_FROM`); `..` is refused anywhere; a location outside it is
+refused where read (the node's setting binds, whatever a shared catalog or a secret says; the refusal is the cache row's
+last attempt and a `keys` event `location_refused` / `policy_error`, floored); `acl_jwks_cache()` lists one row per
+location (issuer, location, allowed, fetched/tried, error, key count, kids - never keys), `acl_jwks_refresh([issuer])`
+drops what an issuer read so the next token re-reads (a read in flight cannot write the old document back).
+
+**Spec 101**: a remote document is read WHOLE (`ReadDocumentText` sets `force_download` on its own connection): Entra
+ID's HEAD answers another page (HTML) than its GET, and httpfs's ranged read refused the size mismatch.
+
+**Spec 130**: the OIDC core's own client (a door's discovery, the Flight password grant, the quack provider secret's
+flows) trusts `ca_cert_file` BESIDE the system's roots - ext-common v0.13.0's `oidc::CaBundleScope` around each call,
+the door reading the instance's global value (`PolicyStore::CaBundle()`), the secret its context's; the discovery cache
+is keyed by issuer + bundle. httpfs (the key documents) trusts it INSTEAD of them.
+
+**Spec 192 - native users**: a user the node checks itself - a secret of type `acl_user` (`acl_users.{hpp,cpp}`: the
+login, an argon2id verifier - OpenSSL's, never the password -, a random key, the roles and claims a token would carry)
+in the secrets service, or a standalone node's `local_file`. `CREATE USER <login> PASSWORD | VERIFIER '…' [ROLES (…)]
+[CLAIMS (…)] [COMMENT …] [IN <service>]`, `ALTER USER … SET ROLES | CLAIMS | COMMENT | PASSWORD | VERIFIER`, `DROP USER`
+(rules of the management grammar, `AclNameList` reusable) -> `acl_create_user` / `acl_alter_user` /
+`acl_reset_user_password` / `acl_drop_user`, the policy bundle's alone; a user who administers is passthrough's
+(`AuthorizeRoleTargets`); a principal's CREATE / DROP SECRET of one refused. A sign-in (`NativeSignIn`: the Flight Basic
+handshake before spec 064's IdP path, the quack TLS door's `POST /acl/token` - the OAuth password grant, so spec 061's
+provider signs in unchanged -, `acl_user_sign_in`) answers a ticket `acl1.<payload>.<mac>` (HMAC-SHA256 under the user's
+key) that `VerifyPrincipal` / `SessionOpenBody` take as a token (issuer `local`); the key cached 60 s
+(`acl_native_user`); a new password / DROP USER replace the key and end the user's sessions here
+(`SessionKillPrincipal`); `acl_user_ticket_lifetime` (12 h); `SignInLimits` (5 failures / 5 min per login, 4 checks at
+once). `platform.users`, `acl_users()`.

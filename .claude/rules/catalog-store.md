@@ -1,0 +1,162 @@
+---
+paths:
+  - "src/acl_policy.cpp"
+  - "src/acl_policy_catalog.cpp"
+  - "src/acl_catalog_admin.cpp"
+  - "src/acl_catalog_validation.cpp"
+  - "src/acl_catalog_maintenance.cpp"
+  - "src/acl_admin_functions.cpp"
+  - "src/acl_schema_sql.hpp"
+  - "src/include/acl_policy.hpp"
+  - "src/include/acl_policy_catalog.hpp"
+  - "src/include/acl_maintenance.hpp"
+  - "src/include/acl_name_path.hpp"
+  - "src/include/acl_admin_functions.hpp"
+  - "schema/**"
+  - "scripts/gen_schema.py"
+  - "scripts/check_schema.sh"
+  - "test/sql/acl_ddl_records.test"
+  - "test/sql/acl_record_rollback.test"
+  - "test/sql/acl_quoted_names*.test"
+  - "test/sql/acl_one_expression.test"
+  - "test/sql/acl_parallel_writes.test"
+  - "test/sql/acl_catalog*.test"
+  - "test/sql/acl_schema_*.test"
+  - "test/sql/acl_references.test"
+  - "test/sql/acl_two_part_phys.test"
+  - "test/sql/acl_virtual_*.test"
+  - "test/sql/acl_functions_driver.test"
+  - "test/sql/acl_maintenance_forms.test"
+  - "test/cpp/test_acl_name_path.cpp"
+  - "test/cpp/test_acl_schema_steps.cpp"
+  - "test/cpp/test_acl_ddl_records.cpp"
+---
+
+# The policy store: the catalog backend, its writers, schema, names and records
+
+The policy catalog as storage: `PolicyStore` / `CatalogBackend`, the catalog model and its admin functions, references,
+maintenance (check / repair), the schema window and migrations, canonical name keys, a principal's DDL records and their
+rollback, write locking.
+
+Two layers (spec 006). **Catalog model**: `acl_use_db(name[,schema[,init]])` switches the store to a policy catalog in
+any ATTACHed database (standard duckdb dialect only, source agnostic); `acl_create_catalog`,
+`acl_add_relation/_view/_schema_alias/_table_function[_alias]/_scalar[_alias]`, `acl_grant_catalog(role, vcat,
+caps_json, is_main)`, `acl_revoke_catalog`, `acl_drop_relation`. Settings `acl_version_check_interval` (policy
+staleness) and `acl_jwt_clock_skew` (JWT exp/nbf).
+
+**Spec 008**: `acl_use_functions('{"slot": "fn", ...}')` — the function-driver policy source (registered table-function
+callbacks, explicit slot map, read-only); and management SQL — `ACL ADMIN CREATE VIRTUAL CATALOG / CREATE ROLE / CREATE
+ISSUER / ADD TABLE|VIEW|SCHEMA|... / GRANT CATALOG ... TO ROLE ... / MAP GROUP ... / DROP RELATION` — compiled (no
+parse-time side effects) into the admin functions; anything else after `ACL ADMIN` stays native passthrough. **Legacy
+stubs / wrappers**: `acl_define_token` (memory-only), `acl_define_role`, `acl_grant_table`, `acl_grant_view`,
+`acl_grant_table_function[,_alias]`, `acl_grant_scalar[,_alias]`, `acl_deny_function`, `acl_allow_function` — without a
+catalog they fill the in-memory store; with one they write the same content into the implicit virtual catalog `default`
+(the last two are now wrappers over spec 072's grants by name to every role, for both kinds).
+
+**Spec 022**: references — declared join paths between objects: `acl_add_reference(vcat, name, from, to, pairs, expr,
+cardinality, optional, join_method, comment[, mode])` / `acl_drop_reference`, or `ACL ADMIN CREATE VIRTUAL REFERENCE
+c.name FROM a TO [FUNCTION] b ON (col = col) | ON EXPRESSION '<sql>' [CARDINALITY …] [OPTIONAL] [JOIN asof] [COMMENT
+'…']`. An end may be a table, a view or a table function; for a function the parenthesis after its name is the argument
+substitution (`TO FUNCTION f(param => col)`, checked against the declared signature) and `ON` is the join condition on
+its result — either may stand alone. A hint an agent reads, never enforced and granting nothing; visible only when both
+ends and every column it names are. A principal reads its own through `acl_references([object])`, substituted before the
+function gate.
+
+**Spec 039 — catalog maintenance**: the source drifts and nothing on the query path may look (spec 065), so
+`acl_check_catalog([vcat])` / `ACL ADMIN CHECK VIRTUAL CATALOG c` (a table function, the operator's, catalog-scoped
+under a role's `manage`) probes every stored fact against the source off the query path and answers one row per finding
+— `source_missing`, `column_missing`, `definition_broken`, `schema_stale`, `rls_broken/unchecked`,
+`grant_column_missing`, `mask_broken`, `schema_missing`, `expansion_stale`, `reference_dangling` — each with the repair
+statement to paste. `acl_repair_relation(vcat, vname, action[, spec])` / `REPAIR VIRTUAL TABLE c.n REMAP (…) | DROP
+MISSING COLUMNS [AND MASKS]` mends a declared list: `remap` probes each new expression to bind first; `drop_missing`
+refuses while an object grant masks a name it would drop (never a silent loss of protection, spec 038); `AND MASKS`
+removes those mask items by name and counts them; a catalog grant's mask is never touched (it protects the column
+elsewhere; the object's reads refuse per 038 and the check says `mask_broken`). The tables listings mark a broken
+declared-list object in its comment (`acl: broken - declared column(s) … no longer exist in the source`) by a join,
+never a probe; the columns surface keeps the contract as written. A role whose grant masks the vanished column keeps its
+rows (the mask never reads it). `MgmtCallName` knows the one compiled form that is a table function in FROM.
+
+**Spec 094 — the schema window**: a catalog carries `schema_version` and `min_reader_version` (the oldest build that may
+read it, declared per step as `-- min_reader: <n>` in schema/migrations and checked by `make schema`). A build judges
+the pair at open, at init and at every freshness check (`JudgeSchema`): its own version serves + writes; newer inside
+the window serves and NEVER writes (`compat_read_only`, and `Write`/`WriteWithReads` re-check `schema_version` inside
+the transaction); newer outside it, or older, is refused (fail closed; older says `acl_migrate_catalog`). The steps are
+embedded (`ACL_SCHEMA_STEPS`) and `acl_migrate_catalog(db[, schema])` applies them in one transaction - never
+automatically. `acl_catalog_schema()` reports build/catalog/window/mode.
+
+**Spec 116 — quoted names**: a virtual catalog, schema, object, function - and its physical name - may be named the way
+SQL allows (case, spaces, `.`/`"` in a part). **Every vcat / vname / path / phys string in C++ is a canonical key**
+(`NamePath`, header-only `acl_name_path.hpp`): parts joined by `.`, a part quoted only when it holds `.` or `"` (the
+inverse of `QualifiedName::ParseComponents`; an empty part is refused). Concatenating keys with `.` is a key; a RAW part
+joins with `NamePath::ChildKey`; never split a key on `.` (use `SplitHeadKey` / `SplitLeaf` / `KeyToQualified`, and in
+SQL `KeyEqSql`, `KeyPrefixSql`, `KeyLeafSql`, `KeyParentSql`, `KeyPartsSql`, ...). A physical key becomes SQL by
+`KeyToSql`; an operator-facing name by `ToGrammar` (`ToSql` quotes keywords). Names compare case-insensitively at read
+with ONE fold - ASCII, as duckdb (`KeyFoldSql` = translate A-Z, never SQL `lower()`; `Ä` / `ä` are two names); a lookup
+whose winning reading names two objects is refused as ambiguous, never merged; an alias tail is cut by parts; the audit
+notes a resolved object by its canonical name; every write first takes the stored spelling (`PolicyStore::SpellCatalog`
+/ `SpellName` / `SpellReference` at each admin-function name argument, read by `KeyArg` / `CatalogArg`), and a NEW name
+differing only by case from any stored name of its catalog is refused - so joins between policy tables stay exact.
+Grammar: `Ident` / `Path` (a `"…"` is ONE identifier), `PathName` (`'…'` = the legacy whole path), `NameValue` for
+issuers/clients/groups/secrets. Roles/groups compare exactly, issuers/clients in any case (spec 152). Listings compute
+in key space and show names unquoted at the end (`named(...)`; a one-part schema holding a dot shows as its key `"a.b"`,
+`NamePath::Display` / `FromDisplay`). Schema v20, `min_reader` 20; the step refuses case collisions and unreadable keys.
+Tests: `test_acl_name_path.cpp`, `acl_quoted_names.test` (memory mode: resolution only - the memory store lists
+nothing), `acl_quoted_names_driver.test`.
+
+**Spec 137 — a relation's physical name is stored whole**: the listings join an object to its source by three parts, so
+a two-part `phys` (`pg.orders`) was read but never listed. `PolicyStore::SpellRelationPhysical` (the relation writers:
+add / register / grant_table / alter `phys`, after an IF NOT EXISTS skip; a schema alias's `<db>.<schema>` keeps
+SpellPhysical; the memory store keeps names as written) expands it by `PhysicalObjectReadings` (acl_platform.hpp, a
+fresh connection): `a` an attached database (not system/temp) - the entry duckdb's own `Catalog::GetEntry(catalog, no
+schema)` finds, by its catalog/schema/name (MySQL `acltest`, not `main`), else the default schema's real name; `a` also
+a schema of the default database = refused as ambiguous; `a` only such a schema = KEPT AS WRITTEN (the default database
+is one node's; a shared policy must not carry it). The source gate: a definition's two-part name via `SourceGranted(db,
+…)` as stored; a BODY's name with `as_written` = the plain check (names inside a physical view bind in the view's
+catalog) AND the attached database's reading; ambiguous = `ThrowAmbiguousPhysical` (names neither reading), a lookup
+that threw = refused. Stored rows are never rewritten: `acl_check_catalog`'s `phys_incomplete` gives the `SET PHYS`
+repair.
+
+**Spec 148 — a policy expression is one expression**: an RLS, a mask, a computed column, a REMAP item, a scalar template
+and a reference's join expression must be exactly one expression - `OneExpression` (acl_catalog_validation.cpp, the real
+parser only: `SELECT <text>` = one item, no alias, no clause; and `SELECT <text> AS __acl_a, 1 AS __acl_b FROM __acl_t
+WHERE true` keeps that structure with the same first item - an open comment, a parenthesis, a tail break it; unparseable
+refused). Refused where written (`RequireOneExpression` in `RequirePolicyFreeExpressions` and the template / reference
+writers), and never spliced by a probe (`ItemBinds`, `ProjectionSchema`, `PredicateError` judge first - a stored row is
+the check's `mask_broken` / `rls_broken` with the reason). The gates judged `ParseExpressionList`'s select list, which
+drops a FROM written after a mask. Test `acl_one_expression.test`.
+
+**Spec 151 — a DDL's record answers nothing** (since spec 200 stage 3 a DDL's record is no statement: it rides on the
+decision's note and is written at the statement's end - `StatementEnd` in a client's transaction, `TransactionCommit`
+after an autocommit, `RunRecordCall`; the DDL answers as duckdb does; a view / VIRTUAL ONLY stays its record alone, the
+statement below): the record the rewriter appends after a principal's DDL / USE (`acl_register_created|existing|view`,
+`acl_rename_relation`, `acl_drop_relation`, `acl_session_use`) is `PRAGMA <record>(…)`, a statement of its own after the
+DDL (`AclRecord`; `RunRecord` in acl_admin_functions.cpp binds the SYSTEM catalog's scalar of that name; a false
+answer - a USE for a session gone - is an error). It answers `Success`, no row. quack's collector skips it
+(`AclQuackRecordStatement`, a sync.py hunk), so `CREATE …; SELECT …` answers the SELECT. `EXPLAIN` of a statement with a
+record is refused (it ran the record: `EXPLAIN CREATE VIEW` made the view); `CREATE TABLE IF NOT EXISTS` with no record
+turns ERROR_ON_CONFLICT (it adopted a physical table the expansion did not show); what a record probes inside a client's
+transaction is probed again at commit (`RefreshAtCommit` -> `CatalogRefreshSchema`; a rename queues its new name); `ACL
+INGEST` creates only where no record is kept. With `drop` on an expansion the drop is physical, an unrecorded table
+included. A record follows the client's ROLLBACK (spec 154). Tests `acl_ddl_records.test`, `test_acl_ddl_records.cpp`.
+
+**Spec 154 — a record follows the client's ROLLBACK**: a record is written on the store's own connection (spec 113), so
+a record write inside a client's transaction (`acl_register_created|existing|view`, `acl_drop_relation`,
+`acl_rename_relation`, only while `RunRecord` runs it - an operator's own call commits at once) keeps a `RecordWrite`:
+the names it changed (a rename: both) with their rows before and after (`RelationRowSources` - the tables a drop clears,
+the drop's deletes built from the same list - as sorted value SQL, the mark, the record's form/phys/body), read in its
+own transaction (`WriteWithReads`' `after_writes`), and the policy version it committed. `RecordUndo` (cleared at every
+TransactionBegin/Commit) replays at ROLLBACK newest first through `CatalogUndoRecordWrite`, in one write: a record
+CREATED goes as a drop takes it (what was written on it meanwhile too) while it is still that record (`SameRecord`:
+form/phys/body + the facts probed from its source; declarations go with it), a rename of such a record (`takes_created`)
+is taken where it is and goes back only to a free old name, and a take puts back only what the write changed (the mark);
+a record DROPPED comes back only when every store version since the drop is this transaction's own (a cascade - a role /
+schema / catalog dropped, a catalog grant revoked - never touches the name's rows; the version chain sees it; any other
+write makes the drop stand, named only by the event); a replace or a rename is put back while every name's rows are the
+after-image. Conflicts retried; a step not undone is a `policy` event `record_not_undone` +
+`acl.policy.records_not_undone{reason}` (changed_since / written_since / other_store / name_taken / refused). Lineage is
+reconciled at the end (`NoteDefinitionLineageIfChanged`: what a drop / rename announced vs what the catalog holds). Test
+`acl_record_rollback.test`.
+
+**Spec 198**: a node's writes to the policy catalog (`CatalogBackend::Write` / `WriteWithReads` / the migration) hold
+`write_lock` (recursive) for the whole transaction - an `acl_*` writer a statement runs on several threads conflicted on
+the version row after some calls committed. Test `acl_parallel_writes.test`.

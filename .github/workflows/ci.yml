@@ -47,6 +47,9 @@ jobs:
       # prefix in SQL is measured in SQL - never `lower(` on a name, never a C++ byte count in SQL text
       - name: one fold for names in SQL
         run: python3 scripts/ci/check_sql_fold.py
+      # CLAUDE.md within its budget, each .claude/rules file's paths match files, the spec index current
+      - name: developer docs in shape
+        run: python3 scripts/ci/check_dev_docs.py
       # a malformed workflow fails here, not at the first push that runs it (release plan 3.8); the
       # rules are .yamllint's, relaxed on purpose
       - name: yamllint
