@@ -38,6 +38,12 @@ const sidebars: SidebarsConfig = {
       collapsed: false,
       items: ['security'],
     },
+    {
+      type: 'category',
+      label: 'Reference',
+      collapsed: false,
+      items: ['settings'],
+    },
     'development',
   ],
 };
