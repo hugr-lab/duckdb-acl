@@ -623,7 +623,7 @@ compiler; `AdminScanner` went with 4c.
   (`REMAP ("odd name" = <column>)`, `"order"`), and `RenameItems` quotes the virtual name. `UnquoteColumnsList` goes (a
   grant's legacy quoted list keeps its own, now on tokens - `UnquoteGrantColumns`; `TextKind` is `GRANT_COLUMNS` /
   `TEXT`); `JudgeListText` / `ScannerUnreadable` stay for the quoted claims list and a grant's quoted list, whose
-  readers they guard. Tests: `test_acl_list_items.cpp` (`DeclaredColumns`), `acl_mgmt_grammar.test` (the 4f section),
+  readers they guard (spec 202 removed them, and `TextKind`, once those readers were duckdb's). Tests: `test_acl_list_items.cpp` (`DeclaredColumns`), `acl_mgmt_grammar.test` (the 4f section),
   `platform_review.test` (D1), `acl_quoted_names.test`, `acl_listing_truth.test`.
 
 **Hand-written readers left outside stage 4** (the owner, 2026-11-06: reuse duckdb's grammar wherever it applies -
