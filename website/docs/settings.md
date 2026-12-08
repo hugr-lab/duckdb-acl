@@ -151,6 +151,7 @@ Byte values are written as the node shows them, with the size in parentheses.
 | setting | type | default | scope | profile | what it does | explained in |
 | --- | --- | --- | --- | --- | --- | --- |
 | `acl_version_check_interval` | BIGINT | `1000` | global | cluster | milliseconds between checks of the policy catalog's `policy_version`; `0` = check on every batch | [Policy catalog: staleness](policy-catalog.md#staleness-policy_version-and-acl_version_check_interval) |
+| `acl_policy_cache_ttl` | BIGINT | `300` | global | — | seconds a cached answer read from a source or the node (an object's comments and tags, a role set's callable functions) is served before it is read again, and seconds any cached answer may go unread before it is dropped; `0` = the policy's version alone bounds them | [Policy catalog: staleness](policy-catalog.md#staleness-policy_version-and-acl_version_check_interval) |
 | `acl_allow_anonymous_admin` | BOOLEAN | `false` | global | hardening | accepts a bare `ACL ADMIN` (no principal) once a policy source is enabled - the gateway's escape hatch; a door refuses to open while it is on | [Serving: preconditions](serving.md#preconditions-to-open-any-door) |
 
 ## Settings acl reads but does not register

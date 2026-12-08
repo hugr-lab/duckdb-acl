@@ -1419,9 +1419,9 @@ shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(con
 	auto key = catalog->CacheKey(RoleSetKey(principal) + "\x1e" + StringUtil::Lower(catalog_name) + "\x1e" +
 	                                 StringUtil::Lower(schema) + "\x1e" + StringUtil::Lower(table),
 	                             read_at);
-	auto now = std::chrono::steady_clock::now();
-	auto kept = catalog->Kept<CachedDescription>("acl_description", key);
-	if (kept && now - kept->read < std::chrono::minutes(10)) {
+	// spec 203: the source's comments and tags - built again past acl_policy_cache_ttl (it was a fixed ten minutes)
+	auto kept = catalog->Kept<CachedDescription>("acl_description", key, catalog->CacheTtlMs());
+	if (kept) {
 		return kept->description;
 	}
 	// information_schema's two surfaces with their tags kept - the listing's cheap bodies (duckdb_tables'
@@ -1468,8 +1468,10 @@ shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(con
 			bytes += TextBytes(column.first) + ValueBytes(column.second.first) + ValueBytes(column.second.second) + 32;
 		}
 	}
-	catalog->Keep("acl_description", key, read_at,
-	              make_shared_ptr<const CachedDescription>(CachedDescription {now, description}), bytes);
+	catalog->Keep(
+	    "acl_description", key, read_at,
+	    make_shared_ptr<const CachedDescription>(CachedDescription {std::chrono::steady_clock::now(), description}),
+	    bytes);
 	return description;
 }
 

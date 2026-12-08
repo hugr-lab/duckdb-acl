@@ -385,11 +385,20 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "that a token is refused rather than verified against keys of unknown age",
 	                          LogicalType::BIGINT, Value::BIGINT(3600), nullptr, SetScope::GLOBAL);
 
+	config.AddExtensionOption("acl_policy_cache_ttl",
+	                          "acl: seconds a cached answer that reads the source or the node (an object's comments "
+	                          "and tags, a role set's callable functions) may be served before it is read again, and "
+	                          "seconds any cached answer may go unread before it is dropped; 0 = the policy's version "
+	                          "alone bounds them (spec 203)",
+	                          LogicalType::BIGINT, Value::BIGINT(300), nullptr, SetScope::GLOBAL);
+
 	// one policy store per database instance, shared by the parser override and the admin functions
 	auto store = make_shared_ptr<acl::PolicyStore>();
 	// spec 190: the registries count what they keep in this instance's pool, from their first entry
 	store->principal_texts.pool.Attach(db);
 	store->write_guards.pool.Attach(db);
+	// spec 203: the keys acl puts into the object cache, for the idle sweep - counted in the pool too
+	db.GetObjectCache().GetOrCreate<acl::PoolCacheRegistry>(acl::PoolCacheRegistry::ObjectType())->Attach(db);
 	acl::RegisterQuackOidcProvider(loader);   // spec 061: CREATE SECRET (TYPE quack, PROVIDER oidc, ...)
 	acl::RegisterIdentitySecretTypes(loader); // spec 095: the oidc_issuer / oidc_client secret types
 	acl::RegisterAclParser(loader, store);

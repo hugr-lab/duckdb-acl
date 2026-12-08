@@ -54,12 +54,15 @@ struct PoolCount {
 class PoolHeld {
 public:
 	PoolHeld() = default;
+	//! counted under `tag_p` (spec 203: the object cache's own bookkeeping counts as OBJECT_CACHE)
+	explicit PoolHeld(MemoryTag tag_p) : tag(tag_p) {
+	}
 	PoolHeld(const PoolHeld &) = delete;
 	PoolHeld &operator=(const PoolHeld &) = delete;
 	~PoolHeld() {
 		auto bytes = held.exchange(0);
 		if (pool && bytes > 0) {
-			pool->UpdateUsedMemory(MemoryTag::EXTENSION, -bytes);
+			pool->UpdateUsedMemory(tag, -bytes);
 		}
 	}
 	//! Count in this instance's pool from now on (once, before the owner keeps anything)
@@ -69,7 +72,7 @@ public:
 	//! Counted without a refusal: the bytes are here already
 	void Add(idx_t bytes) {
 		if (pool && bytes > 0) {
-			pool->UpdateUsedMemory(MemoryTag::EXTENSION, NumericCast<int64_t>(bytes));
+			pool->UpdateUsedMemory(tag, NumericCast<int64_t>(bytes));
 			held += NumericCast<int64_t>(bytes);
 		}
 	}
@@ -89,7 +92,7 @@ public:
 	void Release(idx_t bytes) {
 		if (pool && bytes > 0) {
 			held -= NumericCast<int64_t>(bytes);
-			pool->UpdateUsedMemory(MemoryTag::EXTENSION, -NumericCast<int64_t>(bytes));
+			pool->UpdateUsedMemory(tag, -NumericCast<int64_t>(bytes));
 		}
 	}
 	int64_t Held() const {
@@ -97,6 +100,7 @@ public:
 	}
 
 private:
+	MemoryTag tag = MemoryTag::EXTENSION;
 	shared_ptr<BufferPool> pool;
 	std::atomic<int64_t> held {0};
 };

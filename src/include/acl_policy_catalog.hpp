@@ -479,15 +479,19 @@ struct CatalogBackend {
 		}
 		PoolCachePut<T>(Db()->GetObjectCache(), type, cache_key, std::move(value), bytes);
 	}
+	//! `max_age_ms` 0 or more: an entry built longer ago is not answered (spec 203's TTL - CacheTtlMs())
 	template <class T>
-	shared_ptr<const T> Kept(const char *type, const string &cache_key) {
-		return PoolCacheGet<T>(Db()->GetObjectCache(), type, cache_key);
+	shared_ptr<const T> Kept(const char *type, const string &cache_key, int64_t max_age_ms = -1) {
+		return PoolCacheGet<T>(Db()->GetObjectCache(), type, cache_key, max_age_ms);
 	}
+	//! spec 203: `acl_policy_cache_ttl` in milliseconds - how old an entry that reads the source or the node may be,
+	//! and how long one may go unread; -1 when it is 0 (the version alone bounds them)
+	int64_t CacheTtlMs();
+	//! spec 203: at most once a minute, the object cache's entries of acl's nobody read for the TTL are deleted
+	void SweepCaches();
 	//! spec 072: the function categories of this policy version, built from the three tables on first
 	//! use and dropped on a version bump; nullptr until then (and always in function mode, for now)
 	shared_ptr<const FunctionCategoryModel> function_model;
-	case_insensitive_map_t<case_insensitive_map_t<string>> claims_cache; // role -> claims
-	case_insensitive_set_t claims_loaded;
 	//! spec 095: the identity model of this policy version (issuers, clients, role mappings), read
 	//! whole on first use and dropped on a version bump; nullptr until then
 	shared_ptr<const IdentityModel> identity_model;
@@ -498,12 +502,9 @@ struct CatalogBackend {
 		vector<std::pair<string, string>> scopes;
 		vector<std::pair<string, bool>> platform; // `<kind>:<object>` -> allowed (spec 117)
 	};
-	std::unordered_map<string, RightsRows> rights_cache;
-	//! spec 147: role (exact, as roles compare) -> whether the policy knows it; a gateway statement asks per claimed
-	//! role
-	std::unordered_map<string, bool> known_roles_cache;
-	//! spec 181: `<role set sig>\x1f<group>` -> the scripts a session of them runs, per policy version
-	std::unordered_map<string, vector<SessionScript>> session_scripts_cache;
+	// spec 203: a role set's rights (`acl_rights`), whether the policy knows a role (`acl_known_role`, spec 147), a
+	// role's default claims (`acl_role_claims`) and a role set's session scripts (`acl_session_scripts`, spec 181)
+	// are entries of the object cache, weighed into the pool - no map of ours outside it
 	case_insensitive_map_t<vector<GrantRow>> fn_grants; // function mode: role -> rows
 	case_insensitive_set_t fn_grants_loaded;
 
