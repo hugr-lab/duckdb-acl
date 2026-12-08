@@ -2,7 +2,7 @@
 
 - **Status**: implemented (uses 1 and 2, accepted by the owner 2026-10-15; 3 and 4 are follow-ups)
 - **Date**: 2026-10-15
-- **Author**: the agent, at the owner's ask ("давай откроем и посмотрим что полезного мы получим от грамматики")
+- **Author**: the agent, at the owner's ask ("let's open it up and see what the grammar gives us")
 
 ## Summary
 

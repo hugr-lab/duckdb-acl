@@ -1,7 +1,7 @@
 # Spec 138: the source gate judges what a body names, by catalog entry
 
-- **Status**: implemented (2026-10-19, #241; accepted by the owner, 2026-10-19: «138 да»; Q1 extended to views; first moved after the release, then
-  «давай уже разберемся до конца и если уже почти все сделали то давай» - done before it, kept proportionate: in the
+- **Status**: implemented (2026-10-19, #241; accepted by the owner, 2026-10-19: "138 yes"; Q1 extended to views; first moved after the release, then
+  "let's settle it completely, and if almost all is done, go ahead" - done before it, kept proportionate: in the
   main scenario one policy admin builds every catalog, and the source gate judges only catalog admins)
 - **Date**: 2026-10-19
 - **Author**: Claude (with the owner)
@@ -126,9 +126,9 @@ One adversarial review, three passes: bypass hunting, regressions, tests. Its fi
 
 ## Decisions
 
-- **Q1 (the owner, 2026-10-19):** «если дали права на табличную функцию то ее разрешаем независимо от того что
-  разрешено внутри ее запроса» - a right on the object is enough; what its definition reads is not judged. And for a
-  physical view of a granted source the same (the owner: «да, и на вьюху распространяется»).
+- **Q1 (the owner, 2026-10-19):** "a right given on a table function admits it, whatever is allowed
+  inside its query" - a right on the object is enough; what its definition reads is not judged. And for a
+  physical view of a granted source the same (the owner: "yes, and it extends to a view").
 
 ## Alternatives considered
 

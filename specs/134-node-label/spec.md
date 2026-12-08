@@ -117,7 +117,7 @@ them on one node. Two such names exist:
 
 ## Follow-ups
 
-- **After the release** (the phase-1 doc, the row «фронт»):
+- **After the release** (the phase-1 doc, the row "front"):
   - ~~labels inside tickets and prepared handles~~ - the addendum below (2026-10-19);
   - pinning a session only by its state;
   - releasing free sessions at drain;

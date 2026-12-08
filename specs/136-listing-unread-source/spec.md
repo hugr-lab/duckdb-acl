@@ -1,6 +1,6 @@
 # Spec 136: a listing says which source it could not read
 
-- **Status**: implemented (accepted by the owner 2026-10-19: «По спекам ок» - the mark names the source, as
+- **Status**: implemented (accepted by the owner 2026-10-19: "the specs are OK" - the mark names the source, as
   written; the build corrected the problem statement, see "What the build found")
 - **Date**: 2026-10-19
 - **Author**: Claude (with the owner)

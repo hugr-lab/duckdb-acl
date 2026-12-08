@@ -2,8 +2,8 @@
 
 - **Status**: implemented
 - **Date**: 2026-10-22
-- **Author**: hugr lab (the owner, 2026-10-19 and 2026-10-22: "описания колонок и объекта должны быть и должны быть видны
-  в Arrow"; result schemas with their names; a virtual column comment, else the physical one; quack later; and tags -
+- **Author**: hugr lab (the owner, 2026-10-19 and 2026-10-22: "the column and object descriptions must be there and be visible
+  in Arrow"; result schemas with their names; a virtual column comment, else the physical one; quack later; and tags -
   the physical catalog's until the virtual catalog has its own)
 
 ## Summary

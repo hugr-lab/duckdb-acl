@@ -2,10 +2,10 @@
 
 - **Status**: implemented
 - **Date**: 2026-12-08
-- **Author**: the owner (2026-12-08): "Можно ставить на соединение ACL NATIVE - тогда клиент видит только физический
-  каталог как есть в нативном режиме без перезаписи и без проверки прав, но для этого у пользователя должны быть
-  соответствующие права иначе отказ на подключении"; DBeaver with the plugin works in a plain session, NATIVE written
-  before a statement - "аварийная дверь и только тем кто может".
+- **Author**: the owner (2026-12-08): "ACL NATIVE may be set on a connection - then the client sees only the physical
+  catalog as it is, in native mode, with no rewrite and no rights check, but the user must hold the matching
+  rights, else the connect is refused"; DBeaver with the plugin works in a plain session, NATIVE written
+  before a statement - "the emergency door, and only for those who may".
 
 ## Summary
 
@@ -71,8 +71,8 @@ bound by `acl_bind_role` never see it); an unknown value refuses the call rather
 
 ## Addendum 2026-12-08: the node's own, as its CLI is
 
-The owner: "в native режиме можно получить ACL ROLE x ...; и вызвать что то под ролью - это нормально - то есть native
-режим сессии это по сути как в duckdb cli", and the keys too.
+The owner: "in native mode one may write ACL ROLE x ...; and call something under the role - that is fine - a native
+session is in effect like the duckdb CLI", and the keys too.
 
 - **A principal named in its text.** On a native connection `ACL ROLE "r" <statement>` (any prefix kind) is read as an
   ordinary connection reads it (`ParseAsOrdinary`, the `acl` grammar beside the connection's others) and decided under
@@ -82,8 +82,8 @@ The owner: "в native режиме можно получить ACL ROLE x ...; �
   (`duckdb_constraints()`: a primary key's columns numbered from 1, a foreign key's column pairs with its referenced
   table in the same schema, rules "no action" - duckdb has no other; `BuildNativePrimaryKeyListing`,
   `BuildNativeKeyListing`), as its tables are physical.
-- `acl_*` functions there run as the node (owner, the same day: "под ACL NATIVE запрос не переписывается и права не
-  проверяются ... отдают всё, без фильтра по роли").
+- `acl_*` functions there run as the node (owner, the same day: "under ACL NATIVE a query is not rewritten and rights are not
+  checked ... they answer everything, with no filter by role").
 
 Tests:
 - `test_acl_statement_mode.cpp`:

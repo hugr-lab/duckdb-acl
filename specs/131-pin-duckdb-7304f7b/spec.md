@@ -2,7 +2,7 @@
 
 - **Status**: implemented
 - **Date**: 2026-10-15
-- **Author**: the agent, at the owner's ask ("и можно сразу поднять пин mssql", "и бамп duckdb", "и ducklake и
+- **Author**: the agent, at the owner's ask ("and the mssql pin can go up at once", "and bump duckdb", "and ducklake and
   postgres")
 
 ## Problem

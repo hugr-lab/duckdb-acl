@@ -2,7 +2,7 @@
 
 - **Status**: implemented
 - **Date**: 2026-10-14
-- **Author**: the agent, at the owner's ask ("да давай перепин")
+- **Author**: the agent, at the owner's ask ("yes, let's re-pin")
 
 ## Problem
 
