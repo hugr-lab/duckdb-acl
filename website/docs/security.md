@@ -370,9 +370,10 @@ A principal sets nothing that changes "what a name resolves to (`search_path`), 
 (`file_search_path`, `enable_external_access`), or what a statement costs (`threads`,
 `memory_limit`)" (spec 068). `SET GLOBAL` is refused; `SET VARIABLE` is refused; a listed setting
 without a session of the client's own is refused, so "a prefix-per-statement deployment never
-carries state between principals". The extension's own settings are `SetScope::GLOBAL`, read
-through the `DatabaseInstance`, so a session-scoped `SET` cannot silently change nothing (spec 009,
-spec 040 addendum for `acl_jwt_clock_skew`).
+carries state between principals". Every setting a decision reads is registered `SetScope::GLOBAL`
+and read through the `DatabaseInstance`, so a session-scoped `SET` cannot silently change it (spec 009,
+spec 040 addendum for `acl_jwt_clock_skew`); the session-scoped ones are the quack door's tuning and a
+client's own context - trace, lineage and a lower listing cap ([settings](settings.md)).
 
 ### Doors
 
@@ -539,7 +540,7 @@ The token model - who verifies, who acquires, the admin's flow menu, session tok
 - A session "carries exactly the prefix's principal, both ways" (spec 040 addendum):
   `SessionOpen` now merges role-default claims exactly as `ACL TOKEN` does, so the same token answers
   the same slice through a door and through a gateway. `acl_jwt_clock_skew` is GLOBAL, like every
-  sibling setting.
+  setting a verification reads.
 - `acl_session_token_binding='connect'` (default) judges `exp` at establishment only; `'every_use'`
   re-judges it on every statement (spec 059). "An expired token can never *open* a session under
   either setting" (authentication.md).
