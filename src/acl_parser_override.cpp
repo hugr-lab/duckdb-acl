@@ -43,6 +43,12 @@
 
 namespace duckdb {
 namespace acl {
+
+bool &InAclParse() {
+	static thread_local bool in_parse = false;
+	return in_parse;
+}
+
 namespace {
 
 struct AclPrefix {
@@ -130,24 +136,6 @@ AclPrefix PrefixOf(const GrammarPrefix &head) {
 //===--------------------------------------------------------------------===//
 
 //! Token reader over the management text (words, dotted identifiers, quoted values)
-
-//! True while this override is parsing the remainder of an ACL statement. The inner parse may run
-//! other extensions' overrides (the native context does), and this keeps ours out of it: a nested
-//! `ACL …` prefix must stay unparseable, or the inner parse would verify a second principal and the
-//! outer one would rewrite what the inner one already produced.
-bool &InAclParse() {
-	static thread_local bool in_parse = false;
-	return in_parse;
-}
-
-struct AclParseGuard {
-	AclParseGuard() {
-		InAclParse() = true;
-	}
-	~AclParseGuard() {
-		InAclParse() = false;
-	}
-};
 
 //! A parse error of the rest carries the offset of what was parsed, and duckdb draws it under the whole text - the
 //! prefix, a token or a session handle included, the caret in the wrong place (the 2026-10-24 review). Drawn here

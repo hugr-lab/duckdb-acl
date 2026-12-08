@@ -237,7 +237,12 @@ Each stage is a PR of its own, mergeable alone; the release can be cut after any
      `AclGrammarCache::FinishLoad`), so one that does not compile fails the load, and the connections open then are
      switched to `acl` there; none is before. Found re-pinning hugr-node: compiled inside `LoadAclCore`, the grammar
      froze the module registry before hugr-node registered CLUSTER after it, and its load failed
-     (`test_acl_module_after_core.cpp`).
+     (`test_acl_module_after_core.cpp`). Found by the DBeaver plugin's tests after the merge (2026-12-08): on a bound
+     connection a management statement's body (`CREATE VIRTUAL TABLE FUNCTION … AS SELECT …`, `SET MACRO`) is judged
+     by a parse on the connection's options while its statement is read - before the decision's own guard - and that
+     parse was decided as the role's read of the physical table it names ("no access to object"). The judge's parse is
+     acl's own now (`AclParseGuard` in `JudgeBody`; the guard restores what it found, so guards nest);
+     `acl_bind_role.test`.
      `TopLevelStatement <- AclTopStatement? (';'+ / EndOfInput)`, `AclTopStatement <- AclPrefixedTop /
      AclAttachLineage / Statement`:
      - `AclPrefixedTop <- 'ACL' AclPrincipal AclMarker* AclPrefixBody` (`AclPrincipal` adds `CLAIMS (k = v, …) ROLE

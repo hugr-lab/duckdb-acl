@@ -3706,6 +3706,9 @@ void JudgeBody(const string &body, const string &what, bool expression, const Pa
 	ParserOptions inner = options;
 	inner.parser_override_setting = AllowParserOverride::DEFAULT_OVERRIDE;
 	Parser parser(inner);
+	// the body is judged, never decided: on a bound connection the connection's grammar would decide it as the
+	// principal's own statement (spec 200)
+	AclParseGuard own;
 	idx_t statements = 1;
 	try {
 		if (expression) {

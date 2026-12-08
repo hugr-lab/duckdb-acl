@@ -280,6 +280,35 @@ SELECT column_name, data_type FROM information_schema.columns WHERE table_name =
 id	INTEGER
 tier	VARCHAR
 
+# --- a management statement's body is judged, never decided as the role's ----------------------------
+# spec 200 stage 4b's re-pin of the DBeaver plugin: on a bound connection the body of CREATE VIRTUAL TABLE FUNCTION
+# was parsed again on the connection's grammar while its statement was read, and decided as the role's own read of
+# the physical table - refused ("no access to object"). It is the author's text, stored and read under the reader
+
+statement ok
+ACL ADMIN CREATE ROLE curator_b;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE curator_b;
+
+statement ok con4
+SELECT acl_bind_role('curator_b');
+
+statement ok con4
+CREATE VIRTUAL TABLE FUNCTION sales.big(m INTEGER) AS SELECT id FROM phys.main.orders_physical WHERE amount >= acl_arg(1);
+
+statement ok con4
+ACL ALTER VIRTUAL TABLE FUNCTION sales.big SET MACRO SELECT id, amount FROM phys.main.orders_physical WHERE amount >= acl_arg(1);
+
+# the role reads no data: the function is the catalog's, not a door around the grant
+statement error con4
+SELECT * FROM phys.main.orders_physical;
+----
+<REGEX>:.*no access to object.*
+
+statement ok
+ACL ADMIN DROP VIRTUAL TABLE FUNCTION sales.big;
+
 # --- no session: nothing to list, kill or drain ------------------------------------------------------
 
 query I
