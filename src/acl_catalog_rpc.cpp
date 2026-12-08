@@ -230,5 +230,72 @@ CatalogQuery BuildKeyListing(KeyListing listing, const CatalogTableRef &table, c
 	return query;
 }
 
+namespace {
+
+//! spec 201: a table as a native connection names one - a database, a schema (main when the client names none), a table
+void AppendNativeTableRef(CatalogQuery &query, vector<string> &conditions, const CatalogTableRef &table,
+                          const string &database, const string &schema, const string &name) {
+	if (table.has_catalog) {
+		conditions.push_back(database + " = " + Bind(query, Value(table.catalog)));
+	}
+	conditions.push_back(schema + " = " + Bind(query, Value(table.schema.empty() ? string("main") : table.schema)));
+	conditions.push_back(name + " = " + Bind(query, Value(table.table)));
+}
+
+} // namespace
+
+CatalogQuery BuildNativePrimaryKeyListing(const CatalogTableRef &table) {
+	CatalogQuery query;
+	vector<string> conditions {"constraint_type = 'PRIMARY KEY'"};
+	AppendNativeTableRef(query, conditions, table, "database_name", "schema_name", "table_name");
+	// one row per key column, numbered from 1 - unnest and generate_subscripts side by side
+	query.sql = "SELECT database_name AS catalog_name, schema_name AS db_schema_name, table_name,"
+	            " unnest(constraint_column_names) AS column_name,"
+	            " generate_subscripts(constraint_column_names, 1)::INTEGER AS key_sequence, constraint_name AS key_name"
+	            " FROM duckdb_constraints()" +
+	            Where(conditions) + " ORDER BY key_sequence";
+	return query;
+}
+
+CatalogQuery BuildNativeKeyListing(KeyListing listing, const CatalogTableRef &table, const CatalogTableRef &second) {
+	CatalogQuery query;
+	vector<string> conditions;
+	// a foreign key is a row of its referencing table (duckdb_constraints()), naming the referenced table in the
+	// same database and schema
+	switch (listing) {
+	case KeyListing::IMPORTED:
+		AppendNativeTableRef(query, conditions, table, "fk.database_name", "fk.schema_name", "fk.table_name");
+		break;
+	case KeyListing::EXPORTED:
+		AppendNativeTableRef(query, conditions, table, "fk.database_name", "fk.schema_name", "fk.referenced_table");
+		break;
+	case KeyListing::CROSS:
+		AppendNativeTableRef(query, conditions, table, "fk.database_name", "fk.schema_name", "fk.referenced_table");
+		AppendNativeTableRef(query, conditions, second, "fk.database_name", "fk.schema_name", "fk.table_name");
+		break;
+	}
+	query.sql = "WITH fk AS (SELECT database_name, schema_name, table_name, referenced_table, constraint_name,"
+	            " unnest(constraint_column_names) AS fk_column, unnest(referenced_column_names) AS pk_column,"
+	            " generate_subscripts(constraint_column_names, 1) AS key_sequence"
+	            " FROM duckdb_constraints() WHERE constraint_type = 'FOREIGN KEY')"
+	            " SELECT fk.database_name AS pk_catalog_name, fk.schema_name AS pk_db_schema_name,"
+	            " fk.referenced_table AS pk_table_name, fk.pk_column AS pk_column_name,"
+	            " fk.database_name AS fk_catalog_name, fk.schema_name AS fk_db_schema_name,"
+	            " fk.table_name AS fk_table_name, fk.fk_column AS fk_column_name,"
+	            " fk.key_sequence::INTEGER AS key_sequence, fk.constraint_name AS fk_key_name,"
+	            " (SELECT pk.constraint_name FROM duckdb_constraints() pk WHERE pk.constraint_type = 'PRIMARY KEY'"
+	            " AND pk.database_name = fk.database_name AND pk.schema_name = fk.schema_name"
+	            " AND pk.table_name = fk.referenced_table) AS pk_key_name,"
+	            // duckdb enforces a foreign key with no action (it has no CASCADE / SET NULL)
+	            " 3::UTINYINT AS update_rule, 3::UTINYINT AS delete_rule"
+	            " FROM fk" +
+	            Where(conditions) +
+	            (listing == KeyListing::EXPORTED
+	                 ? string(" ORDER BY fk_catalog_name, fk_db_schema_name, fk_table_name, fk_key_name, key_sequence")
+	                 : string(" ORDER BY pk_catalog_name, pk_db_schema_name, pk_table_name, pk_key_name,"
+	                          " key_sequence"));
+	return query;
+}
+
 } // namespace acl
 } // namespace duckdb

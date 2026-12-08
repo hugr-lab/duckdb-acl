@@ -65,6 +65,9 @@ struct CatalogTableRef {
 CatalogQuery BuildCatalogListing(CatalogListing listing, const CatalogFilter &filter);
 CatalogQuery BuildKeyListing(KeyListing listing, const CatalogTableRef &table, const CatalogTableRef &second);
 CatalogQuery BuildPrimaryKeyListing(const CatalogTableRef &table);
+//! spec 201: a native connection's keys - the node's own constraints (duckdb_constraints()), as its tables are
+CatalogQuery BuildNativeKeyListing(KeyListing listing, const CatalogTableRef &table, const CatalogTableRef &second);
+CatalogQuery BuildNativePrimaryKeyListing(const CatalogTableRef &table);
 
 } // namespace acl
 } // namespace duckdb

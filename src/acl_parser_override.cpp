@@ -975,6 +975,27 @@ ParserOptions WithoutAclGrammar(const ParserOptions &options) {
 	return inner;
 }
 
+//! spec 201: one statement's text read as an ordinary connection reads it (`acl`, the connection's other grammar
+//! extensions beside it) - a native connection's statement naming a principal, decided as the CLI's would be
+unique_ptr<SQLStatement> ParseAsOrdinary(const ParserOptions &options, const string &text) {
+	ParserOptions inner = options;
+	auto &config = ClientConfig::GetConfig(*options.context);
+	vector<string> names;
+	for (auto &name : config.active_grammar_extensions) {
+		if (!StringUtil::CIEquals(name, "acl") && !StringUtil::CIEquals(name, AclBinding::GRAMMAR)) {
+			names.push_back(name);
+		}
+	}
+	names.push_back("acl");
+	inner.compiled_grammar = CompiledGrammar::Create(*options.context, names);
+	Parser parser(inner);
+	parser.ParseQuery(text);
+	if (parser.statements.size() != 1) {
+		throw BinderException("acl_rewrite: an ACL prefix covers one statement");
+	}
+	return std::move(parser.statements[0]);
+}
+
 //! One statement's text read by duckdb's parser as its own text - the client's, past a prefix (a parse error drawn
 //! against it); a parser override of another extension only where `native`
 unique_ptr<SQLStatement> ParseOneStatement(const ParserOptions &options, const string &text, bool native) {
@@ -1033,6 +1054,14 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 	auto store = PolicyStore::Of(DatabaseInstance::GetDatabase(context));
 	if (!store) {
 		throw BinderException("acl: the policy store is gone - the statement is refused");
+	}
+	if (IsPrincipalPrefixStatement(*statement) && binding->kind == AclBinding::Kind::SESSION &&
+	    binding->Call().native) {
+		// spec 201: a native connection is the node's own, as its CLI is - a statement naming a principal (`ACL ROLE
+		// "r" …`) is decided under it, read as an ordinary connection reads it
+		auto decided = ParseAsOrdinary(options, text);
+		binding->NoteDecided(StatementTextHash(text));
+		return decided;
 	}
 	AclParseGuard guard;
 	StatementAudit audit(store->audit.get(), store->principal_texts);
@@ -1191,6 +1220,12 @@ unique_ptr<SQLStatement> DecidePrefixedStatement(ParserOptions &options, Prefixe
 	// the decision is audited whatever happens to it (spec 069): one event for the statement decided, or one for the
 	// refusal - emitted here, after the decision, never on its path
 	StatementAudit audit(store->audit.get(), store->principal_texts);
+	// spec 201: on a native connection the statement is its person's, under the principal it names - the event carries
+	// the connection's session and door, which name them
+	auto native_connection = AclBinding::Get(context);
+	PolicyStore::SessionRef native_session;
+	bool on_native = native_connection && native_connection->kind == AclBinding::Kind::SESSION &&
+	                 native_connection->Call().native && store->SessionRefOf(native_connection->value, native_session);
 	try {
 		if (!read.head_refusal.empty()) {
 			NoteDenyReason(Reason::PARSE);
@@ -1201,6 +1236,9 @@ unique_ptr<SQLStatement> DecidePrefixedStatement(ParserOptions &options, Prefixe
 		audit.proto.traceparent = prefix.traceparent;
 		if (prefix.kind == AclPrefix::Kind::SESSION) {
 			audit.OnSession(*store, prefix.value); // known before anything is judged: a refusal names it too
+		} else if (on_native) {
+			audit.proto.session = native_session.id;
+			audit.proto.door = native_session.door;
 		}
 		if (read.more_statements) {
 			// a statement after it would run as whoever runs the text: the text is refused whole, before any of it

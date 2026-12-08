@@ -355,6 +355,22 @@ done
 echo "$got" | grep -q "'n': \[[1-9]" || fail "a native connection's statement read a physical table: $got"
 got="$(ask "@catalogs" "$OPS")"
 echo "$got" | grep -q "'store'" || fail "a native connection's catalog RPC lists the node's databases: $got"
+# ... its keys are the node's own constraints (duckdb_constraints()), as its tables are
+echo "CREATE TABLE memory.main.np(a INTEGER PRIMARY KEY); CREATE TABLE memory.main.nc(id INTEGER, a INTEGER REFERENCES np(a)); SELECT 'keys_made';" >&3
+for _ in $(seq 1 50); do
+	grep -q "keys_made" "$TMP/server.log" && break
+	sleep 0.1
+done
+got="$(ask "@pk:np" "$OPS")"
+echo "$got" | grep -q "'column_name': \['a'\]" || fail "a native connection's GetPrimaryKeys: $got"
+got="$(ask "@imported:nc" "$OPS")"
+echo "$got" | grep -q "'pk_table_name': \['np'\]" || fail "a native connection's imported keys: $got"
+echo "$got" | grep -q "'fk_column_name': \['a'\]" || fail "a native connection's imported keys, the column: $got"
+got="$(ask "@exported:np" "$OPS")"
+echo "$got" | grep -q "'fk_table_name': \['nc'\]" || fail "a native connection's exported keys: $got"
+# ... and it is the node's own, as its CLI is: a principal named in its text is decided under it
+got="$(ask "ACL ROLE \"analyst\" SELECT count(*) AS n FROM memory.main.np" "$OPS")"
+echo "$got" | grep -q "no access to object" || fail "a role named on a native connection read a physical table: $got"
 unset ACL_EXTRA_HEADERS
 got="$(ask "@catalogs" "$OPS")"
 echo "$got" | grep -q "'store'" && fail "the same principal without the header saw the node's databases: $got"
