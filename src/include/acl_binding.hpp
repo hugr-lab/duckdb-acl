@@ -34,6 +34,9 @@ struct BoundCall {
 	//! spec 049 / 173: the statement is the Flight door's own composed load (INSERT, CREATE TABLE, MERGE, DELETE over
 	//! its arrow_scan) - the exemption the text form `ACL INGEST` carried, now the door's to set and never a text's
 	bool ingest = false;
+	//! spec 201: a native connection's call (Flight's `x-acl-statement-mode: native`) - each statement the client wrote
+	//! no marker before is decided as if written `ACL NATIVE`; passthrough judged per statement
+	bool native = false;
 };
 
 class AclBinding : public ClientContextState {

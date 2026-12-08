@@ -990,6 +990,18 @@ unique_ptr<SQLStatement> ParseOneStatement(const ParserOptions &options, const s
 	return std::move(parser.statements[0]);
 }
 
+//! spec 201: whether a statement its client wrote no marker before is NATIVE by its call (Flight's
+//! `x-acl-statement-mode: native`, a connection that sees the node's physical catalog as it is) - its USE too; never a
+//! management statement, a statement a marker or a principal already stands before, nor a door's own load
+bool NativeByMode(const AclBinding &binding, SQLStatement &statement) {
+	auto call = binding.Call();
+	if (call.ingest || binding.kind != AclBinding::Kind::SESSION) {
+		return false;
+	}
+	return call.native && !ManagementStatementOf(statement) && !IsNativeStatement(statement) &&
+	       !IsPrincipalPrefixStatement(statement);
+}
+
 //! spec 193: a statement the management rules read but the routing rules call duckdb's (`DROP FUNCTION category
 //! CASCADE` drops a macro named category) is duckdb's - unless the client's `ACL` marker stood in front of it
 unique_ptr<SQLStatement> RouteManagement(PolicyStore &store, const ParserOptions &options,
@@ -1026,6 +1038,9 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 	StatementAudit audit(store->audit.get(), store->principal_texts);
 	try {
 		statement = RouteManagement(*store, options, std::move(statement), text, false);
+		if (NativeByMode(*binding, *statement)) {
+			statement = MakeNativeStatement(std::move(statement), text); // spec 201: as if written `ACL NATIVE`
+		}
 	} catch (std::exception &ex) {
 		audit.Denied(ex);
 		throw BinderException(ErrorData(ex).RawMessage());

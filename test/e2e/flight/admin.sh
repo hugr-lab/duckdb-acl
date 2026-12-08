@@ -228,6 +228,22 @@ done
 echo "$got" | grep -q "platform.view_as is denied" || fail "a declared view-as under a DENY: $got"
 echo "SELECT acl_revoke_platform('boss', 'function', 'view_as');" >&3
 unset ACL_EXTRA_HEADERS
+
+# spec 201: a native connection (x-acl-statement-mode on every call - what the JDBC driver's acl.mode=native sends)
+# sees the node's physical catalog as it is - the passthrough scope's alone: the policy bundle's call is refused, a
+# catalog RPC as much as a statement
+export ACL_EXTRA_HEADERS="x-acl-statement-mode=native"
+got="$(ask "SELECT 1 AS one")"
+echo "$got" | grep -q "native needs the passthrough scope" || fail "a native call of the policy bundle: $got"
+got="$(ask "@catalogs")"
+echo "$got" | grep -q "native needs the passthrough scope" || fail "a native catalog RPC of the policy bundle: $got"
+export ACL_EXTRA_HEADERS="x-acl-statement-mode=data"
+got="$(ask "SELECT 1 AS one")"
+[ "$got" = "{'one': [1]}" ] || fail "a data call: $got"
+export ACL_EXTRA_HEADERS="x-acl-statement-mode=nativ"
+got="$(ask "SELECT 1 AS one")"
+echo "$got" | grep -q "x-acl-statement-mode is data or native" || fail "a statement mode the door does not know: $got"
+unset ACL_EXTRA_HEADERS
 # a statement prepared IN the mode (a SET-only client) is not run once the right is lost
 unset ACL_COOKIE_JAR
 rm -f "$TMP/lost.ready" "$TMP/lost.go"
@@ -324,5 +340,24 @@ echo "$got" | grep -q "unrestricted manage\|requires" || fail "the operate bundl
 got="$(ask "DRAIN NODE")"
 echo "$got" | grep -q "requires the operate bundle" || fail "the policy bundle drained the node: $got"
 
+# --- spec 201: a native connection - the passthrough scope's - sees the node's physical catalog as it is -------
+echo "SELECT acl_grant_admin('ops', 'passthrough') AS passthrough_granted;" >&3
+for _ in $(seq 1 50); do
+	grep -q "passthrough_granted" "$TMP/server.log" && break
+	sleep 0.1
+done
+export ACL_EXTRA_HEADERS="x-acl-statement-mode=native"
+for _ in $(seq 1 30); do
+	got="$(ask "SELECT count(*) AS n FROM memory.main.orders" "$OPS")"
+	echo "$got" | grep -q "'n': \[" && break
+	sleep 0.1
+done
+echo "$got" | grep -q "'n': \[[1-9]" || fail "a native connection's statement read a physical table: $got"
+got="$(ask "@catalogs" "$OPS")"
+echo "$got" | grep -q "'store'" || fail "a native connection's catalog RPC lists the node's databases: $got"
+unset ACL_EXTRA_HEADERS
+got="$(ask "@catalogs" "$OPS")"
+echo "$got" | grep -q "'store'" && fail "the same principal without the header saw the node's databases: $got"
+
 echo "SELECT acl_flight_stop('$URI');" >&3
-echo "PASS: an administrator read the platform catalog through the Flight door and changed the policy with a call and with the bare grammar, ad hoc and prepared, fetched or not; a non-admin saw no platform; view-as showed analyst's tree and no rows; an operate token drained and resumed the node"
+echo "PASS: an administrator read the platform catalog through the Flight door and changed the policy with a call and with the bare grammar, ad hoc and prepared, fetched or not; a non-admin saw no platform; view-as showed analyst's tree and no rows; an operate token drained and resumed the node; a native connection saw the physical catalog, the passthrough scope's alone"

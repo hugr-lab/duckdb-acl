@@ -713,6 +713,14 @@ bool IsPrincipalPrefixStatement(const SQLStatement &statement) {
 	return IsPrefixStatement(statement);
 }
 
+bool IsNativeStatement(const SQLStatement &statement) {
+	if (statement.type != StatementType::EXTENSION_STATEMENT) {
+		return false;
+	}
+	auto &extension = statement.Cast<ExtensionStatement>();
+	return extension.extension.plan_function == RefuseNativePlan && extension.parse_data;
+}
+
 unique_ptr<SQLStatement> TakeNativeStatement(SQLStatement &statement) {
 	if (statement.type != StatementType::EXTENSION_STATEMENT) {
 		return nullptr;
