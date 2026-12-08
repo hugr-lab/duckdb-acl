@@ -101,7 +101,14 @@ inline bool StreamBudget::Acquire(const std::function<bool(idx_t producing)> &ro
 	auto fits = [&]() {
 		return HeadLocked(std::chrono::steady_clock::now()) == ticket && (producing == 0 || !room || room(producing));
 	};
-	while (!fits()) {
+	// judged once per look: the room is what the producing statements hold, and one admitted just before may count
+	// its bytes after this look - a second look refused a statement that had fitted, its wait not over
+	bool admitted = false;
+	while (true) {
+		if (fits()) {
+			admitted = true;
+			break;
+		}
 		if (interrupted && interrupted()) {
 			was_interrupted = true;
 			break;
@@ -111,7 +118,7 @@ inline bool StreamBudget::Acquire(const std::function<bool(idx_t producing)> &ro
 		}
 		cv.wait_for(guard, std::chrono::milliseconds(100));
 	}
-	if (!fits()) {
+	if (!admitted) {
 		// leaving the line: whoever is its head now is served next
 		LeaveLocked(ticket);
 		if (!was_interrupted) {

@@ -225,6 +225,22 @@ int main(int argc, char *argv[]) {
 			      "the long waiter went first: " + (order.empty() ? std::string("none") : order[0]));
 		});
 
+		Scenario("a statement the room fitted is admitted, whatever the room says a moment later", [] {
+			// the room is the door's view of what the producing statements hold; one admitted just before may
+			// count its bytes after this statement was judged to fit. Judged once: a second look at a room that
+			// changed refused a statement that had fitted, its wait not over (the aging scenario's flake)
+			StreamBudget budget;
+			bool interrupted = false;
+			Check(budget.Acquire(nullptr, ms(0), nullptr, interrupted), "the first is admitted");
+			int asked = 0;
+			auto changes = [&asked](idx_t) {
+				return asked++ == 0;
+			};
+			Check(budget.Acquire(changes, ms(0), nullptr, interrupted), "the second fitted, so it is admitted");
+			Check(asked == 1, "and the room was asked once: " + std::to_string(asked));
+			Check(budget.Now().refused == 0, "nothing was refused");
+		});
+
 		// --- the door ------------------------------------------------------------------------------
 		auto quack_ext = std::string("build/release/extension/quack/quack.duckdb_extension");
 		auto httpfs_ext = std::string("build/release/extension/httpfs/httpfs.duckdb_extension");
