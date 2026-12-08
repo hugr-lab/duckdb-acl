@@ -80,6 +80,8 @@ bool IsPrincipalPrefixStatement(const SQLStatement &statement);
 unique_ptr<SQLStatement> TakeNativeStatement(SQLStatement &statement);
 //! spec 200 stage 4b: `ACL NATIVE` in front of `statement`, its own text `text` - what TakeNativeStatement takes out
 unique_ptr<SQLStatement> MakeNativeStatement(unique_ptr<SQLStatement> statement, string text);
+//! spec 201: whether `ACL NATIVE` stands in front of the statement (TakeNativeStatement would take one out)
+bool IsNativeStatement(const SQLStatement &statement);
 
 //! A marker's words as a client writes them: `TRACE`, `LINEAGE JOB`, ...
 const char *MarkerWords(GrammarPrefix::MarkerKind kind);

@@ -837,6 +837,25 @@ arrow::Status LineageOfCall(const flight::ServerCallContext &context, ClientCont
 	return arrow::Status::OK();
 }
 
+//! spec 201: the call's statement mode - `x-acl-statement-mode: native` (a native connection sends it on every call)
+//! makes each statement of the call that its client wrote no marker before NATIVE, and the catalog RPCs list the
+//! physical catalog; `data` or none leaves the call plain; any other value refuses it
+arrow::Status StatementModeOfCall(const flight::ServerCallContext &context, bool &native) {
+	native = false;
+	for (const auto &header : context.incoming_headers()) {
+		if (!StringUtil::CIEquals(string(header.first), "x-acl-statement-mode")) {
+			continue;
+		}
+		auto mode = StringUtil::Lower(string(header.second));
+		if (mode == "native") {
+			native = true;
+		} else if (mode != "data") {
+			return arrow::Status::Invalid("acl: x-acl-statement-mode is data or native");
+		}
+	}
+	return arrow::Status::OK();
+}
+
 string TokenFromHeaders(const flight::ServerCallContext &context) {
 	for (const auto &header : context.incoming_headers()) {
 		if (!StringUtil::CIEquals(string(header.first), AUTH_HEADER)) {
@@ -2731,6 +2750,7 @@ public:
 		result.call.traceparent = traceparent;
 		ARROW_RETURN_NOT_OK(LineageOfCall(context, *conn.con->context, result.call.lineage_parent,
 		                                  result.call.lineage_root, result.call.lineage_job));
+		ARROW_RETURN_NOT_OK(StatementModeOfCall(context, result.call.native));
 		if (!state->store->SessionUse(handle)) {
 			return arrow::Status::Invalid("acl: this session is no longer usable - reconnect");
 		}
@@ -2998,6 +3018,7 @@ public:
 			    auto conn = state->ConnFor(handle);
 			    auto execution = state->LockForStatement(*conn);
 			    TempScanScope temp_scan(conn->con->context.get());
+			    acl::BoundCallScope mode(*conn->con->context, CallMode(context));
 			    ARROW_ASSIGN_OR_RAISE(auto tables,
 			                          RunCatalogQuery(*state->store, *conn->con, handle,
 			                                          BuildCatalogListing(CatalogListing::DESCRIBED_TABLES, filter)));
@@ -3149,6 +3170,7 @@ private:
 			    auto conn = state->ConnFor(handle);
 			    auto execution = state->LockForStatement(*conn);
 			    TempScanScope temp_scan(conn->con->context.get());
+			    acl::BoundCallScope mode(*conn->con->context, CallMode(context));
 			    ARROW_ASSIGN_OR_RAISE(auto rows, RunCatalogQuery(*state->store, *conn->con, handle, query));
 			    return BatchFrom(schema, *rows, nullptr);
 		    });
@@ -3244,6 +3266,7 @@ private:
 					}
 				}
 				ARROW_RETURN_NOT_OK(declared);
+				ARROW_RETURN_NOT_OK(DeclaredNative(context, handle));
 				auto answer = body(handle);
 				// spec 135: what the call left the session holding goes out with this very response
 				SendState(context, handle);
@@ -3252,6 +3275,7 @@ private:
 			SessionScope scope(*state, handle);
 			state->store->SessionMarkPerCall(handle);
 			ARROW_RETURN_NOT_OK(DeclaredViewAs(context, handle));
+			ARROW_RETURN_NOT_OK(DeclaredNative(context, handle));
 			return body(handle);
 		} catch (std::exception &ex) {
 			if (moving.conn && !moving.done) {
@@ -3538,6 +3562,36 @@ private:
 			state->store->SessionViewAs(ref.id, role);
 		}
 		return arrow::Status::OK();
+	}
+
+	//! spec 201: a connection that sees the node's physical catalog as it is says so on every call
+	//! (`x-acl-statement-mode: native`, what the JDBC driver's acl.mode=native sends) - judged on every call, so the
+	//! connect of a principal without passthrough is refused, and one that lost it is refused at its next call
+	arrow::Status DeclaredNative(const flight::ServerCallContext &context, const string &handle) {
+		bool native = false;
+		ARROW_RETURN_NOT_OK(StatementModeOfCall(context, native));
+		if (!native) {
+			return arrow::Status::OK();
+		}
+		Principal principal;
+		string reason;
+		if (!state->store->SessionPrincipal(handle, principal, reason)) {
+			return arrow::Status::UnknownError("acl: authentication failed");
+		}
+		if (!state->store->AdminRightsOf(principal).passthrough) {
+			state->store->AuditSessionRefused("flight", handle, "native", "x-acl-statement-mode refused");
+			return arrow::Status::Invalid("acl: x-acl-statement-mode: native needs the passthrough scope - a native "
+			                              "connection sees the node's physical catalog as it is");
+		}
+		return arrow::Status::OK();
+	}
+
+	//! spec 201: the door's own listing on a session runs in the call's mode - the physical catalog on a native
+	//! connection
+	static acl::BoundCall CallMode(const flight::ServerCallContext &context) {
+		acl::BoundCall call;
+		(void)StatementModeOfCall(context, call.native); // judged by DeclaredNative before the call ran
+		return call;
 	}
 
 	//! The caller's session (spec 050): the client's connection, identified by the cookie our

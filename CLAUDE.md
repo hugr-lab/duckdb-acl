@@ -471,6 +471,11 @@ decided CREATE in a one-part MultiStatement (its `info->sql` without the head), 
 refuses a text the tokenizer refuses (`RequireTokenizes`); `ATTACH … LINEAGE` a rule (a MultiStatement with
 `acl_lineage_source`); the drain fence and the profile boundary in `DecideTopStatement`. Tests `acl_bind_role.test`,
 `acl_prefix_grammar.test`, `acl_override_setting.test`, `test_acl_ingest_prefix.cpp`, the door e2e.
+**Spec 201 - a native connection**: `x-acl-statement-mode: native` on a Flight connection's calls (`StatementModeOfCall`;
+the JDBC driver's `acl.mode=native`) - judged per call by `DeclaredNative` (passthrough, else the call and so the connect
+refused); every statement its client wrote no marker before becomes `ACL NATIVE` (`NativeByMode` in
+`DecideBoundStatement` -> `MakeNativeStatement`), its USE too, a management statement stays one; the catalog RPCs list
+in the call's mode (`CallMode`). Tests `test_acl_statement_mode.cpp`, `admin.sh`.
 **Spec 192 - native users**: a user the node checks itself - a secret of type `acl_user` (`acl_users.{hpp,cpp}`: the
 login, an argon2id verifier - OpenSSL's, never the password -, a random key, the roles and claims a token would carry)
 in the secrets service, or a standalone node's `local_file`. `CREATE USER <login> PASSWORD | VERIFIER '…' [ROLES (…)]
