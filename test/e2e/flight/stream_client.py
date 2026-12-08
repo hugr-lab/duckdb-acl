@@ -141,6 +141,20 @@ def main():
                 print({"held": held, "more": more, "error": "the stream did not end"})
             except Exception as ex:  # noqa: BLE001
                 print({"held": held, "more": more, "error": str(ex)})
+        elif mode == "reading":
+            # read without a pause until the stream ends or fails: the server serializes a batch after
+            # another while its process exits (stream.sh's exit scenario)
+            reader = open_stream(arg)
+            rows = reader.read_chunk().data.num_rows
+            sys.stdout.write("reading\n")
+            sys.stdout.flush()
+            try:
+                while True:
+                    rows += reader.read_chunk().data.num_rows
+            except StopIteration:
+                print({"rows": rows})
+            except Exception as ex:  # noqa: BLE001
+                print({"rows": rows, "error": str(ex)})
         elif mode == "supersede":
             # a session is a connection from the SECOND call on (spec 050: the cookie arrives with the
             # first answer): warm up, so the stream and the probe below share one connection
