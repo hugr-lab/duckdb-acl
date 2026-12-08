@@ -111,4 +111,5 @@ asked for, one batch serialized).
 
 Tests: `stream.sh`'s exit scenario adds a client reading the 200M-row result as fast as it can (`stream_client.py
 reading`) beside the one holding its stream, so a DoGet serializes batches while the process exits. The loop on the
-runner, under load: without the change RESULT_WITHOUT, with it RESULT_WITH.
+runner, under load (`stress-ng` on every core two runs in three): without the change 6 of 30 runs crashed at exit, with the
+manager alone made early 1 of 60 (the null buffer's site), with both 0 of 90.
