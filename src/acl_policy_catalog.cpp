@@ -202,7 +202,25 @@ int64_t CatalogBackend::CheckIntervalMs() {
 	return 1000;
 }
 
+int64_t CatalogBackend::CacheTtlMs() {
+	auto seconds = SettingInt64("acl_policy_cache_ttl", 300);
+	return seconds <= 0 ? -1 : seconds * 1000;
+}
+
+void CatalogBackend::SweepCaches() {
+	auto db = Db();
+	if (!db) {
+		return;
+	}
+	auto &cache = db->GetObjectCache();
+	if (auto registry = cache.Get<PoolCacheRegistry>(PoolCacheRegistry::ObjectType())) {
+		// once a minute - or once a TTL, when that is shorter
+		registry->Sweep(cache, 60 * 1000, [&]() { return CacheTtlMs(); });
+	}
+}
+
 void CatalogBackend::EnsureFresh() {
+	SweepCaches(); // spec 203: at most once a minute - a resolution is what every node does
 	{
 		lock_guard<mutex> guard(lock);
 		auto now = std::chrono::steady_clock::now();
@@ -253,12 +271,7 @@ void CatalogBackend::EnsureFresh() {
 		version = current;
 		cache_epoch = NewCacheEpoch(); // spec 189: the object cache's entries of the old version are never read again
 		function_model.reset();
-		claims_cache.clear();
-		claims_loaded.clear();
 		identity_model.reset();
-		rights_cache.clear();
-		known_roles_cache.clear();
-		session_scripts_cache.clear();
 		fn_grants.clear();
 		fn_grants_loaded.clear();
 	}
@@ -1999,13 +2012,16 @@ shared_ptr<const FunctionCategoryModel> CatalogBackend::FunctionModel() {
 
 void CatalogBackend::LoadRoleClaims(Principal &principal) {
 	EnsureFresh();
+	// spec 203: a role's default claims are an entry of the object cache (`acl_role_claims`), per policy version
+	using Claims = case_insensitive_map_t<string>;
+	std::map<string, shared_ptr<const Claims>> kept;
 	vector<string> missing;
-	{
-		lock_guard<mutex> guard(lock);
-		for (auto &role : principal.roles) {
-			if (!claims_loaded.count(role)) {
-				missing.push_back(role);
-			}
+	uint64_t epoch = 0;
+	for (auto &role : principal.roles) {
+		if (auto entry = Kept<Claims>("acl_role_claims", CacheKey(role, epoch))) {
+			kept[role] = entry;
+		} else {
+			missing.push_back(role);
 		}
 	}
 	if (function_mode && !HasSlot("role_claims")) {
@@ -2017,23 +2033,46 @@ void CatalogBackend::LoadRoleClaims(Principal &principal) {
 		                            : Query("SELECT \"role\", \"claim\", \"value\" FROM " + Tbl("role_claims") +
 		                                    " WHERE \"role\" IN (" + LitList(missing) + ")");
 		ResultRows result_rows(*result);
-		lock_guard<mutex> guard(lock);
+		std::map<string, Claims> read;
 		for (auto &role : missing) {
-			claims_loaded.insert(role);
-			claims_cache[role];
+			read[role];
 		}
 		for (idx_t row = 0; row < result->RowCount(); row++) {
-			claims_cache[result_rows.GetValue(0, row).ToString()][result_rows.GetValue(1, row).ToString()] =
-			    result_rows.GetValue(2, row).ToString();
+			auto role = result_rows.GetValue(0, row).ToString();
+			auto target = read.find(role);
+			if (target == read.end() && function_mode) {
+				// a driver answers in its own spelling (spec 008)
+				for (auto it = read.begin(); it != read.end(); ++it) {
+					if (StringUtil::CIEquals(it->first, role)) {
+						target = it;
+						break;
+					}
+				}
+			}
+			if (target != read.end()) {
+				target->second[result_rows.GetValue(1, row).ToString()] = result_rows.GetValue(2, row).ToString();
+			}
+		}
+		for (auto &entry : read) {
+			idx_t bytes = sizeof(Claims) + TextBytes(entry.first);
+			for (auto &claim : entry.second) {
+				bytes += TextBytes(claim.first) + TextBytes(claim.second) + 32;
+			}
+			auto value = make_shared_ptr<const Claims>(std::move(entry.second));
+			uint64_t read_at;
+			auto key = CacheKey(entry.first, read_at);
+			if (read_at == epoch) {
+				Keep("acl_role_claims", key, read_at, value, bytes);
+			}
+			kept[entry.first] = std::move(value);
 		}
 	}
-	lock_guard<mutex> guard(lock);
 	for (auto &role : principal.roles) {
-		auto entry = claims_cache.find(role);
-		if (entry == claims_cache.end()) {
+		auto entry = kept.find(role);
+		if (entry == kept.end()) {
 			continue;
 		}
-		for (auto &claim : entry->second) {
+		for (auto &claim : *entry->second) {
 			if (!principal.claims.count(claim.first)) { // explicit claims win over role defaults
 				principal.claims[claim.first] = claim.second;
 			}
@@ -2172,25 +2211,28 @@ void CatalogBackend::LoadRights(const Principal &principal, RightsRows &out) {
 		return;
 	}
 	EnsureFresh();
-	auto key = RoleSig(principal);
-	int64_t read_at; // spec 147 review: what is computed across a version change is answered, not kept
-	{
-		lock_guard<mutex> guard(lock);
-		read_at = version;
-		auto entry = rights_cache.find(key);
-		if (entry != rights_cache.end()) {
-			out = entry->second;
-			return;
-		}
+	// spec 203: an entry of the object cache (`acl_rights`); spec 147 review: what is computed across a version change
+	// is answered, not kept (Keep checks the epoch)
+	uint64_t read_at;
+	auto key = CacheKey(RoleSig(principal), read_at);
+	if (auto kept = Kept<RightsRows>("acl_rights", key)) {
+		out = *kept;
+		return;
 	}
 	ManageCatalogs(principal, out.catalogs);
 	AdminScopes(principal, out.scopes);
 	PlatformGrants(principal, out.platform);
-	lock_guard<mutex> guard(lock);
-	if (version == read_at) {
-		ClearIfOversized(rights_cache);
-		rights_cache[key] = out;
+	idx_t bytes = sizeof(RightsRows) + TextBytes(key);
+	for (auto &catalog : out.catalogs) {
+		bytes += TextBytes(catalog) + 32;
 	}
+	for (auto &scope : out.scopes) {
+		bytes += TextBytes(scope.first) + TextBytes(scope.second);
+	}
+	for (auto &grant : out.platform) {
+		bytes += TextBytes(grant.first) + 8;
+	}
+	Keep("acl_rights", key, read_at, make_shared_ptr<const RightsRows>(out), bytes);
 }
 
 void CatalogBackend::PlatformGrants(const Principal &principal, vector<std::pair<string, bool>> &out) {
@@ -2265,19 +2307,17 @@ void CatalogBackend::KnownRoles(const vector<string> &values, case_insensitive_s
 		return;
 	}
 	EnsureFresh();
-	// spec 147: answered per policy version - a gateway statement asks for every role its token claims
+	// spec 147: answered per policy version - a gateway statement asks for every role its token claims; spec 203: an
+	// entry of the object cache each (`acl_known_role`, exact: roles compare exactly)
 	vector<string> missing;
-	int64_t read_at; // an answer computed across a version change is not kept
-	{
-		lock_guard<mutex> guard(lock);
-		read_at = version;
-		for (auto &value : values) {
-			auto entry = known_roles_cache.find(value);
-			if (entry == known_roles_cache.end()) {
-				missing.push_back(value);
-			} else if (entry->second) {
+	uint64_t read_at = 0; // an answer computed across a version change is not kept (Keep checks the epoch)
+	for (auto &value : values) {
+		if (auto kept = Kept<bool>("acl_known_role", CacheKey(value, read_at))) {
+			if (*kept) {
 				known_roles.insert(value);
 			}
+		} else {
+			missing.push_back(value);
 		}
 	}
 	if (missing.empty()) {
@@ -2299,15 +2339,12 @@ void CatalogBackend::KnownRoles(const vector<string> &values, case_insensitive_s
 			found.insert(known_rows.GetValue(0, row).ToString());
 		}
 	}
-	lock_guard<mutex> guard(lock);
-	bool keep = version == read_at;
-	if (keep) {
-		ClearIfOversized(known_roles_cache);
-	}
 	for (auto &value : missing) {
 		bool known = function_mode ? found_by_driver.count(value) > 0 : found.count(value) > 0;
-		if (keep) {
-			known_roles_cache[value] = known;
+		uint64_t epoch;
+		auto key = CacheKey(value, epoch);
+		if (epoch == read_at) {
+			Keep("acl_known_role", key, epoch, make_shared_ptr<const bool>(known), TextBytes(key) + 64);
 		}
 		if (known) {
 			known_roles.insert(value);
@@ -2799,14 +2836,11 @@ vector<SessionScript> CatalogBackend::SessionScripts(const vector<string> &roles
 		key += std::to_string(role.size()) + ":" + role + ";";
 	}
 	key += "\x1f" + group;
-	int64_t read_at;
-	{
-		lock_guard<mutex> guard(lock);
-		read_at = version;
-		auto entry = session_scripts_cache.find(key);
-		if (entry != session_scripts_cache.end()) {
-			return entry->second;
-		}
+	// spec 203: an entry of the object cache (`acl_session_scripts`), per policy version
+	uint64_t read_at;
+	auto cache_key = CacheKey(key, read_at);
+	if (auto kept = Kept<vector<SessionScript>>("acl_session_scripts", cache_key)) {
+		return *kept;
 	}
 	// ONE read: the group's, the roles', the roles' grants of the group - ordered here, by layer then role name
 	string role_list = sorted.empty() ? string() : LitList(sorted);
@@ -2846,11 +2880,11 @@ vector<SessionScript> CatalogBackend::SessionScripts(const vector<string> &roles
 			return a.role < b.role;
 		});
 	}
-	lock_guard<mutex> guard(lock);
-	if (version == read_at) {
-		ClearIfOversized(session_scripts_cache);
-		session_scripts_cache[key] = out;
+	idx_t bytes = sizeof(vector<SessionScript>) + TextBytes(cache_key);
+	for (auto &script : out) {
+		bytes += sizeof(SessionScript) + TextBytes(script.sql) + TextBytes(script.role) + TextBytes(script.group);
 	}
+	Keep("acl_session_scripts", cache_key, read_at, make_shared_ptr<const vector<SessionScript>>(out), bytes);
 	return out;
 }
 

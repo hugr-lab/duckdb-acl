@@ -133,7 +133,8 @@ CallableFunctions(PolicyStore &store, acl_detail::CatalogBackend *catalog, const
 	catalog->EnsureFresh();
 	uint64_t read_at;
 	auto cache_key = catalog->CacheKey(catalog->RoleSig(principal), read_at);
-	if (auto kept = catalog->Kept<Callable>("acl_callable", cache_key)) {
+	// spec 203: from the node's duckdb_functions() - an extension loaded adds some: built again past the TTL
+	if (auto kept = catalog->Kept<Callable>("acl_callable", cache_key, catalog->CacheTtlMs())) {
 		return *kept;
 	}
 	auto db = store.instance.lock();

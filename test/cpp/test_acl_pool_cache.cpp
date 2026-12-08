@@ -2,11 +2,16 @@
 // policy, the parsed templates, a description, the callable functions) weighs into the buffer pool's OBJECT_CACHE
 // tag, the pool's eviction (EvictToMemoryLimit, here asked directly) drops it, and a dropped entry is computed again -
 // the answer the same. A policy change is never answered from the old version's entries, and one role set's entry is
-// never another's.
+// never another's. Spec 203: a role set's rights are entries too (no map of ours outside the pool); an entry is not
+// answered past a TTL its reader asks for; one nobody read for the TTL is deleted by the sweep, and the registry of
+// keys forgets what the pool evicted.
 
+#include "acl_pool_cache.hpp"
 #include "acl_test_util.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/storage/object_cache.hpp"
+
+#include <thread>
 
 using namespace duckdb;
 using acl_test::Check;
@@ -93,6 +98,44 @@ int main() {
 			Check(Rows(con, "ACL ROLE \"clerk\" SELECT id FROM orders ORDER BY id") == "3 ; 4",
 			      "the clerk reads its own rows, not the analyst's kept policy");
 			Check(Rows(con, read) == "0|0 ; 1|10 ; 2|20", "and the analyst still its");
+		});
+
+		Scenario("a role set's rights are an entry of the object cache (spec 203)", [&]() {
+			object_cache.EvictToReduceMemory(NumericLimits<idx_t>::Maximum());
+			// an administration statement asks for the principal's rights
+			Rows(con, "ACL ROLE \"analyst\" SELECT count(*) FROM duckdb_tables()");
+			Check(object_cache.GetCurrentMemory() > 0, "what the statement resolved is weighed into the pool");
+		});
+
+		// the helpers on an object cache of the test's own, over the instance's pool: every acl object below is made
+		// and read by this binary's code (an object the library made is the library's layout)
+		ObjectCache own(db.instance->GetBufferPool());
+		auto registry = own.GetOrCreate<acl::PoolCacheRegistry>(acl::PoolCacheRegistry::ObjectType());
+
+		Scenario("an entry is not answered past the TTL its reader asks for (spec 203)", [&]() {
+			acl::PoolCachePut<int>(own, "acl_test_ttl", "k", make_shared_ptr<const int>(7), 64);
+			Check(acl::PoolCacheGet<int>(own, "acl_test_ttl", "k", 10000) != nullptr, "young: answered");
+			std::this_thread::sleep_for(std::chrono::milliseconds(30));
+			Check(acl::PoolCacheGet<int>(own, "acl_test_ttl", "k", 10) == nullptr,
+			      "older than the TTL asked: built again by the reader");
+			Check(acl::PoolCacheGet<int>(own, "acl_test_ttl", "k") != nullptr,
+			      "a reader that asks for no TTL still has it (the version bounds it)");
+		});
+
+		Scenario("an entry nobody read for the TTL is deleted by the sweep; the registry forgets the evicted", [&]() {
+			acl::PoolCachePut<int>(own, "acl_test_idle", "read", make_shared_ptr<const int>(1), 64);
+			acl::PoolCachePut<int>(own, "acl_test_idle", "unread", make_shared_ptr<const int>(2), 64);
+			registry->Sweep(own, 0, []() { return int64_t(0); }); // a sweep with no TTL deletes nothing
+			Check(acl::PoolCacheGet<int>(own, "acl_test_idle", "unread") != nullptr, "no TTL: kept");
+			std::this_thread::sleep_for(std::chrono::milliseconds(60));
+			acl::PoolCacheGet<int>(own, "acl_test_idle", "read"); // read: young again
+			auto deleted = registry->Sweep(own, 0, []() { return int64_t(40); });
+			Check(deleted >= 1, "the sweep deleted what nobody read for the TTL: " + std::to_string(deleted));
+			Check(acl::PoolCacheGet<int>(own, "acl_test_idle", "unread") == nullptr, "the unread one is gone");
+			Check(acl::PoolCacheGet<int>(own, "acl_test_idle", "read") != nullptr, "the read one stays");
+			own.EvictToReduceMemory(NumericLimits<idx_t>::Maximum());
+			registry->Sweep(own, 0, []() { return int64_t(0); });
+			Check(registry->Count() == 0, "evicted by the pool: forgotten by the registry");
 		});
 
 		Scenario("a policy change is not answered from the old version's entries", [&]() {

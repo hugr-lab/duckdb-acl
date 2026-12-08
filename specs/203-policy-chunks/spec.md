@@ -1,6 +1,6 @@
 # Spec 203: a role set resolved from cached policy chunks, and acl's memory in the pool, measured
 
-- **Status**: draft
+- **Status**: accepted (the owner, 2026-12-08); phase 1 implemented
 - **Date**: 2026-12-08
 - **Author**: hugr lab (the owner, 2026-12-08: "keep them as duckdb chunks (tables) in the cache, already built, so
   they can be selected directly with duckdb's vectorized operations; the memory for 2,000 roles is acceptable, but it
@@ -60,26 +60,28 @@ only what its statements touch.
 
 ### TTL: what the policy does not say
 
-A version is the policy's: it says nothing about the sources. A grant on a catalog or a schema - above all over a live
-schema alias - names no table and no column; what it covers is whatever the source holds, and the source gains a table,
-adds or drops a column without any policy write. So an entry carries the time it was built and the time it was last used,
-and `acl_policy_cache_ttl` (GLOBAL, seconds; default 300, 0 = none) bounds both:
+A version is the policy's: it says nothing about the sources or the node. A grant on a catalog or a schema - above all
+over a live schema alias - names no table and no column; what it covers is whatever the source holds, and the source
+gains a table or changes a column without any policy write. What that means for each kind of entry:
 
-- **An entry that reads the source** - a live alias's object (its existence, its columns, its types), what a catalog or
-  schema grant covers among the source's names, a listing's physical facts - is built again once it is older than the
-  TTL, used or not. A declared object's own facts (probed where written, spec 099) follow the version alone.
-- **Masks and column tests over a live object's columns** are such entries too. A grant's `COLUMNS` test (`a, b` /
-  `* EXCLUDE (…)`) and its `MASK` (stored cast to the column's type where written, spec 158) are applied to the
-  columns the source has: a column dropped, renamed or retyped, or a new one (`ssn_backup` beside a masked `ssn` -
-  security.md's "a grant on the source's future"), changes what the role reads. A rebuild applies them to what the
-  source has now, and a mask that no longer binds over its column refuses the read (spec 038: an unapplied mask is an
-  error, never a skipped protection) - never the cached shape served past the TTL.
-- **An entry nobody used for the TTL** is dropped, whatever it reads: a node keeps what its statements use now, not what
-  one statement touched once. The drop rides the minute's sweep the sessions already have (`SessionOpen`'s pass, spec 044);
-  the pool's pressure evicts earlier.
+- **A read's columns, masks and column tests are never cached.** The rewrite puts them into the statement -
+  `SELECT COLUMNS(lambda …) FROM (SELECT * REPLACE (<masks>) FROM <read>)` over a live object (spec 158) - and duckdb
+  applies them to the source's columns as it binds that statement: a column the source gains (`ssn_backup` beside a
+  masked `ssn` - security.md's "a grant on the source's future") or loses is seen at once, by every statement.
+  A mask stored cast to the column's type where the grant was written is policy, not cache: its drift from the source
+  is `acl_check_catalog`'s `types_incompatible` (spec 099), not a TTL's.
+- **What is kept and reads the source or the node** - `acl_description` (an object's comments and tags for the Arrow
+  schema, spec 143: today a fixed ten minutes) and `acl_callable` (a role set's callable functions, from the node's
+  `duckdb_functions()` - an extension loaded adds some) - carries the time it was built, and is built again once older
+  than `acl_policy_cache_ttl` (GLOBAL, seconds; default 300, 0 = the version alone bounds it), used or not.
+- **An entry nobody used for the TTL is dropped**, whatever it reads: a node keeps what its statements use now. A
+  registry of the keys acl put into the object cache (weak references, in the instance's object cache itself - spec
+  191) is swept at most once a minute from the freshness check every resolution makes; the pool's pressure evicts
+  earlier, as it does now.
+- **The chunks of phase 2 hold the policy alone**: no source fact is read on a query's path (spec 065), so they follow
+  the version, and the idle rule.
 
-`acl_check_catalog` and ANALYZE stay the operator's way to see and fix a drift at once; the TTL only bounds how long a
-node may serve from what it read before.
+`acl_check_catalog` and ANALYZE stay the operator's way to see and fix a drift at once.
 
 ### A role set answered from the chunks
 
@@ -99,15 +101,44 @@ The function-driver source (spec 008) keeps its SQL path: its slots are callback
 
 ### The audit's floors
 
-`union_floor` and `unreadable_floor` keep a minute's stamp per key: an entry older than its minute is dropped when a key
-is inserted, the map is bounded (4,096 keys; past it the oldest go), and its bytes are counted with `PoolHeld`
-(`EXTENSION`).
+`union_floor` and `unreadable_floor` are bounded already (4,096 keys, then cleared): at most a few hundred KB. Left as
+they are.
 
 ### Equivalence
 
 The SQL path stays, as the reference, for one release: an environment variable read at load (`ACL_RESOLVER_COMPARE=1`,
 never a SQL setting) makes every resolution run both and fail on a difference; a CI job runs the whole suite with it.
 Then the SQL path goes.
+
+## Phase 1, built (2026-12-08)
+
+- **The keys and their ages.** An entry of acl's in the object cache (`PoolCacheEntryBase`, acl_pool_cache.hpp) carries
+  when it was built and when it was last read; `PoolCacheGet(…, max_age_ms)` does not answer one built longer ago
+  (the reader builds it again under the same key). `PoolCacheRegistry` - itself an entry of the instance's object cache,
+  never evicted, its bytes counted under `OBJECT_CACHE` (`PoolHeld` takes a tag now) - keeps every key acl put with a
+  weak reference; `CatalogBackend::SweepCaches`, from `EnsureFresh`, at most once a minute (once a TTL when that is
+  shorter), forgets what the pool evicted and deletes what nobody read for the TTL.
+- **The TTL** - `acl_policy_cache_ttl` (GLOBAL, 300 s, 0 = none): `acl_description` (it was a fixed ten minutes) and
+  `acl_callable` are read with it.
+- **No map of ours outside the pool**: a role set's rights (`acl_rights`), whether a role is known (`acl_known_role`),
+  a role's default claims (`acl_role_claims` - exact, as roles compare; a driver's spelling matched case-insensitively,
+  spec 008) and a role set's session scripts (`acl_session_scripts`) are entries with a weight, keyed by the epoch.
+- **The bench** (`test/bench/catalog_scale.py`, its memory section) - the process's RSS at its end, `duckdb_memory()`
+  by tag:
+
+  | | per statement | RSS at the end | the pool |
+  |---|---|---|---|
+  | 8,000 distinct tables, native | 0.11 ms | 330 MiB | `BASE_TABLE` 35 MiB |
+  | 8,000 distinct tables, 1 role | 9.4 ms | 2,445 MiB | `BASE_TABLE` 2,038, `OBJECT_CACHE` 22, `EXTENSION` 10 MiB |
+  | the same, `memory_limit = 600MB` | 9.5 ms | 984 MiB | `BASE_TABLE` 531, `OBJECT_CACHE` 22, `EXTENSION` 10 MiB |
+  | 1,000 distinct role sets, one table | 14.5 ms | 401 MiB | `OBJECT_CACHE` 3 MiB |
+  | 2,000 distinct role sets, one table | 15.0 ms | 417 MiB | `OBJECT_CACHE` 5 MiB |
+
+  `BASE_TABLE` is duckdb's block cache of the tables a row filter scans (a native `count(*)` answers from statistics).
+  What stays outside the pool - ~16 KB a new role set, ~90 MiB over 8,000 objects - is not acl's data: a heap diff
+  (macOS `heap`, 250 vs 2,000 role sets) puts it in duckdb's `BlockMemory` records, ~40 a new role set, left by the
+  temporary blocks of the resolver's SQL until the buffer pool purges them. Phase 2 runs no SQL per role set, so they
+  go with it.
 
 ## Enforcement & security
 
@@ -125,11 +156,11 @@ absent from the query. The comparison mode proves it on the whole suite before t
 - The suite under `ACL_RESOLVER_COMPARE=1` (CI).
 - A C++ test: chunks built lazily (an untouched object has none), evicted under a small `memory_limit` and rebuilt, a
   policy write starting a new epoch; the floors bounded.
-- The TTL: a live alias's source gains a column - seen after the TTL without a policy write, not before; an entry unused
-  for the TTL is gone after the sweep; `0` keeps the version as the only bound.
-- Masks under the TTL: a masked column of a live object retyped in the source so the mask no longer binds - refused after
-  the TTL, never read through the old cast; a column an `EXCLUDE` test hides dropped and re-added under another name -
-  the new one shown or hidden by the test as it reads now.
+- The TTL: an object's description built again after the TTL (a comment changed in the source is seen then, not
+  before); a role set's callable functions see a function an extension added after the TTL; an entry unused for the
+  TTL is gone after the sweep; `0` keeps the version as the only bound.
+- Masks and column tests stay current with no cache: a live object's source gains a column - a masked read and an
+  `EXCLUDE` test see it at the next statement (pinned, so a future cache does not take it away).
 
 ## Alternatives considered
 
@@ -140,8 +171,7 @@ absent from the query. The comparison mode proves it on the whole suite before t
 
 ## Phases
 
-1. The memory accounting of what exists - the per-role-set maps as `ObjectCache` entries with a weight, the floors
-   bounded and counted, the TTL on the entries that read the source - and the bench's memory section. Small; measured
-   before and after.
+1. The memory accounting of what exists - the per-role-set maps as `ObjectCache` entries with a weight, the TTL on
+   the entries that read the source or the node, the idle sweep - and the bench's memory section. Built.
 2. The chunks and the C++ assembly for `LookupRelation` / `ResolveFunction`, with the comparison mode.
 3. `LookupSchemaAlias` and the small reads; the SQL path removed after a release under the comparison job.

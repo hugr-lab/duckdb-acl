@@ -65,3 +65,15 @@ refresh chain (`RefreshChain`, never weighed, so never evicted; the device flow'
 client secret is granted every time, so the IdP judges it) are entries of the instance's `ObjectCache`. What stays
 process-wide is code and ports: the registrations of linked modules (platform views / functions, management rules,
 never-callable prefixes, admin scopes), the doors' registry by URI, the epoch counter (ids only).
+
+**Spec 203 - acl's memory in the pool, measured** (phase 1 built; phase 2 - a role set answered from lazily built
+policy chunks, no SQL per role set - to come): every cache of acl's is an `ObjectCache` entry with a weight - a role
+set's rights (`acl_rights`), known roles (`acl_known_role`), a role's default claims (`acl_role_claims`) and session
+scripts (`acl_session_scripts`) joined the others; an entry carries its build and last-read times
+(`PoolCacheEntryBase`); `acl_policy_cache_ttl` (GLOBAL, 300 s, 0 = none) bounds what reads the source or the node
+(`acl_description`, `acl_callable` - `Kept(…, CacheTtlMs())`) and how long any entry may go unread: the
+`PoolCacheRegistry` (an entry of the instance's object cache, never evicted, counted under `OBJECT_CACHE` - `PoolHeld`
+takes a tag) is swept from `EnsureFresh` at most once a minute (once a TTL when shorter). A read's columns, masks and
+column tests are never cached (they ride in the statement). The bench's memory section (`catalog_scale.py`): what stays
+outside the pool is duckdb's `BlockMemory` records left by the resolver's SQL per new role set. Test
+`test_acl_pool_cache.cpp` (the helpers on an object cache of the test's own - an object the library made is its layout).

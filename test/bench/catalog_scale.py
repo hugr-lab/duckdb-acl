@@ -144,6 +144,49 @@ class Bench:
         size = os.path.getsize(self.policy)
         print(f"policy catalog file: {mib(size)}")
 
+    # -- memory (spec 203) ---------------------------------------------------------------------------------------------
+    def memory(self):
+        """What the node holds after many distinct objects or role sets, in the process that read them: duckdb_memory()
+        by tag and the process's RSS at its end (not its peak) - with no limit and under --memory-limit."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("idp", os.path.join(REPO, "test/scripts/idp_fixtures.py"))
+        idp = importlib.util.module_from_spec(spec)
+        cwd = os.getcwd()
+        os.chdir(REPO)
+        spec.loader.exec_module(idp)
+        os.chdir(cwd)
+
+        def mint(roles, sub):
+            return idp.sign({"alg": "RS256", "typ": "JWT", "kid": "test-key"},
+                            {"iss": "test/idp/rs", "aud": "api://acl-test", "exp": 4102444800, "sub": sub,
+                             "roles": roles})
+
+        tail = ("SELECT 'MEM', tag, memory_usage_bytes // 1048576 FROM duckdb_memory() "
+                "WHERE memory_usage_bytes >= 1048576 ORDER BY 3 DESC;\n.shell ps -o rss= -p $PPID\n")
+
+        def measure(label, body, n, limit=None):
+            head = self.head() + (f"SET memory_limit = '{limit}';\n" if limit else "")
+            wall, rss, out, errors = run(head + body + tail)
+            base_wall = statistics.median([run(head + "SELECT 1;\n")[0] for _ in range(2)])
+            tags = ", ".join(f"{t} {m} MiB" for _, t, m in re.findall(r"^(MEM),([A-Z_]+),(\d+)$", out, re.M))
+            now = [int(x) // 1024 for x in re.findall(r"^\s*(\d{4,})\s*$", out, re.M)]
+            print(f"  {label}: {(wall - base_wall) * 1000 / n:6.2f} ms a statement, RSS at the end "
+                  f"{now[-1] if now else '?'} MiB (peak {mib(rss)}); {tags}" + (f"  ERRORS {errors[:2]}" if errors else ""))
+
+        n = min(self.a.memory_tables, self.a.tables)
+        print(f"\nmemory (spec 203): one process each, duckdb_memory() and its RSS at the end")
+        tok = mint(["r0000"], "mem")
+        native = "".join(f"SELECT count(*) FROM phys.main.t{i:05d};\n" for i in range(n))
+        acl = "".join(f"ACL TOKEN '{tok}' SELECT count(*) FROM {self.table(i)};\n" for i in range(n))
+        measure(f"{n} distinct tables, native", native, n)
+        measure(f"{n} distinct tables, 1 role", acl, n)
+        measure(f"{n} distinct tables, 1 role, memory_limit {self.a.memory_limit}", acl, n, self.a.memory_limit)
+        for m in [int(x) for x in self.a.role_sets.split(",")]:
+            toks = [mint([f"r{j % self.a.roles:04d}", f"r{(j // self.a.roles + j + 1) % self.a.roles:04d}"], f"p{j}")
+                    for j in range(m)]
+            body = "".join(f"ACL TOKEN '{t}' SELECT count(*) FROM {self.table(1)};\n" for t in toks)
+            measure(f"{m} distinct role sets, one table", body, m)
+
     # -- a principal --------------------------------------------------------------------------------------------------
     def token(self, k):
         payload = {"iss": "test/idp/rs", "aud": "api://acl-test", "exp": 4102444800, "sub": f"bench{k}",
@@ -260,14 +303,20 @@ def main():
     p.add_argument("--rebuild", action="store_true")
     p.add_argument("--skip-build", action="store_true")
     p.add_argument("--listing-timeout", type=int, default=300)
+    p.add_argument("--memory-tables", type=int, default=8000)
+    p.add_argument("--memory-limit", default="600MB")
+    p.add_argument("--role-sets", default="1000,2000")
+    p.add_argument("--skip-memory", action="store_true")
     a = p.parse_args()
     b = Bench(a)
     if not a.skip_build:
         b.build()
     print(f"\nstartup (open the sources and the policy, SELECT 1): {b.startup():.2f} s")
-    for k in [int(x) for x in a.principal_roles.split(",")]:
+    for k in [int(x) for x in a.principal_roles.split(",") if x]:
         b.principal(min(k, a.roles))
         b.after_write(min(k, a.roles))
+    if not a.skip_memory:
+        b.memory()
 
 
 main()

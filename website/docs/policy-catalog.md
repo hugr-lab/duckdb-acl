@@ -193,11 +193,19 @@ changed version clears every cache at once; the node that wrote forces a re-read
 resolve. So a policy change is visible on the writing node immediately and on every other node within
 the interval - nothing needs restarting.
 
-The larger caches - resolved objects and functions, a role set's callable functions, an object's description and
-the parsed templates - are entries of duckdb's object cache (spec 189). Each weighs its estimated bytes into the
-buffer pool (`duckdb_memory()`'s `OBJECT_CACHE` row), and the pool evicts the least recently used when it needs
-room, so `memory_limit` bounds them: an evicted entry is computed again on its next use. A changed version leaves the
-old entries unread; they go first. A `policy_version` source that answers other than one row is
+Every cache acl keeps - resolved objects and functions, a role set's rights, callable functions and session scripts,
+whether a role is known, a role's default claims, an object's description, the parsed templates - is an entry of
+duckdb's object cache (specs 189, 203). Each weighs its estimated bytes into the buffer pool (`duckdb_memory()`'s
+`OBJECT_CACHE` row), and the pool evicts the least recently used when it needs room, so `memory_limit` bounds them: an
+evicted entry is computed again on its next use. A changed version leaves the old entries unread; they go first.
+
+The version is the policy's, not the sources': what is read from a source or the node - an object's comments and tags
+for the Arrow schema, a role set's callable functions (an extension loaded adds some) - is read again once older than
+`acl_policy_cache_ttl` (GLOBAL, seconds, default `300`; `0` = the version alone bounds it). Any entry nobody read for
+that long is dropped, at most once a minute, so a node keeps what its statements use now. A read's columns, masks and
+column tests are never cached: they are part of the statement, applied to the source's columns as duckdb binds it.
+
+A `policy_version` source that answers other than one row is
 refused (*"acl catalog: the policy_version source returned N rows, expected 1"*).
 
 Rights are resolved per statement against the store; only identity is cached in a session handle
