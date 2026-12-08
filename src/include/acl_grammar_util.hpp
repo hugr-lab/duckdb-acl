@@ -159,6 +159,22 @@ vector<string> SplitMgmtStatements(shared_ptr<CompiledGrammar> compiled, const s
 string JudgeListText(shared_ptr<CompiledGrammar> compiled, const string &text);
 //! An instance compiles its management grammar: a module registering after this is refused (spec 150 3g-3)
 void NoteMgmtGrammarCompiled();
+
+//! True while acl decides a statement or reads a text of its own: a parse then is acl's, never a statement of the
+//! client's to decide - a nested `ACL …` prefix stays unparseable, and a management statement's body judged on a bound
+//! connection is not decided as the principal's (spec 200)
+bool &InAclParse();
+
+//! The parses made while it lives are acl's own; it restores what was there, so guards nest
+struct AclParseGuard {
+	AclParseGuard() : previous(InAclParse()) {
+		InAclParse() = true;
+	}
+	~AclParseGuard() {
+		InAclParse() = previous;
+	}
+	bool previous;
+};
 //! spec 200 stage 4b: `AclClaimItems` (`(name = value, …)`) read as a role's claims are - the gateway's `ACL ROLE "r"
 //! CLAIMS (…)`
 case_insensitive_map_t<string> ClaimItemsOf(PEGTransformer &transformer, ParseResult &result);
