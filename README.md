@@ -163,6 +163,10 @@ caller, resolves role/claims, prefixes the query, and forwards it. The extension
 Arrow Flight SQL server and the embedded quack server - do the same for clients that connect for
 themselves ([serving clients](website/docs/serving.md)).
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md): issues first for larger changes, and every commit signed off (DCO).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

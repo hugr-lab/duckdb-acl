@@ -1580,7 +1580,9 @@ We do **not** run full spec-kit. Instead, each feature gets one lightweight spec
 3. Reference the spec in the commit/PR.
 
 Keep specs short and honest. When a decision changes, update the spec or supersede it with a new one.
-`design/` (gitignored) is our scratch space for the research behind a spec.
+`design/` (gitignored) is our scratch space for the research behind a spec. Contributions: the DCO check
+(`.github/workflows/dco.yml`, `CONTRIBUTING.md`) fails an outside PR whose commits lack `Signed-off-by`; the
+maintainer's and bots' PRs are exempt.
 
 ## Gateway
 

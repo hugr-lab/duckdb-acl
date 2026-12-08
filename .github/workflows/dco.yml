@@ -1,0 +1,55 @@
+# The Developer Certificate of Origin (CONTRIBUTING.md, DCO): every commit of a pull request carries a
+# Signed-off-by trailer. Pull requests by the maintainer and by bots are not checked - the maintainer owns
+# the code already. Merge commits are not checked.
+name: DCO
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  signoff:
+    name: Signed-off-by
+    # expressions compare strings ignoring case, so 'vgsml' is the account however GitHub spells it
+    if: >-
+      github.event.pull_request.user.login != 'vgsml' &&
+      github.event.pull_request.user.type != 'Bot' &&
+      !endsWith(github.event.pull_request.user.login, '[bot]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # the head itself, not the test merge GitHub computes (it may lag a push), with the whole history
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Every commit is signed off
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          # a failing rev-list (a commit not fetched) fails the step here, never passes an empty list
+          commits=$(git rev-list --no-merges --reverse "$BASE_SHA..$HEAD_SHA")
+          checked=0
+          unsigned=0
+          for commit in $commits; do
+            checked=$((checked + 1))
+            signoff=$(git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "$commit" | tr -d '[:space:]')
+            if [ -z "$signoff" ]; then
+              git log -1 --format='::error::Commit %h has no Signed-off-by trailer: %s' "$commit"
+              unsigned=$((unsigned + 1))
+            fi
+          done
+          if [ "$unsigned" -gt 0 ]; then
+            echo "Not signed off: $unsigned of the $checked commits (Developer Certificate of Origin, see CONTRIBUTING.md)."
+            echo "Sign them off and push again:"
+            echo "  the last commit only:  git commit --amend -s --no-edit"
+            echo "  every commit:          git rebase --signoff $(git merge-base "$BASE_SHA" "$HEAD_SHA")"
+            echo "  then:                  git push --force-with-lease"
+            exit 1
+          fi
+          echo "Every commit is signed off ($checked checked; merge commits are not)."
