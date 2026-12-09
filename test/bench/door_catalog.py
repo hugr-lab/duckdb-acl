@@ -59,9 +59,9 @@ def mib(n):
     return f"{n / 1048576:.0f} MiB"
 
 
-def token(k):
-    payload = {"iss": "test/idp/rs", "aud": "api://acl-test", "exp": 4102444800, "sub": f"door{k}",
-               "roles": [f"r{j:04d}" for j in range(k)]}
+def token(k, sub=None, first=0):
+    payload = {"iss": "test/idp/rs", "aud": "api://acl-test", "exp": 4102444800, "sub": sub or f"door{k}",
+               "roles": [f"r{j:04d}" for j in range(first, first + k)]}
     return subprocess.check_output(["python3", "test/scripts/idp_fixtures.py", "mint", json.dumps(payload), "rs"],
                                    env=env()).decode().strip()
 
@@ -192,6 +192,10 @@ def main():
     p.add_argument("--dir", required=True)
     p.add_argument("--roles", default="1,10,100")
     p.add_argument("--reps", type=int, default=3)
+    p.add_argument("--clients", type=int, default=0,
+                   help="spec 205 step 4e: instead, N quack clients at once, each its own user holding --roles roles")
+    p.add_argument("--role-sets", choices=["same", "different"], default="same",
+                   help="with --clients: every user the same roles, or each user roles of its own")
     a = p.parse_args()
     phys = os.path.join(a.dir, "phys.duckdb")
     policy = os.path.join(a.dir, "policy.duckdb")
@@ -203,6 +207,9 @@ def main():
         if os.path.exists(f):
             os.remove(f)
     shutil.copy(policy, served)
+
+    if a.clients:
+        return concurrent(a, phys, served)
 
     print("plain quack (duckdb's quack_serve over the 10,000 physical tables, no ACL):")
     qport = free_port()
@@ -231,6 +238,36 @@ def main():
             show("Flight SQL client (ADBC)", flight_client(fport, tok, a.reps))
         finally:
             node.stop()
+
+
+def concurrent(a, phys, served):
+    """spec 205 step 4e: --clients quack clients at once against one node from a cold start - what each pays when the
+    others ask for the same keys (single flight: one load each) or for their own (none waits for another's)."""
+    import concurrent.futures
+    k = int(a.roles.split(",")[0])
+    toks = [token(k, sub=f"user{i}", first=(i * k if a.role_sets == "different" else 0)) for i in range(a.clients)]
+    qport, fport = free_port(), free_port()
+    node = Server(f"SET GLOBAL acl_jwks_locations = 'test/idp/';\n"
+                  f"ATTACH '{phys}' AS phys (READ_ONLY);\nATTACH '{served}' AS store;\n"
+                  "SELECT acl_use_db('store', 'acl');\n"
+                  f"SELECT acl_flight_serve('grpc://localhost:{fport}');\n"
+                  f"SELECT acl_quack_serve('quack:localhost:{qport}', '{SERVER_TOKEN}');\n",
+                  qport, token(1, sub="probe", first=999))
+    try:
+        print(f"{a.clients} quack clients at once, each a user holding {k} role(s), "
+              f"{'the same roles' if a.role_sets == 'same' else 'roles of its own'}:")
+        start = time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(a.clients) as pool:
+            done = list(pool.map(lambda tok: quack_client(qport, tok, "c", "c.s001.t00001", 0), toks))
+        wall = (time.perf_counter() - start) * 1000
+        for name in ("ATTACH", "duckdb_tables", "duckdb_views", "duckdb_columns", "a table read"):
+            firsts = [r[name][0] for r in done if "error" not in r]
+            if firsts:
+                print(f"  {name:16s} median {statistics.median(firsts):8.1f} ms, slowest {max(firsts):8.1f} ms")
+        errors = [r["error"] for r in done if "error" in r]
+        print(f"  all clients done in {wall:.0f} ms" + (f"; {len(errors)} failed: {errors[0]}" if errors else ""))
+    finally:
+        node.stop()
 
 
 main()

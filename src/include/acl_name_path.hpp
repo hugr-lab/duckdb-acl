@@ -236,6 +236,20 @@ public:
 		return true;
 	}
 	static idx_t KeySize(const string &key) {
+		if (key.find('"') == string::npos) {
+			// no quoted part: every '.' is a boundary - TryFromKey's answer without building the parts (a listing
+			// asks this of every name); an empty part is no key, as there
+			idx_t parts = 1;
+			for (idx_t i = 0; i < key.size(); i++) {
+				if (key[i] == '.') {
+					if (i == 0 || i + 1 == key.size() || key[i + 1] == '.') {
+						return 0;
+					}
+					parts++;
+				}
+			}
+			return key.empty() ? 0 : parts;
+		}
 		NamePath path;
 		string error;
 		return TryFromKey(key, path, error) ? path.Size() : 0;

@@ -866,6 +866,12 @@ struct PolicyStore {
 	//! active source cannot enumerate (memory mode); the driver mode throws with the reason.
 	bool MetadataListing(const Principal &principal, const string &surface, string &sql,
 	                     const ListingScope &scope = ListingScope());
+	//! spec 205 step 4: `acl_principal_objects` - the relations (or functions) a listing built at `version` shows for
+	//! `roles` in `scope` (CatalogBackend::ListingObjectRows); refused without a policy catalog
+	shared_ptr<const vector<vector<Value>>> ListingObjects(const vector<string> &roles, const ListingScope &scope,
+	                                                       int64_t version, bool functions);
+	//! spec 205 step 4: `acl_principal_aliases` (CatalogBackend::ListingAliasRows)
+	vector<vector<Value>> ListingAliases(const vector<string> &roles, const ListingScope &scope, int64_t version);
 	//! spec 143: what a principal's listings say about one object - its comment and tags, each column's - for a
 	//! Flight result's Arrow schema. Null when nothing is listed (memory mode, an object it does not see).
 	//! Kept per role set and object until the policy's version moves, at most ten minutes (a source's own comment
@@ -1297,6 +1303,8 @@ struct PolicyStore {
 	//! per object, capability and set of roles a minute (the object, the pairs, their items; never a value or a
 	//! predicate), counted `acl.policy.role_union_widens{capability}` at every resolution that computes it
 	void AuditRoleUnionWidens(const string &object, const string &capability, const vector<UnionWidening> &pairs);
+	//! spec 205 step 4e: `count` keys of `kind` loaded from the policy store into the caches (`acl.policy.cache_loads`)
+	void CountCacheLoad(const char *kind, int64_t count);
 	int64_t PolicyStalenessSeconds();
 	vector<std::pair<string, int64_t>> JwksAges();
 	//! The principal behind a handle, or false with `reason` saying which of "unknown" / "expired" it

@@ -1108,6 +1108,12 @@ void PolicyStore::AuditRecordNotUndone(const string &object, const string &reaso
 	audit->Emit(std::move(event));
 }
 
+void PolicyStore::CountCacheLoad(const char *kind, int64_t count) {
+	if (audit) {
+		audit->Hooks().Counters().Add("acl.policy.cache_loads", {{"kind", kind}}, count);
+	}
+}
+
 void PolicyStore::AuditRoleUnionWidens(const string &object, const string &capability,
                                        const vector<UnionWidening> &pairs) {
 	if (!audit || pairs.empty()) {

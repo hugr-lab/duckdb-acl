@@ -23,6 +23,7 @@
 #include <atomic>
 #include <mutex>
 #include <chrono>
+#include <condition_variable>
 
 namespace duckdb {
 namespace acl {
@@ -485,6 +486,134 @@ struct CatalogBackend {
 	shared_ptr<const T> Kept(const char *type, const string &cache_key, int64_t max_age_ms = -1) {
 		return PoolCacheGet<T>(Db()->GetObjectCache(), type, cache_key, max_age_ms);
 	}
+	//! spec 205 step 4e: one load per key at a time - the first asker of a key nothing keeps loads it, an asker of the
+	//! same key meanwhile waits for that load and reads what it kept; an asker of another key never waits (a flight
+	//! per key, the map's lock held only to look one up). The instance's (a member), never the process's
+	class SingleFlight {
+	public:
+		struct Flight {
+			mutex lock;
+			std::condition_variable landed;
+			bool done = false;
+		};
+		//! true: the caller loads `key` and must Finish it; false: `flight` is the load in flight to Wait for
+		bool Claim(const string &key, shared_ptr<Flight> &flight) {
+			lock_guard<mutex> guard(lock);
+			auto &entry = flights[key];
+			if (entry) {
+				flight = entry;
+				return false;
+			}
+			entry = make_shared_ptr<Flight>();
+			flight = entry;
+			return true;
+		}
+		void Finish(const string &key) {
+			shared_ptr<Flight> flight;
+			{
+				lock_guard<mutex> guard(lock);
+				auto found = flights.find(key);
+				if (found == flights.end()) {
+					return;
+				}
+				flight = std::move(found->second);
+				flights.erase(found);
+			}
+			{
+				lock_guard<mutex> guard(flight->lock);
+				flight->done = true;
+			}
+			flight->landed.notify_all();
+		}
+		static void Wait(Flight &flight) {
+			std::unique_lock<mutex> guard(flight.lock);
+			flight.landed.wait(guard, [&]() { return flight.done; });
+		}
+		//! the claims a load holds, finished however it ends (a throw too: the waiters load for themselves)
+		struct Claims {
+			SingleFlight &flights;
+			vector<string> keys;
+			~Claims() {
+				for (auto &key : keys) {
+					flights.Finish(key);
+				}
+			}
+		};
+
+	private:
+		mutex lock;
+		std::unordered_map<string, shared_ptr<Flight>> flights;
+	};
+	SingleFlight flights;
+	//! spec 205 step 4e: the kept `type` entry of `cache_key`, else `load`'s (which keeps it) - one load at a time per
+	//! key; a waiter whose load kept nothing (another version, a failure, the pool evicted it) loads for itself
+	template <class T>
+	shared_ptr<const T> KeptOnce(const char *type, const string &cache_key, int64_t max_age_ms,
+	                             const std::function<shared_ptr<const T>()> &load) {
+		if (auto kept = Kept<T>(type, cache_key, max_age_ms)) {
+			return kept;
+		}
+		auto flight_key = string(type) + "\x1e" + cache_key;
+		shared_ptr<SingleFlight::Flight> flight;
+		if (flights.Claim(flight_key, flight)) {
+			SingleFlight::Claims claims {flights, {flight_key}};
+			if (auto kept = Kept<T>(type, cache_key, max_age_ms)) { // kept between the look and the claim
+				return kept;
+			}
+			return load();
+		}
+		SingleFlight::Wait(*flight);
+		if (auto kept = Kept<T>(type, cache_key, max_age_ms)) {
+			return kept;
+		}
+		return load();
+	}
+	//! spec 205 step 4e: a batch's single flight - `load(keys)` reads the keys this caller claims in one read (keeping
+	//! what it read), its claims finished BEFORE it waits for the keys others are loading (no caller holds a key while
+	//! it waits: no two wait for each other); `kept(key)` takes a key from the cache (false: not kept), and a key
+	//! another's load did not keep is loaded here after all. `flight_key` names a key's flight (type and cache key)
+	template <class K>
+	void LoadOnce(const vector<K> &keys, const std::function<string(const K &)> &flight_key,
+	              const std::function<bool(const K &)> &kept, const std::function<void(const vector<K> &)> &load) {
+		vector<K> mine;
+		vector<std::pair<K, shared_ptr<SingleFlight::Flight>>> theirs;
+		{
+			SingleFlight::Claims claims {flights, {}};
+			for (auto &key : keys) {
+				shared_ptr<SingleFlight::Flight> flight;
+				auto name = flight_key(key);
+				if (flights.Claim(name, flight)) {
+					claims.keys.push_back(name);
+					if (!kept(key)) { // kept between the look and the claim: nothing to load
+						mine.push_back(key);
+					}
+				} else {
+					theirs.emplace_back(key, std::move(flight));
+				}
+			}
+			if (!mine.empty()) {
+				load(mine);
+			}
+		}
+		vector<K> rest;
+		for (auto &entry : theirs) {
+			SingleFlight::Wait(*entry.second);
+			if (!kept(entry.first)) {
+				rest.push_back(entry.first);
+			}
+		}
+		if (!rest.empty()) {
+			load(rest);
+		}
+	}
+	//! spec 205 step 4e: a load from the policy store (or a listing's rows built from it) - `count` keys of `kind`
+	//! (role, names, object, function, listing, callable): the counter `acl.policy.cache_loads`
+	std::function<void(const char *kind, int64_t count)> on_cache_load;
+	void CountLoad(const char *kind, int64_t count = 1) {
+		if (on_cache_load && count > 0) {
+			on_cache_load(kind, count);
+		}
+	}
 	//! spec 203: `acl_policy_cache_ttl` in milliseconds - how old an entry that reads the source or the node may be,
 	//! and how long one may go unread; -1 when it is 0 (the version alone bounds them)
 	int64_t CacheTtlMs();
@@ -634,9 +763,6 @@ struct CatalogBackend {
 	};
 	//! one per name of `vnames`, in that order - one query for all of them
 	vector<GrantDecisionRow> GrantDecisions(const string &role, const string &vcat, const vector<string> &vnames);
-	//! The same visibility test as an object's, written against a `functions f` row instead of a
-	//! `relations r` one - a function is granted like any other object of the catalog.
-	string FunctionVisibleExpr(bool object_level = true, bool schema_level = true);
 	//! spec 098: a virtual function a principal can see - what its `duckdb_functions()` row is built of
 	struct VisibleFunction {
 		string vcat;
@@ -705,6 +831,22 @@ struct CatalogBackend {
 	                                             const char *function_kind);
 	//! a driver's live schema aliases (its `schema_aliases` callback over the principal's catalogs)
 	vector<NameIndex::Alias> DriverAliases(const Principal &principal);
+	//! spec 205 step 4: the relations (or the functions) a listing shows (`acl_principal_objects`) - per visible object
+	//! in `scope`, the distinct (catalog list, object column test) pairs of the rows that read (else of every visible
+	//! row), with whether some row reads / inserts and a function's bare reading: (vcat, vname, kind, bare, reads,
+	//! inserts, cat_columns, obj_columns). At `version` - the one the listing was built at - or refused. Kept per
+	//! version, role set, scope and kind (`acl_listing_objects`): a tool lists again, a listing reads several surfaces
+	shared_ptr<const vector<vector<Value>>> ListingObjectRows(const vector<string> &roles, const ListingScope &scope,
+	                                                          int64_t version, bool functions);
+	//! ListingObjectRows' build (kept under `key` when consistent)
+	shared_ptr<const vector<vector<Value>>> BuildListingObjectRows(const vector<string> &roles,
+	                                                               const ListingScope &listing, ChunkScope &scope,
+	                                                               const string &key, bool functions);
+	//! spec 205 step 4: the live schema aliases a listing shows and the chains of the tables under them
+	//! (`acl_principal_aliases`) - rows (kind 'alias' | 'object', vcat, path, phys_path, fvname - an object's folded
+	//! name, role, cat_columns, obj_columns, shown, reads, inserts): an alias row per (alias, role row), an
+	//! object row per object grant on a name directly under an alias that no relation names. At `version` or refused
+	vector<vector<Value>> ListingAliasRows(const vector<string> &roles, const ListingScope &scope, int64_t version);
 	//! the role set's chunks, one version's (ChunkRows' rule); `version` the one they were read at
 	void RoleSetChunks(const Principal &principal, vector<shared_ptr<const RoleChunk>> &out, int64_t &version);
 	//! ACL_RESOLVER_COMPARE for a catalog-level read: its answer by SQL and from the chunks, as text
@@ -728,11 +870,11 @@ struct CatalogBackend {
 	};
 	void ResolveFunctions(const Principal &principal, const vector<VirtualFunctionKey> &keys,
 	                      vector<ResolvedVirtualFunction> &out);
+	//! spec 205 step 4: the verdicts of `asked` (indexes into `keys`) from one version's chunks
+	void ResolveFunctionsFromChunks(const Principal &principal, const vector<VirtualFunctionKey> &keys,
+	                                const vector<idx_t> &asked, vector<ResolvedVirtualFunction> &out);
 	//! the resolver's select list for a function's rows (prio as given), and the policy from one function's rows
 	string FunctionRowColumns(const string &prio_expr, bool schema_level = true);
-	//! spec 147: whether the principal's roles hold any object grant / any schema grant with caps - a level none
-	//! holds is left out of a caps chain built for many rows (its term is NULL for every one of them)
-	void PrincipalCapsLevels(const Principal &principal, bool &object_level, bool &schema_level);
 	void FunctionPolicyFrom(const PolicyRows &rows, idx_t begin, idx_t end, const string &vname, bool table_kind,
 	                        TablePolicy &policy);
 
@@ -920,6 +1062,8 @@ struct CatalogBackend {
 	//! The roles' chunks in the order given (a role holding nothing: an empty chunk)
 	vector<shared_ptr<const RoleChunk>> RoleChunks(const vector<string> &roles, ChunkScope &scope);
 	shared_ptr<const NameIndex> Names(ChunkScope &scope);
+	//! Names' read of the store (kept when it is the scope's version)
+	shared_ptr<const NameIndex> LoadNames(ChunkScope &scope, const string &cache_key);
 	//! the relations by ChunkKey; one not in the policy is absent
 	std::unordered_map<string, shared_ptr<const ObjectChunk>>
 	ObjectChunks(const vector<std::pair<string, string>> &keys, ChunkScope &scope);
