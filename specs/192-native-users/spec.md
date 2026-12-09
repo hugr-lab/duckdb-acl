@@ -244,3 +244,49 @@ again.
 - `VALID UNTIL` on a user.
 - The console lists users and takes no password (the owner's rule): users are made in SQL.
 - quack's `/.well-known/quack-auth` advertising the door itself, so a provider secret may omit `ISSUER`.
+
+## Addendum (2026-12-09): a user in a service is granted to the nodes
+
+Found on the stand, against a real tresor-server (0.9.1): a cluster node keeps its users in its secrets service, and
+every node reads a user at a sign-in **as itself**. tresor hands a secret's value only to whom the secret is granted:
+an administrator creates secrets but uses one only through a grant to one of its roles or groups. `CREATE USER` granted
+nothing, so a user it wrote could not sign in:
+- the node did not see the user, and passed the login to the IdP, which refused it;
+- `DROP USER IF EXISTS` dropped nothing;
+- a second `CREATE USER` was refused with "already exists".
+
+**The nodes' principal** (the owner, 2026-12-09: "grant broadly to all nodes - the resource group and the roles are
+judged anyway"). `acl_nodes_principal` (GLOBAL, `group:<name>` or `role:<name>`, default `''`) names the secrets
+service's principal every node of the cluster is: the platform's group of all its nodes (`group:hugr-nodes` on
+Keycloak, `role:hugr_node` on Entra, where an app-only token carries no groups), the same principal the nodes' other
+secrets are granted to. Nodes of every resource group share it: a user may sign in at any node, and what the user may
+do there is the resource group's and the roles' to say.
+
+- **A write grants.** `WriteNativeUser`, behind `CREATE USER` / `ALTER USER` / a new password, writes the user's secret
+  into the service, then runs the service's own `grant_secret('acl_user_<login>', <principal>, ['use'])` on the store's
+  connection (`ServiceSecretCall`, the call spec 082's `GRANT SECRET` compiles to). Every write grants again: tresor
+  answers the same grant, and a user written before the principal was set is granted at its next write. A refused grant
+  is the write's error, which names what the nodes cannot do yet. `DROP USER` grants nothing: the service drops the
+  secret's grants with it.
+- **No principal, no user in a service.** Without `acl_nodes_principal`, a user that would be kept in a service is
+  refused before anything is written, with the `SET GLOBAL` to run. Otherwise it would be a user that cannot sign in.
+- **A node's own storage is untouched.** A standalone node without a service keeps its users in its persistent secrets
+  and grants nothing.
+- **Where it is set.** An open node's operator sets it in the bootstrap. hugr-node sets it from the platform's
+  configuration, where the nodes' secrets are already granted (a follow-up there). The setting is refused unless it is
+  global and shaped as a principal.
+
+**Who holds `use` can sign the user's tickets.** The secret carries the user's ticket key. The principal must be the
+nodes alone, never a role people hold. On hugr-node the setting is a trust setting: passthrough's, never the `cluster`
+bundle's `ACL CLUSTER SET` (a follow-up there, beside its hardening list).
+
+**The node writes the user, not the administrator's session** (the owner, 2026-12-09). An administrator may be a
+native user too, and a ticket is no IdP token, so tresor cannot turn it into a delegation grant. The write and the
+grant therefore go as the node, on the store's own connection. Who ran `CREATE USER` is acl's `admin` event, which
+names the principal and the call; tresor's own event names the node as the writer. So the node's identity needs
+`create` and `grant` in the service: today that means being the service's admin, as on the stand. A narrower right,
+`acl_user_*` only, is a question for tresor-server. In the platform's demo the nodes hold `use` only, so its tresor
+policy gives the nodes' principal those rights (a follow-up there).
+
+Tests: `test_acl_secrets.cpp` - with no principal a user is not written to the service; a malformed principal and a
+session-scoped one are refused; a create and every write grant the user to the principal; the user signs in.

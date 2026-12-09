@@ -446,6 +446,15 @@ password. A user is a secret of type `acl_user` in the node's secrets service (o
 its persistent secret storage): the login, an argon2id verifier, a random key, and the roles and claims a token would
 carry. The policy does not change; [CREATE USER](management-sql.md#native-users) makes one.
 
+**In a secrets service.** A node reads a user at a sign-in as itself, and the service gives a secret's value only to
+whom the secret is granted. A user kept in a service is therefore granted, at each write, to the nodes' principal,
+`acl_nodes_principal`: the service's group or role every node of the cluster is (`group:<name>` / `role:<name>`), the
+one the nodes' other secrets are granted to. All the nodes share it, whatever their resource group: a user may sign in
+at any node, and what the user may do there is decided by the resource group and the roles. Without the setting, no
+user is written to a service. A standalone node without a service keeps its users in its own persistent secrets. Give
+it a directory of its own (`SET GLOBAL secret_directory = '…'` in the bootstrap) instead of the account's
+`~/.duckdb/stored_secrets`, which every duckdb of that account reads.
+
 **Signing in.** A user signs in with the password and gets a **ticket**, the node's own token:
 `acl1.<payload>.<mac>`. The payload holds the login, the roles, the claims and the times; the mac is HMAC-SHA256
 under the user's key. A ticket goes wherever a token goes: a Flight call's bearer, quack's CONNECT, `ACL TOKEN`,
@@ -505,6 +514,7 @@ settings too (spec 095); the session settings need a policy catalog.
 | --- | --- | --- |
 | `acl_jwt_clock_skew` | 60 | seconds of skew allowed on `exp`/`nbf` |
 | `acl_user_ticket_lifetime` | 43200 | seconds a native user's ticket lives (spec 192) |
+| `acl_nodes_principal` | `''` | the secrets service's principal of the cluster's nodes (`group:<name>` / `role:<name>`): a native user kept in the service is granted `use` to it; without it no user is written to a service (spec 192) |
 | `acl_jwks_refresh_interval` | 300 | seconds a read document (discovery, JWKS) is used before it is read again |
 | `acl_jwks_max_stale` | 3600 | seconds a document that can no longer be read may still be used; `0` = a failed read is fatal |
 | `acl_jwks_locations` | `https://` | comma-separated prefixes every location the node reads keys from may start with (discovery, JWKS, a secret's `KEYS_FROM`); `''` admits none (specs 071, 095) |

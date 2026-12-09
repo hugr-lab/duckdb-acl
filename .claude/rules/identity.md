@@ -87,4 +87,8 @@ provider signs in unchanged -, `acl_user_sign_in`) answers a ticket `acl1.<paylo
 key) that `VerifyPrincipal` / `SessionOpenBody` take as a token (issuer `local`); the key cached 60 s
 (`acl_native_user`); a new password / DROP USER replace the key and end the user's sessions here
 (`SessionKillPrincipal`); `acl_user_ticket_lifetime` (12 h); `SignInLimits` (5 failures / 5 min per login, 4 checks at
-once). `platform.users`, `acl_users()`.
+once). `platform.users`, `acl_users()`. A user kept in a secrets service is granted, at each write (`WriteNativeUser`:
+create, `SET …`, a new password), to the nodes' principal `acl_nodes_principal` (GLOBAL, `group:<name>` / `role:<name>`,
+`RequireNodesPrincipal`) with the service's own `grant_secret` (`ServiceSecretCall`, shared with spec 082's GRANT
+SECRET): every node reads a user as itself and the service hands a value only to whom it is granted; without the setting
+no user is written to a service (spec 192's addendum; test `test_acl_secrets.cpp`).
