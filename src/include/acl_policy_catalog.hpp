@@ -699,8 +699,14 @@ struct CatalogBackend {
 	//! epoch: no read of its own)
 	PolicyRows AliasRowsFromSql(const Principal &principal, const string &vname);
 	PolicyRows AliasRowsFromChunks(const Principal &principal, const string &vname, const PolicyRows &resolved);
-	//! the role set's chunks at the version the node adopted; false when the store moved past it (read by SQL then)
-	bool RoleSetChunks(const Principal &principal, vector<shared_ptr<const RoleChunk>> &out, int64_t &version);
+	//! spec 205: a driver's answers for one resolution of `vname` - relations, columns and aliases, or the functions of
+	//! `function_kind` - with its grants and object grants, shaped as chunks (`ChunkScope::driver`)
+	shared_ptr<const DriverReads> DriverReadsFor(const Principal &principal, const string &vname,
+	                                             const char *function_kind);
+	//! a driver's live schema aliases (its `schema_aliases` callback over the principal's catalogs)
+	vector<NameIndex::Alias> DriverAliases(const Principal &principal);
+	//! the role set's chunks, one version's (ChunkRows' rule); `version` the one they were read at
+	void RoleSetChunks(const Principal &principal, vector<shared_ptr<const RoleChunk>> &out, int64_t &version);
 	//! ACL_RESOLVER_COMPARE for a catalog-level read: its answer by SQL and from the chunks, as text
 	void CompareText(const char *what, const string &name, const string &sql, const string &chunks, int64_t version);
 	//! spec 146: report a union of roles that widens (RoleUnionWidens) through `on_union_widens` - the roles by name,
@@ -885,15 +891,23 @@ struct CatalogBackend {
 	bool resolver_compare = ResolverCompareRequested();
 	static bool ResolverCompareRequested();
 	PolicyRows RelationRowsFromSql(const Principal &principal, const string &vname);
-	PolicyRows RelationRowsFromChunks(const Principal &principal, const string &vname);
+	PolicyRows RelationRowsFromChunks(const Principal &principal, const string &vname, ChunkScope &scope);
 	PolicyRows FunctionRowsFromSql(const Principal &principal, const string &vname, const char *kind);
-	PolicyRows FunctionRowsFromChunks(const Principal &principal, const string &vname, const char *kind);
+	PolicyRows FunctionRowsFromChunks(const Principal &principal, const string &vname, const char *kind,
+	                                  ChunkScope &scope);
 	PolicyRows GrantVersionRowsFromSql(const vector<string> &roles, const string &vcat, const string &vname);
 	//! the versions' rows from the role chunks the relation's rows were made from (`resolved.roles`)
 	PolicyRows GrantVersionRowsFromChunks(const PolicyRows &resolved, const vector<string> &roles, const string &vcat,
 	                                      const string &vname);
-	//! the epoch and the policy version this node answers now, read together (a resolution takes them once)
-	void Adopted(uint64_t &epoch, int64_t &adopted);
+	//! spec 205: the adopted version's scope (the epoch and the version, read together - a resolution takes them once)
+	ChunkScope AdoptedScope();
+	//! the rows `build` makes from the adopted version's chunks; when a chunk it needed was read past that version (the
+	//! store moved), the node is asked to adopt the new one and the rows are made from ONE snapshot of the store, its
+	//! chunks not kept - read again while a store whose transaction is no snapshot showed a write in between, and
+	//! refused after three: no answer combines two versions
+	PolicyRows ChunkRows(const std::function<PolicyRows(ChunkScope &scope)> &build);
+	//! the next resolution reads the version first
+	void Recheck();
 	//! `queries` read in ONE transaction with the policy version - the version they were read at
 	int64_t ReadSnapshot(const vector<string> &queries, vector<PolicyRows> &out);
 	//! `body` with every Query of this thread on ONE transaction of the store, given the policy version it reads first
@@ -901,19 +915,16 @@ struct CatalogBackend {
 	void InSnapshot(const std::function<void(int64_t version)> &body);
 	//! the stored policy version (-1: none), read with Query
 	int64_t StoredVersion();
-	//! The loaders: what `epoch` keeps, and what is missing read in one snapshot. A snapshot of another version than
-	//! `adopted` (a write committed since the node adopted it) is neither kept nor used: `consistent` turns false and
-	//! the resolution reads by SQL until the node adopts the new version - chunks of two versions are never combined.
+	//! The loaders: in a cached scope, what its epoch keeps, and what is missing read in one snapshot - kept only when
+	//! that is the scope's version (else `consistent` turns false); in a snapshot scope, read and never kept.
 	//! The roles' chunks in the order given (a role holding nothing: an empty chunk)
-	vector<shared_ptr<const RoleChunk>> RoleChunks(const vector<string> &roles, uint64_t epoch, int64_t adopted,
-	                                               bool &consistent);
-	shared_ptr<const NameIndex> Names(uint64_t epoch, int64_t adopted, bool &consistent);
+	vector<shared_ptr<const RoleChunk>> RoleChunks(const vector<string> &roles, ChunkScope &scope);
+	shared_ptr<const NameIndex> Names(ChunkScope &scope);
 	//! the relations by ChunkKey; one not in the policy is absent
 	std::unordered_map<string, shared_ptr<const ObjectChunk>>
-	ObjectChunks(const vector<std::pair<string, string>> &keys, uint64_t epoch, int64_t adopted, bool &consistent);
+	ObjectChunks(const vector<std::pair<string, string>> &keys, ChunkScope &scope);
 	std::unordered_map<string, shared_ptr<const FunctionChunk>>
-	FunctionChunks(const vector<std::pair<string, string>> &keys, const string &kind, uint64_t epoch, int64_t adopted,
-	               bool &consistent);
+	FunctionChunks(const vector<std::pair<string, string>> &keys, const string &kind, ChunkScope &scope);
 	//! ACL_RESOLVER_COMPARE: the SQL's rows and the chunks' must be the same - rows compared whole (each value with its
 	//! type), the run of (prio, role) in order, a list without an order (the type facts) as a set; a difference is
 	//! written to stderr and fails the statement. Rows the chunks made at a version the store has moved past since

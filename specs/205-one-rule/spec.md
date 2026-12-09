@@ -1,6 +1,6 @@
 # Spec 205: one rule - the grant chain in C++ only
 
-- **Status**: draft
+- **Status**: accepted (the owner, 2026-12-09); steps 1 and 2 implemented
 - **Date**: 2026-12-09
 - **Author**: hugr lab (the owner, 2026-12-09, on keeping spec 203's comparison: "so why do we need two rules?")
 
@@ -43,9 +43,23 @@ When a chunk is read past the adopted version, the resolution reads the chunks i
 `ReadSnapshot` inside it is the same transaction), at that snapshot's version, and does not keep them (they are not the
 adopted version's); the node is asked to adopt (`checked_once = false`). A store whose transaction is no snapshot (READ
 COMMITTED - SQL Server's default: the version read before and after differs) is read again, up to three times; then the
-statement is refused (`acl: the policy changed while it was read - retry`; fail closed, counted). The catalog-level
+statement is refused (`acl: the policy changed while it was read - run the statement again`; fail closed, counted as a
+source error). The catalog-level
 reads' fallback is the same. `RelationRowsFromSql`, `AliasRowsFromSql`, `GrantVersionRowsFromSql`,
 `WriteValueRowsFromSql` and the `by_sql` lambdas are then used by nothing but the comparison.
+
+As built: `ChunkScope` (the epoch, the version, `cached`, `consistent`) is what every loader reads through;
+`AdoptedScope` takes the epoch and the version together once a resolution; `ChunkRows(build)` makes the rows from the
+adopted version's chunks, and when a loader read a chunk past it, `Recheck` (the next resolution reads the version)
+and the rows again from one snapshot (`InSnapshot`, `cached = false`: no entry read, none kept), up to three times,
+then `acl: the policy changed while it was read - run the statement again` (`SOURCE_ERROR`). `ResolveTable`,
+`ResolveFunction` and `RoleSetChunks` (the catalog reads) answer through it; in table mode no decision reads the SQL
+rule any more (`RelationRowsFromSql`, `AliasRowsFromSql`, `FunctionRowsFromSql`, `GrantVersionRowsFromSql`,
+`WriteValueRowsFromSql`, the `by_sql` lambdas: the comparison's reference). Not tested by a store: the retries and the
+refusal are tested by a store whose `policy_version` moves on every read (a view over a sequence:
+`acl_policy_chunks.test`) - what a READ COMMITTED store shows while writes land. An answer made from a snapshot is not
+kept in `acl_objects` / `acl_functions` (`PolicyRows::from_snapshot`: a version the node has not adopted); the versions
+and the write values read only the rows' chunks - a resolution that would read them by SQL is refused.
 
 ### Step 2 - the driver composes in C++
 
@@ -57,6 +71,24 @@ The driver states no schema level, no RLS / column lists on grants, no versions,
 transient chunks carry exactly the NULLs `GrantPolicyExprs` gives in function mode today (`cchk` / `ochk` false, the
 object columns NULL - not the struct a LEFT JOIN gives). Nothing is cached beyond what is cached today (a driver
 answers per call). The contract of the callbacks does not change.
+
+As built: `DriverReadsFor(principal, name, kind)` - the grants (`Grants`, a role as the driver spelled it; the rows'
+roles, by bytes, are the roles the rows name), the object grants (`object_caps`, once, with the relation's written
+names), the relations with their columns (one query over `relations` and `relation_columns`) or the functions of the
+kind; the aliases (`schema_aliases`) only when no relation answers (`DriverAliases`, `NameIndex::aliases_read`) - so
+`object_caps` is called once a resolution (it was twice when no relation answered) and `schema_aliases` only on such a
+miss. `RoleChunk::driver` gives an absent object grant the driver's NULLs; each object grant row a driver answers for
+one object is a row (`ObjectGrants`, as the SQL's join - a table store has one, its key). `Grants` keeps a driver's
+rows only for the version they were asked at (a version adopted meanwhile cleared the cache: asked again). An alias
+that names no physical schema (a driver's NULL, an empty path) is refused where it is read, in both modes - joined to
+an empty prefix the tail alone bound through the connection's search path.
+`ChunkScope::driver` makes the loaders answer from them, and `ResolveTable` / `ResolveFunction` compose a driver's rows
+with the table store's code; the catalog reads take the driver's grants too (`RoleSetChunks`). The comparison now
+covers the driver: its tests (`acl_functions_driver.test`, `acl_quoted_names_driver.test` - the alias through the
+callback included) run under `ACL_RESOLVER_COMPARE=1` with no difference; `acl_policy_chunks_driver.test` adds an
+`object_caps` callback - an object grant adding a capability, a blank one that is no term, two rows for one object
+uniting - and an alias answered without a physical schema; it fails when the alias's path is not checked or one object
+grant row is taken (both checked).
 
 ### Step 3 - DDL targets and `effective_rights`
 

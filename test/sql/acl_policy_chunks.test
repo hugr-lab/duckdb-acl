@@ -386,3 +386,24 @@ statement error
 ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9jYXQiLCJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwic3ViIjoidSIsInJvbGVzIjpbInIyIiwicjMiXX0.gbclN0eqNn6oQMEqqNmvuER3MV-LsiPXb5zpYHs8UeLWc3LujPSuBctMwR1kfXiJzRw0wCJzQYJgG-uhtbtXfF-QPsNlQRS9gadDaMtKhIkC7pkffLQhfRPccROMN0ZrWZ2LMvAv6rnsPHh49GQxTg6gRvMvOlLICa9qoAU6NAYJMUnewfaIo2DQb81zSAvRkIfSnscXHqis070MqkGC3PDgTm0kEIrzTxJDmSmryucXIEE3OP8cHGzfzsS3Vh-ZzMsQLcfKmX1502lS5_Y6kmMnOoM8JVILngfhLkCdy0MlugJPCC7R633SJeGuLfoRDOf_HeXSpvPumkOeASmU2A' CREATE TEMP TABLE scratch2(i INTEGER);
 ----
 temporary objects need the temp capability on the MAIN catalog grant
+
+# --- a store that never reads one version: refused, never mixed -------------------------------------------------
+# the version read again inside one transaction differs (what a READ COMMITTED store shows while writes land) - here
+# a view whose policy_version moves on every read: the chunks are read three times in one snapshot, then refused
+
+statement ok
+CREATE TABLE store.acl.meta_rows AS SELECT * FROM store.acl.meta;
+
+statement ok
+DROP TABLE store.acl.meta;
+
+statement ok
+CREATE SEQUENCE store.acl.churn START 1000;
+
+statement ok
+CREATE VIEW store.acl.meta AS SELECT "key", "value" FROM store.acl.meta_rows WHERE "key" <> 'policy_version' UNION ALL SELECT 'policy_version', CAST(nextval('store.acl.churn') AS VARCHAR);
+
+statement error
+ACL ROLE "r" SELECT count(*) FROM s.u;
+----
+the policy changed while it was read

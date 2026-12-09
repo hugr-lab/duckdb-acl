@@ -372,8 +372,10 @@ string CatalogBackend::ListLit(const vector<string> &values) {
 
 vector<CatalogBackend::GrantRow> CatalogBackend::Grants(const vector<string> &roles) {
 	vector<string> missing;
+	uint64_t asked_at; // spec 205: a version adopted while the callback answered keeps nothing of it
 	{
 		lock_guard<mutex> guard(lock);
+		asked_at = cache_epoch;
 		for (auto &role : roles) {
 			if (!fn_grants_loaded.count(role)) {
 				missing.push_back(role);
@@ -395,20 +397,37 @@ vector<CatalogBackend::GrantRow> CatalogBackend::Grants(const vector<string> &ro
 				                      vcat);
 			}
 		}
-		lock_guard<mutex> guard(lock);
-		for (auto &role : missing) {
-			fn_grants_loaded.insert(role);
-			fn_grants[role];
+		bool kept = false;
+		{
+			lock_guard<mutex> guard(lock);
+			// spec 205: a version adopted while the callback answered cleared the cache - its rows are not the new
+			// one's
+			if (cache_epoch == asked_at) {
+				case_insensitive_set_t mine; // the roles this call keeps - another thread may have kept one meanwhile
+				for (auto &role : missing) {
+					if (fn_grants_loaded.insert(role).second) {
+						fn_grants[role];
+						mine.insert(role);
+					}
+				}
+				for (idx_t row = 0; row < result->RowCount(); row++) {
+					GrantRow grant;
+					grant.role = result_rows.GetValue(0, row).ToString();
+					if (!mine.count(grant.role)) {
+						continue;
+					}
+					grant.vcat = result_rows.GetValue(1, row).ToString();
+					auto is_main = result_rows.GetValue(2, row);
+					grant.is_main = !is_main.IsNull() && is_main.GetValue<bool>();
+					auto caps = result_rows.GetValue(3, row);
+					grant.caps = caps.IsNull() ? string() : caps.ToString();
+					fn_grants[grant.role].push_back(grant);
+				}
+				kept = true;
+			}
 		}
-		for (idx_t row = 0; row < result->RowCount(); row++) {
-			GrantRow grant;
-			grant.role = result_rows.GetValue(0, row).ToString();
-			grant.vcat = result_rows.GetValue(1, row).ToString();
-			auto is_main = result_rows.GetValue(2, row);
-			grant.is_main = !is_main.IsNull() && is_main.GetValue<bool>();
-			auto caps = result_rows.GetValue(3, row);
-			grant.caps = caps.IsNull() ? string() : caps.ToString();
-			fn_grants[grant.role].push_back(grant);
+		if (!kept) {
+			return Grants(roles); // asked again, at the version now adopted
 		}
 	}
 	lock_guard<mutex> guard(lock);
@@ -469,9 +488,7 @@ vector<string> CatalogBackend::HeldCatalogs(const Principal &principal) {
 	};
 	vector<shared_ptr<const RoleChunk>> chunks;
 	int64_t at;
-	if (function_mode || !RoleSetChunks(principal, chunks, at)) {
-		return by_sql();
-	}
+	RoleSetChunks(principal, chunks, at);
 	std::set<string> held; // DISTINCT, ORDER BY 1 (bytes)
 	for (auto &chunk : chunks) {
 		for (auto &grant : chunk->catalogs) {
@@ -498,9 +515,7 @@ string CatalogBackend::MainCatalog(const Principal &principal) {
 	};
 	vector<shared_ptr<const RoleChunk>> chunks;
 	int64_t at;
-	if (function_mode || !RoleSetChunks(principal, chunks, at)) {
-		return by_sql();
-	}
+	RoleSetChunks(principal, chunks, at);
 	auto mains = MainCatalogsOf(chunks);
 	auto main = mains.size() == 1 ? *mains.begin() : string();
 	if (resolver_compare) {
@@ -735,41 +750,27 @@ bool CatalogBackend::ResolveTable(const Principal &principal, const string &vnam
 		return kept->first;
 	}
 	TablePolicy policy;
-	bool found = false;
-	auto by_sql = [&]() {
-		found = LookupRelation(principal, vname, RelationRowsFromSql(principal, vname), policy, capability);
-	};
-	auto alias_from = [&](const PolicyRows &alias_rows) {
-		if (!found && LookupSchemaAlias(principal, vname, alias_rows, policy, capability)) {
-			found = true;
-			policy.from_schema_alias = true;
+	// spec 203 / 205: the relation reading, then the alias reading (from the same chunks, no read of its own), from one
+	// version's chunks - a table store's (ChunkRows: the adopted version's, else one snapshot's) or a driver's answers
+	// for this name, composed alike: one rule
+	auto rows = ChunkRows([&](ChunkScope &scope) {
+		if (function_mode) {
+			scope.cached = false;
+			scope.driver = DriverReadsFor(principal, vname, nullptr);
 		}
-	};
-	auto by_alias = [&]() {
-		alias_from(AliasRowsFromSql(principal, vname));
-	};
-	if (function_mode) {
-		by_sql();
-		by_alias();
-	} else {
-		// spec 203: the relation reading, then the alias reading, from the adopted version's chunks - one epoch's; when
-		// a chunk it needed was read past that version (the store moved), both by SQL in ONE snapshot: no answer is
-		// made of two versions
-		auto rows = RelationRowsFromChunks(principal, vname);
-		if (rows.from_chunks) {
-			found = LookupRelation(principal, vname, rows, policy, capability);
-			if (!found) {
-				alias_from(AliasRowsFromChunks(principal, vname, rows));
-			}
-		} else {
-			InSnapshot([&](int64_t) {
-				by_sql();
-				by_alias();
-			});
-		}
+		return RelationRowsFromChunks(principal, vname, scope);
+	});
+	bool found = LookupRelation(principal, vname, rows, policy, capability);
+	if (!found &&
+	    LookupSchemaAlias(principal, vname, AliasRowsFromChunks(principal, vname, rows), policy, capability)) {
+		found = true;
+		policy.from_schema_alias = true;
 	}
-	Keep("acl_objects", cache_key, read_at, make_shared_ptr<const CachedPolicy>(found, policy),
-	     TextBytes(cache_key) + policy.EstimatedBytes());
+	if (!rows.from_snapshot) { // spec 205: a snapshot's answer is a version the node has not adopted - answered, not
+		                       // kept
+		Keep("acl_objects", cache_key, read_at, make_shared_ptr<const CachedPolicy>(found, policy),
+		     TextBytes(cache_key) + policy.EstimatedBytes());
+	}
 	if (found) {
 		out = policy;
 	}
@@ -1051,7 +1052,9 @@ void CatalogBackend::ReadWriteValueRows(const PolicyRows &resolved, TablePolicy 
 	read.version = resolved.version;
 	auto object = resolved.objects.find(ChunkKey(vcat, vname));
 	if (!resolved.from_chunks || object == resolved.objects.end()) {
-		read = WriteValueRowsFromSql(vcat, vname);
+		// spec 205: a decision reads one version's chunks, never the store beside them
+		NoteDenyReason(Reason::POLICY_ERROR);
+		throw BinderException("acl: the write values of \"%s\" were not read with its policy", out.canonical);
 	} else {
 		auto &list = object->second->row[ObjectChunk::WRITE_VALUES];
 		if (!list.IsNull()) {
@@ -1097,8 +1100,12 @@ void CatalogBackend::ApplyGrantVersions(const vector<std::pair<string, GrantPoli
 		roles.push_back(role.first);
 	}
 	// spec 203: each role's rows from the role chunks the relation's rows were made from - one version
-	auto rows = resolved && resolved->from_chunks ? GrantVersionRowsFromChunks(*resolved, roles, vcat, vname)
-	                                              : GrantVersionRowsFromSql(roles, vcat, vname);
+	if (!resolved || !resolved->from_chunks) {
+		// spec 205: a decision reads one version's chunks, never the store beside them
+		NoteDenyReason(Reason::POLICY_ERROR);
+		throw BinderException("acl: the versions of \"%s\" were not read with its policy", object);
+	}
+	auto rows = GrantVersionRowsFromChunks(*resolved, roles, vcat, vname);
 	if (resolver_compare && rows.from_chunks) {
 		CompareRows("versions", vname, GrantVersionRowsFromSql(roles, vcat, vname), rows);
 	}
@@ -1632,7 +1639,15 @@ bool CatalogBackend::LookupSchemaAlias(const Principal &principal, const string 
 	        .ToKey();
 	out.subquery_form = false;
 	out.writable = true; // an aliased schema maps onto real tables
-	out.phys = NamePath::JoinKeys(result_rows.GetValue(2, 0).ToString(), tail);
+	// spec 205: an alias that names no physical schema (a driver's NULL, an empty path) reads nothing - joined to an
+	// empty prefix the tail alone would bind through the connection's search path, a table nobody mapped
+	auto phys_path = result_rows.GetValue(2, 0);
+	if (phys_path.IsNull() || phys_path.ToString().empty()) {
+		NoteDenyReason(Reason::POLICY_ERROR);
+		throw BinderException("acl: the schema alias %s names no physical schema",
+		                      NamePath::JoinKeys(vcat, alias_path));
+	}
+	out.phys = NamePath::JoinKeys(phys_path.ToString(), tail);
 	// spec 112 §3: the object a live alias reaches is named like any other - where dbt writes
 	out.canonical = NamePath::JoinKeys(vcat, NamePath::JoinKeys(alias_path, tail));
 	// rows of the same winning alias differ only by role: union their caps and grant policies
@@ -1737,8 +1752,13 @@ bool CatalogBackend::ResolveFunction(const Principal &principal, const string &v
 		return kept->first;
 	}
 	// spec 203: the rows from the policy's chunks, the driver's from its callbacks
-	auto result_rows =
-	    function_mode ? FunctionRowsFromSql(principal, vname, kind) : FunctionRowsFromChunks(principal, vname, kind);
+	auto result_rows = ChunkRows([&](ChunkScope &scope) {
+		if (function_mode) { // spec 205: a driver's answers for this name, composed as a table store's chunks are
+			scope.cached = false;
+			scope.driver = DriverReadsFor(principal, vname, kind);
+		}
+		return FunctionRowsFromChunks(principal, vname, kind, scope);
+	});
 	if (resolver_compare && result_rows.from_chunks) {
 		CompareRows("function", vname, FunctionRowsFromSql(principal, vname, kind), result_rows);
 	}
@@ -1766,8 +1786,10 @@ bool CatalogBackend::ResolveFunction(const Principal &principal, const string &v
 		}
 		FunctionPolicyFrom(result_rows, 0, end, vname, table_kind, policy);
 	}
-	Keep("acl_functions", cache_key, read_at, make_shared_ptr<const CachedPolicy>(found, policy),
-	     TextBytes(cache_key) + policy.EstimatedBytes());
+	if (!result_rows.from_snapshot) { // spec 205: a snapshot's answer - answered, not kept
+		Keep("acl_functions", cache_key, read_at, make_shared_ptr<const CachedPolicy>(found, policy),
+		     TextBytes(cache_key) + policy.EstimatedBytes());
+	}
 	if (found) {
 		out = policy;
 	}
@@ -1970,9 +1992,7 @@ bool CatalogBackend::PrincipalMainCap(const Principal &principal, const string &
 	};
 	vector<shared_ptr<const RoleChunk>> chunks;
 	int64_t at;
-	if (function_mode || !RoleSetChunks(principal, chunks, at)) {
-		return by_sql();
-	}
+	RoleSetChunks(principal, chunks, at);
 	bool held = false;
 	if (MainCatalogsOf(chunks).size() == 1) { // unique_main: the MAIN grants' caps, every role's
 		for (auto &chunk : chunks) {

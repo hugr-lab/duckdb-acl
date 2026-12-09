@@ -5,6 +5,7 @@ paths:
   - "src/include/acl_policy_chunks.hpp"
   - "src/acl_policy_chunks.cpp"
   - "test/sql/acl_policy_chunks.test"
+  - "test/sql/acl_policy_chunks_driver.test"
   - "src/include/acl_stream_pool.hpp"
   - "src/include/acl_stream_budget.hpp"
   - "src/acl_node_load.cpp"
@@ -89,10 +90,14 @@ SQL kept as `by_sql`, compared by `CompareText`; `PrincipalCapsLevels` / `Princi
 answer is spliced into a listing's SQL that reads the live store); versions and write values come from the same chunks
 (`PolicyRows::roles` / `::objects`). Each chunk is ONE snapshot with the policy version read before and after
 (`ReadSnapshot` on `InSnapshot`), kept and used only at the version the node adopted (`Adopted`, once a resolution);
-when a chunk the resolution needed was read past the adopted version, the relation and the alias are read by SQL in
-ONE snapshot (`InSnapshot`: a thread_local routes every `Query` to one transaction). No answer combines two versions.
-`acl_migrate_catalog` bumps `policy_version`. Function mode keeps
-its SQL. `ACL_RESOLVER_COMPARE=1` (env, read when the backend is made) builds both and compares (`CompareRows`: stderr
+when a chunk the resolution needed was read past the adopted version, its chunks are read again in ONE snapshot
+(`InSnapshot`: a thread_local routes every `Query` to one transaction). No answer combines two versions.
+`acl_migrate_catalog` bumps `policy_version`. **Spec 205** (one rule; steps 1-2 built): every decision is the chunk
+composition - `ChunkScope` / `AdoptedScope` / `ChunkRows` (the adopted version's chunks, else one snapshot's, not
+kept, three attempts, then refused; `Recheck`), and a driver's (spec 008) answers for one resolution shaped as chunks
+(`DriverReadsFor`, `ChunkScope::driver`, `RoleChunk::driver`, aliases lazily by `DriverAliases`); the SQL builders are
+the comparison's reference until spec 205 removes them. `ACL_RESOLVER_COMPARE=1` (env, read when the backend is made) builds both and compares (`CompareRows`: stderr
 `ACL_RESOLVER_COMPARE mismatch` + a failed statement; a resolution straddling a write is no difference); CI's linux job
 runs `test/sql/*` and the integration scenarios with it. An operator's raw SQL into the policy tables must bump `policy_version` (else it is read piecemeal).
-Tests `acl_policy_chunks.test`, `test_acl_pool_cache.cpp`; bench `catalog_scale.py`'s memory section.
+Tests `acl_policy_chunks.test`, `acl_policy_chunks_driver.test`, `test_acl_pool_cache.cpp`; bench `catalog_scale.py`'s
+memory section.

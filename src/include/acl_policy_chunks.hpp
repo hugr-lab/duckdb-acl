@@ -24,11 +24,24 @@ namespace acl {
 struct ObjectChunk;
 struct RoleChunk;
 struct NameIndex;
+struct DriverReads;
 
 //! a chunk's key for (vcat, vname): the catalog length-prefixed, so no character of a name can make two keys one
 inline string ChunkKey(const string &vcat, const string &vname) {
 	return std::to_string(vcat.size()) + ":" + vcat + vname;
 }
+
+//! spec 205: where a resolution's chunks come from - the object cache's entries of the version the node adopted
+//! (`cached`), or one snapshot of the store read past it (read, never kept); `consistent` turns false when a read was
+//! not at `version`
+struct ChunkScope {
+	uint64_t epoch = 0;
+	int64_t version = -1;
+	bool cached = true;
+	bool consistent = true;
+	//! a driver's answers for this resolution (spec 008): the loaders answer from them, nothing is read or kept
+	shared_ptr<const DriverReads> driver;
+};
 
 //! The rows a resolution's assembly reads: a query's (copied once) or the chunks' (built in C++) - the same columns
 struct PolicyRows {
@@ -60,6 +73,8 @@ struct PolicyRows {
 	//! the chunk path: the rows were made from chunks, all read at `version` (the version the node had adopted);
 	//! the roles' chunks and the objects' they were made from - the versions and the write values are read from them
 	bool from_chunks = false;
+	//! made from a snapshot read past the adopted version (ChunkRows): one version's, answered, never kept
+	bool from_snapshot = false;
 	int64_t version = -1;
 	std::unordered_map<string, shared_ptr<const RoleChunk>> roles;
 	shared_ptr<const NameIndex> names; // the names the rows were looked up in (none: no role holds a catalog)
@@ -96,6 +111,9 @@ struct RoleChunk {
 	vector<Catalog> catalogs;
 	vector<Schema> schemas;
 	vector<Object> objects;
+	//! a driver's (spec 008): its grants carry no policy - an absent object grant is no struct of NULLs but NULLs, and
+	//! the checked flags false, as its SQL gave them
+	bool driver = false;
 	//! objects by ObjectKey: the catalog exact (as the policy's joins compare it), the name folded
 	std::unordered_multimap<string, idx_t> objects_by_name;
 	idx_t bytes = 0;
@@ -116,9 +134,11 @@ struct NameIndex {
 		string vcat;
 		string path;
 		int64_t length = 0; // length(path): the longest alias wins
-		string phys;
+		Value phys;         // as answered (a driver's may be NULL - refused where it is read)
 	};
 	vector<Alias> aliases;
+	//! a driver's names leave the aliases unread until a relation is not found (its callback is a call of its own)
+	bool aliases_read = true;
 	idx_t bytes = 0;
 };
 
@@ -149,6 +169,17 @@ struct FunctionChunk {
 	enum Column : idx_t { VCAT, FORM, TARGET, TEMPLATE, VNAME, COUNT };
 	vector<Value> row;
 	idx_t bytes = 0;
+};
+
+//! spec 205: a driver's answers for one resolution, shaped as the chunks - its grants (`role_catalogs`, cached per role
+//! as before), its object grants, relations with their columns, aliases or functions for the written names (its
+//! callbacks take the names: nothing beyond the grants is kept)
+struct DriverReads {
+	vector<string> roles; // the grant rows' roles, sorted: the order its rows take
+	vector<shared_ptr<const RoleChunk>> chunks;
+	shared_ptr<const NameIndex> names;
+	std::unordered_map<string, shared_ptr<const ObjectChunk>> objects;
+	std::unordered_map<string, shared_ptr<const FunctionChunk>> functions;
 };
 
 } // namespace acl
