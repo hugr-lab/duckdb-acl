@@ -1,0 +1,86 @@
+# name: test/sql/acl_policy_chunks_driver.test
+# description: spec 205 step 2 - a driver's answers (spec 008) composed by the rule a table store's chunks are: an
+#   object grant from its object_caps callback decides the caps (a blank one is no term), two of its rows for one
+#   object unite, an alias it answers without a physical schema reads nothing. CI runs it again under
+#   ACL_RESOLVER_COMPARE=1 (the driver's SQL beside the composition).
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.orders(id INT, tenant VARCHAR);
+
+statement ok
+INSERT INTO phys.main.orders VALUES (1, 'acme'), (2, 'globex');
+
+statement ok
+CREATE TABLE phys.main.notes(id INT, note VARCHAR);
+
+statement ok
+SET allow_parser_override_extension='fallback';
+
+statement ok
+SET GLOBAL acl_version_check_interval=0;
+
+statement ok
+CREATE MACRO pol_version() AS TABLE SELECT 1::BIGINT AS version;
+
+statement ok
+CREATE MACRO pol_role_catalogs(rs) AS TABLE SELECT * FROM (VALUES ('r', 'sales', true, '{"select": true}'), ('w', 'sales', true, '{"select": true}')) t(role, vcat, is_main, caps) WHERE list_contains(rs, role);
+
+statement ok
+CREATE MACRO pol_relations(cats, names) AS TABLE SELECT * FROM (VALUES ('sales', 'orders', 'alias', 'phys.main.orders', NULL, NULL), ('sales', 'notes', 'alias', 'phys.main.notes', NULL, NULL)) t(vcat, vname, form, phys, view_sql, rls) WHERE list_contains(cats, vcat) AND list_contains(names, vname);
+
+statement ok
+CREATE MACRO pol_columns(cats, names) AS TABLE SELECT * FROM (VALUES ('sales', 'none', 0, 'id', NULL)) t(vcat, vname, pos, name, expr) WHERE false;
+
+statement ok
+CREATE MACRO pol_aliases(cats) AS TABLE SELECT * FROM (VALUES ('sales', 'raw', 'phys.main'), ('sales', 'lost', NULL)) t(vcat, alias_path, phys_path) WHERE list_contains(cats, vcat);
+
+statement ok
+CREATE MACRO pol_functions(cats, names) AS TABLE SELECT * FROM (VALUES ('sales', 'none', 'table', 'macro', NULL, 'SELECT 1')) t(vcat, vname, kind, form, target, template) WHERE false;
+
+statement ok
+CREATE MACRO pol_object_caps(rs, cats, names) AS TABLE SELECT * FROM (VALUES ('r', 'sales', 'orders', '{"select": true, "insert": true}'), ('w', 'sales', 'orders', '  '), ('w', 'sales', 'notes', '{"select": true}'), ('w', 'sales', 'notes', '{"insert": true}')) t(role, vcat, vname, caps) WHERE list_contains(rs, role) AND list_contains(cats, vcat) AND list_contains(names, vname);
+
+statement ok
+SELECT acl_use_functions('{"policy_version": "pol_version", "role_catalogs": "pol_role_catalogs", "relations": "pol_relations", "relation_columns": "pol_columns", "schema_aliases": "pol_aliases", "functions": "pol_functions", "object_caps": "pol_object_caps"}');
+
+# the object grant adds insert to the catalog grant's select
+statement ok
+ACL ROLE "r" INSERT INTO orders VALUES (3, 'acme');
+
+# a blank object caps is no term: the catalog grant's select alone
+statement error
+ACL ROLE "w" INSERT INTO orders VALUES (4, 'x');
+----
+insert on "orders" is not allowed
+
+query I
+ACL ROLE "w" SELECT count(*) FROM orders;
+----
+3
+
+# two object grant rows on one object unite (the SQL's join gives a row each)
+statement ok
+ACL ROLE "w" INSERT INTO notes VALUES (1, 'n');
+
+query I
+ACL ROLE "w" SELECT count(*) FROM notes;
+----
+1
+
+# an alias with a physical schema reads through it
+query I
+ACL ROLE "r" SELECT count(*) FROM raw.orders;
+----
+3
+
+# one answered without a physical schema reads nothing - never the bare table name through the search path
+statement error
+ACL ROLE "r" SELECT * FROM lost.orders;
+----
+names no physical schema

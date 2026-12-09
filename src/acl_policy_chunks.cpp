@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "acl_policy_catalog.hpp"
+#include "acl_rewriter.hpp"
 #include "acl_name_path.hpp"
 #include "duckdb/common/printer.hpp"
 
@@ -54,16 +55,21 @@ Value SchemaCaps(const RoleChunk &chunk, const string &vcat, const string &vname
 	return best ? best->caps : Value(LogicalType::VARCHAR);
 }
 
-//! the role's object grant on (vcat, vname), both exact (the policy's joins compare exactly)
-const RoleChunk::Object *ObjectGrant(const RoleChunk &chunk, const string &vcat, const string &vname) {
+//! the role's object grant rows on (vcat, vname), both exact (the policy's joins compare exactly) - one row each, as
+//! the SQL's LEFT JOIN gives (a table store has one, its key; a driver may answer more); none: one null
+vector<const RoleChunk::Object *> ObjectGrants(const RoleChunk &chunk, const string &vcat, const string &vname) {
+	vector<const RoleChunk::Object *> out;
 	auto range = chunk.objects_by_name.equal_range(RoleChunk::ObjectKey(vcat, vname));
 	for (auto it = range.first; it != range.second; ++it) {
 		auto &object = chunk.objects[it->second];
 		if (object.vname == vname) {
-			return &object;
+			out.push_back(&object);
 		}
 	}
-	return nullptr;
+	if (out.empty()) {
+		out.push_back(nullptr);
+	}
+	return out;
 }
 
 //! the resolver's `unique_main`: the role set's MAIN grants name exactly one catalog
@@ -81,7 +87,8 @@ bool UniqueMain(const vector<shared_ptr<const RoleChunk>> &chunks) {
 
 //! the six policy columns of GrantPolicyExprs for one role's catalog grant and object grant (absent: NULLs, the
 //! columns struct of two NULLs - what the LEFT JOIN gives)
-void AppendGrantPolicy(vector<Value> &row, const RoleChunk::Catalog &grant, const RoleChunk::Object *object) {
+void AppendGrantPolicy(vector<Value> &row, const RoleChunk &chunk, const RoleChunk::Catalog &grant,
+                       const RoleChunk::Object *object) {
 	row.push_back(grant.rls);
 	row.push_back(grant.columns);
 	row.push_back(grant.rls_checked);
@@ -89,6 +96,10 @@ void AppendGrantPolicy(vector<Value> &row, const RoleChunk::Catalog &grant, cons
 		row.push_back(object->rls);
 		row.push_back(object->ocols);
 		row.push_back(object->rls_checked);
+	} else if (chunk.driver) {
+		row.push_back(Value()); // a driver's GrantPolicyExprs: NULL, NULL, false
+		row.push_back(Value());
+		row.push_back(Value::BOOLEAN(false));
 	} else {
 		child_list_t<Value> none;
 		none.emplace_back("c", Value(LogicalType::VARCHAR));
@@ -135,10 +146,45 @@ bool CatalogBackend::ResolverCompareRequested() {
 	return requested && string(requested) == "1";
 }
 
-void CatalogBackend::Adopted(uint64_t &epoch, int64_t &adopted) {
+ChunkScope CatalogBackend::AdoptedScope() {
+	ChunkScope scope;
 	lock_guard<mutex> guard(lock);
-	epoch = cache_epoch;
-	adopted = version;
+	scope.epoch = cache_epoch;
+	scope.version = version;
+	return scope;
+}
+
+void CatalogBackend::Recheck() {
+	lock_guard<mutex> guard(lock);
+	checked_once = false;
+}
+
+PolicyRows CatalogBackend::ChunkRows(const std::function<PolicyRows(ChunkScope &scope)> &build) {
+	auto scope = AdoptedScope();
+	auto rows = build(scope);
+	if (scope.consistent) {
+		return rows;
+	}
+	// a chunk it needed was read past the adopted version: the store moved - adopt it soon, answer from one snapshot
+	Recheck();
+	static constexpr idx_t ATTEMPTS = 3;
+	for (idx_t attempt = 0; attempt < ATTEMPTS; attempt++) {
+		bool read = false;
+		InSnapshot([&](int64_t at) {
+			ChunkScope snapshot;
+			snapshot.version = at;
+			snapshot.cached = false;
+			rows = build(snapshot);
+			rows.from_snapshot = true;
+			read = at >= 0 && snapshot.consistent;
+		});
+		if (read) {
+			return rows;
+		}
+	}
+	// a store whose transaction is no snapshot kept showing writes in between: refused rather than mixed
+	NoteDenyReason(Reason::SOURCE_ERROR);
+	throw BinderException("acl: the policy changed while it was read - run the statement again");
 }
 
 int64_t CatalogBackend::ReadSnapshot(const vector<string> &queries, vector<PolicyRows> &out) {
@@ -156,15 +202,25 @@ int64_t CatalogBackend::ReadSnapshot(const vector<string> &queries, vector<Polic
 	return read_at;
 }
 
-vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<string> &roles, uint64_t epoch,
-                                                               int64_t adopted, bool &consistent) {
+vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<string> &roles, ChunkScope &scope) {
 	vector<shared_ptr<const RoleChunk>> out(roles.size());
+	if (scope.driver) {
+		auto &reads = *scope.driver;
+		for (idx_t i = 0; i < roles.size(); i++) {
+			auto at = std::find(reads.roles.begin(), reads.roles.end(), roles[i]);
+			out[i] = at == reads.roles.end() ? make_shared_ptr<RoleChunk>()
+			                                 : reads.chunks[NumericCast<idx_t>(at - reads.roles.begin())];
+		}
+		return out;
+	}
 	auto key_of = [&](const string &role) {
-		return std::to_string(epoch) + "\x1f" + "role\x1f" + role;
+		return std::to_string(scope.epoch) + "\x1f" + "role\x1f" + role;
 	};
 	std::unordered_map<string, shared_ptr<RoleChunk>> missing;
 	for (idx_t i = 0; i < roles.size(); i++) {
-		out[i] = Kept<RoleChunk>("acl_role_chunk", key_of(roles[i]));
+		if (scope.cached) {
+			out[i] = Kept<RoleChunk>("acl_role_chunk", key_of(roles[i]));
+		}
 		if (!out[i] && !missing.count(roles[i])) {
 			missing[roles[i]] = make_shared_ptr<RoleChunk>();
 		}
@@ -230,8 +286,8 @@ vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<stri
 			chunk->objects.push_back(std::move(object));
 		}
 	}
-	if (read_at < 0 || read_at != adopted) {
-		consistent = false; // a write since the node adopted its version: neither kept nor used
+	if (read_at < 0 || read_at != scope.version) {
+		scope.consistent = false; // a write since the scope's version: neither kept nor used
 	}
 	for (auto &entry : missing) {
 		auto &chunk = *entry.second;
@@ -251,8 +307,8 @@ vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<stri
 			         ValueBytes(object.versions);
 		}
 		chunk.bytes = bytes;
-		if (consistent) {
-			Keep<RoleChunk>("acl_role_chunk", key_of(entry.first), epoch, entry.second, bytes);
+		if (scope.cached && scope.consistent) {
+			Keep<RoleChunk>("acl_role_chunk", key_of(entry.first), scope.epoch, entry.second, bytes);
 		}
 	}
 	for (idx_t i = 0; i < roles.size(); i++) {
@@ -263,10 +319,15 @@ vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<stri
 	return out;
 }
 
-shared_ptr<const NameIndex> CatalogBackend::Names(uint64_t epoch, int64_t adopted, bool &consistent) {
-	auto cache_key = std::to_string(epoch) + "\x1f" + "names";
-	if (auto kept = Kept<NameIndex>("acl_name_index", cache_key)) {
-		return kept;
+shared_ptr<const NameIndex> CatalogBackend::Names(ChunkScope &scope) {
+	if (scope.driver) {
+		return scope.driver->names;
+	}
+	auto cache_key = std::to_string(scope.epoch) + "\x1f" + "names";
+	if (scope.cached) {
+		if (auto kept = Kept<NameIndex>("acl_name_index", cache_key)) {
+			return kept;
+		}
 	}
 	vector<PolicyRows> read;
 	auto read_at = ReadSnapshot({"SELECT \"vcat\", \"vname\" FROM " + Tbl("relations"),
@@ -294,31 +355,40 @@ shared_ptr<const NameIndex> CatalogBackend::Names(uint64_t epoch, int64_t adopte
 		alias.vcat = Text(row[0]);
 		alias.path = Text(row[1]);
 		alias.length = row[2].IsNull() ? 0 : row[2].GetValue<int64_t>();
-		alias.phys = Text(row[3]);
-		bytes += ENTRY_BYTES + alias.vcat.size() + alias.path.size() + alias.phys.size();
+		alias.phys = row[3];
+		bytes += ENTRY_BYTES + alias.vcat.size() + alias.path.size() + ValueBytes(alias.phys);
 		index->aliases.push_back(std::move(alias));
 	}
 	index->bytes = bytes;
-	if (read_at < 0 || read_at != adopted) {
-		consistent = false;
-	} else {
-		Keep<NameIndex>("acl_name_index", cache_key, epoch, index, bytes);
+	if (read_at < 0 || read_at != scope.version) {
+		scope.consistent = false;
+	} else if (scope.cached) {
+		Keep<NameIndex>("acl_name_index", cache_key, scope.epoch, index, bytes);
 	}
 	return index;
 }
 
 std::unordered_map<string, shared_ptr<const ObjectChunk>>
-CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, uint64_t epoch, int64_t adopted,
-                             bool &consistent) {
+CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, ChunkScope &scope) {
 	std::unordered_map<string, shared_ptr<const ObjectChunk>> out;
+	if (scope.driver) {
+		for (auto &key : keys) {
+			auto found = scope.driver->objects.find(ChunkKey(key.first, key.second));
+			if (found != scope.driver->objects.end()) {
+				out[found->first] = found->second;
+			}
+		}
+		return out;
+	}
 	auto key_of = [&](const string &object) {
-		return std::to_string(epoch) + "\x1f" + "object\x1f" + object;
+		return std::to_string(scope.epoch) + "\x1f" + "object\x1f" + object;
 	};
 	std::set<string> missing;
 	string where;
 	for (auto &key : keys) {
 		auto object = ChunkKey(key.first, key.second);
-		if (auto kept = Kept<ObjectChunk>("acl_object_chunk", key_of(object))) {
+		auto kept = scope.cached ? Kept<ObjectChunk>("acl_object_chunk", key_of(object)) : nullptr;
+		if (kept) {
 			out[object] = kept;
 		} else if (missing.insert(object).second) {
 			where += (where.empty() ? "" : " OR ") + string("(r.\"vcat\" = ") + Lit(key.first) +
@@ -347,8 +417,8 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, uint
 	    KeyEqSql("w.\"vname\"", "r.\"vname\"") + ") FROM " + Tbl("relations") + " r WHERE " + where;
 	vector<PolicyRows> read;
 	auto read_at = ReadSnapshot({sql}, read);
-	if (read_at < 0 || read_at != adopted) {
-		consistent = false;
+	if (read_at < 0 || read_at != scope.version) {
+		scope.consistent = false;
 	}
 	for (auto &row : read[0].rows) {
 		auto object = ChunkKey(Text(row[ObjectChunk::VCAT]), Text(row[ObjectChunk::VNAME]));
@@ -361,8 +431,8 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, uint
 			chunk->bytes += ValueBytes(value);
 		}
 		chunk->row = std::move(row);
-		if (consistent) {
-			Keep<ObjectChunk>("acl_object_chunk", key_of(object), epoch, chunk, chunk->bytes);
+		if (scope.cached && scope.consistent) {
+			Keep<ObjectChunk>("acl_object_chunk", key_of(object), scope.epoch, chunk, chunk->bytes);
 		}
 		out[object] = chunk;
 	}
@@ -370,17 +440,26 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, uint
 }
 
 std::unordered_map<string, shared_ptr<const FunctionChunk>>
-CatalogBackend::FunctionChunks(const vector<std::pair<string, string>> &keys, const string &kind, uint64_t epoch,
-                               int64_t adopted, bool &consistent) {
+CatalogBackend::FunctionChunks(const vector<std::pair<string, string>> &keys, const string &kind, ChunkScope &scope) {
 	std::unordered_map<string, shared_ptr<const FunctionChunk>> out;
+	if (scope.driver) {
+		for (auto &key : keys) {
+			auto found = scope.driver->functions.find(ChunkKey(key.first, key.second));
+			if (found != scope.driver->functions.end()) {
+				out[found->first] = found->second;
+			}
+		}
+		return out;
+	}
 	auto key_of = [&](const string &function) {
-		return std::to_string(epoch) + "\x1f" + "function\x1f" + kind + "\x1f" + function;
+		return std::to_string(scope.epoch) + "\x1f" + "function\x1f" + kind + "\x1f" + function;
 	};
 	std::set<string> missing;
 	string where;
 	for (auto &key : keys) {
 		auto function = ChunkKey(key.first, key.second);
-		if (auto kept = Kept<FunctionChunk>("acl_function_chunk", key_of(function))) {
+		auto kept = scope.cached ? Kept<FunctionChunk>("acl_function_chunk", key_of(function)) : nullptr;
+		if (kept) {
 			out[function] = kept;
 		} else if (missing.insert(function).second) {
 			where += (where.empty() ? "" : " OR ") + string("(f.\"vcat\" = ") + Lit(key.first) +
@@ -394,8 +473,8 @@ CatalogBackend::FunctionChunks(const vector<std::pair<string, string>> &keys, co
 	auto read_at = ReadSnapshot({"SELECT f.\"vcat\", f.\"form\", f.\"target\", f.\"template\", f.\"vname\" FROM " +
 	                             Tbl("functions") + " f WHERE f.\"kind\" = " + Lit(kind) + " AND (" + where + ")"},
 	                            read);
-	if (read_at < 0 || read_at != adopted) {
-		consistent = false;
+	if (read_at < 0 || read_at != scope.version) {
+		scope.consistent = false;
 	}
 	for (auto &row : read[0].rows) {
 		auto function = ChunkKey(Text(row[FunctionChunk::VCAT]), Text(row[FunctionChunk::VNAME]));
@@ -408,37 +487,146 @@ CatalogBackend::FunctionChunks(const vector<std::pair<string, string>> &keys, co
 			chunk->bytes += ValueBytes(value);
 		}
 		chunk->row = std::move(row);
-		if (consistent) {
-			Keep<FunctionChunk>("acl_function_chunk", key_of(function), epoch, chunk, chunk->bytes);
+		if (scope.cached && scope.consistent) {
+			Keep<FunctionChunk>("acl_function_chunk", key_of(function), scope.epoch, chunk, chunk->bytes);
 		}
 		out[function] = chunk;
 	}
 	return out;
 }
 
-PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, const string &vname) {
+shared_ptr<const DriverReads> CatalogBackend::DriverReadsFor(const Principal &principal, const string &vname,
+                                                             const char *function_kind) {
+	auto reads = make_shared_ptr<DriverReads>();
+	auto names = make_shared_ptr<NameIndex>();
+	reads->names = names;
+	// its grants: GrantsCte's VALUES - the rows Grants answers, a role as the driver spelled it
+	std::map<string, shared_ptr<RoleChunk>> by_role; // by bytes: the order its rows take
+	for (auto &grant : Grants(principal.roles)) {
+		auto &chunk = by_role[grant.role];
+		if (!chunk) {
+			chunk = make_shared_ptr<RoleChunk>();
+			chunk->driver = true;
+		}
+		RoleChunk::Catalog row;
+		row.vcat = grant.vcat;
+		row.is_main = grant.is_main;
+		row.caps = Value(grant.caps); // a NULL caps is '' there
+		row.rls_checked = Value::BOOLEAN(false);
+		chunk->catalogs.push_back(std::move(row));
+	}
+	auto finish = [&]() {
+		for (auto &entry : by_role) {
+			auto &chunk = *entry.second;
+			for (idx_t i = 0; i < chunk.objects.size(); i++) {
+				chunk.objects_by_name.emplace(RoleChunk::ObjectKey(chunk.objects[i].vcat, chunk.objects[i].vname), i);
+			}
+			reads->roles.push_back(entry.first);
+			reads->chunks.push_back(entry.second);
+		}
+		return reads;
+	};
+	if (by_role.empty() || vname.empty()) {
+		return finish(); // no grant, or the grants alone were asked for
+	}
+	// the written names its callbacks take: RelationRowsFromSql's (`main.x` read as `x` too) or FunctionRowsFromSql's
+	string head, rest;
+	SplitName(vname, head, rest);
+	vector<string> written = head.empty() ? vector<string> {vname} : vector<string> {vname, rest};
+	// (RelationRowsFromSql adds `rest` again for `main.x`; asked once here - a driver answers a name, not a list)
+	if (HasObjectCaps()) {
+		PolicyRows rows(*Query("SELECT oc.\"role\", oc.\"vcat\", oc.\"vname\", nullif(trim(oc.\"caps\"), '') FROM " +
+		                       ObjectCapsSource(principal, written) + " oc"));
+		for (auto &row : rows.rows) {
+			auto owner = by_role.find(Text(row[0])); // its SQL joined oc.role = g.role: exactly
+			if (owner == by_role.end()) {
+				continue;
+			}
+			RoleChunk::Object object;
+			object.vcat = Text(row[1]);
+			object.vname = Text(row[2]);
+			object.caps = row[3];
+			object.rls_checked = Value::BOOLEAN(false);
+			owner->second->objects.push_back(std::move(object));
+		}
+	}
+	if (function_kind) {
+		PolicyRows rows(*Query("SELECT f.\"vcat\", f.\"form\", f.\"target\", f.\"template\", f.\"vname\" FROM " +
+		                       FunctionsSource(principal, written) + " f WHERE f.\"kind\" = " + Lit(function_kind)));
+		for (auto &row : rows.rows) {
+			auto vcat = Text(row[FunctionChunk::VCAT]);
+			auto fname = Text(row[FunctionChunk::VNAME]);
+			auto key = ChunkKey(vcat, fname);
+			if (reads->functions.count(key)) {
+				continue;
+			}
+			auto chunk = make_shared_ptr<FunctionChunk>();
+			chunk->row = std::move(row);
+			reads->functions[key] = chunk;
+			names->functions[KeyFold(fname) + "\x1f" + function_kind].emplace_back(vcat, fname);
+		}
+		return finish();
+	}
+	// relations with their columns - RelationRowsFromSql's object columns (a driver states no type facts, no view
+	// query, no write values)
+	PolicyRows relations(*Query(
+	    "SELECT r.\"form\", r.\"phys\", r.\"view_sql\", r.\"rls\", (SELECT list(struct_pack(cname := c.\"name\", "
+	    "cexpr := c.\"expr\") ORDER BY c.\"pos\") FROM " +
+	    ColumnsSource(principal, written) +
+	    " c WHERE c.\"vcat\" = r.\"vcat\" AND c.\"vname\" = r.\"vname\"), NULL, NULL, NULL, NULL, NULL, r.\"vcat\", "
+	    "r.\"vname\", NULL FROM " +
+	    RelationsSource(principal, written) + " r"));
+	for (auto &row : relations.rows) {
+		auto vcat = Text(row[ObjectChunk::VCAT]);
+		auto rname = Text(row[ObjectChunk::VNAME]);
+		auto key = ChunkKey(vcat, rname);
+		if (reads->objects.count(key)) {
+			continue;
+		}
+		auto chunk = make_shared_ptr<ObjectChunk>();
+		chunk->row = std::move(row);
+		reads->objects[key] = chunk;
+		names->relations[KeyFold(rname)].emplace_back(vcat, rname);
+	}
+	names->aliases_read = false; // its schema_aliases callback is called when no relation answers (AliasRowsFromChunks)
+	return finish();
+}
+
+vector<NameIndex::Alias> CatalogBackend::DriverAliases(const Principal &principal) {
+	vector<NameIndex::Alias> out;
+	PolicyRows rows(*Query("SELECT sa.\"vcat\", sa.\"alias_path\", length(sa.\"alias_path\"), sa.\"phys_path\" FROM " +
+	                       AliasesSource(principal) + " sa"));
+	for (auto &row : rows.rows) {
+		NameIndex::Alias alias;
+		alias.vcat = Text(row[0]);
+		alias.path = Text(row[1]);
+		alias.length = row[2].IsNull() ? 0 : row[2].GetValue<int64_t>();
+		alias.phys = row[3]; // as answered: a NULL is refused where the alias is read, never an empty prefix
+		out.push_back(std::move(alias));
+	}
+	return out;
+}
+
+PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, const string &vname, ChunkScope &scope) {
 	static constexpr idx_t COLUMNS = 21; // RelationRowsFromSql's select list
-	// one epoch for the whole resolution: every chunk it keeps was read at the version this node adopted
-	uint64_t epoch;
-	int64_t adopted;
-	Adopted(epoch, adopted);
-	bool consistent = true;
+	// one scope for the whole resolution: every chunk it reads is the scope's version
 	string head, rest;
 	SplitName(vname, head, rest);
 	// `main.orders` names what `orders` does (RelationRowsFromSql)
 	auto unqualified = StringUtil::CIEquals(head, "main") && !rest.empty() ? rest : vname;
-	// the store has moved past the adopted version: no rows from chunks - ResolveTable reads by SQL, in one snapshot
+	// a chunk read past the scope's version: no rows - ChunkRows makes them again from one snapshot
 	PolicyRows stale;
 	stale.columns = COLUMNS;
-	auto roles = SortedRoles(principal.roles);
-	auto chunks = RoleChunks(roles, epoch, adopted, consistent);
-	if (!consistent) {
+	// a driver's rows name the roles its grants answered with (its GrantsCte's VALUES)
+	auto roles = scope.driver ? scope.driver->roles : SortedRoles(principal.roles);
+	auto chunks = RoleChunks(roles, scope);
+	if (!scope.consistent) {
 		return stale;
 	}
 	PolicyRows out;
 	out.columns = COLUMNS;
 	out.from_chunks = true;
-	out.version = adopted;
+	out.version = scope.version;
 	for (idx_t r = 0; r < roles.size(); r++) {
 		out.roles[roles[r]] = chunks[r];
 	}
@@ -451,8 +639,8 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 	if (held.empty()) {
 		return out;
 	}
-	auto names = Names(epoch, adopted, consistent);
-	if (!consistent) {
+	auto names = Names(scope);
+	if (!scope.consistent) {
 		return stale;
 	}
 	out.names = names;
@@ -476,8 +664,8 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 	if (candidates.empty()) {
 		return out;
 	}
-	auto objects = ObjectChunks(candidates, epoch, adopted, consistent);
-	if (!consistent) {
+	auto objects = ObjectChunks(candidates, scope);
+	if (!scope.consistent) {
 		return stale;
 	}
 	bool unique_main = UniqueMain(chunks);
@@ -500,27 +688,28 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 				if (grant.vcat != candidate.first || !(qualified || (grant.is_main && unique_main && main_name))) {
 					continue;
 				}
-				auto oc = ObjectGrant(chunk, candidate.first, candidate.second);
-				BuiltRow row {qualified ? 1 : 2, r, {}};
-				auto &values = row.values;
-				values.reserve(COLUMNS);
-				values.push_back(object[ObjectChunk::FORM]);
-				values.push_back(object[ObjectChunk::PHYS]);
-				values.push_back(object[ObjectChunk::VIEW_SQL]);
-				values.push_back(object[ObjectChunk::RLS]);
-				values.push_back(RowCaps(chunk, grant, oc, candidate.first, candidate.second));
-				AppendGrantPolicy(values, grant, oc);
-				values.push_back(Value::INTEGER(qualified ? 1 : 2));
-				values.push_back(object[ObjectChunk::COLS]);
-				values.push_back(object[ObjectChunk::RLS_CHECKED]);
-				values.push_back(object[ObjectChunk::ALIAS_TYPES]);
-				values.push_back(object[ObjectChunk::ENUM_TYPES]);
-				values.push_back(object[ObjectChunk::FACTS]);
-				values.push_back(object[ObjectChunk::QUERY]);
-				values.push_back(object[ObjectChunk::VCAT]);
-				values.push_back(object[ObjectChunk::VNAME]);
-				values.push_back(Value(roles[r]));
-				built.push_back(std::move(row));
+				for (auto oc : ObjectGrants(chunk, candidate.first, candidate.second)) {
+					BuiltRow row {qualified ? 1 : 2, r, {}};
+					auto &values = row.values;
+					values.reserve(COLUMNS);
+					values.push_back(object[ObjectChunk::FORM]);
+					values.push_back(object[ObjectChunk::PHYS]);
+					values.push_back(object[ObjectChunk::VIEW_SQL]);
+					values.push_back(object[ObjectChunk::RLS]);
+					values.push_back(RowCaps(chunk, grant, oc, candidate.first, candidate.second));
+					AppendGrantPolicy(values, chunk, grant, oc);
+					values.push_back(Value::INTEGER(qualified ? 1 : 2));
+					values.push_back(object[ObjectChunk::COLS]);
+					values.push_back(object[ObjectChunk::RLS_CHECKED]);
+					values.push_back(object[ObjectChunk::ALIAS_TYPES]);
+					values.push_back(object[ObjectChunk::ENUM_TYPES]);
+					values.push_back(object[ObjectChunk::FACTS]);
+					values.push_back(object[ObjectChunk::QUERY]);
+					values.push_back(object[ObjectChunk::VCAT]);
+					values.push_back(object[ObjectChunk::VNAME]);
+					values.push_back(Value(roles[r]));
+					built.push_back(std::move(row));
+				}
 			}
 		}
 	}
@@ -530,23 +719,23 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 	return out;
 }
 
-PolicyRows CatalogBackend::FunctionRowsFromChunks(const Principal &principal, const string &vname, const char *kind) {
+PolicyRows CatalogBackend::FunctionRowsFromChunks(const Principal &principal, const string &vname, const char *kind,
+                                                  ChunkScope &scope) {
 	static constexpr idx_t COLUMNS = 14; // FunctionRowColumns
-	uint64_t epoch;
-	int64_t adopted;
-	Adopted(epoch, adopted);
-	bool consistent = true;
 	string head, rest;
 	SplitName(vname, head, rest);
-	auto roles = SortedRoles(principal.roles);
-	auto chunks = RoleChunks(roles, epoch, adopted, consistent);
-	if (!consistent) {
-		return FunctionRowsFromSql(principal, vname, kind);
+	PolicyRows stale; // a chunk read past the scope's version: ChunkRows makes the rows again from one snapshot
+	stale.columns = COLUMNS;
+	// a driver's rows name the roles its grants answered with (its GrantsCte's VALUES)
+	auto roles = scope.driver ? scope.driver->roles : SortedRoles(principal.roles);
+	auto chunks = RoleChunks(roles, scope);
+	if (!scope.consistent) {
+		return stale;
 	}
 	PolicyRows out;
 	out.columns = COLUMNS;
 	out.from_chunks = true;
-	out.version = adopted;
+	out.version = scope.version;
 	std::set<string> held;
 	for (auto &chunk : chunks) {
 		for (auto &grant : chunk->catalogs) {
@@ -556,9 +745,9 @@ PolicyRows CatalogBackend::FunctionRowsFromChunks(const Principal &principal, co
 	if (held.empty()) {
 		return out;
 	}
-	auto names = Names(epoch, adopted, consistent);
-	if (!consistent) {
-		return FunctionRowsFromSql(principal, vname, kind);
+	auto names = Names(scope);
+	if (!scope.consistent) {
+		return stale;
 	}
 	vector<std::pair<string, string>> candidates;
 	auto add = [&](const string &name) {
@@ -580,9 +769,9 @@ PolicyRows CatalogBackend::FunctionRowsFromChunks(const Principal &principal, co
 	if (candidates.empty()) {
 		return out;
 	}
-	auto functions = FunctionChunks(candidates, kind, epoch, adopted, consistent);
-	if (!consistent) {
-		return FunctionRowsFromSql(principal, vname, kind);
+	auto functions = FunctionChunks(candidates, kind, scope);
+	if (!scope.consistent) {
+		return stale;
 	}
 	bool unique_main = UniqueMain(chunks);
 	auto folded_head = KeyFold(head);
@@ -605,20 +794,21 @@ PolicyRows CatalogBackend::FunctionRowsFromChunks(const Principal &principal, co
 					continue;
 				}
 				// a function's object grant is its name's: the join has no kind
-				auto oc = ObjectGrant(chunk, candidate.first, candidate.second);
-				BuiltRow row {qualified ? 1 : 2, r, {}};
-				auto &values = row.values;
-				values.reserve(COLUMNS);
-				values.push_back(function[FunctionChunk::VCAT]);
-				values.push_back(function[FunctionChunk::FORM]);
-				values.push_back(function[FunctionChunk::TARGET]);
-				values.push_back(function[FunctionChunk::TEMPLATE]);
-				values.push_back(RowCaps(chunk, grant, oc, candidate.first, candidate.second));
-				AppendGrantPolicy(values, grant, oc);
-				values.push_back(Value::INTEGER(qualified ? 1 : 2));
-				values.push_back(function[FunctionChunk::VNAME]);
-				values.push_back(Value(roles[r]));
-				built.push_back(std::move(row));
+				for (auto oc : ObjectGrants(chunk, candidate.first, candidate.second)) {
+					BuiltRow row {qualified ? 1 : 2, r, {}};
+					auto &values = row.values;
+					values.reserve(COLUMNS);
+					values.push_back(function[FunctionChunk::VCAT]);
+					values.push_back(function[FunctionChunk::FORM]);
+					values.push_back(function[FunctionChunk::TARGET]);
+					values.push_back(function[FunctionChunk::TEMPLATE]);
+					values.push_back(RowCaps(chunk, grant, oc, candidate.first, candidate.second));
+					AppendGrantPolicy(values, chunk, grant, oc);
+					values.push_back(Value::INTEGER(qualified ? 1 : 2));
+					values.push_back(function[FunctionChunk::VNAME]);
+					values.push_back(Value(roles[r]));
+					built.push_back(std::move(row));
+				}
 			}
 		}
 	}
@@ -640,7 +830,11 @@ PolicyRows CatalogBackend::AliasRowsFromChunks(const Principal &principal, const
 	}
 	string head, rest;
 	SplitName(vname, head, rest);
-	auto roles = SortedRoles(principal.roles);
+	vector<string> roles; // the roles the relation's rows were made with, by bytes
+	for (auto &entry : resolved.roles) {
+		roles.push_back(entry.first);
+	}
+	std::sort(roles.begin(), roles.end());
 	vector<shared_ptr<const RoleChunk>> chunks;
 	for (auto &role : roles) {
 		chunks.push_back(resolved.roles.at(role));
@@ -652,7 +846,10 @@ PolicyRows CatalogBackend::AliasRowsFromChunks(const Principal &principal, const
 		int64_t length;
 	};
 	vector<AliasRow> built;
-	for (auto &alias : resolved.names->aliases) {
+	// a driver's aliases are read now: no relation answered the name
+	auto driver_aliases = resolved.names->aliases_read ? vector<NameIndex::Alias>() : DriverAliases(principal);
+	auto &aliases = resolved.names->aliases_read ? resolved.names->aliases : driver_aliases;
+	for (auto &alias : aliases) {
 		auto folded_vcat = KeyFold(alias.vcat);
 		// AliasRowsFromSql's readings: `rest` under the alias of the catalog `head` names, or the whole name under an
 		// alias of the MAIN catalog; the object and schema grants are read on `path_case`
@@ -671,9 +868,9 @@ PolicyRows CatalogBackend::AliasRowsFromChunks(const Principal &principal, const
 					values.reserve(COLUMNS);
 					values.push_back(Value(alias.vcat));
 					values.push_back(Value(alias.path));
-					values.push_back(Value(alias.phys));
+					values.push_back(alias.phys);
 					values.push_back(RowCaps(chunk, grant, oc, alias.vcat, path_case));
-					AppendGrantPolicy(values, grant, oc);
+					AppendGrantPolicy(values, chunk, grant, oc);
 					values.push_back(Value::INTEGER(qualified ? 1 : 2));
 					values.push_back(Value(roles[r]));
 					built.push_back(std::move(entry));
@@ -707,13 +904,22 @@ PolicyRows CatalogBackend::AliasRowsFromChunks(const Principal &principal, const
 	return out;
 }
 
-bool CatalogBackend::RoleSetChunks(const Principal &principal, vector<shared_ptr<const RoleChunk>> &out,
+void CatalogBackend::RoleSetChunks(const Principal &principal, vector<shared_ptr<const RoleChunk>> &out,
                                    int64_t &version) {
-	uint64_t epoch;
-	Adopted(epoch, version);
-	bool consistent = true;
-	out = RoleChunks(SortedRoles(principal.roles), epoch, version, consistent);
-	return consistent;
+	if (function_mode) {
+		out = DriverReadsFor(principal, string(), nullptr)->chunks; // its grants alone (cached per role, as before)
+		version = -1;
+		return;
+	}
+	auto roles = SortedRoles(principal.roles);
+	// ChunkRows' rule, for the role chunks alone: the adopted version's, else one snapshot's
+	ChunkRows([&](ChunkScope &scope) {
+		out = RoleChunks(roles, scope);
+		version = scope.version;
+		PolicyRows read;
+		read.from_chunks = scope.consistent;
+		return read;
+	});
 }
 
 void CatalogBackend::CompareText(const char *what, const string &name, const string &sql, const string &chunks,
@@ -722,10 +928,12 @@ void CatalogBackend::CompareText(const char *what, const string &name, const str
 		return;
 	}
 	int64_t now = -1;
-	try {
-		now = std::stoll(MetaValue("policy_version"));
-	} catch (...) {
-		now = -1;
+	if (!function_mode) { // a driver has no stored version: its callbacks answer as they are
+		try {
+			now = std::stoll(MetaValue("policy_version"));
+		} catch (...) {
+			now = -1;
+		}
 	}
 	if (now >= 0 && now != version) {
 		return; // the store moved past the chunks' version since: the SQL read the newer one
@@ -833,7 +1041,7 @@ void CatalogBackend::CompareRows(const char *what, const string &name, const Pol
 	if (same) {
 		return;
 	}
-	{
+	if (!function_mode) {
 		// the chunks are one version's (the one the node adopted); the SQL read the store as it is now - a write that
 		// moved the version since is no difference
 		auto stored = MetaValue("policy_version");
