@@ -1018,11 +1018,12 @@ PolicyRows CatalogBackend::GrantVersionRowsFromChunks(const PolicyRows &resolved
 	return out;
 }
 
-vector<vector<Value>> CatalogBackend::ListingRelationRows(const vector<string> &principal_roles,
-                                                          const ListingScope &listing, int64_t version) {
-	// spec 205 step 4: what a listing shows of the relations - which the principal's roles see, whether one reads or
-	// writes, and the column lists that narrow its columns - by the resolver's rule over the chunks of the version the
-	// listing was built at: only the objects in the query's scope, only the principal's roles (never the policy's)
+vector<vector<Value>> CatalogBackend::ListingObjectRows(const vector<string> &principal_roles,
+                                                        const ListingScope &listing, int64_t version, bool functions) {
+	// spec 205 step 4: what a listing shows of the relations (or the functions) - which the principal's roles see,
+	// whether one reads or writes, a function's bare reading, and the column lists that narrow its columns - by the
+	// resolver's rule over the chunks of the version the listing was built at: only the objects in the query's scope,
+	// only the principal's roles (never the policy's)
 	auto scope = AdoptedScope();
 	auto stale = [&]() {
 		NoteDenyReason(Reason::SOURCE_ERROR);
@@ -1134,14 +1135,21 @@ vector<vector<Value>> CatalogBackend::ListingRelationRows(const vector<string> &
 		bool reads;
 	};
 	vector<Visible> rows;
-	for (auto &entry : names->relations) {
+	// a function's bare reading: a flat name of the one MAIN catalog (VisibleFunctions' `bare`)
+	bool unique_main = UniqueMain(chunks);
+	auto &listed = functions ? names->functions : names->relations;
+	for (auto &entry : listed) {
+		// a function's index key is its folded name and its kind
+		auto kind = functions ? entry.first.substr(entry.first.rfind('\x1f') + 1) : string("relation");
 		for (auto &relation : entry.second) {
 			auto &vcat = relation.first;
 			auto &vname = relation.second;
 			if (!held.count(vcat) || !in_scope(vcat, vname)) {
 				continue;
 			}
-			auto object_key = RoleChunk::ObjectKey(vcat, vname); // once a relation
+			bool flat = NamePath::KeySize(vname) <= 1;
+			bool bare = false;
+			auto object_key = RoleChunk::ObjectKey(vcat, vname); // once an object
 			rows.clear();
 			bool any_reads = false, any_inserts = false;
 			for (idx_t r = 0; r < roles.size(); r++) {
@@ -1179,6 +1187,7 @@ vector<vector<Value>> CatalogBackend::ListingRelationRows(const vector<string> &
 						}
 						any_reads = any_reads || judgment.reads;
 						any_inserts = any_inserts || judgment.inserts;
+						bare = bare || (grant.is_main && unique_main && flat);
 						auto &obj_columns = oc && !oc->ocols.IsNull() && oc->ocols.type().id() == LogicalTypeId::STRUCT
 						                        ? StructValue::GetChildren(oc->ocols)[0]
 						                        : no_columns;
@@ -1200,8 +1209,8 @@ vector<vector<Value>> CatalogBackend::ListingRelationRows(const vector<string> &
 				if (!seen.insert({text_of(cat_columns), text_of(obj_columns)}).second) {
 					continue;
 				}
-				out.push_back({Value(vcat), Value(vname), Value::BOOLEAN(any_reads), Value::BOOLEAN(any_inserts),
-				               cat_columns.DefaultCastAs(LogicalType::VARCHAR),
+				out.push_back({Value(vcat), Value(vname), Value(kind), Value::BOOLEAN(bare), Value::BOOLEAN(any_reads),
+				               Value::BOOLEAN(any_inserts), cat_columns.DefaultCastAs(LogicalType::VARCHAR),
 				               obj_columns.DefaultCastAs(LogicalType::VARCHAR)});
 			}
 		}
