@@ -1,0 +1,178 @@
+# Spec 205: one rule - the grant chain in C++ only
+
+- **Status**: draft
+- **Date**: 2026-12-09
+- **Author**: hugr lab (the owner, 2026-12-09, on keeping spec 203's comparison: "so why do we need two rules?")
+
+## Summary
+
+What a role may do with an object - the object grant's caps, else the longest schema grant's, else the catalog
+grant's; the MAIN reading; each role's RLS, column list and masks - is written twice today: in C++ over spec 203's
+chunks (the resolver of a table-mode policy) and in SQL (`CapsExpr`, `SchemaCapsExpr`, `GrantsCte`,
+`GrantPolicyExprs`, `FunctionVisibleExpr`), which everything else still uses. Two writings of one rule drift apart
+silently; spec 203 keeps a CI job comparing them. This spec moves every remaining user of the SQL rule onto the C++
+one, in steps, and then deletes the SQL rule and the comparison.
+
+## Problem
+
+After spec 203 the SQL rule is used by:
+
+| user | where | what it decides |
+|---|---|---|
+| the resolver's fallback | `ResolveTable`'s `InSnapshot` (`RelationRowsFromSql`, `AliasRowsFromSql`, `GrantVersionRowsFromSql`, `WriteValueRowsFromSql`), `FunctionRowsFromChunks`' fallback | a resolution whose chunk was read past the adopted version |
+| the driver (spec 008) | the same builders over its callbacks (`RelationsSource`, `ObjectCapsSource`, …) | every resolution of a function-mode policy |
+| a role set's catalog reads | `HeldCatalogs` / `MainCatalog` / `PrincipalMainCap` (`by_sql`: the fallback and the comparison), `PrincipalCatalogsWithCap`, `PrincipalCapsLevels` | which catalogs, the MAIN one, a MAIN capability, `lineage`, the levels a listing keeps |
+| a principal's DDL | `DdlTarget`, `HeldSchema` (spec 113) | the schema a CREATE / DROP / USE lands in, its caps, `INTO`, `VIRTUAL ONLY` |
+| the listings | `acl_metadata_listing.cpp` (`MetadataListingSql`, `VisibleFunctions`; `CapsExpr` / `GrantsCte` / `FunctionVisibleExpr` / `SchemaCapsExpr`) | what `information_schema`, `duckdb_*`, `SHOW`, the doors' catalogs show |
+| the bulk function verdicts | `ResolveFunctions` (spec 147) | the callable functions a listing shows |
+| `platform.effective_rights` | `GrantDecisions` | an operator's view of one role's decisions |
+
+A change to the grant model - a new caps level, a new grant field, another MAIN rule - must be made in both; made in
+one, nothing fails at once: a role's answer differs in the window before a version is adopted, a driver deployment
+enforces another rule than a table store, a listing shows what the read refuses or hides what it allows.
+
+## Design
+
+One rule: the composition spec 203 wrote (`RowCaps`, `SchemaCaps`, `AppendGrantPolicy`, `UniqueMain`, the readings in
+`RelationRowsFromChunks` / `FunctionRowsFromChunks` / `AliasRowsFromChunks`), over chunks. Every user above reads it;
+what differs is only where the chunks come from.
+
+### Step 1 - the resolver's fallback reads chunks too
+
+When a chunk is read past the adopted version, the resolution reads the chunks it needs in ONE snapshot (`InSnapshot`;
+`ReadSnapshot` inside it is the same transaction), at that snapshot's version, and does not keep them (they are not the
+adopted version's); the node is asked to adopt (`checked_once = false`). A store whose transaction is no snapshot (READ
+COMMITTED - SQL Server's default: the version read before and after differs) is read again, up to three times; then the
+statement is refused (`acl: the policy changed while it was read - retry`; fail closed, counted). The catalog-level
+reads' fallback is the same. `RelationRowsFromSql`, `AliasRowsFromSql`, `GrantVersionRowsFromSql`,
+`WriteValueRowsFromSql` and the `by_sql` lambdas are then used by nothing but the comparison.
+
+### Step 2 - the driver composes in C++
+
+A function-mode resolution gathers transient chunks from the callbacks - the roles' grants from `role_catalogs`
+(`Grants`, cached per role as now), the candidates and their rows from `relations` / `relation_columns` /
+`functions` / `schema_aliases` with the written names (the pushdown the contract has), the object grants from
+`object_caps` (the caps term as `nullif(trim(caps), '')` in the select over the slot) - and runs the same composition.
+The driver states no schema level, no RLS / column lists on grants, no versions, no write values, no type facts: the
+transient chunks carry exactly the NULLs `GrantPolicyExprs` gives in function mode today (`cchk` / `ochk` false, the
+object columns NULL - not the struct a LEFT JOIN gives). Nothing is cached beyond what is cached today (a driver
+answers per call). The contract of the callbacks does not change.
+
+### Step 3 - DDL targets and `effective_rights`
+
+- `DdlTarget` / `HeldSchema`: the names chunk holds every schema (vcat, path, its length, phys_path, origin), the role
+  chunk every schema grant field the DDL reads (caps, `into`, `virtual_only`); the target is chosen in C++ by the
+  readings the SQL uses today (qualified, then the MAIN reading, the longest path).
+- `GrantDecisions`: one role's chunk - `RowCaps` / `SchemaCaps` per asked name, with which level decided (`object` /
+  `schema` / `catalog`), the deciding schema row (path, `inherited` - a column the role chunk gains) and the policy
+  columns, as `platform.effective_rights` shows them; `main` over that role's own grants. Its object set (relations
+  with their `form`, every schema) from the names chunk, which gains `form` - one version with the decisions.
+
+### Step 4 - the listings
+
+The listings (table mode only - they refuse a driver) evaluate the rule in SQL per (object, role) and per role in about
+twenty places of `MetadataListingSql` / `VisibleFunctions` (mapped 2026-12-09: the relations' `visible` / `objects` /
+`may_read` / `object_insertable`, the functions' `fschemas` / `vfunctions` / `vis`, the column lists `gcolumns_all` …
+`glists` / `gfcolumns` and the constant `keeps` / `stated_lists` read when the listing is built, the alias surfaces'
+`aliases` / `alias_caps_vary` / `alias_readers` / the alias column leg, `SHOW SCHEMAS` / `SHOW TABLES`' current
+catalog), and `ResolveFunctions` gives the callable functions' verdicts. They become table functions over the chunks,
+joined where `GrantsCte` / `CapsExpr` are today - the listing SQL keeps its shape otherwise:
+
+- **`acl_principal_objects`** (the role set, the listing's scope): one row per object some role sees - vcat, vname,
+  kind, `reads`, `inserts`, `bare` (the MAIN reading of a flat name), the version. Visibility is `RowCaps` judged by
+  `EffectiveCaps` (the resolver's), not the text `trim(caps) <> '{}'`. Replaces `objects`, `may_read`,
+  `object_insertable`, `fschemas`, `vfunctions`, `VisibleFunctions`' `vis`, the listing's `GrantsCte` and
+  `PrincipalCapsLevels`.
+- **`acl_principal_lists`**: per visible object, the distinct (catalog list blank?, object column test) pairs of the
+  rows that read, else of every visible row (spec 145) - the test emitted parsed (`ReadColumnTest`; one that does not
+  parse keeps nothing - fail closed). Replaces `gcolumns_all` … `glists`, `gfcolumns`, `stated_lists` and `keeps` (a
+  `list_contains` on the names), and with them the gap between the listing's build and its execution.
+- **`acl_principal_alias_grants`**: the tables under a live alias are the source's, known only at execution, so the
+  chain is finished per (table, role) in SQL from two row kinds - the alias's (its schema term is constant across its
+  tables: the longest prefix of a leaf is the alias's row) and each object grant under an alias no relation names (its
+  own `RowCaps`). Replaces `aliases`, `alias_caps_vary`, `alias_readers`, the alias `may_read` / insertable and the
+  alias column leg.
+- **`SHOW SCHEMAS` / `SHOW TABLES`' current catalog**: `MainCatalog` (the chunks') instead of `g.is_main` - with two
+  MAIN catalogs none is current, as the resolver reads it (a change: today they mark both).
+- **`ResolveFunctions`**: the verdicts from the chunks (the names chunk says a function exists; its row from the
+  functions' chunks a batch at a time), `FunctionPolicyFrom` as today.
+
+The divergences this removes, each a test that fails today: a `{"select": false}` caps is listed though it holds
+nothing (the text test); `SHOW TABLES` lists a bare name the resolver refuses (two MAIN catalogs); an alias's
+visibility reads the schema grant at its exact path where the resolver reads the longest prefix (they agree only while
+spec 015 writes the inherited rows); `alias_holds` matches `:\s*true` where the rest judges `EffectiveCaps`.
+
+**One version**: the producers answer at the adopted version and say which; the facts a listing shows (relations' rows,
+columns, comments, keys, references, the physical sources) are still read by the statement. The statement compares the
+stored `policy_version` with the producers' (`error()` on a difference, as a listing refuses past its row limit), so a
+listing is one version where the statement's scans are one snapshot (a duckdb file; Postgres' REPEATABLE READ) and, on
+a READ COMMITTED store, no worse than today's scans. The alternative - the facts as a per-version chunk too (80,000 -
+220,000 column rows on the bench's catalog) - is measured before it is chosen.
+
+**Cost**: a principal's listing judges objects x its roles (30,000 x 100 = 3M pairs on the bench) - in C++ with one key
+per object, the caps judged once per distinct caps text, a role's catalog grants by a map, never an allocation per
+pair; the producers' rows are at most the objects (plus the lists).
+
+Batched, never per object (the owner, 2026-12-09: "it may slow things down a lot - perhaps request chunks for several
+objects at once"):
+
+- what a role set sees and with which caps comes from the role chunks and the names chunk alone - one read a role, one
+  a version, no object's chunk;
+- an object's facts (its columns, comments, type facts) only for the surfaces that show them, read in batches - one
+  query per batch of objects, in one snapshot with the version check (as spec 147 reads functions, 256 keys a query);
+  the batch size measured;
+- accepted only when no listing is slower than today on `metadata_scale.py`, `door_catalog.py` and `catalog_scale.py`
+  (30,000 objects, 1,000 roles).
+
+Expected to be faster, not only as fast (the owner: "it may also speed things up, the SQL there is complex"): what a
+listing costs today grows with the roles - spec 147's door bench, 10,000 tables: a quack ATTACH 0.54 s without acl,
+1.29 / 1.35 / 3.0 s with 1 / 10 / 100 roles; one table's Arrow schema over Flight 0.24 / 0.32 / 1.3 s - the listing
+SQL's joins per role, its caps chain correlated per row, the planning of a large text. A visibility answered from hash
+lookups over the chunks does not grow with the roles that way; the benches measure it.
+
+### Step 5 - the SQL rule goes
+
+`CapsExpr`, `SchemaCapsExpr`, `GrantsCte`, `GrantPolicyExprs`, `FunctionVisibleExpr`, `FunctionRowColumns`,
+`RelationRowsFromSql`, `FunctionRowsFromSql`, `AliasRowsFromSql`, `GrantVersionRowsFromSql`, `WriteValueRowsFromSql`,
+`ResolveFunctions`' query, `ACL_RESOLVER_COMPARE` and its CI step are deleted; spec 203's comparison section is marked
+superseded here.
+
+Each step keeps the comparison until its own users are off the SQL rule, and lands with its tests; the order is the
+table above's minus the listings, then the listings (measured), then the deletion.
+
+## Enforcement & security
+
+The rule is the one already enforced for every table-mode resolution since spec 203 (its CI comparison ran the whole
+suite and the integration scenarios with no difference). Each step's answers are one version's (spec 203's snapshot
+rule): the fallback reads one snapshot; a listing takes its object set and its visibility from the same version. A
+store that cannot give a consistent read three times refuses the statement rather than mix versions. The driver keeps
+its own contract: what its callbacks answer is the policy.
+
+## Testing
+
+- Each step runs the suite and the integration scenarios under `ACL_RESOLVER_COMPARE=1` while its SQL user still exists
+  (CI); the last step removes the job.
+- Step 1: the fallback reads a consistent snapshot (spec 203's two snapshot tests stay green); a READ COMMITTED store
+  whose version moves during the read is retried, then refused (a C++ test with a store that bumps the version between
+  the reads).
+- Step 2: `acl_functions_driver.test`, `acl_quoted_names_driver.test` and the driver's integration scenarios unchanged;
+  the driver's NULLs (no schema level, no grant policy) pinned.
+- Step 3: `platform_effective_rights.test`, the DDL tests (`acl_ddl_records.test`, the schema-grant tests) unchanged.
+- Step 4: the listing tests (`acl_listing_read_parity.test`, `acl_catalog_scale.test`, the doors' catalog tests)
+  unchanged but for the four divergences above (each a test that fails before); a listing straddling a write refuses
+  rather than mix (a new test); the benches (`metadata_scale.py`, `door_catalog.py`, `catalog_scale.py`) before and
+  after - no listing slower, the per-role growth measured.
+
+## Alternatives considered
+
+- **Keep both and the comparison** (spec 203's phase 4 as closed): the drift is caught, but every change to the grant
+  model is still written twice.
+- **The rule in SQL only** (revert the chunks): spec 203's 14 ms per new role set and the memory outside the pool come
+  back.
+- **A C++ scalar for the listings' caps** (`acl_caps(role, vcat, vname)` called per row inside today's listing SQL):
+  one rule, but the listing's object set would stay a live read beside a chunk answer - the mix spec 203's phase 3
+  review found.
+
+## Follow-ups
+
+- The driver could cache like a table store if its contract gave a version per answer; not needed for one rule.
