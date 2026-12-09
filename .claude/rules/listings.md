@@ -93,12 +93,17 @@ them): `acl_principal_objects(roles, catalogs, schemas, tables, version, functio
 vcat, vname, kind, bare, reads, inserts, cat_columns, obj_columns; `prel` relations, `pfun` functions) and
 `acl_principal_aliases(roles, catalogs, schemas, version)` (`ListingAliasRows`: per live alias and role the chain a
 name under it reads - `SchemaCaps` of `path.x`, the longest prefix -, and per object grant directly under an alias that
-no relation names its own; `palias`), each `MATERIALIZED`, only the objects in the listing's scope (`ListingScope`:
-catalogs folded, a schema as a prefix with its descendants, a table by `KeyFold(QuotePart(leaf))`) and only the
-principal's roles - the cost follows those, not the policy's roles. Shown unless the caps text is `'{}'` (`SqlTrim`, a
+no relation names its own; `palias`; a table under an alias is judged per role by its object row where one names it,
+else the alias row - `alias_rows`, for its listing, `is_insertable_into` and columns), each `MATERIALIZED`, only the
+objects in the listing's scope (`ListingScope`: catalogs folded, a schema as a prefix with its descendants, a table by
+`KeyFold(QuotePart(leaf))`; duckdb_schemas' `schema_name` is a leaf and narrows nothing) and only the principal's roles
+- the cost follows those, not the policy's roles. `ListingObjectRows` is kept per version, role set, scope and kind
+(`acl_listing_objects`, the pool's). Shown unless the caps text is `'{}'` (`SqlTrim`, a
 `{"select": false}` grant is listed and refused on read - the owner's rule); reads / inserts / holds by `EffectiveCaps`
 (`CapsJudge`, memoized per caps text; `GrantsByCatalog` a role's catalog grants by a map). `vcheck` compares the stored
-`policy_version` with the build's (`error()`: `the policy changed while …`), so a listing is one version. `SHOW
+`policy_version` with the build's (`error()`: `the policy changed while …`), so a listing is one version; the build
+reads the store's version first (`Recheck` + `EnsureFresh` in `MetadataListingSql` / `CallableFunctions` - a node behind
+another's write would refuse until its next check), and a prepared listing past a write is refused (prepare it again). `SHOW
 SCHEMAS` / `SHOW TABLES` take `MainCatalog` (two MAIN catalogs: none current, no bare name). `stated_lists`,
 `catalog_lists` / `alias_object_lists` from the same chunks. The renumbering window is the columns surfaces' only;
 duckdb_tables / _views count and describe columns by one aggregation (`tcols`). Test `acl_listing_one_rule.test`; bench

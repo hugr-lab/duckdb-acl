@@ -259,6 +259,14 @@ mode of default-deny is a refusal, and the refusal names the function.
   column, so `information_schema.columns` lists the object's columns the grant's test admits. `duckdb_tables().sql` is
   never NULL and `is_insertable_into` "follows the grant, not the physical row" (spec 065,
   `test/sql/acl_listing_truth.test`).
+- A listing judges by the read's own rule (spec 205): which objects a principal sees, with which capabilities and
+  columns, is decided over the same policy data and by the same chain (an object grant, else the longest schema grant,
+  else the catalog grant) as the read. A grant whose caps are `'{}'` hides the object; one that holds no `select` is
+  listed and its read refused. A table under a live schema alias follows the role's object grant on it where one names
+  it. With two MAIN catalogs no bare name is listed and `SHOW SCHEMAS` marks no schema current, as no bare name is
+  read. A listing is one policy version: one that a policy write overtakes is refused ("run it again"); a prepared
+  listing executed again after a policy write is refused until it is prepared again
+  (`test/sql/acl_listing_one_rule.test`).
 - References (spec 022) are "a hint an agent reads, never enforced and granting nothing; visible
   only when both ends and every column it names are".
 
