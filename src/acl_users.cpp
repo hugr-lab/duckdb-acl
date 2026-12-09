@@ -691,7 +691,7 @@ void PolicyStore::ForgetNativeUser(const string &login) {
 	}
 }
 
-void PolicyStore::WriteNativeUser(const NativeUser &user, bool replace) {
+void PolicyStore::WriteNativeUser(const NativeUser &user, bool replace, const AclStatementTrace *trace) {
 	auto db = instance.lock();
 	if (!db) {
 		throw InvalidInputException("acl: the database is closing");
@@ -721,6 +721,8 @@ void PolicyStore::WriteNativeUser(const NativeUser &user, bool replace) {
 	input.options["claims"] = ClaimsValue(user.claims);
 	input.options["comment"] = Value(user.comment);
 	Connection con(*db);
+	// spec 204: the write and the grant are the calling statement's work - its trace goes on with them
+	StatementTraceScope traced(*con.context, trace);
 	con.context->RunFunctionInTransaction(
 	    [&]() { SecretManager::Get(*con.context).CreateSecret(*con.context, input); });
 	ForgetNativeUser(user.login);
@@ -736,12 +738,13 @@ void PolicyStore::WriteNativeUser(const NativeUser &user, bool replace) {
 	}
 }
 
-bool PolicyStore::DropNativeUser(const string &login, const string &storage) {
+bool PolicyStore::DropNativeUser(const string &login, const string &storage, const AclStatementTrace *trace) {
 	auto db = instance.lock();
 	if (!db) {
 		return false;
 	}
 	Connection con(*db);
+	StatementTraceScope traced(*con.context, trace); // spec 204: the calling statement's trace
 	con.context->RunFunctionInTransaction([&]() {
 		SecretManager::Get(*con.context)
 		    .DropSecretByName(*con.context, Identifier(NativeUserSecretName(login)), OnEntryNotFound::THROW_EXCEPTION,
@@ -992,6 +995,11 @@ vector<string> RolesOfUserSpec(const string &spec_json) {
 
 namespace {
 
+//! spec 204: the trace of the statement calling a user's writer, or null - carried onto the writer's connection
+const AclStatementTrace *CallerTrace(ExpressionState &state, AclStatementTrace &out) {
+	return CurrentStatementTrace(state.GetContext(), out) ? &out : nullptr;
+}
+
 void RequireRoles(PolicyStore &store, const vector<string> &roles, const char *fn) {
 	case_insensitive_set_t seen;
 	for (auto &role : roles) {
@@ -1012,6 +1020,7 @@ void RequireBuilt(const char *fn) {
 
 //! acl_create_user(login, spec_json): a user, refused when one of that login exists
 void AclCreateUserFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	AclStatementTrace caller_trace; // spec 204: the calling statement's trace, read at each write
 	RequireBuilt("acl_create_user");
 	auto &store = StoreOf(state);
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -1037,7 +1046,7 @@ void AclCreateUserFunc(DataChunk &args, ExpressionState &state, Vector &result) 
 		user.roles = spec.roles;
 		user.claims = spec.claims;
 		user.comment = spec.comment;
-		store.WriteNativeUser(user, false);
+		store.WriteNativeUser(user, false, CallerTrace(state, caller_trace));
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
@@ -1053,6 +1062,7 @@ NativeUser RequireUser(PolicyStore &store, const string &login, const char *fn) 
 //! acl_alter_user(login, spec_json): only the roles, claims and comment named change; the key stays, so the user's
 //! tickets keep working - a role change counts from the next sign-in (the owner, 2026-12-03)
 void AclAlterUserFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	AclStatementTrace caller_trace; // spec 204: the calling statement's trace, read at each write
 	RequireBuilt("acl_alter_user");
 	auto &store = StoreOf(state);
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -1076,7 +1086,7 @@ void AclAlterUserFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 		if (spec.has_comment) {
 			user.comment = spec.comment;
 		}
-		store.WriteNativeUser(user, true);
+		store.WriteNativeUser(user, true, CallerTrace(state, caller_trace));
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
@@ -1084,6 +1094,7 @@ void AclAlterUserFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 //! acl_reset_user_password(login, password[, is_verifier]): a new verifier and a NEW KEY - every ticket of the user
 //! stops verifying; this node ends the user's sessions now
 void AclResetUserPasswordFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	AclStatementTrace caller_trace; // spec 204: the calling statement's trace, read at each write
 	RequireBuilt("acl_reset_user_password");
 	auto &store = StoreOf(state);
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -1099,7 +1110,7 @@ void AclResetUserPasswordFunc(DataChunk &args, ExpressionState &state, Vector &r
 			user.verifier = MakeVerifier(secret);
 		}
 		user.ticket_key = NewTicketKey();
-		store.WriteNativeUser(user, true);
+		store.WriteNativeUser(user, true, CallerTrace(state, caller_trace));
 		store.SessionKillPrincipal(NATIVE_ISSUER, user.login);
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
@@ -1107,6 +1118,7 @@ void AclResetUserPasswordFunc(DataChunk &args, ExpressionState &state, Vector &r
 
 //! acl_drop_user(login[, mode]): `skip` says nothing-to-drop is not an error; this node ends the user's sessions now
 void AclDropUserFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	AclStatementTrace caller_trace; // spec 204: the calling statement's trace, read at each write
 	RequireBuilt("acl_drop_user");
 	auto &store = StoreOf(state);
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -1119,7 +1131,7 @@ void AclDropUserFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 			}
 			throw InvalidInputException("acl_drop_user: user \"%s\" does not exist", login);
 		}
-		store.DropNativeUser(user.login, user.storage);
+		store.DropNativeUser(user.login, user.storage, CallerTrace(state, caller_trace));
 		store.SessionKillPrincipal(NATIVE_ISSUER, user.login);
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));

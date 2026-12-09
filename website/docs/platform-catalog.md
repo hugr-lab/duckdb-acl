@@ -185,7 +185,7 @@ Node views (the `observe` bundle):
 | `node_streams` | budget_bytes, admit_bytes, held_bytes, producing, queued, refused, parked, forced (BIGINT) |
 | `drain` | draining BOOLEAN, sessions BIGINT |
 | `lineage_status` | status, sending BOOLEAN, level, namespace |
-| `audit_events` | ts TIMESTAMPTZ, seq BIGINT, kind, level, door, session, subject, issuer, roles VARCHAR[], statement, objects `STRUCT(name VARCHAR, capability VARCHAR)[]`, verdict, reason_code, reason, correlation_id, traceparent, rows, duration_us (BIGINT), detail - the node's recent events, its ring (spec 069); the history is the sinks' |
+| `audit_events` | ts TIMESTAMPTZ, seq BIGINT, kind, level, door, session, subject, issuer, roles VARCHAR[], statement, objects `STRUCT(name VARCHAR, capability VARCHAR)[]`, verdict, reason_code, reason, correlation_id, traceparent, trace_minted BOOLEAN, rows, duration_us (BIGINT), detail - the node's recent events, its ring (spec 069); the history is the sinks' |
 
 † the cluster profile's views are the `cluster` bundle's (spec 118; or a point grant's) - not the `policy`
 bundle's: the policy admin has no cluster or node operations. `drift` (kind, name, state, node_value,

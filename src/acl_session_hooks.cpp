@@ -114,6 +114,82 @@ bool PublishStatementSession(ClientContext &context, AclSessionView view) {
 	return true;
 }
 
+bool PublishStatementTrace(ClientContext &context, AclStatementTrace trace) {
+	string why;
+	auto state = AclConnection::Reach(context, why);
+	if (!state) {
+		return false;
+	}
+	state->PublishTrace(std::move(trace));
+	return true;
+}
+
+bool CurrentStatementTrace(ClientContext &context, AclStatementTrace &out) {
+	auto state = context.registered_state->Get<AclConnection>(AclConnection::StateKey());
+	if (!state || state->contract_magic != AclConnectionContract::MAGIC ||
+	    state->contract_version != AclConnectionContract::VERSION) {
+		return false;
+	}
+	return state->CurrentTrace(out);
+}
+
+bool WellFormedTraceparent(const string &text) {
+	// 00-<32 hex>-<16 hex>-<2 hex>: lowercase hex, neither id all zeros (W3C trace context, version 00)
+	if (text.size() != 55 || text.compare(0, 3, "00-") != 0 || text[35] != '-' || text[52] != '-') {
+		return false;
+	}
+	auto hex = [&](idx_t from, idx_t count, bool nonzero) {
+		bool any = false;
+		for (idx_t i = from; i < from + count; i++) {
+			auto c = text[i];
+			if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+				return false;
+			}
+			any = any || c != '0';
+		}
+		return any || !nonzero;
+	};
+	return hex(3, 32, true) && hex(36, 16, true) && hex(53, 2, false);
+}
+
+string MintTraceparent(RandomEngine &random) {
+	uint64_t trace_high;
+	uint64_t trace_low;
+	uint64_t span;
+	{
+		lock_guard<mutex> guard(random.lock);
+		do {
+			trace_high = random.NextRandomInteger64();
+			trace_low = random.NextRandomInteger64();
+		} while (trace_high == 0 && trace_low == 0); // W3C: an all-zero id is invalid
+		do {
+			span = random.NextRandomInteger64();
+		} while (span == 0);
+	}
+	auto hex = [](uint64_t value) {
+		static constexpr const char *DIGITS = "0123456789abcdef"; // lowercase, as W3C writes it
+		string out(16, '0');
+		for (idx_t i = 16; i > 0; i--, value >>= 4) {
+			out[i - 1] = DIGITS[value & 0x0F];
+		}
+		return out;
+	};
+	return "00-" + hex(trace_high) + hex(trace_low) + "-" + hex(span) + "-00";
+}
+
+StatementTraceScope::StatementTraceScope(ClientContext &context_p, const AclStatementTrace *trace)
+    : context(context_p) {
+	if (trace && (!trace->traceparent.empty() || !trace->correlation_id.empty())) {
+		published = PublishStatementTrace(context, *trace);
+	}
+}
+
+StatementTraceScope::~StatementTraceScope() {
+	if (published) {
+		WithdrawStatementSession(context);
+	}
+}
+
 void WithdrawStatementSession(ClientContext &context) {
 	auto state = context.registered_state->Get<AclConnection>(AclConnection::StateKey());
 	if (!state || state->contract_magic != AclConnectionContract::MAGIC ||

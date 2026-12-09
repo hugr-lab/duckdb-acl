@@ -77,20 +77,32 @@ before it submits, `QueryBegin` on the gateway path) and never over a client's o
 result closed before anything ended it (a superseded or cancelled stream) is ABORTED - rolled back in autocommit - and
 its profile is the same, `detail = 'aborted'`.
 
-**Spec 078 — the acl_connection contract** (duckdb-ext-common spec 005, `contracts/acl_connection.hpp`, magic `ACLC` v2
-since spec 081 / tag v0.6.0; consumer tresor's delegation): `AclConnection` (a ClientContextState, key `acl_connection`)
-names the session a statement runs under - published at QueryBegin from the override's note (`proto.session`, set only
-by `ACL SESSION`; the note carries opened/expires from `SessionRefOf`) and withdrawn at QueryEnd whatever ended it, so a
-gateway's shared connection never shows one principal's session to the next; `AclSessionHooks` (ObjectCache) holds
-`SessionObserver`s that `SessionNotifier` (`acl_session_hooks.{hpp,cpp}`, a store member) calls: `OnSessionOpen` after
-verification, before the handle is returned, outside the store lock, the verified token by reference for the call only;
-`OnSessionClose` exactly once per open, after it (a close racing its open waits), queued in `SessionClosed` - every
-removal's seam - and flushed after the lock by `DeliverSessionNotices` declared before each closing method's lock_guard;
-reasons client / idle / expired / killed / door_stopped / shutdown (the store's destructor). An observer that throws is
-counted, never fails an open; gauges `acl.sessions.observers` (-1 = another contract version), `.observer_failures`,
-`.observer_slow` (>100 ms). Never the handle, never a stored token. **Spec 081**: acl marks the registry at load
-(`MarkPublisher("duckdb-acl <build> (ACLC 2)")`), so a consumer that must act for sessions refuses on a node where
-nobody publishes them.
+**Spec 078 — the acl_connection contract** (duckdb-ext-common spec 005, `contracts/acl_connection.hpp`, magic `ACLC` v3
+since spec 204 / tag v0.18.0; consumer tresor's delegation): `AclConnection` (a ClientContextState, key
+`acl_connection`) names the session a statement runs under - published at QueryBegin from the override's note
+(`proto.session`, set only by `ACL SESSION`; the note carries opened/expires from `SessionRefOf`) and withdrawn at
+QueryEnd whatever ended it, so a gateway's shared connection never shows one principal's session to the next;
+`AclSessionHooks` (ObjectCache) holds `SessionObserver`s that `SessionNotifier` (`acl_session_hooks.{hpp,cpp}`, a store
+member) calls: `OnSessionOpen` after verification, before the handle is returned, outside the store lock, the verified
+token by reference for the call only; `OnSessionClose` exactly once per open, after it (a close racing its open waits),
+queued in `SessionClosed` - every removal's seam - and flushed after the lock by `DeliverSessionNotices` declared before
+each closing method's lock_guard; reasons client / idle / expired / killed / door_stopped / shutdown (the store's
+destructor). An observer that throws is counted, never fails an open; gauges `acl.sessions.observers` (-1 = another
+contract version), `.observer_failures`, `.observer_slow` (>100 ms). Never the handle, never a stored token. **Spec
+081**: acl marks the registry at load (`MarkPublisher("duckdb-acl <build> (ACLC 3)")`), so a consumer that must act for
+sessions refuses on a node where nobody publishes them.
+
+**Spec 204 - one trace from a statement to the secrets service** (ext-common spec 021: ACLC 3, ACLA 4): a decided
+statement the caller sent no `traceparent` gets one acl makes (`MintTraceWhenMissing` where the decision takes its
+trace - the prefix path first takes the connection's `acl_correlation_id` / `acl_traceparent`;
+`MintTraceparent(PolicyStore::trace_ids)`, the instance's `RandomEngine`, lowercase ids, flags 00), marked
+`AuditEvent::trace_minted`; `QueryBegin` publishes `AclStatementTrace` for every statement with a note, session or not
+(`PublishStatementTrace`, `published_trace`), QueryEnd withdraws it with the session; acl's own work for a statement
+carries it onto its connection (`StatementTraceScope`: `WriteNativeUser` / `DropNativeUser`, the caller's trace by
+`CallerTrace`), so tresor sends it to tresor-server for the node's own writes too. A caller's malformed traceparent is
+published as none (`WellFormedTraceparent`). `acl_audit_events()` / `platform.audit_events` carry `trace_minted`. tresor
+(its spec 054) reads `CurrentTrace` for every caller; acl-otel keeps a minted trace as not the caller's. A prepared
+statement keeps its decision's trace. Tests `acl_audit.test`, `test_acl_secrets.cpp`.
 
 **Spec 107 — lineage for OpenLineage**: the node emits a `lineage` event kind (ext-common spec 014, `acl_audit` v3:
 `AuditLineage`, delivered only to sinks with `WantsLineage()` and to its own ring `acl_lineage_events()`, never the

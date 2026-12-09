@@ -20,6 +20,7 @@
 #include "acl_pool_cache.hpp"
 #include "acl_users.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -676,6 +677,9 @@ struct PolicyStore {
 	std::unordered_set<string> quack_lineage_reported;
 	//! spec 078: the session opens and closes, delivered to acl_connection.hpp's observers
 	SessionNotifier session_notices;
+	//! spec 204: the ids of the traces acl makes - the instance's, seeded from the OS (`random_device` per statement
+	//! cost two opens of it on the query path; a client's engine follows its `setseed`); its own lock
+	RandomEngine trace_ids;
 	//! Declared BEFORE a method's lock_guard, so its destructor runs after the lock is released: the
 	//! closes the method queued are delivered outside the store's lock.
 	struct DeliverSessionNotices {
@@ -1488,9 +1492,10 @@ struct PolicyStore {
 	//! The same, kept 60 s in the instance's object cache (a ticket is verified on every Flight call), a miss too
 	bool CachedNativeUser(const string &login, NativeUser &out);
 	void ForgetNativeUser(const string &login);
-	//! Writes the user's secret into `user.storage` (a replace keeps nothing of the old one but what `user` carries)
-	void WriteNativeUser(const NativeUser &user, bool replace);
-	bool DropNativeUser(const string &login, const string &storage);
+	//! Writes the user's secret into `user.storage` (a replace keeps nothing of the old one but what `user` carries);
+	//! `trace` is the calling statement's (spec 204), carried onto the write's own connection
+	void WriteNativeUser(const NativeUser &user, bool replace, const AclStatementTrace *trace = nullptr);
+	bool DropNativeUser(const string &login, const string &storage, const AclStatementTrace *trace = nullptr);
 	//! Every user where users live, without verifiers or keys
 	vector<NativeUser> NativeUsers();
 	//! `acl_user_ticket_lifetime` (GLOBAL, seconds)
