@@ -90,6 +90,19 @@ callback included) run under `ACL_RESOLVER_COMPARE=1` with no difference; `acl_p
 uniting - and an alias answered without a physical schema; it fails when the alias's path is not checked or one object
 grant row is taken (both checked).
 
+### Steps 1-2, measured (2026-12-09)
+
+Before (main 70832cd) and after, the same machine:
+
+| | before | after |
+|---|---|---|
+| a driver: a new (role, name) resolved (`test/bench/driver_resolve.py`, 200 relations, 50 roles, 2,000 statements) | 9.30 ms | 7.10 ms |
+| a table store: 8,000 distinct tables, 1 role (`catalog_scale.py`'s memory section) | 5.07 ms | 4.89 ms |
+| the same under `memory_limit = 600MB` | 4.73 ms | 4.50 ms |
+| 1,000 / 2,000 distinct role sets, one table | 2.70 / 1.66 ms | 2.63 / 1.63 ms |
+
+No regression; a driver's resolution is cheaper (its rows composed, not planned).
+
 ### Step 3 - DDL targets and `effective_rights`
 
 - `DdlTarget` / `HeldSchema`: the names chunk holds every schema (vcat, path, its length, phys_path, origin), the role
@@ -156,11 +169,27 @@ objects at once"):
 - accepted only when no listing is slower than today on `metadata_scale.py`, `door_catalog.py` and `catalog_scale.py`
   (30,000 objects, 1,000 roles).
 
-Expected to be faster, not only as fast (the owner: "it may also speed things up, the SQL there is complex"): what a
-listing costs today grows with the roles - spec 147's door bench, 10,000 tables: a quack ATTACH 0.54 s without acl,
-1.29 / 1.35 / 3.0 s with 1 / 10 / 100 roles; one table's Arrow schema over Flight 0.24 / 0.32 / 1.3 s - the listing
-SQL's joins per role, its caps chain correlated per row, the planning of a large text. A visibility answered from hash
-lookups over the chunks does not grow with the roles that way; the benches measure it.
+Expected to be faster, not only as fast (the owner: "it may also speed things up, the SQL there is complex"; and "the
+time of the listings on big catalogs - what all this was started for"): what a listing costs grows with the roles -
+the listing SQL's joins per role, its caps chain correlated per row, the planning of a large text. A visibility
+answered from hash lookups over the chunks does not grow with the roles that way. The baseline, `door_catalog.py` on
+main 70832cd (catalog_scale's catalog: 10,000 tables, 10,000 views, 10,000 table functions, 1,000 roles; the
+principal holding 1 / 10 / 100 of them):
+
+| | no acl | 1 role | 10 roles | 100 roles |
+|---|---|---|---|---|
+| quack: ATTACH (the catalog a client loads) | 526 ms | 1,267 ms | 1,329 ms | 2,857 ms |
+| Flight: catalogs (1 row) | | 41 ms | 61 ms | 324 ms |
+| Flight: schemas (100 rows) | | 77 ms | 128 ms | 682 ms |
+| Flight: tables (20,000 rows) | | 275 ms | 354 ms | 1,450 ms |
+| Flight: columns, all (220,000 rows) | | 4,968 ms | 5,063 ms | 7,665 ms |
+| Flight: one schema's tables (200 rows) | | 215 ms | 242 ms | 1,156 ms |
+| Flight: one schema's columns (2,200 rows) | | 446 ms | 577 ms | 2,531 ms |
+| Flight: one table's schema (11 rows) | | 234 ms | 316 ms | 1,409 ms |
+
+(`metadata_scale.py`, 200 sources x 150 tables, one role: 16 - 63 ms a listing - small catalogs are not the problem.)
+Step 4 is accepted when these fall, the growth with the roles first: one table's schema or one schema's tables at 100
+roles should cost what they cost at one.
 
 ### Step 5 - the SQL rule goes
 
