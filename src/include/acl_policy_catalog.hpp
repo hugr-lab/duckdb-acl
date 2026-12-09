@@ -711,6 +711,11 @@ struct CatalogBackend {
 	//! inserts, cat_columns, obj_columns). At `version` - the one the listing was built at - or refused
 	vector<vector<Value>> ListingObjectRows(const vector<string> &roles, const ListingScope &scope, int64_t version,
 	                                        bool functions);
+	//! spec 205 step 4: the live schema aliases a listing shows and the chains of the tables under them
+	//! (`acl_principal_aliases`) - rows (kind 'alias' | 'object', vcat, path, phys_path, fvname - an object's folded
+	//! name, role, cat_columns, obj_columns, shown, reads, holds, inserts): an alias row per (alias, role row), an
+	//! object row per object grant on a name directly under an alias that no relation names. At `version` or refused
+	vector<vector<Value>> ListingAliasRows(const vector<string> &roles, const ListingScope &scope, int64_t version);
 	//! the role set's chunks, one version's (ChunkRows' rule); `version` the one they were read at
 	void RoleSetChunks(const Principal &principal, vector<shared_ptr<const RoleChunk>> &out, int64_t &version);
 	//! ACL_RESOLVER_COMPARE for a catalog-level read: its answer by SQL and from the chunks, as text

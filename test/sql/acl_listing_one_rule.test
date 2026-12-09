@@ -1,0 +1,137 @@
+# name: test/sql/acl_listing_one_rule.test
+# description: spec 205 step 4 - a listing reads the resolver's rule (the policy's chunks), never one of its own: a
+#   role set with two MAIN catalogs reads no bare name, so SHOW TABLES lists none and SHOW SCHEMAS marks no schema
+#   current; a live alias under a schema grant of '{}' on its parent (no row at its own path) is hidden, as its read is
+#   refused; a listing over a store that never reads one version is refused, never mixed
+# group: [sql]
+
+require acl
+
+statement ok
+SET GLOBAL acl_jwks_locations = 'test/idp/';
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.t(id INTEGER);
+
+statement ok
+CREATE TABLE phys.main.u(id INTEGER);
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG d;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.t AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE d.u AS phys.main.u;
+
+statement ok
+ACL ADMIN CREATE ROLE r2;
+
+statement ok
+ACL ADMIN CREATE ROLE r3;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r2 WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG d TO ROLE r3 WITH (select) MAIN;
+
+statement ok
+SELECT acl_define_issuer('test/idp/cat', '{"url": "test/idp/cat", "client": {"audiences": ["api://acl-test"], "roles_from": ["roles"]}}');
+
+# --- one MAIN catalog: its main is current, its tables are the bare names -----------------------------------
+
+query T
+ACL ROLE "r2" SHOW TABLES;
+----
+t
+
+query TTT
+ACL ROLE "r2" SELECT database_name, schema_name, "current" FROM (SHOW SCHEMAS) ORDER BY ALL;
+----
+c	main	true
+
+# --- roles ["r2","r3"]: two MAIN catalogs - a bare name is read in neither ----------------------------------
+
+statement error
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9jYXQiLCJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwic3ViIjoidSIsInJvbGVzIjpbInIyIiwicjMiXX0.gbclN0eqNn6oQMEqqNmvuER3MV-LsiPXb5zpYHs8UeLWc3LujPSuBctMwR1kfXiJzRw0wCJzQYJgG-uhtbtXfF-QPsNlQRS9gadDaMtKhIkC7pkffLQhfRPccROMN0ZrWZ2LMvAv6rnsPHh49GQxTg6gRvMvOlLICa9qoAU6NAYJMUnewfaIo2DQb81zSAvRkIfSnscXHqis070MqkGC3PDgTm0kEIrzTxJDmSmryucXIEE3OP8cHGzfzsS3Vh-ZzMsQLcfKmX1502lS5_Y6kmMnOoM8JVILngfhLkCdy0MlugJPCC7R633SJeGuLfoRDOf_HeXSpvPumkOeASmU2A' SELECT * FROM t;
+----
+
+query T
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9jYXQiLCJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwic3ViIjoidSIsInJvbGVzIjpbInIyIiwicjMiXX0.gbclN0eqNn6oQMEqqNmvuER3MV-LsiPXb5zpYHs8UeLWc3LujPSuBctMwR1kfXiJzRw0wCJzQYJgG-uhtbtXfF-QPsNlQRS9gadDaMtKhIkC7pkffLQhfRPccROMN0ZrWZ2LMvAv6rnsPHh49GQxTg6gRvMvOlLICa9qoAU6NAYJMUnewfaIo2DQb81zSAvRkIfSnscXHqis070MqkGC3PDgTm0kEIrzTxJDmSmryucXIEE3OP8cHGzfzsS3Vh-ZzMsQLcfKmX1502lS5_Y6kmMnOoM8JVILngfhLkCdy0MlugJPCC7R633SJeGuLfoRDOf_HeXSpvPumkOeASmU2A' SHOW TABLES;
+----
+
+query TTT
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9jYXQiLCJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwic3ViIjoidSIsInJvbGVzIjpbInIyIiwicjMiXX0.gbclN0eqNn6oQMEqqNmvuER3MV-LsiPXb5zpYHs8UeLWc3LujPSuBctMwR1kfXiJzRw0wCJzQYJgG-uhtbtXfF-QPsNlQRS9gadDaMtKhIkC7pkffLQhfRPccROMN0ZrWZ2LMvAv6rnsPHh49GQxTg6gRvMvOlLICa9qoAU6NAYJMUnewfaIo2DQb81zSAvRkIfSnscXHqis070MqkGC3PDgTm0kEIrzTxJDmSmryucXIEE3OP8cHGzfzsS3Vh-ZzMsQLcfKmX1502lS5_Y6kmMnOoM8JVILngfhLkCdy0MlugJPCC7R633SJeGuLfoRDOf_HeXSpvPumkOeASmU2A' SELECT database_name, schema_name, "current" FROM (SHOW SCHEMAS) ORDER BY ALL;
+----
+c	main	false
+d	main	false
+
+# --- a live alias under a parent's schema grant of '{}' (no row at the alias's own path) ----------------------
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.a.live AS phys.main;
+
+statement ok
+ACL ADMIN CREATE ROLE ra;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE ra WITH (select) MAIN;
+
+query T
+ACL ROLE "ra" SELECT table_name FROM information_schema.tables WHERE table_schema = 'a.live' ORDER BY ALL;
+----
+t
+u
+
+statement ok
+INSERT INTO store.acl.role_schemas ("role", "vcat", "schema_path", "caps") VALUES ('ra', 'c', 'a', '{}');
+
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
+
+statement error
+ACL ROLE "ra" SELECT * FROM a.live.t;
+----
+
+query T
+ACL ROLE "ra" SELECT table_name FROM information_schema.tables WHERE table_schema = 'a.live' ORDER BY ALL;
+----
+
+# --- a store that never reads one version: the listing is refused ---------------------------------------------
+
+statement ok
+CREATE TABLE store.acl.meta_rows AS SELECT * FROM store.acl.meta;
+
+statement ok
+DROP TABLE store.acl.meta;
+
+statement ok
+CREATE SEQUENCE store.acl.churn START 1000;
+
+statement ok
+CREATE VIEW store.acl.meta AS SELECT "key", "value" FROM store.acl.meta_rows WHERE "key" <> 'policy_version' UNION ALL SELECT 'policy_version', CAST(nextval('store.acl.churn') AS VARCHAR);
+
+statement error
+ACL ROLE "r2" SELECT table_name FROM information_schema.tables;
+----
+<REGEX>:.*the policy changed while.*

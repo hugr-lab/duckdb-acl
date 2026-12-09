@@ -160,6 +160,56 @@ Value RowCaps(const RoleChunk &chunk, const RoleChunk::Catalog &grant, const Rol
 	return schema.IsNull() ? grant.caps : schema;
 }
 
+//! spec 205: a listing's judgment of a caps chain's value, once per text: shown unless it is the explicit nothing
+//! '{}' (spec 012 - a grant holding no capability true still shows the object: spec 035 / 136; trimmed as SQL's trim
+//! does), what it holds by EffectiveCaps (the resolver's). Keyed by the text itself: a listing judges objects x roles,
+//! the texts are few
+class CapsJudge {
+public:
+	struct Judgment {
+		bool shown;
+		bool reads;
+		bool inserts;
+		bool holds; // any capability (an explicit nothing lifts no list, not even a write-only principal's)
+	};
+	const Judgment &Of(const Value &caps) {
+		if (caps.IsNull()) {
+			return null_caps; // every data capability (spec 012)
+		}
+		auto &text = StringValue::Get(caps);
+		auto found = judged.find(text);
+		if (found != judged.end()) {
+			return found->second;
+		}
+		auto trimmed = SqlTrim(text);
+		Judgment judgment {trimmed.empty() || trimmed != "{}", false, false, false};
+		try {
+			auto effective = EffectiveCaps(caps);
+			judgment.reads = effective.count("select") > 0;
+			judgment.inserts = effective.count("insert") > 0;
+			judgment.holds = !effective.empty();
+		} catch (std::exception &) { // NOLINT: a caps that does not read holds nothing (the read refuses it)
+		}
+		return judged.emplace(text, judgment).first->second;
+	}
+
+private:
+	std::unordered_map<string, Judgment> judged;
+	Judgment null_caps {true, true, true, true};
+};
+
+//! each role's catalog grants by catalog - looked up once an object, never scanned
+vector<std::unordered_map<string, vector<std::reference_wrapper<const RoleChunk::Catalog>>>>
+GrantsByCatalog(const vector<shared_ptr<const RoleChunk>> &chunks) {
+	vector<std::unordered_map<string, vector<std::reference_wrapper<const RoleChunk::Catalog>>>> out(chunks.size());
+	for (idx_t r = 0; r < chunks.size(); r++) {
+		for (auto &grant : chunks[r]->catalogs) {
+			out[r][grant.vcat].push_back(std::cref(grant));
+		}
+	}
+	return out;
+}
+
 struct BuiltRow {
 	int64_t prio;
 	idx_t role; // the index in the sorted roles: their byte order
@@ -1087,47 +1137,11 @@ vector<vector<Value>> CatalogBackend::ListingObjectRows(const vector<string> &pr
 		}
 		return true;
 	};
-	// a caps text judged once: shown unless it is the explicit nothing '{}' (spec 012 - a grant holding no capability
-	// true still shows the object: spec 035 / 136), its capabilities by EffectiveCaps (the resolver's). Keyed by the
-	// text itself (no copy to look one up): a listing judges objects x roles, the texts are few
-	struct Judgment {
-		bool shown;
-		bool reads;
-		bool inserts;
-	};
-	std::unordered_map<string, Judgment> judged;
-	Judgment null_caps {true, true, true}; // NULL: every data capability (spec 012)
-	auto judge = [&](const Value &caps) -> const Judgment & {
-		if (caps.IsNull()) {
-			return null_caps;
-		}
-		auto &text = StringValue::Get(caps);
-		auto found = judged.find(text);
-		if (found != judged.end()) {
-			return found->second;
-		}
-		// the listing's `visible`: blank or anything but '{}' - trimmed as SQL's trim does
-		auto trimmed = SqlTrim(text);
-		Judgment judgment {trimmed.empty() || trimmed != "{}", false, false};
-		try {
-			auto effective = EffectiveCaps(caps);
-			judgment.reads = effective.count("select") > 0;
-			judgment.inserts = effective.count("insert") > 0;
-		} catch (std::exception &) { // NOLINT: a caps that does not read holds nothing (the read refuses it)
-		}
-		return judged.emplace(text, judgment).first->second;
-	};
+	CapsJudge judge;
 	auto text_of = [](const Value &value) {
 		return value.IsNull() ? string("\x01") : StringValue::Get(value);
 	};
-	// each role's catalog grants by catalog - looked up once a relation, never scanned
-	vector<std::unordered_map<string, vector<std::reference_wrapper<const RoleChunk::Catalog>>>> grants_of(
-	    roles.size());
-	for (idx_t r = 0; r < roles.size(); r++) {
-		for (auto &grant : chunks[r]->catalogs) {
-			grants_of[r][grant.vcat].push_back(std::cref(grant));
-		}
-	}
+	auto grants_of = GrantsByCatalog(chunks);
 	Value no_columns(LogicalType::VARCHAR);
 	struct Visible {
 		std::reference_wrapper<const Value> cat_columns;
@@ -1181,7 +1195,7 @@ vector<vector<Value>> CatalogBackend::ListingObjectRows(const vector<string> &pr
 							schema_read = true;
 						}
 						// RowCaps: the object grant's caps, else the longest schema grant's, else the catalog grant's
-						auto &judgment = judge(own ? oc->caps : (schema_caps.IsNull() ? grant.caps : schema_caps));
+						auto &judgment = judge.Of(own ? oc->caps : (schema_caps.IsNull() ? grant.caps : schema_caps));
 						if (!judgment.shown) {
 							continue; // the explicit nothing '{}': not shown (spec 012)
 						}
@@ -1212,6 +1226,129 @@ vector<vector<Value>> CatalogBackend::ListingObjectRows(const vector<string> &pr
 				out.push_back({Value(vcat), Value(vname), Value(kind), Value::BOOLEAN(bare), Value::BOOLEAN(any_reads),
 				               Value::BOOLEAN(any_inserts), cat_columns.DefaultCastAs(LogicalType::VARCHAR),
 				               obj_columns.DefaultCastAs(LogicalType::VARCHAR)});
+			}
+		}
+	}
+	return out;
+}
+
+vector<vector<Value>> CatalogBackend::ListingAliasRows(const vector<string> &principal_roles,
+                                                       const ListingScope &listing, int64_t version) {
+	// spec 205 step 4: what a listing shows of the live schema aliases and the tables under them - per (alias, role
+	// row) the chain a name directly under the alias reads (the longest schema grant, else the catalog's), and per
+	// object grant on a name directly under an alias that no relation names its own chain - by the resolver's rule over
+	// the chunks of the version the listing was built at; only the principal's roles
+	auto scope = AdoptedScope();
+	auto stale = [&]() {
+		NoteDenyReason(Reason::SOURCE_ERROR);
+		return BinderException("acl: the policy changed while the listing was built - run it again");
+	};
+	if (scope.version != version) {
+		throw stale();
+	}
+	auto roles = SortedRoles(principal_roles);
+	auto chunks = RoleChunks(roles, scope);
+	vector<vector<Value>> out;
+	auto names = Names(scope);
+	if (!scope.consistent) {
+		throw stale();
+	}
+	std::set<string> catalogs, schemas;
+	for (auto &value : listing.catalogs) {
+		catalogs.insert(KeyFold(NamePath::QuotePart(value)));
+	}
+	for (auto &value : listing.schemas) {
+		schemas.insert(KeyFold(NamePath::FromDisplay(value)));
+	}
+	auto in_scope = [&](const string &vcat, const string &path) {
+		if (!catalogs.empty() && !catalogs.count(KeyFold(vcat))) {
+			return false;
+		}
+		if (schemas.empty()) {
+			return true;
+		}
+		auto folded = KeyFold(path);
+		for (auto &asked : schemas) {
+			if (folded == asked || (folded.size() > asked.size() && folded[asked.size()] == '.' &&
+			                        folded.compare(0, asked.size(), asked) == 0)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	CapsJudge judge;
+	auto grants_of = GrantsByCatalog(chunks);
+	Value none(LogicalType::VARCHAR);
+	// the aliases by catalog and folded path, for the object grants under them
+	std::unordered_map<string, std::reference_wrapper<const NameIndex::Alias>> alias_at;
+	for (auto &alias : names->aliases) {
+		alias_at.emplace(ChunkKey(alias.vcat, KeyFold(alias.path)), std::cref(alias));
+	}
+	auto emit = [&](const char *kind, const NameIndex::Alias &alias, const Value &fvname, const string &role,
+	                const RoleChunk::Catalog &grant, const Value &obj_columns, const CapsJudge::Judgment &judgment) {
+		out.push_back({Value(kind), Value(alias.vcat), Value(alias.path), alias.phys, fvname, Value(role),
+		               grant.columns.DefaultCastAs(LogicalType::VARCHAR),
+		               obj_columns.DefaultCastAs(LogicalType::VARCHAR), Value::BOOLEAN(judgment.shown),
+		               Value::BOOLEAN(judgment.reads), Value::BOOLEAN(judgment.holds),
+		               Value::BOOLEAN(judgment.inserts)});
+	};
+	for (auto &alias : names->aliases) {
+		if (!in_scope(alias.vcat, alias.path)) {
+			continue;
+		}
+		auto probe = alias.path + ".x"; // a name directly under the alias: what its tables' schema term reads
+		for (idx_t r = 0; r < roles.size(); r++) {
+			auto held = grants_of[r].find(alias.vcat);
+			if (held == grants_of[r].end()) {
+				continue;
+			}
+			auto schema_caps = SchemaCaps(*chunks[r], alias.vcat, probe);
+			for (auto &grant_ref : held->second) {
+				auto &grant = grant_ref.get();
+				emit("alias", alias, none, roles[r], grant, none,
+				     judge.Of(schema_caps.IsNull() ? grant.caps : schema_caps));
+			}
+		}
+	}
+	// the object grants on a name directly under an alias that no relation names (a relation wins the read)
+	for (idx_t r = 0; r < roles.size(); r++) {
+		auto &chunk = *chunks[r];
+		for (auto &object : chunk.objects) {
+			string parent, leaf;
+			if (!NamePath::SplitLeaf(object.vname, parent, leaf) || parent.empty()) {
+				continue;
+			}
+			auto at = alias_at.find(ChunkKey(object.vcat, KeyFold(parent)));
+			if (at == alias_at.end() || !in_scope(object.vcat, parent)) {
+				continue;
+			}
+			auto named = names->relations.find(KeyFold(object.vname));
+			bool relation = false;
+			if (named != names->relations.end()) {
+				for (auto &candidate : named->second) {
+					relation = relation || candidate.first == object.vcat;
+				}
+			}
+			if (relation) {
+				continue;
+			}
+			auto held = grants_of[r].find(object.vcat);
+			if (held == grants_of[r].end()) {
+				continue;
+			}
+			// the object's chain: its own caps, else the longest schema grant over it, else the catalog's
+			Value schema_caps;
+			if (object.caps.IsNull()) {
+				schema_caps = SchemaCaps(chunk, object.vcat, object.vname);
+			}
+			auto obj_columns = !object.ocols.IsNull() && object.ocols.type().id() == LogicalTypeId::STRUCT
+			                       ? StructValue::GetChildren(object.ocols)[0]
+			                       : none;
+			for (auto &grant_ref : held->second) {
+				auto &grant = grant_ref.get();
+				auto &caps = !object.caps.IsNull() ? object.caps : (schema_caps.IsNull() ? grant.caps : schema_caps);
+				emit("object", at->second.get(), Value(KeyFold(object.vname)), roles[r], grant, obj_columns,
+				     judge.Of(caps));
 			}
 		}
 	}

@@ -870,6 +870,8 @@ struct PolicyStore {
 	//! `roles` in `scope` (CatalogBackend::ListingObjectRows); refused without a policy catalog
 	vector<vector<Value>> ListingObjects(const vector<string> &roles, const ListingScope &scope, int64_t version,
 	                                     bool functions);
+	//! spec 205 step 4: `acl_principal_aliases` (CatalogBackend::ListingAliasRows)
+	vector<vector<Value>> ListingAliases(const vector<string> &roles, const ListingScope &scope, int64_t version);
 	//! spec 143: what a principal's listings say about one object - its comment and tags, each column's - for a
 	//! Flight result's Arrow schema. Null when nothing is listed (memory mode, an object it does not see).
 	//! Kept per role set and object until the policy's version moves, at most ten minutes (a source's own comment

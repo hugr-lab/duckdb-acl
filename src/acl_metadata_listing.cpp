@@ -15,17 +15,6 @@ namespace duckdb {
 namespace acl {
 namespace acl_detail {
 
-namespace {
-
-//! Whether a caps chain admits `capability` the way the resolver's default reads it (spec 012: unstated = the data
-//! capabilities, an explicit '{}' = none). A caps JSON is admin-written, so the true-flag test is textual.
-string CapsAllowSql(const string &caps_expr, const char *capability) {
-	return "(" + caps_expr + " IS NULL OR trim(" + caps_expr + ") = '' OR regexp_matches(" + caps_expr + ", '(?i)\"" +
-	       capability + "\"\\s*:\\s*true'))";
-}
-
-} // namespace
-
 vector<CatalogBackend::VisibleFunction> CatalogBackend::VisibleFunctions(const Principal &principal) {
 	vector<VisibleFunction> out;
 	if (function_mode || principal.roles.empty()) {
@@ -179,25 +168,12 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	};
 	string principal_relations =
 	    "prel AS MATERIALIZED " + principal_objects(false) + ", pfun AS MATERIALIZED " + principal_objects(true) +
-	    ", vcheck AS (SELECT CASE WHEN \"value\" = " + Lit(std::to_string(listing_version)) +
+	    ", palias AS MATERIALIZED (SELECT * FROM acl_principal_aliases(" + lit_list(principal.roles) + ", " +
+	    lit_list(scope.catalogs) + ", " + lit_list(scope.schemas) + ", " + std::to_string(listing_version) +
+	    ")), vcheck AS (SELECT CASE WHEN \"value\" = " + Lit(std::to_string(listing_version)) +
 	    " THEN true ELSE error('acl: the policy changed while the listing was built - run it again') END AS current"
 	    " FROM " +
 	    Tbl("meta") + " WHERE \"key\" = 'policy_version')";
-	// spec 147: a level of the caps chain no row of the principal's roles holds is no term - its join and its
-	// correlated read per (object, role) pair were the listing's cost with many roles
-	bool object_level, schema_level;
-	PrincipalCapsLevels(principal, object_level, schema_level);
-	auto caps_chain = [&](const string &name_expr, const string &vcat_expr) {
-		return CapsExpr(name_expr, vcat_expr, object_level, schema_level);
-	};
-	// an object appears when the role holds something on it; '{}' is an explicit nothing (spec 012)
-	auto relation_caps = caps_chain("r.\"vname\"", "r.\"vcat\"");
-	auto visible =
-	    "(" + relation_caps + " IS NULL OR trim(" + relation_caps + ") = '' OR trim(" + relation_caps + ") <> '{}')";
-	string oc_join = object_level ? " LEFT JOIN " + Tbl("role_object_caps") +
-	                                    " oc ON oc.\"role\" = g.\"role\" AND oc.\"vcat\" = r.\"vcat\""
-	                                    " AND oc.\"vname\" = r.\"vname\""
-	                              : string();
 	// spec 039: a declared-list object whose source lost a column is MARKED, not narrowed. The
 	// declared entries that read a bare source column (a name, or a quoted one - an expression is
 	// not judged, and neither is a constant or one of SQL's bare-word functions) with no column of
@@ -440,17 +416,10 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// an alias schema shows the physical schema live, so its visibility is the role's capabilities
 	// on that schema (its own grant if it has one, otherwise the catalog's) - without this filter a
 	// role granted an explicit nothing would still read the names out of the source
-	auto schema_caps = "coalesce(nullif(trim((SELECT sc.\"caps\" FROM " + Tbl("role_schemas") +
-	                   " sc WHERE sc.\"role\" = g.\"role\" AND sc.\"vcat\" = s.\"vcat\""
-	                   " AND sc.\"schema_path\" = s.\"path\")), ''), g.\"caps\")";
-	auto schema_visible =
-	    "(" + schema_caps + " IS NULL OR trim(" + schema_caps + ") = '' OR trim(" + schema_caps + ") <> '{}')";
-	string aliases = "aliases AS (SELECT DISTINCT s.\"vcat\" AS vcat, s.\"path\" AS path,"
-	                 " " +
-	                 KeyPartsSql("s.\"phys_path\"") + " AS parts FROM " + Tbl("schemas") +
-	                 " s JOIN grants g ON g.\"vcat\" = s.\"vcat\""
-	                 " WHERE s.\"phys_path\" IS NOT NULL AND " +
-	                 schema_visible + ")";
+	// spec 205: the live aliases some row of the principal's sees - acl_principal_aliases' rows (the resolver's chain:
+	// the longest schema grant over a name under the alias, else the catalog's)
+	string aliases = "aliases AS (SELECT DISTINCT p.vcat AS vcat, p.path AS path, " + KeyPartsSql("p.phys_path") +
+	                 " AS parts FROM palias p WHERE p.kind = 'alias' AND p.shown AND (SELECT current FROM vcheck))";
 	// a schema exists for the principal when something inside it does - a relation, an alias, or a
 	// function it can see (spec 115) - and so does every schema above a nested one, so a tool can build
 	// the tree from the parents
@@ -490,11 +459,6 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// spec 144: does any of the principal's roles hold a catalog grant's list, or an object grant's list on an object
 	// no relation names (an object under a live alias)? Only then the alias leg narrows - and only then by that level
 	bool catalog_lists = false, alias_object_lists = false;
-	// spec 145 on the alias leg: the grant rows that read (`select`). Where only the catalog grants' caps decide it,
-	// the rows are a constant (`alias_readers`, empty = every row reads); where an object or schema grant of the
-	// principal's states caps, the caps chain is judged per alias object (`alias_caps_vary`)
-	bool alias_caps_vary = false;
-	string alias_readers;
 	if (!function_mode) {
 		// spec 158: an object grant's COLUMNS is a test on names - read here, once per stored text
 		if (HasObjectCaps()) {
@@ -532,72 +496,33 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 				}
 			}
 		}
-		auto has = [&](const string &sql) {
-			return Query(sql)->RowCount() > 0;
+		// spec 205: whether a list of the principal's could narrow the alias leg - from the same role chunks and names
+		// (any stated text counts: the leg's own tests decide what it keeps)
+		vector<shared_ptr<const RoleChunk>> list_chunks;
+		int64_t lists_at;
+		RoleSetChunks(principal, list_chunks, lists_at);
+		auto name_scope = AdoptedScope();
+		auto names = Names(name_scope);
+		auto stated = [](const Value &value) {
+			return !value.IsNull() && !StringValue::Get(value).empty();
 		};
-		catalog_lists = has("SELECT 1 FROM " + Tbl("role_catalogs") + " WHERE \"role\" IN (" +
-		                    LitList(principal.roles) + ") AND coalesce(trim(\"columns\"), '') <> '' LIMIT 1");
-		alias_object_lists =
-		    HasObjectCaps() &&
-		    has("SELECT 1 FROM " + Tbl("role_object_caps") + " oc WHERE oc.\"role\" IN (" + LitList(principal.roles) +
-		        ") AND coalesce(trim(oc.\"columns\"), '') <> '' AND NOT EXISTS (SELECT 1 FROM " + Tbl("relations") +
-		        " r WHERE r.\"vcat\" = oc.\"vcat\" AND " + KeyFoldSql("r.\"vname\"") + " = " +
-		        KeyFoldSql("oc.\"vname\"") + ") LIMIT 1");
-		if (catalog_lists || alias_object_lists) {
-			// a schema grant on a live alias or above one, or an object grant under one, that states caps
-			string alias_schemas = "SELECT 1 FROM " + Tbl("schemas") + " s WHERE s.\"phys_path\" IS NOT NULL AND ";
-			alias_caps_vary =
-			    has("SELECT 1 FROM " + Tbl("role_schemas") + " sc WHERE sc.\"role\" IN (" + LitList(principal.roles) +
-			        ") AND coalesce(trim(sc.\"caps\"), '') <> '' AND EXISTS (" + alias_schemas +
-			        "s.\"vcat\" = sc.\"vcat\" AND (" + KeyFoldSql("s.\"path\"") + " = " +
-			        KeyFoldSql("sc.\"schema_path\"") + " OR " + KeyPrefixSql("s.\"path\"", "sc.\"schema_path\"") +
-			        ")) LIMIT 1") ||
-			    (HasObjectCaps() &&
-			     has("SELECT 1 FROM " + Tbl("role_object_caps") + " oc WHERE oc.\"role\" IN (" +
-			         LitList(principal.roles) + ") AND coalesce(trim(oc.\"caps\"), '') <> '' AND EXISTS (" +
-			         alias_schemas + "s.\"vcat\" = oc.\"vcat\" AND " + KeyPrefixSql("oc.\"vname\"", "s.\"path\"") +
-			         ") AND NOT EXISTS (SELECT 1 FROM " + Tbl("relations") + " r WHERE r.\"vcat\" = oc.\"vcat\" AND " +
-			         KeyFoldSql("r.\"vname\"") + " = " + KeyFoldSql("oc.\"vname\"") + ") LIMIT 1"));
-		}
-		if ((catalog_lists || alias_object_lists) && !alias_caps_vary) {
-			auto grant_rows = Query(GrantsCte(principal) + "SELECT \"vcat\", \"role\", \"caps\" FROM grants");
-			ResultRows rows(*grant_rows);
-			struct GrantRow {
-				string role;
-				bool reads;
-				bool holds; // any capability: an explicit '{}' lifts nothing, not even a write-only principal's list
-			};
-			std::map<string, vector<GrantRow>> by_catalog;
-			for (idx_t i = 0; i < rows.Count(); i++) {
-				auto caps = EffectiveCaps(rows.GetValue(2, i));
-				by_catalog[rows.GetValue(0, i).ToString()].push_back(
-				    GrantRow {rows.GetValue(1, i).ToString(), caps.count("select") > 0, !caps.empty()});
+		for (auto &chunk : list_chunks) {
+			for (auto &grant : chunk->catalogs) {
+				catalog_lists = catalog_lists || stated(grant.columns);
 			}
-			vector<string> narrowed, admitted;
-			for (auto &catalog : by_catalog) {
-				bool any_reads = false;
-				for (auto &row : catalog.second) {
-					any_reads = any_reads || row.reads;
+			for (auto &object : chunk->objects) {
+				if (alias_object_lists || object.ocols.IsNull() || object.ocols.type().id() != LogicalTypeId::STRUCT ||
+				    !stated(StructValue::GetChildren(object.ocols)[0])) {
+					continue;
 				}
-				// the rows that read, or - none does, a write-only principal - every row that holds anything
-				vector<string> roles;
-				for (auto &row : catalog.second) {
-					if (any_reads ? row.reads : row.holds) {
-						roles.push_back(Lit(row.role));
+				bool relation = false;
+				auto named = names->relations.find(KeyFold(object.vname));
+				if (named != names->relations.end()) {
+					for (auto &candidate : named->second) {
+						relation = relation || candidate.first == object.vcat;
 					}
 				}
-				if (roles.size() == catalog.second.size()) {
-					continue; // every row counts: nothing to narrow
-				}
-				narrowed.push_back(Lit(catalog.first));
-				if (!roles.empty()) {
-					admitted.push_back("(g.\"vcat\" = " + Lit(catalog.first) + " AND g.\"role\" IN (" +
-					                   StringUtil::Join(roles, ", ") + "))");
-				}
-			}
-			if (!narrowed.empty()) {
-				alias_readers = " AND (g.\"vcat\" NOT IN (" + StringUtil::Join(narrowed, ", ") + ")" +
-				                (admitted.empty() ? string() : " OR " + StringUtil::Join(admitted, " OR ")) + ")";
+				alias_object_lists = !relation;
 			}
 		}
 	}
@@ -636,7 +561,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		       key + " AND " + keeps_catalog("gc.cat_columns") + " AND " + keeps("gc.obj_columns", name_expr) + "))";
 	};
 	auto prelude =
-	    GrantsCte(principal) + ", " + principal_relations + ", " +
+	    "WITH " + principal_relations + ", " +
 	    (platform ? "pobjects AS (" + platform_objects + "), pcolumns AS (" + platform_columns + "), " : string()) +
 	    physcols + ", " + unread + ", " + declared + ", " + objects + ", " + aliases + ", " + schemas + ", " +
 	    grant_columns + ", " + vfunctions + " ";
@@ -719,12 +644,8 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		// spec 136: an alias schema over a source that could not be read lists nothing - it says why; so
 		// does an admin's `platform.attached.<alias>` whose source failed (its reader's own row)
 		// (the database named only where the schema's caps admit `select`, as on an object)
-		string alias_caps =
-		    "coalesce((SELECT nullif(trim(sc.\"caps\"), '') FROM " + Tbl("role_schemas") +
-		    " sc WHERE sc.\"role\" = g.\"role\" AND sc.\"vcat\" = a.vcat AND sc.\"schema_path\" = a.path),"
-		    " g.\"caps\")";
-		string alias_may_read =
-		    "EXISTS (SELECT 1 FROM grants g WHERE g.\"vcat\" = a.vcat AND " + CapsAllowSql(alias_caps, "select") + ")";
+		string alias_may_read = "EXISTS (SELECT 1 FROM palias p WHERE p.kind = 'alias' AND p.vcat = a.vcat AND"
+		                        " p.path = a.path AND p.reads)";
 		string schema_marks =
 		    "(SELECT mvcat, mpath, min(mark) AS mark FROM (SELECT a.vcat AS mvcat, a.path AS mpath, " +
 		    UnreadSourceMarkSql("CASE WHEN " + alias_may_read + " THEN u.db END", "u.cls") +
@@ -767,36 +688,24 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	if (surface == "show_schemas") {
 		// `current` is the schema an unqualified name resolves in: `main` of the catalog the
 		// principal holds as MAIN, which is exactly what resolution falls back to
-		return prelude + named("SELECT DISTINCT s.vcat AS database_name, s.path AS schema_name,"
-		                       " (s.path = 'main' AND EXISTS (SELECT 1 FROM grants g WHERE g.\"vcat\" = s.vcat"
-		                       " AND g.\"is_main\" = true)) AS \"current\" FROM vschemas s",
-		                       {{"database_name", Shown::CATALOG}, {"schema_name", Shown::SCHEMA}}, "ALL");
+		auto main = MainCatalog(principal); // spec 205: the one MAIN catalog, as a bare name reads - none with two
+		return prelude +
+		       named("SELECT DISTINCT s.vcat AS database_name, s.path AS schema_name,"
+		             " (s.path = 'main' AND s.vcat = " +
+		                 (main.empty() ? string("NULL") : Lit(main)) + " IS TRUE) AS \"current\" FROM vschemas s",
+		             {{"database_name", Shown::CATALOG}, {"schema_name", Shown::SCHEMA}}, "ALL");
 	}
 	auto physical = "i.\"table_catalog\" = o.parts[1] AND i.\"table_schema\" = o.parts[2]"
 	                " AND i.\"table_name\" = o.parts[3]";
-	// spec 065: is_insertable_into follows the grant, not the physical row - a capability the
-	// principal does not hold, or a read-only (masked) relation, answers NO. The caps chain is
-	// judged the way the resolver's default reads it (spec 012: unstated = the data capabilities,
-	// an explicit '{}' = none); a caps JSON is admin-written, so the true-flag test is textual,
-	// like the rest of this file's caps SQL. The listing is a hint - the write path stays the
-	// authority - so a YES the write path would still refuse errs on the side it must.
-	auto caps_allow_insert = [&](const string &caps_expr) {
-		return CapsAllowSql(caps_expr, "insert");
-	};
-	string o_oc_join = object_level ? " LEFT JOIN " + Tbl("role_object_caps") +
-	                                      " oc ON oc.\"role\" = g.\"role\" AND oc.\"vcat\" = o.vcat"
-	                                      " AND oc.\"vname\" = o.stored_name"
-	                                : string();
-	// writability is the stored authority's verdict, not re-derived: the relation's form was
-	// decided where it was written (RenameOnlyColumns) - only the plain alias form takes writes,
-	// a mask or an RLS'd relation is the read-only SUBQUERY form
+	// spec 065: is_insertable_into follows the grant, not the physical row - a role row that may insert
+	// (acl_principal_objects' `inserts`, the resolver's EffectiveCaps); a listing is a hint, the write path the
+	// authority. writability is the stored authority's verdict, not re-derived: the relation's form was decided where
+	// it was written (RenameOnlyColumns) - only the plain alias form takes writes, a mask or an RLS'd relation is the
+	// read-only SUBQUERY form
 	string object_insertable = "CASE WHEN o.form = 'alias' AND EXISTS (SELECT 1 FROM prel p WHERE p.vcat = o.vcat AND "
 	                           "p.vname = o.stored_name AND p.inserts) THEN 'YES' ELSE 'NO' END AS is_insertable_into";
-	string alias_schema_caps = "coalesce((SELECT nullif(trim(sc.\"caps\"), '') FROM " + Tbl("role_schemas") +
-	                           " sc WHERE sc.\"role\" = g.\"role\" AND sc.\"vcat\" = a.vcat"
-	                           " AND sc.\"schema_path\" = a.path), g.\"caps\")";
-	string alias_insertable = "CASE WHEN EXISTS (SELECT 1 FROM grants g WHERE g.\"vcat\" = a.vcat AND " +
-	                          caps_allow_insert(alias_schema_caps) + ") THEN 'YES' ELSE 'NO' END AS is_insertable_into";
+	string alias_insertable = "CASE WHEN EXISTS (SELECT 1 FROM palias p WHERE p.kind = 'alias' AND p.vcat = a.vcat AND"
+	                          " p.path = a.path AND p.inserts) THEN 'YES' ELSE 'NO' END AS is_insertable_into";
 	// the comment is the virtual object's own: a physical comment describes the physical table, and
 	// may say things about it the role is not reading (spec 035)
 	// spec 136: an object over a source that could not be read stays listed - with no physical row, as a
@@ -839,9 +748,10 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		// a bare `SHOW TABLES` is the schema an unqualified name resolves in - `main` of the MAIN
 		// catalog. Filtering on the schema alone listed the `main` of every granted catalog, whose
 		// tables a bare name does not reach (spec 031).
+		auto main = MainCatalog(principal); // spec 205: the one MAIN catalog, as a bare name reads - none with two
 		return prelude + named("SELECT t.table_name AS name FROM (" + tables_sql +
-		                           ") t WHERE t.table_schema = 'main' AND EXISTS (SELECT 1 FROM grants g"
-		                           " WHERE g.\"vcat\" = t.table_catalog AND g.\"is_main\" = true)",
+		                           ") t WHERE t.table_schema = 'main' AND t.table_catalog = " +
+		                           (main.empty() ? string("NULL") : Lit(main)) + " IS TRUE",
 		                       {{"name", Shown::NAME}}, "1");
 	}
 	if (surface != "columns" && surface != "columns_tagged" && surface != "references" && surface != "keys" &&
@@ -879,32 +789,17 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// catalog grant's list and the role's object grant on the object, under the alias - a column the read does not
 	// return is not listed. No list of the principal's names anything: nothing to narrow (the common case is free)
 	string alias_object = "a.path || '.' || " + KeyQuotePartSql("i.\"table_name\"");
-	string alias_object_join = alias_caps_vary || alias_object_lists
-	                               ? " LEFT JOIN " + Tbl("role_object_caps") +
-	                                     " aoc ON aoc.\"role\" = g.\"role\" AND aoc.\"vcat\" = g.\"vcat\" AND " +
-	                                     KeyFoldSql("aoc.\"vname\"") + " = " + KeyFoldSql(alias_object)
-	                               : string();
-	string alias_object_columns = alias_object_lists ? string("aoc.\"columns\"") : string("NULL::VARCHAR");
-	// spec 145: the levels of the roles that read the object, or - a write-only principal - of every role, as the
-	// columns surface reads them (gcolumns): a constant where the catalog grants decide (alias_readers), else the
-	// object's caps chain (object, schema, catalog) judged per row
-	string alias_grants;
-	if (alias_caps_vary) {
-		string alias_caps = "coalesce(" + string(HasObjectCaps() ? "nullif(trim(aoc.\"caps\"), ''), " : "") +
-		                    SchemaCapsExpr(alias_object, "a.vcat") + ", g.\"caps\")";
-		string alias_reads = CapsAllowSql(alias_caps, "select");
-		// an explicit '{}' holds nothing: it lifts no list, not even a write-only principal's
-		string alias_holds = "(" + alias_caps + " IS NULL OR trim(" + alias_caps + ") = '' OR regexp_matches(" +
-		                     alias_caps + ", ':\\s*true'))";
-		alias_grants = "(SELECT g.\"role\" AS role, g.\"columns\" AS cat, " + alias_object_columns + " AS obj, " +
-		               alias_reads + " AS reads, " + alias_holds + " AS holds, bool_or(" + alias_reads +
-		               ") OVER () AS any_reads FROM grants g" + alias_object_join +
-		               " WHERE g.\"vcat\" = a.vcat) ag WHERE (ag.reads OR (NOT ag.any_reads AND ag.holds))";
-	} else {
-		alias_grants = "(SELECT g.\"role\" AS role, g.\"columns\" AS cat, " + alias_object_columns +
-		               " AS obj FROM grants g" + alias_object_join + " WHERE g.\"vcat\" = a.vcat" + alias_readers +
-		               ") ag WHERE true";
-	}
+	// spec 145 / 205: the rows that read the object, or - a write-only principal - every row that holds anything: per
+	// role row of the alias, its object grant's chain where one names the object (acl_principal_aliases' object rows),
+	// else the alias's
+	string alias_grants =
+	    "(SELECT x.role, x.cat, x.obj, x.reads, x.holds, bool_or(x.reads) OVER () AS any_reads FROM (SELECT ar.role AS "
+	    "role, ar.cat_columns AS cat, orow.obj_columns AS obj, coalesce(orow.reads, ar.reads) AS reads,"
+	    " coalesce(orow.holds, ar.holds) AS holds FROM palias ar LEFT JOIN palias orow ON orow.kind = 'object' AND"
+	    " orow.vcat = ar.vcat AND orow.role = ar.role AND orow.fvname = " +
+	    KeyFoldSql(alias_object) +
+	    " WHERE ar.kind = 'alias' AND ar.vcat = a.vcat AND ar.path = a.path) x) ag WHERE (ag.reads OR (NOT"
+	    " ag.any_reads AND ag.holds))";
 	string alias_visible = !catalog_lists && !alias_object_lists
 	                           ? string()
 	                           : " AND EXISTS (SELECT 1 FROM " + alias_grants + " AND " + keeps_catalog("ag.cat") +
@@ -1410,6 +1305,14 @@ vector<vector<Value>> PolicyStore::ListingObjects(const vector<string> &roles, c
 		throw BinderException("acl: acl_principal_objects needs a policy catalog");
 	}
 	return catalog->ListingObjectRows(roles, scope, version, functions);
+}
+
+vector<vector<Value>> PolicyStore::ListingAliases(const vector<string> &roles, const ListingScope &scope,
+                                                  int64_t version) {
+	if (!catalog) {
+		throw BinderException("acl: acl_principal_aliases needs a policy catalog");
+	}
+	return catalog->ListingAliasRows(roles, scope, version);
 }
 
 namespace {

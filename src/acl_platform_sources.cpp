@@ -843,6 +843,51 @@ unique_ptr<GlobalTableFunctionState> PrincipalRelationsInit(ClientContext &, Tab
 	return std::move(state);
 }
 
+//! acl_principal_aliases(roles, catalogs, schemas, version) (spec 205 step 4): PolicyStore::ListingAliases' rows
+unique_ptr<FunctionData> PrincipalAliasesBindFn(ClientContext &, TableFunctionBindInput &input,
+                                                vector<LogicalType> &types, vector<Identifier> &names) {
+	auto bind = make_uniq<PrincipalRelationsBind>();
+	bind->store = input.info->Cast<PrincipalRelationsInfo>().store;
+	auto strings = [&](idx_t at) {
+		vector<string> out;
+		if (input.inputs.size() > at && !input.inputs[at].IsNull()) {
+			for (auto &value : ListValue::GetChildren(input.inputs[at])) {
+				if (!value.IsNull()) {
+					out.push_back(value.ToString());
+				}
+			}
+		}
+		return out;
+	};
+	bind->roles = strings(0);
+	bind->scope.catalogs = strings(1);
+	bind->scope.schemas = strings(2);
+	bind->version = input.inputs.size() > 3 && !input.inputs[3].IsNull() ? input.inputs[3].GetValue<int64_t>() : -1;
+	for (auto &column : vector<std::pair<const char *, LogicalType>> {{"kind", LogicalType::VARCHAR},
+	                                                                  {"vcat", LogicalType::VARCHAR},
+	                                                                  {"path", LogicalType::VARCHAR},
+	                                                                  {"phys_path", LogicalType::VARCHAR},
+	                                                                  {"fvname", LogicalType::VARCHAR},
+	                                                                  {"role", LogicalType::VARCHAR},
+	                                                                  {"cat_columns", LogicalType::VARCHAR},
+	                                                                  {"obj_columns", LogicalType::VARCHAR},
+	                                                                  {"shown", LogicalType::BOOLEAN},
+	                                                                  {"reads", LogicalType::BOOLEAN},
+	                                                                  {"holds", LogicalType::BOOLEAN},
+	                                                                  {"inserts", LogicalType::BOOLEAN}}) {
+		names.push_back(Identifier(column.first));
+		types.push_back(column.second);
+	}
+	return std::move(bind);
+}
+
+unique_ptr<GlobalTableFunctionState> PrincipalAliasesInit(ClientContext &, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<PrincipalRelationsBind>();
+	auto state = make_uniq<SourcesState>();
+	state->rows = bind.store->ListingAliases(bind.roles, bind.scope, bind.version);
+	return std::move(state);
+}
+
 void RegisterAclPlatformSources(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {
 	for (auto columns : {false, true}) {
 		auto name = string(columns ? "acl_platform_attached_columns" : "acl_platform_attached");
@@ -872,6 +917,10 @@ void RegisterAclPlatformSources(ExtensionLoader &loader, const shared_ptr<Policy
 		                        PrincipalRelationsBindFn, PrincipalRelationsInit);
 		relations.function_info = make_shared_ptr<PrincipalRelationsInfo>(store);
 		loader.RegisterFunction(relations);
+		TableFunction aliases(Identifier("acl_principal_aliases"), {list, list, list, LogicalType::BIGINT}, SourcesScan,
+		                      PrincipalAliasesBindFn, PrincipalAliasesInit);
+		aliases.function_info = make_shared_ptr<PrincipalRelationsInfo>(store);
+		loader.RegisterFunction(aliases);
 	}
 	for (auto grant : {true, false}) {
 		auto name = grant ? "acl_grant_source" : "acl_revoke_source";
