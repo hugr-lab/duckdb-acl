@@ -739,6 +739,9 @@ struct CatalogBackend {
 	};
 	void ResolveFunctions(const Principal &principal, const vector<VirtualFunctionKey> &keys,
 	                      vector<ResolvedVirtualFunction> &out);
+	//! spec 205 step 4: the verdicts of `asked` (indexes into `keys`) from one version's chunks
+	void ResolveFunctionsFromChunks(const Principal &principal, const vector<VirtualFunctionKey> &keys,
+	                                const vector<idx_t> &asked, vector<ResolvedVirtualFunction> &out);
 	//! the resolver's select list for a function's rows (prio as given), and the policy from one function's rows
 	string FunctionRowColumns(const string &prio_expr, bool schema_level = true);
 	//! spec 147: whether the principal's roles hold any object grant / any schema grant with caps - a level none

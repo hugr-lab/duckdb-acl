@@ -545,28 +545,48 @@ CatalogBackend::FunctionChunks(const vector<std::pair<string, string>> &keys, co
 		return std::to_string(scope.epoch) + "\x1f" + "function\x1f" + kind + "\x1f" + function;
 	};
 	std::set<string> missing;
-	string where;
+	vector<string> wheres; // the missing ones, a batch a query (a listing asks for thousands)
+	static constexpr idx_t BATCH = 256;
+	idx_t in_batch = 0;
 	for (auto &key : keys) {
 		auto function = ChunkKey(key.first, key.second);
 		auto kept = scope.cached ? Kept<FunctionChunk>("acl_function_chunk", key_of(function)) : nullptr;
 		if (kept) {
 			out[function] = kept;
 		} else if (missing.insert(function).second) {
+			if (wheres.empty() || in_batch == BATCH) {
+				wheres.emplace_back();
+				in_batch = 0;
+			}
+			auto &where = wheres.back();
 			where += (where.empty() ? "" : " OR ") + string("(f.\"vcat\" = ") + Lit(key.first) +
 			         " AND f.\"vname\" = " + Lit(key.second) + ")";
+			in_batch++;
 		}
 	}
 	if (missing.empty()) {
 		return out;
 	}
+	vector<string> queries;
+	auto select = "SELECT f.\"vcat\", f.\"form\", f.\"target\", f.\"template\", f.\"vname\" FROM " + Tbl("functions") +
+	              " f WHERE f.\"kind\" = " + Lit(kind);
+	if (wheres.size() > 1) {
+		queries.push_back(select); // many (a listing's): every function of the kind in one read, the asked ones kept
+	} else {
+		queries.push_back(select + " AND (" + wheres[0] + ")");
+	}
 	vector<PolicyRows> read;
-	auto read_at = ReadSnapshot({"SELECT f.\"vcat\", f.\"form\", f.\"target\", f.\"template\", f.\"vname\" FROM " +
-	                             Tbl("functions") + " f WHERE f.\"kind\" = " + Lit(kind) + " AND (" + where + ")"},
-	                            read);
+	auto read_at = ReadSnapshot(queries, read);
 	if (read_at < 0 || read_at != scope.version) {
 		scope.consistent = false;
 	}
-	for (auto &row : read[0].rows) {
+	vector<vector<Value>> rows;
+	for (auto &batch : read) {
+		for (auto &row : batch.rows) {
+			rows.push_back(std::move(row));
+		}
+	}
+	for (auto &row : rows) {
 		auto function = ChunkKey(Text(row[FunctionChunk::VCAT]), Text(row[FunctionChunk::VNAME]));
 		if (!missing.count(function)) {
 			continue;
@@ -1033,6 +1053,80 @@ void CatalogBackend::CompareText(const char *what, const string &name, const str
 	throw BinderException("acl: ACL_RESOLVER_COMPARE - the policy's chunks answer %s for \"%s\" otherwise than the "
 	                      "resolver's SQL",
 	                      what, name);
+}
+
+void CatalogBackend::ResolveFunctionsFromChunks(const Principal &principal, const vector<VirtualFunctionKey> &keys,
+                                                const vector<idx_t> &asked, vector<ResolvedVirtualFunction> &out) {
+	// spec 205 step 4: ResolveFunction's verdict for each stored key - the qualified reading (prio 1), the rows each
+	// role holding the key's catalog makes (an object grant row each, else one) - from one version's chunks
+	static constexpr idx_t COLUMNS = 14; // FunctionRowColumns
+	ChunkRows([&](ChunkScope &scope) {
+		PolicyRows read;
+		auto roles = SortedRoles(principal.roles);
+		auto chunks = RoleChunks(roles, scope);
+		vector<std::pair<string, string>> tables, scalars;
+		for (auto i : asked) {
+			(keys[i].table_kind ? tables : scalars).emplace_back(keys[i].vcat, keys[i].vname);
+		}
+		auto table_rows = FunctionChunks(tables, "table", scope);
+		auto scalar_rows = FunctionChunks(scalars, "scalar", scope);
+		read.from_chunks = scope.consistent;
+		if (!scope.consistent) {
+			return read; // ChunkRows reads them again from one snapshot
+		}
+		auto grants_of = GrantsByCatalog(chunks);
+		for (auto i : asked) {
+			auto &key = keys[i];
+			auto &functions = key.table_kind ? table_rows : scalar_rows;
+			auto found = functions.find(ChunkKey(key.vcat, key.vname));
+			auto &answer = out[i];
+			answer = ResolvedVirtualFunction();
+			if (found == functions.end()) {
+				continue;
+			}
+			auto &function = found->second->row;
+			PolicyRows rows;
+			rows.columns = COLUMNS;
+			for (idx_t r = 0; r < roles.size(); r++) {
+				auto held = grants_of[r].find(key.vcat);
+				if (held == grants_of[r].end()) {
+					continue;
+				}
+				auto &chunk = *chunks[r];
+				for (auto &grant_ref : held->second) {
+					auto &grant = grant_ref.get();
+					for (auto oc : ObjectGrants(chunk, key.vcat, key.vname)) {
+						vector<Value> values;
+						values.reserve(COLUMNS);
+						values.push_back(function[FunctionChunk::VCAT]);
+						values.push_back(function[FunctionChunk::FORM]);
+						values.push_back(function[FunctionChunk::TARGET]);
+						values.push_back(function[FunctionChunk::TEMPLATE]);
+						values.push_back(RowCaps(chunk, grant, oc, key.vcat, key.vname));
+						AppendGrantPolicy(values, chunk, grant, oc);
+						values.push_back(Value::INTEGER(1));
+						values.push_back(function[FunctionChunk::VNAME]);
+						values.push_back(Value(roles[r]));
+						rows.rows.push_back(std::move(values));
+					}
+				}
+			}
+			if (rows.rows.empty()) {
+				continue;
+			}
+			try {
+				// not put in the per-name cache: a listing of more functions than it holds would empty it of the
+				// ones calls use (the listing keeps its own, callable_cache)
+				FunctionPolicyFrom(rows, 0, rows.Count(), key.vcat + "." + key.vname, key.table_kind, answer.policy);
+				answer.found = true;
+			} catch (BinderException &) {
+				// what refuses the call (a scalar under a grant that carries a policy) - as ResolveFunction throws it
+				answer.refused = true;
+				answer.policy = TablePolicy();
+			}
+		}
+		return read;
+	});
 }
 
 PolicyRows CatalogBackend::GrantVersionRowsFromChunks(const PolicyRows &resolved, const vector<string> &roles,

@@ -904,6 +904,12 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	        : "SELECT * REPLACE (CAST(row_number() OVER (PARTITION BY table_catalog, table_schema, table_name ORDER BY"
 	          " ordinal_position, column_name) AS INTEGER) AS ordinal_position) FROM (" +
 	              effective_columns_body + ") __acl_kept WHERE data_type IS NOT NULL";
+	// spec 205: the surfaces that count a table's columns or list them in their order (duckdb_tables / _views, the
+	// expanded SHOW TABLES, keys, references) never show a position - the renumbering is the columns surfaces' alone;
+	// the window ran over every column of the catalog for a count
+	string kept_columns = stated_lists.empty()
+	                          ? effective_columns_body
+	                          : "SELECT * FROM (" + effective_columns_body + ") __acl_kept WHERE data_type IS NOT NULL";
 	if (surface == "columns") {
 		return prelude + named("SELECT * EXCLUDE (acl_tags) FROM (" + effective_columns + ")", table_names);
 	}
@@ -982,7 +988,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		// vcolumns is the same fold every other answer here uses)
 		// the filter is the tables branch's own: only there is `sql` synthesized from the columns,
 		// and a view whose shape was never probed must stay listed (its read still answers)
-		return prelude + ", vcolumns AS (" + effective_columns + ") " +
+		return prelude + ", vcolumns AS (" + kept_columns + ") " +
 		       named(head + tail + " FROM (" + tables_sql + ") t WHERE t.table_type " + (views ? "=" : "<>") +
 		                 " 'VIEW'" + (views ? string() : " AND EXISTS (SELECT 1" + of_this_table + ")"),
 		             {{"database_name", Shown::CATALOG},
@@ -992,7 +998,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	if (surface == "show_tables_expanded") {
 		// `SHOW ALL TABLES`: every table of every catalog the principal holds, with the columns it
 		// reads - the same fold duckdb does over duckdb_tables + duckdb_columns
-		return prelude + ", vcolumns AS (" + effective_columns + ") " +
+		return prelude + ", vcolumns AS (" + kept_columns + ") " +
 		       named("SELECT c.table_catalog AS database, c.table_schema AS schema, c.table_name AS name,"
 		             " list(c.column_name ORDER BY c.ordinal_position) AS column_names,"
 		             " list(c.data_type ORDER BY c.ordinal_position) AS column_types, false AS temporary"
@@ -1013,7 +1019,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		                         ") OR EXISTS (SELECT 1 FROM gfcolumns gf WHERE " + fkey + " AND " +
 		                         keeps_catalog("gf.cat_columns") + " AND " + keeps("gf.obj_columns", "k2.\"column\"") +
 		                         "))";
-		return prelude + ", vcolumns AS (" + effective_columns + "), " + gfcolumns + " " +
+		return prelude + ", vcolumns AS (" + kept_columns + "), " + gfcolumns + " " +
 		       named("SELECT k.\"vcat\" AS vcat, k.\"vname\" AS object, k.\"kind\" AS kind,"
 		             " k.\"pos\" + 1 AS key_sequence, k.\"column\" AS \"column\" FROM " +
 		                 Tbl("keys") +
@@ -1038,7 +1044,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// has no access to, which is what a listing must never do.
 	string column_path = "CASE WHEN vc.table_schema = 'main' THEN vc.table_name"
 	                     " ELSE vc.table_schema || '.' || vc.table_name END";
-	return prelude + ", vcolumns AS (" + effective_columns + ") " +
+	return prelude + ", vcolumns AS (" + kept_columns + ") " +
 	       named("SELECT r.\"vcat\" AS vcat, r.\"name\" AS name, r.\"from_vname\" AS from_object,"
 	             " r.\"to_vname\" AS to_object,"
 	             // the arguments a function end is called with, and - separately - the columns of the join

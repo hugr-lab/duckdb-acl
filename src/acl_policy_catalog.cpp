@@ -1862,8 +1862,7 @@ void CatalogBackend::ResolveFunctions(const Principal &principal, const vector<V
 		return sig + "\x1f" + (key.table_kind ? "table" : "scalar") + "\x1f" +
 		       StringUtil::Lower(key.vcat + "." + key.vname);
 	};
-	// what the cache answers already, then the rest a chunk at a time: one query for up to CHUNK functions (rows =
-	// functions x the principal's roles, so a chunk bounds what one read holds)
+	// what the cache answers already, then the rest from the policy's chunks
 	vector<idx_t> missing;
 	uint64_t read_at;
 	auto prefix = CacheKey(string(), read_at); // spec 189: this version's keys, as ResolveFunction keeps them
@@ -1877,63 +1876,9 @@ void CatalogBackend::ResolveFunctions(const Principal &principal, const vector<V
 			missing.push_back(i);
 		}
 	}
-	bool object_level = true, schema_level = true;
+	// spec 205 step 4: the verdicts from the policy's chunks (the function rows a batch at a time, kept per version)
 	if (!missing.empty()) {
-		PrincipalCapsLevels(principal, object_level, schema_level); // the schema level is a correlated read per row
-	}
-	(void)object_level; // the rows read an object grant's columns whatever its caps: its join stays
-	static constexpr idx_t CHUNK = 256;
-	for (idx_t start = 0; start < missing.size(); start += CHUNK) {
-		auto stop = MinValue<idx_t>(start + CHUNK, missing.size());
-		string values;
-		std::map<std::tuple<string, string, string>, idx_t> index; // (vcat, vname, kind) -> key
-		for (idx_t n = start; n < stop; n++) {
-			auto &key = keys[missing[n]];
-			auto kind = key.table_kind ? "table" : "scalar";
-			values += (values.empty() ? "(" : ", (") + Lit(key.vcat) + ", " + Lit(key.vname) + ", " + Lit(kind) + ")";
-			index[std::make_tuple(key.vcat, key.vname, string(kind))] = missing[n];
-		}
-		// the keys are the stored ones (VisibleFunctions), so the qualified reading is the one that wins
-		// (ResolveFunction's prio 1) and an exact match is that reading
-		string oc_join = HasObjectCaps() ? " LEFT JOIN " + Tbl("role_object_caps") +
-		                                       " oc ON oc.\"role\" = g.\"role\" AND oc.\"vcat\" = f.\"vcat\""
-		                                       " AND oc.\"vname\" = f.\"vname\""
-		                                 : string();
-		auto sql = GrantsCte(principal) + "SELECT " + FunctionRowColumns("1", schema_level) +
-		           ", f.\"kind\" AS fkind FROM " + Tbl("functions") + " f JOIN (VALUES " + values +
-		           ") k(kvcat, kvname, kkind) ON f.\"vcat\" = k.kvcat AND f.\"vname\" = k.kvname AND f.\"kind\" = "
-		           "k.kkind JOIN grants g ON g.\"vcat\" = f.\"vcat\"" +
-		           oc_join + " ORDER BY f.\"vcat\", f.\"vname\", f.\"kind\", g.\"role\"";
-		auto result = Query(sql);
-		PolicyRows rows(*result);
-		idx_t begin = 0;
-		while (begin < rows.Count()) {
-			auto group = std::make_tuple(rows.GetValue(0, begin).ToString(), rows.GetValue(12, begin).ToString(),
-			                             rows.GetValue(14, begin).ToString());
-			idx_t end = begin + 1;
-			while (end < rows.Count() &&
-			       std::make_tuple(rows.GetValue(0, end).ToString(), rows.GetValue(12, end).ToString(),
-			                       rows.GetValue(14, end).ToString()) == group) {
-				end++;
-			}
-			auto entry = index.find(group);
-			if (entry != index.end()) {
-				auto &key = keys[entry->second];
-				auto &answer = out[entry->second];
-				try {
-					// not put in the per-name cache: a listing of more functions than it holds would empty it of the
-					// ones calls use (the listing keeps its own, callable_cache)
-					FunctionPolicyFrom(rows, begin, end, key.vcat + "." + key.vname, key.table_kind, answer.policy);
-					answer.found = true;
-				} catch (BinderException &) {
-					// what refuses the call (a scalar under a grant that carries a policy) - as ResolveFunction throws
-					// it
-					answer.refused = true;
-					answer.policy = TablePolicy();
-				}
-			}
-			begin = end;
-		}
+		ResolveFunctionsFromChunks(principal, keys, missing, out);
 	}
 }
 
