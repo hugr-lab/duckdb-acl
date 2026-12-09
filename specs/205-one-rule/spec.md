@@ -167,6 +167,12 @@ running it again did not help (the review's finding; the test's case: a version 
 prepared listing re-executed past a write is refused - duckdb binds it again from the rewritten statement, which
 carries the version - with "prepare it again": a prepared statement executes as decided (spec 152's known limit).
 
+The second review found spec 143's description key (`RoleSetKey`, the Flight door's Arrow schema comments) joining
+roles with a separator - one role spelled `a<US>b` and the role set {a, b} were one key, as `RoleSig` was before spec
+147; each role is length-prefixed now (`test_acl_pool_cache.cpp`, failing before) - and `VisibleFunctions` reading the
+producer's rows through a range-for over the temporary that held them (C++17 ends its life before the loop: a set the
+cache did not keep was read after it was freed).
+
 **Cost**: the objects in the listing's scope (`ListingScope`: catalogs folded, a schema as a prefix with its
 descendants, a table by its folded leaf; duckdb_schemas' `schema_name` is a nested schema's leaf, so it narrows
 nothing - `acl_tool_metadata.test`) x the principal's own roles, in C++ - one key per object, the caps judged once per

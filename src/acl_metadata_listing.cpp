@@ -25,7 +25,8 @@ vector<CatalogBackend::VisibleFunction> CatalogBackend::VisibleFunctions(const P
 	// - the resolver's rule over the chunks (acl_principal_objects' rows); their facts read at the same version
 	auto version = AdoptedScope().version;
 	std::map<std::tuple<string, string, string>, bool> visible; // (vcat, vname, kind) -> bare; ORDER BY 1, 2, 3
-	for (auto &row : *ListingObjectRows(principal.roles, ListingScope(), version, true)) {
+	auto listed = ListingObjectRows(principal.roles, ListingScope(), version, true); // held: a range-for would not
+	for (auto &row : *listed) {
 		auto &bare = visible[std::make_tuple(row[0].ToString(), row[1].ToString(), row[2].ToString())];
 		bare = bare || (!row[3].IsNull() && row[3].GetValue<bool>());
 	}
@@ -1331,11 +1332,16 @@ vector<vector<Value>> PolicyStore::ListingAliases(const vector<string> &roles, c
 
 namespace {
 
-//! What a listing shows depends on the roles alone (the claims narrow rows, never columns)
+//! What a listing shows depends on the roles alone (the claims narrow rows, never columns). Each role
+//! length-prefixed (as RoleSig): joined by a separator, the role `a<US>b` and the role set {a, b} were one key
 string RoleSetKey(const Principal &principal) {
 	auto roles = principal.roles;
 	std::sort(roles.begin(), roles.end());
-	return StringUtil::Join(roles, "\x1f");
+	string key;
+	for (auto &role : roles) {
+		key += std::to_string(role.size()) + ":" + role + ";";
+	}
+	return key;
 }
 
 //! The principal without its session: a session's temps and the platform's share are no virtual object's, so a

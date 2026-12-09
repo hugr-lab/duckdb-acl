@@ -6,6 +6,7 @@
 // answered past a TTL its reader asks for; one nobody read for the TTL is deleted by the sweep, and the registry of
 // keys forgets what the pool evicted.
 
+#include "acl_policy.hpp"
 #include "acl_pool_cache.hpp"
 #include "acl_test_util.hpp"
 #include "duckdb/main/database.hpp"
@@ -98,6 +99,17 @@ int main() {
 			Check(Rows(con, "ACL ROLE \"clerk\" SELECT id FROM orders ORDER BY id") == "3 ; 4",
 			      "the clerk reads its own rows, not the analyst's kept policy");
 			Check(Rows(con, read) == "0|0 ; 1|10 ; 2|20", "and the analyst still its");
+		});
+
+		Scenario("a role set's description of an object is never another role set's (spec 143's key)", [&]() {
+			auto store = acl::PolicyStore::Of(*db.instance);
+			acl::Principal both;
+			both.roles = {"analyst", "clerk"};
+			Check(store->DescribeObject(both, "c", "main", "orders") != nullptr, "analyst + clerk see c.orders");
+			acl::Principal one;
+			one.roles = {string("analyst\x1f") + "clerk"}; // one role, spelled as the two joined by the old separator
+			Check(store->DescribeObject(one, "c", "main", "orders") == nullptr,
+			      "a role holding nothing is described nothing - never the role set its joined name spelled");
 		});
 
 		Scenario("a role set's rights are an entry of the object cache (spec 203)", [&]() {

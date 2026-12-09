@@ -130,8 +130,11 @@ CallableFunctions(PolicyStore &store, acl_detail::CatalogBackend *catalog, const
 	}
 	// spec 147: kept whole per role set and policy version (a listing computes it twice, a tool lists again)
 	using Callable = vector<acl_detail::CatalogBackend::VisibleFunction>;
-	// spec 205: the store's version now - VisibleFunctions reads its facts at it (refused against a lagging one)
-	catalog->Recheck();
+	// spec 205: the store's version now - VisibleFunctions reads its facts at it (refused against a lagging one); a
+	// function driver lists none (VisibleFunctions answers nothing there)
+	if (!catalog->function_mode) {
+		catalog->Recheck();
+	}
 	catalog->EnsureFresh();
 	uint64_t read_at;
 	auto cache_key = catalog->CacheKey(catalog->RoleSig(principal), read_at);
