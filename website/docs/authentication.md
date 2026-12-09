@@ -455,6 +455,25 @@ user is written to a service. A standalone node without a service keeps its user
 it a directory of its own (`SET GLOBAL secret_directory = '…'` in the bootstrap) instead of the account's
 `~/.duckdb/stored_secrets`, which every duckdb of that account reads.
 
+**The node's right in the service.** The node writes a user's secret and its grant as itself, with its own token: no
+session runs the write, and a native user's ticket cannot be delegated. With tresor-server, give the nodes' principal
+a scoped administrator (tresor-server's spec 041), which is that right and no more:
+
+```yaml
+policy:
+  scoped_admins:
+    - principal: group:hugr-nodes        # the principal acl_nodes_principal names
+      issuer: https://idp.example/realms/lake
+      names: [acl_user_*]
+      grants: [group:hugr-nodes]
+```
+
+A user's secret is plain material granted to the nodes, which is all the rule allows. The principal may not also be
+in `policy.admins`: tresor-server refuses that at startup. Do not make the nodes full administrators of the service
+for this. Whatever runs as the node would then hold an administrator's rights: the operator's own statements, and a
+lookup outside a session. A statement under a client's session never runs as the node; it goes through the session's
+delegation or gets nothing (tresor's `ACT_FOR_SESSIONS`).
+
 **Signing in.** A user signs in with the password and gets a **ticket**, the node's own token:
 `acl1.<payload>.<mac>`. The payload holds the login, the roles, the claims and the times; the mac is HMAC-SHA256
 under the user's key. A ticket goes wherever a token goes: a Flight call's bearer, quack's CONNECT, `ACL TOKEN`,
