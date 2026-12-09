@@ -1,6 +1,6 @@
 # Spec 205: one rule - the grant chain in C++ only
 
-- **Status**: accepted (the owner, 2026-12-09); steps 1, 2 and 4 implemented
+- **Status**: accepted (the owner, 2026-12-09); steps 1, 2 and 4 (with 4e) implemented
 - **Date**: 2026-12-09
 - **Author**: hugr lab (the owner, 2026-12-09, on keeping spec 203's comparison: "so why do we need two rules?")
 
@@ -267,6 +267,35 @@ The policy's other roles cost nothing - a principal of 3 roles, the same objects
 | Flight: columns, all | 5,182 ms | 5,171 ms |
 | Flight: one schema's tables / columns | 145 / 316 ms | 144 / 321 ms |
 | Flight: one table's schema | 126 ms | 123 ms |
+
+### Step 4e - statements at once: one load per key, none waiting for another's (built)
+
+The owner, 2026-12-09, on step 4: "it would be good to check it under parallel reads, of the same tables too, and
+parallel listings from different users with the same and with different roles. The point here is single flight, and
+that queries for different tables / roles do not block each other." Nothing did single flight: a role's chunk, the
+names, an object's or a function's chunk, a listing's rows, a role set's callable functions were loaded by every
+statement that found them not kept - sixteen reads of one table on a cold cache read the role chunk 16 times and the
+names 6 (`test_acl_single_flight.cpp`, before). Nothing blocked either: each policy read takes a connection of its own,
+the backend's lock is held for a lookup.
+
+`CatalogBackend::SingleFlight` (the instance's, a member): a flight per key, the map's lock held only to look one up.
+`KeptOnce` (one key - the names, `acl_listing_objects`, `acl_callable`): the first asker of a key nothing keeps loads it,
+an asker meanwhile waits for that load and takes what it kept; `LoadOnce` (a batch - role, object, function chunks):
+the keys this caller claims are read in one read, its claims finished before it waits for the keys others are loading -
+no caller holds a key while it waits, so no two wait for each other; a key the other's load did not keep (another
+version, a failure, the pool evicted it) is loaded by the waiter itself. A snapshot's read (`ChunkScope::cached` false)
+keeps nothing and waits for nothing. The loads are counted: `acl.policy.cache_loads{kind}` (role, names, object,
+function, listing, callable - keys read from the store, sets built from them).
+
+`test_acl_single_flight.cpp`: sixteen reads of one table, sixteen listings (information_schema.tables,
+duckdb_functions), sixteen mixed (different tables and listings by role sets `r1`, `r2`, `r1,r2`, `r3`) at once load
+exactly what the same statements load one after another, each answering what it answers alone; a role whose chunk takes
+~400 ms to load holds no other role's read (it ends in ~40 ms), and a second statement of the slow role waits for that
+load instead of loading again. With the flights off it fails (16 role loads for one, 15 callable builds for one).
+
+On the bench's catalog (`door_catalog.py --clients 8 --roles 3`): eight quack clients ATTACHing at once take ~3.4 s each
+(one alone: 1.3 s; one after another: ~12 s) with the same three roles and with three roles of their own alike - what
+they share is the CPU: each ATTACH lists the 220,000 physical columns (the facts, not kept - step 4's measure).
 
 ### Step 5 - the SQL rule goes
 

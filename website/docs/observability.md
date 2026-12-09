@@ -114,7 +114,9 @@ script refused the session, or failed under `CONTINUE` - spec 181), `source_erro
 plus `ingest_cancelled` - the stream in the other direction) and the gauge
 `acl.door.streams_open{door}` (result streams pulling right now) - spec 070,
 `acl.ingest.statements`, `acl.admin.statements{scope}`,
-`acl.policy.version/staleness/reloads/writes/source_errors`, `acl.listing.sources_unreadable{class}` (a
+`acl.policy.version/staleness/reloads/writes/source_errors`, `acl.policy.cache_loads{kind}` (the keys read from the
+policy store into the node's caches - `role`, `names`, `object`, `function` chunks, and the `listing` / `callable` sets
+built from them; concurrent statements asking for one key load it once), `acl.listing.sources_unreadable{class}` (a
 source schema a listing could not read, by the exception's class - spec 136), `acl.jwks.refreshes/age`,
 `acl.audit.events/dropped/sink_errors/queue_fill/ring_fill/held_bytes`, `acl.registries.held_bytes` (what the
 node's principal texts and write guards keep in the buffer pool, spec 190), `acl.node.draining/uptime/info`.

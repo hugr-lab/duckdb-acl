@@ -119,6 +119,10 @@ NarrowedColumns(DatabaseInstance *db, const TablePolicy &policy,
 	return out;
 }
 
+shared_ptr<const vector<acl_detail::CatalogBackend::VisibleFunction>>
+BuildCallable(PolicyStore &store, acl_detail::CatalogBackend &backend, const Principal &principal,
+              const string &cache_key, uint64_t read_at);
+
 //! The virtual functions a call of this principal reaches, in every catalog it holds (spec 115), each
 //! resolved the way a call is - by the qualified name it can always be called with - and kept only with
 //! `select` (a call is a read)
@@ -138,10 +142,22 @@ CallableFunctions(PolicyStore &store, acl_detail::CatalogBackend *catalog, const
 	catalog->EnsureFresh();
 	uint64_t read_at;
 	auto cache_key = catalog->CacheKey(catalog->RoleSig(principal), read_at);
-	// spec 203: from the node's duckdb_functions() - an extension loaded adds some: built again past the TTL
-	if (auto kept = catalog->Kept<Callable>("acl_callable", cache_key, catalog->CacheTtlMs())) {
-		return *kept;
-	}
+	// spec 203: from the node's duckdb_functions() - an extension loaded adds some: built again past the TTL.
+	// spec 205 step 4e: one build of a role set's at a time; a listing asked meanwhile takes what it kept
+	auto callable = catalog->KeptOnce<Callable>("acl_callable", cache_key, catalog->CacheTtlMs(), [&]() {
+		return BuildCallable(store, *catalog, principal, cache_key, read_at);
+	});
+	return *callable;
+}
+
+//! CallableFunctions' build, kept under `cache_key` unless the version moved since `read_at`
+shared_ptr<const vector<acl_detail::CatalogBackend::VisibleFunction>>
+BuildCallable(PolicyStore &store, acl_detail::CatalogBackend &backend, const Principal &principal,
+              const string &cache_key, uint64_t read_at) {
+	using Callable = vector<acl_detail::CatalogBackend::VisibleFunction>;
+	auto catalog = &backend;
+	catalog->CountLoad("callable");
+	Callable out;
 	auto db = store.instance.lock();
 	auto visible = catalog->VisibleFunctions(principal);
 	// spec 147: resolved together - one query a chunk, not one per function (minutes over 10,000 functions)
@@ -174,8 +190,9 @@ CallableFunctions(PolicyStore &store, acl_detail::CatalogBackend *catalog, const
 			bytes += sizeof(column) + TextBytes(column.name) + TextBytes(column.type) + ValueBytes(column.comment);
 		}
 	}
-	catalog->Keep("acl_callable", cache_key, read_at, make_shared_ptr<const Callable>(out), bytes);
-	return out;
+	auto built = make_shared_ptr<const Callable>(std::move(out));
+	catalog->Keep("acl_callable", cache_key, read_at, built, bytes);
+	return built;
 }
 
 //! spec 117: the platform functions a principal may call, none on the quack door

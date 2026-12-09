@@ -96,7 +96,10 @@ listings.md): every decision is the chunk
 composition - `ChunkScope` / `AdoptedScope` / `ChunkRows` (the adopted version's chunks, else one snapshot's, not
 kept, three attempts, then refused; `Recheck`), and a driver's (spec 008) answers for one resolution shaped as chunks
 (`DriverReadsFor`, `ChunkScope::driver`, `RoleChunk::driver`, aliases lazily by `DriverAliases`); the SQL builders are
-the comparison's reference until spec 205 removes them. `ACL_RESOLVER_COMPARE=1` (env, read when the backend is made) builds both and compares (`CompareRows`: stderr
+the comparison's reference until spec 205 removes them. Step 4e - single flight: `CatalogBackend::SingleFlight` (a
+member, a flight per key) - `KeptOnce` (names, `acl_listing_objects`, `acl_callable`) and `LoadOnce` (role / object /
+function chunks: claims finished before waiting for others' keys, a key not kept loaded by the waiter); a snapshot read
+waits for nothing; `acl.policy.cache_loads{kind}`; test `test_acl_single_flight.cpp`. `ACL_RESOLVER_COMPARE=1` (env, read when the backend is made) builds both and compares (`CompareRows`: stderr
 `ACL_RESOLVER_COMPARE mismatch` + a failed statement; a resolution straddling a write is no difference); CI's linux job
 runs `test/sql/*` and the integration scenarios with it. An operator's raw SQL into the policy tables must bump `policy_version` (else it is read piecemeal).
 Tests `acl_policy_chunks.test`, `acl_policy_chunks_driver.test`, `test_acl_pool_cache.cpp`; bench `catalog_scale.py`'s

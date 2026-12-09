@@ -2789,6 +2789,9 @@ void PolicyStore::EnableCatalog(DatabaseInstance &db, const string &db_name, con
 	                                  const vector<UnionWidening> &pairs) {
 		AuditRoleUnionWidens(object, capability, pairs);
 	};
+	backend->on_cache_load = [this](const char *kind, int64_t count) {
+		CountCacheLoad(kind, count);
+	};
 	if (init) {
 		backend->InitSchema();
 	}
@@ -2808,6 +2811,9 @@ void PolicyStore::EnableFunctions(DatabaseInstance &db, const string &slots_json
 	backend->on_union_widens = [this](const string &object, const string &capability,
 	                                  const vector<UnionWidening> &pairs) {
 		AuditRoleUnionWidens(object, capability, pairs);
+	};
+	backend->on_cache_load = [this](const char *kind, int64_t count) {
+		CountCacheLoad(kind, count);
 	};
 	// explicit slot map, fail closed at enable (design decision): the core slots are required and
 	// every named function must actually be registered

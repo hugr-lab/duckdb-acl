@@ -1303,6 +1303,8 @@ struct PolicyStore {
 	//! per object, capability and set of roles a minute (the object, the pairs, their items; never a value or a
 	//! predicate), counted `acl.policy.role_union_widens{capability}` at every resolution that computes it
 	void AuditRoleUnionWidens(const string &object, const string &capability, const vector<UnionWidening> &pairs);
+	//! spec 205 step 4e: `count` keys of `kind` loaded from the policy store into the caches (`acl.policy.cache_loads`)
+	void CountCacheLoad(const char *kind, int64_t count);
 	int64_t PolicyStalenessSeconds();
 	vector<std::pair<string, int64_t>> JwksAges();
 	//! The principal behind a handle, or false with `reason` saying which of "unknown" / "expired" it
