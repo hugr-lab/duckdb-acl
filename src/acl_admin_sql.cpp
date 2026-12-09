@@ -493,11 +493,13 @@ SecretsStatement SecretsStatementOf(const MgmtParsed &entry) {
 }
 
 unique_ptr<SQLStatement> CompileSecretsStatement(const SecretsStatement &parsed, PolicyStore &store) {
-	auto service = store.SecretService(parsed.named);
-	bool grant = parsed.grant;
-	auto &name = parsed.name;
-	auto &principal = parsed.principal;
+	return ServiceSecretCall(store.SecretService(parsed.named), parsed.name, parsed.principal, parsed.grant);
+}
 
+} // namespace
+
+unique_ptr<SQLStatement> ServiceSecretCall(const string &service, const string &name, const string &principal,
+                                           bool grant) {
 	vector<unique_ptr<ParsedExpression>> children;
 	children.push_back(ConstantExpression::FromValue(Value(name)));
 	children.push_back(ConstantExpression::FromValue(Value(principal)));
@@ -516,8 +518,6 @@ unique_ptr<SQLStatement> CompileSecretsStatement(const SecretsStatement &parsed,
 	statement->node = std::move(node);
 	return std::move(statement);
 }
-
-} // namespace
 
 unique_ptr<SQLStatement> CompileSecretsCall(const MgmtParsed &entry, PolicyStore &store) {
 	return CompileSecretsStatement(SecretsStatementOf(entry), store);

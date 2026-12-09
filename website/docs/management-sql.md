@@ -546,6 +546,11 @@ user signs in, what a ticket is and how long it lives are in [Authentication: na
   p 1..4.
 - **`IN <service>`** names the secrets service when several are attached. Without a service a standalone node
   keeps the user in its own persistent secret storage, and a cluster node refuses.
+- **In a secrets service, the user is granted to the nodes.** Every node reads a user at a sign-in, as itself, and a
+  service hands a secret's value only to whom it is granted. So each write of a user (`CREATE`, `SET …`) grants
+  `use` on it to the nodes' principal, `acl_nodes_principal` (`SET GLOBAL acl_nodes_principal = 'group:hugr-nodes'`,
+  or `'role:…'`): the service's group or role every node of the cluster is, the one the nodes' other secrets are
+  granted to. Without it, a user is not written to a service (spec 192).
 - **`SET ROLES / CLAIMS / COMMENT`** keep the user's tickets: a change counts from the next sign-in.
 - **`SET PASSWORD / VERIFIER`** gives the user a new key: every ticket of the user stops verifying, and this node
   ends the user's sessions at once. `DROP USER` does the same.

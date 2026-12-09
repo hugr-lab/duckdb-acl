@@ -5,6 +5,7 @@
 
 #include "acl_users.hpp"
 
+#include "acl_admin_sql.hpp"
 #include "acl_audit_pipeline.hpp"
 #include "acl_base64.hpp"
 #include "acl_door_common.hpp"
@@ -300,6 +301,24 @@ void ThrowNativeUsersNotBuilt(const char *what) {
 
 string NativeUserSecretName(const string &login) {
 	return "acl_user_" + login;
+}
+
+void RequireNodesPrincipal(const string &principal) {
+	if (principal.empty()) {
+		return;
+	}
+	auto colon = principal.find(':');
+	auto kind = colon == string::npos ? string() : principal.substr(0, colon);
+	if ((kind != "group" && kind != "role") || colon + 1 >= principal.size()) {
+		throw InvalidInputException("acl_nodes_principal: \"%s\" is no principal of a secrets service - write "
+		                            "group:<name> or role:<name>",
+		                            principal);
+	}
+	for (unsigned char c : principal) {
+		if (c < 0x20 || c == 0x7f) {
+			throw InvalidInputException("acl_nodes_principal: a principal holds no control character");
+		}
+	}
 }
 
 string MakeVerifier(const string &password) {
@@ -677,6 +696,17 @@ void PolicyStore::WriteNativeUser(const NativeUser &user, bool replace) {
 	if (!db) {
 		throw InvalidInputException("acl: the database is closing");
 	}
+	// spec 192's addendum: every node reads a user at a sign-in, as itself, and a secrets service hands a secret's
+	// value only to whom it is granted - so a user kept in a service is granted to the nodes' principal, or not written
+	bool in_service = user.storage != "local_file";
+	auto nodes = in_service ? NodesPrincipal() : string();
+	if (in_service && nodes.empty()) {
+		throw InvalidInputException(
+		    "acl: a user kept in the secrets service %s is read by every node at a sign-in, which the service allows "
+		    "only to whom the user is granted - name the nodes' principal there first: SET GLOBAL acl_nodes_principal "
+		    "= 'group:<the nodes' group>' (or 'role:<the nodes' role>')",
+		    user.storage);
+	}
 	CreateSecretInput input;
 	input.type = Identifier(NATIVE_USER_SECRET_TYPE);
 	input.provider = Identifier("config");
@@ -694,6 +724,16 @@ void PolicyStore::WriteNativeUser(const NativeUser &user, bool replace) {
 	con.context->RunFunctionInTransaction(
 	    [&]() { SecretManager::Get(*con.context).CreateSecret(*con.context, input); });
 	ForgetNativeUser(user.login);
+	if (in_service) {
+		// every write grants it again: a grant the service already holds is the same grant (tresor's is), and a user
+		// written before the principal was set is granted at its next write
+		auto granted = con.Query(ServiceSecretCall(user.storage, NativeUserSecretName(user.login), nodes, true));
+		if (granted->HasError()) {
+			throw InvalidInputException("acl: user \"%s\" is written to %s, but granting it to %s failed, so no node "
+			                            "can read it until it is granted: %s",
+			                            user.login, user.storage, nodes, granted->GetError());
+		}
+	}
 }
 
 bool PolicyStore::DropNativeUser(const string &login, const string &storage) {
@@ -742,6 +782,15 @@ vector<NativeUser> PolicyStore::NativeUsers() {
 	std::sort(users.begin(), users.end(),
 	          [](const NativeUser &a, const NativeUser &b) { return Lowered(a.login) < Lowered(b.login); });
 	return users;
+}
+
+string PolicyStore::NodesPrincipal() {
+	auto db = instance.lock();
+	Value value;
+	if (db && db->TryGetCurrentSetting("acl_nodes_principal", value) && !value.IsNull()) {
+		return value.ToString();
+	}
+	return string();
 }
 
 int64_t PolicyStore::NativeTicketLifetime() {

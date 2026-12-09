@@ -51,6 +51,11 @@ vector<unique_ptr<SQLStatement>> ParseSecretsBatch(const string &text, PolicySto
                                                    const ParserOptions &options);
 //! spec 200: one GRANT / REVOKE SECRET statement a rule read compiled into the service catalog's call
 unique_ptr<SQLStatement> CompileSecretsCall(const MgmtParsed &entry, PolicyStore &store);
+//! The secrets service's own call (tresor spec 009), built on the AST - `<service>.main.grant_secret(name, principal,
+//! ['use'])` or `revoke_secret(name, principal)` in FROM: spec 082's GRANT / REVOKE SECRET, and spec 192's grant of a
+//! native user to the nodes' principal
+unique_ptr<SQLStatement> ServiceSecretCall(const string &service, const string &name, const string &principal,
+                                           bool grant);
 
 //! spec 117: a statement after the first that starts with its own `ACL` prefix - refused with a message of its
 //! own (a second prefix inside a batch is text, never a prefix)

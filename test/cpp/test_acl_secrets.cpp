@@ -247,6 +247,42 @@ int main(int argc, char *argv[]) {
 			      "the values reach the service as written: " + Joined(shaped));
 		});
 
+		Scenario("a native user kept in the service is granted to the nodes' principal (spec 192's addendum)", [&] {
+			if (One(con, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'acl_flight_serve'") == "0") {
+				std::cout << "  skip: native users need a build with the doors\n";
+				return;
+			}
+			// every node reads a user at a sign-in as itself, and the service hands a secret's value only to whom it
+			// is granted: without the nodes' principal a user is not written there at all
+			Refused(con, "ACL ADMIN CREATE USER carol PASSWORD 'c-pass' ROLES (analyst) IN corp",
+			        "acl_nodes_principal");
+			Check(TakeCalls().empty(), "the service heard nothing");
+			Check(One(con, "SELECT count(*) FROM duckdb_secrets() WHERE name = 'acl_user_carol'") == "0",
+			      "nothing written");
+			// the principal is the service's (group:<name> / role:<name>), set globally - every node reads it so
+			Refused(con, "SET GLOBAL acl_nodes_principal = 'nodes'", "no principal of a secrets service");
+			Refused(con, "SET GLOBAL acl_nodes_principal = 'client:acl-node'", "no principal of a secrets service");
+			Refused(con, "SET GLOBAL acl_nodes_principal = 'group:'", "no principal of a secrets service");
+			Refused(con, "SET acl_nodes_principal = 'group:acl-nodes'", "is global");
+			Exec(con, "SET GLOBAL acl_nodes_principal = 'group:acl-nodes'");
+			Exec(con, "ACL ADMIN CREATE USER carol PASSWORD 'c-pass' ROLES (analyst) IN corp");
+			auto seen = TakeCalls();
+			Check(seen == std::vector<std::string> {"grant_secret(acl_user_carol, group:acl-nodes, [use])"},
+			      "the user is granted to the nodes: " + Joined(seen));
+			// every write grants again - the same grant to the service; a user written before the principal was set
+			// is granted at its next write
+			Exec(con, "ACL ADMIN ALTER USER carol SET COMMENT 'the stand''s'");
+			Exec(con, "ACL ADMIN ALTER USER carol SET PASSWORD 'c-pass-2'");
+			seen = TakeCalls();
+			Check(seen == std::vector<std::string> {"grant_secret(acl_user_carol, group:acl-nodes, [use])",
+			                                        "grant_secret(acl_user_carol, group:acl-nodes, [use])"},
+			      "each write grants it: " + Joined(seen));
+			Check(One(con, "SELECT acl_user_sign_in('carol', 'c-pass-2') LIKE 'acl1.%'") == "true", "carol signs in");
+			Exec(con, "ACL ADMIN DROP USER carol");
+			Check(TakeCalls().empty(), "a drop grants nothing (the service drops the secret's grants with it)");
+			Exec(con, "SET GLOBAL acl_nodes_principal = ''");
+		});
+
 		Scenario("CREATE / DROP SECRET land in the service, never in the node's own secret manager", [&] {
 			Exec(con, "ACL ROLE \"keeper\" CREATE SECRET lake_key (TYPE http, "
 			          "HTTP_PROXY_USERNAME 'AKIA-ID-082', BEARER_TOKEN 'value-that-must-not-leak-082', "
