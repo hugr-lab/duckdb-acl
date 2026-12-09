@@ -111,8 +111,15 @@ loc.lt
 statement ok
 ACL ADMIN CREATE VIRTUAL TABLE c.old AS src.main.t3;
 
+# the operator's own rows are read when the version moves: checked at every statement here
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
 statement ok
 UPDATE store.acl.relations SET phys = 'src.t3' WHERE vname = 'old';
+
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
 
 query T
 ACL ROLE "r" SELECT count(*) FROM information_schema.tables WHERE table_name = 'old';

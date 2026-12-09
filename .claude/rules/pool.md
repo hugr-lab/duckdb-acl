@@ -2,6 +2,9 @@
 paths:
   - "src/include/acl_pool_bytes.hpp"
   - "src/include/acl_pool_cache.hpp"
+  - "src/include/acl_policy_chunks.hpp"
+  - "src/acl_policy_chunks.cpp"
+  - "test/sql/acl_policy_chunks.test"
   - "src/include/acl_stream_pool.hpp"
   - "src/include/acl_stream_budget.hpp"
   - "src/acl_node_load.cpp"
@@ -66,14 +69,26 @@ client secret is granted every time, so the IdP judges it) are entries of the in
 process-wide is code and ports: the registrations of linked modules (platform views / functions, management rules,
 never-callable prefixes, admin scopes), the doors' registry by URI, the epoch counter (ids only).
 
-**Spec 203 - acl's memory in the pool, measured** (phase 1 built; phase 2 - a role set answered from lazily built
-policy chunks, no SQL per role set - to come): every cache of acl's is an `ObjectCache` entry with a weight - a role
-set's rights (`acl_rights`), known roles (`acl_known_role`), a role's default claims (`acl_role_claims`) and session
-scripts (`acl_session_scripts`) joined the others; an entry carries its build and last-read times
+**Spec 203 - acl's memory in the pool; a role set answered from chunks** (phases 1-2 built; phase 3 - the schema
+alias reading and the small reads from the same chunks, the SQL path removed - to come): every cache of acl's is an
+`ObjectCache` entry with a weight - a role set's rights (`acl_rights`), known roles (`acl_known_role`), a role's default
+claims (`acl_role_claims`), session scripts (`acl_session_scripts`); an entry carries its build and last-read times
 (`PoolCacheEntryBase`); `acl_policy_cache_ttl` (GLOBAL, 300 s, 0 = none) bounds what reads the source or the node
 (`acl_description`, `acl_callable` - `Kept(…, CacheTtlMs())`) and how long any entry may go unread: the
-`PoolCacheRegistry` (an entry of the instance's object cache, never evicted, counted under `OBJECT_CACHE` - `PoolHeld`
-takes a tag) is swept from `EnsureFresh` at most once a minute (once a TTL when shorter). A read's columns, masks and
-column tests are never cached (they ride in the statement). The bench's memory section (`catalog_scale.py`): what stays
-outside the pool is duckdb's `BlockMemory` records left by the resolver's SQL per new role set. Test
-`test_acl_pool_cache.cpp` (the helpers on an object cache of the test's own - an object the library made is its layout).
+`PoolCacheRegistry` (never evicted, counted under `OBJECT_CACHE` - `PoolHeld` takes a tag) is swept from `EnsureFresh`
+at most once a minute. A read's columns, masks and column tests are never cached. **The resolver reads chunks**
+(`acl_policy_chunks.{hpp,cpp}`), built lazily per version by one query each - a role's grants (`acl_role_chunk`: its
+role_catalogs / role_schemas / role_object_caps rows, the caps terms as `nullif(trim(caps), '')` computed by SQL), the
+names (`acl_name_index`, folded), an object (`acl_object_chunk`, no role in it) and a function (`acl_function_chunk`);
+`RelationRowsFromChunks` / `FunctionRowsFromChunks` put together the same 21 / 14 columns, values and order (prio, then
+role by bytes) `RelationRowsFromSql` / `FunctionRowsFromSql` give, and the one assembly (`LookupRelation`,
+`ResolveFunction`, `PolicyRows`) reads them; versions and write values come from the same chunks
+(`PolicyRows::roles` / `::objects`). Each chunk is ONE snapshot with the policy version read before and after
+(`ReadSnapshot` on `InSnapshot`), kept and used only at the version the node adopted (`Adopted`, once a resolution);
+what the chunks do not answer - the relation when the store moved past them, the schema alias reading - is read by SQL
+in ONE snapshot (`InSnapshot`: a thread_local routes every `Query` to one transaction). No answer combines two versions.
+`acl_migrate_catalog` bumps `policy_version`. Function mode keeps
+its SQL. `ACL_RESOLVER_COMPARE=1` (env, read when the backend is made) builds both and compares (`CompareRows`: stderr
+`ACL_RESOLVER_COMPARE mismatch` + a failed statement; a resolution straddling a write is no difference); CI's linux job
+runs `test/sql/*` and the integration scenarios with it. An operator's raw SQL into the policy tables must bump `policy_version` (else it is read piecemeal).
+Tests `acl_policy_chunks.test`, `test_acl_pool_cache.cpp`; bench `catalog_scale.py`'s memory section.

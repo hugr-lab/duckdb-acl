@@ -45,7 +45,23 @@ shared_ptr<DatabaseInstance> CatalogBackend::Db() {
 	return instance;
 }
 
+namespace {
+
+//! spec 203: the backend whose reads this thread makes in one snapshot (InSnapshot), and that snapshot's connection -
+//! pointers, as a thread_local must be (spec 088)
+thread_local const CatalogBackend *snapshot_owner = nullptr;
+thread_local Connection *snapshot_connection = nullptr;
+
+} // namespace
+
 unique_ptr<QueryResult> CatalogBackend::Query(const string &sql) {
+	if (snapshot_owner == this) {
+		auto result = snapshot_connection->Query(sql);
+		if (result->HasError()) {
+			throw BinderException("acl catalog: query failed: %s", result->GetError());
+		}
+		return result;
+	}
 	auto instance = Db();
 	Connection con(*instance);
 	auto result = con.Query(sql);
@@ -53,6 +69,42 @@ unique_ptr<QueryResult> CatalogBackend::Query(const string &sql) {
 		throw BinderException("acl catalog: query failed: %s", result->GetError());
 	}
 	return result;
+}
+
+int64_t CatalogBackend::StoredVersion() {
+	auto result = Query("SELECT \"value\" FROM " + Tbl("meta") + " WHERE \"key\" = 'policy_version'");
+	if (result->RowCount() != 1) {
+		return -1;
+	}
+	auto value = ResultRows(*result).GetValue(0, 0);
+	return value.IsNull() ? -1 : value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+}
+
+void CatalogBackend::InSnapshot(const std::function<void(int64_t version)> &body) {
+	if (snapshot_owner == this) {
+		body(StoredVersion()); // inside one already: the same transaction
+		return;
+	}
+	auto instance = Db();
+	Connection con(*instance);
+	auto begin = con.Query("BEGIN TRANSACTION");
+	if (begin->HasError()) {
+		throw BinderException("acl catalog: %s", begin->GetError());
+	}
+	snapshot_owner = this;
+	snapshot_connection = &con;
+	auto end = [&]() {
+		snapshot_owner = nullptr;
+		snapshot_connection = nullptr;
+		con.Query("ROLLBACK"); // it only read
+	};
+	try {
+		body(StoredVersion());
+	} catch (...) {
+		end();
+		throw;
+	}
+	end();
 }
 
 void CatalogBackend::WriteWithReads(
@@ -587,7 +639,7 @@ string CatalogBackend::GrantPolicyExprs() {
 	                       " oc.\"rls_checked\" AS ochk";
 }
 
-GrantPolicy CatalogBackend::RowPolicy(const ResultRows &result_rows, idx_t row, idx_t first_column) {
+GrantPolicy CatalogBackend::RowPolicy(const PolicyRows &result_rows, idx_t row, idx_t first_column) {
 	auto text = [&](idx_t column) {
 		auto value = result_rows.GetValue(column, row);
 		return value.IsNull() ? string() : value.ToString();
@@ -633,10 +685,33 @@ bool CatalogBackend::ResolveTable(const Principal &principal, const string &vnam
 		return kept->first;
 	}
 	TablePolicy policy;
-	bool found = LookupRelation(principal, vname, policy, capability);
-	if (!found && LookupSchemaAlias(principal, vname, policy, capability)) {
-		found = true;
-		policy.from_schema_alias = true;
+	bool found = false;
+	auto by_sql = [&]() {
+		found = LookupRelation(principal, vname, RelationRowsFromSql(principal, vname), policy, capability);
+	};
+	auto by_alias = [&]() {
+		if (!found && LookupSchemaAlias(principal, vname, policy, capability)) {
+			found = true;
+			policy.from_schema_alias = true;
+		}
+	};
+	if (function_mode) {
+		by_sql();
+		by_alias();
+	} else {
+		// spec 203: the adopted version's chunks; what they do not answer - the relation when the store has moved past
+		// that version, the schema alias reading (still SQL) - is read in ONE snapshot, and the relation again in it
+		// unless the snapshot is the chunks' version: no answer is made of two versions
+		auto rows = RelationRowsFromChunks(principal, vname);
+		found = rows.from_chunks && LookupRelation(principal, vname, rows, policy, capability);
+		if (!found) {
+			InSnapshot([&](int64_t version) {
+				if (!rows.from_chunks || version != rows.version) {
+					by_sql();
+				}
+				by_alias();
+			});
+		}
 	}
 	Keep("acl_objects", cache_key, read_at, make_shared_ptr<const CachedPolicy>(found, policy),
 	     TextBytes(cache_key) + policy.EstimatedBytes());
@@ -680,8 +755,7 @@ void RequireStoredExpressions(DatabaseInstance &db, const string &object, const 
 
 } // namespace
 
-bool CatalogBackend::LookupRelation(const Principal &principal, const string &vname, TablePolicy &out,
-                                    const string &capability) {
+PolicyRows CatalogBackend::RelationRowsFromSql(const Principal &principal, const string &vname) {
 	string head, rest;
 	SplitName(vname, head, rest);
 	string qualified_cond = head.empty()
@@ -735,21 +809,29 @@ bool CatalogBackend::LookupRelation(const Principal &principal, const string &vn
 	           // order rather than in whatever order the store returned (spec 036)
 	           ") ORDER BY prio, g.\"role\"";
 	auto result = Query(sql);
-	ResultRows result_rows(*result);
-	if (result->RowCount() == 0) {
+	return PolicyRows(*result);
+}
+
+bool CatalogBackend::LookupRelation(const Principal &principal, const string &vname, const PolicyRows &result_rows,
+                                    TablePolicy &out, const string &capability) {
+	// spec 203: `result_rows` from the policy's chunks (a role set answered in C++) or by SQL - the same columns
+	if (resolver_compare && result_rows.from_chunks) {
+		CompareRows("relation", vname, RelationRowsFromSql(principal, vname), result_rows);
+	}
+	if (result_rows.Count() == 0) {
 		return false;
 	}
-	auto prio = result->Collection().GetValue(11, 0).GetValue<int64_t>();
+	auto prio = result_rows.GetValue(11, 0).GetValue<int64_t>();
 	{
 		// spec 116: the winning reading names ONE object - two that match it equally (a driver's
 		// `Orders` and `orders`, a catalog that predates the one-spelling rule) are refused, never merged
-		auto ncols = result->ColumnCount(); // cvcat, cvname, then spec 146's grole
+		auto ncols = result_rows.ColumnCount(); // cvcat, cvname, then spec 146's grole
 		auto object_of = [&](idx_t row) {
 			return result_rows.GetValue(ncols - 3, row).ToString() + "\x1f" +
 			       result_rows.GetValue(ncols - 2, row).ToString();
 		};
 		auto first = object_of(0);
-		for (idx_t row = 1; row < result->RowCount(); row++) {
+		for (idx_t row = 1; row < result_rows.Count(); row++) {
 			if (result_rows.GetValue(11, row).GetValue<int64_t>() != prio) {
 				break;
 			}
@@ -761,17 +843,17 @@ bool CatalogBackend::LookupRelation(const Principal &principal, const string &vn
 			}
 		}
 	}
-	auto form = result->Collection().GetValue(0, 0).ToString();
-	auto phys = result->Collection().GetValue(1, 0);
-	auto view_sql = result->Collection().GetValue(2, 0);
-	auto rls = result->Collection().GetValue(3, 0);
+	auto form = result_rows.GetValue(0, 0).ToString();
+	auto phys = result_rows.GetValue(1, 0);
+	auto view_sql = result_rows.GetValue(2, 0);
+	auto rls = result_rows.GetValue(3, 0);
 	out.phys = phys.IsNull() ? string() : phys.ToString();
 	out.query = view_sql.IsNull() ? string() : view_sql.ToString();
 	out.is_view = form == "view";
 	if (out.is_view) {
 		// spec 169: a principal's view is read as its query, rewritten under the reader's grants; `query` (its
 		// author's resolution) is then its shape only, replaced by that rewrite where the view is read
-		auto vquery = result->Collection().GetValue(result->ColumnCount() - 4, 0);
+		auto vquery = result_rows.GetValue(result_rows.ColumnCount() - 4, 0);
 		out.invoker_query = vquery.IsNull() ? string() : vquery.ToString();
 		if (out.invoker_query.empty() && LegacyPrincipalView(out.query)) {
 			NoteDenyReason(Reason::POLICY_ERROR);
@@ -781,21 +863,21 @@ bool CatalogBackend::LookupRelation(const Principal &principal, const string &vn
 		}
 	}
 	out.rls = rls.IsNull() ? string() : rls.ToString();
-	auto rchk = result->Collection().GetValue(13, 0);
+	auto rchk = result_rows.GetValue(13, 0);
 	out.rls_unchecked = !out.rls.empty() && (rchk.IsNull() || !rchk.GetValue<bool>());
 	out.subquery_form = form != "alias";
 	out.writable = form == "alias"; // a real table stays writable, however a grant narrows it
 	{
-		auto ncols = result->ColumnCount(); // cvcat, cvname, then spec 146's grole
-		auto cvcat = result->Collection().GetValue(ncols - 3, 0);
-		auto cvname = result->Collection().GetValue(ncols - 2, 0);
+		auto ncols = result_rows.ColumnCount(); // cvcat, cvname, then spec 146's grole
+		auto cvcat = result_rows.GetValue(ncols - 3, 0);
+		auto cvname = result_rows.GetValue(ncols - 2, 0);
 		if (!cvcat.IsNull() && !cvname.IsNull()) {
 			out.canonical = cvcat.ToString() + "." + cvname.ToString();
 		}
 	}
 	ApplyTypeFacts(result_rows, out);
 	vector<std::pair<string, string>> object_columns;
-	auto cols = result->Collection().GetValue(12, 0);
+	auto cols = result_rows.GetValue(12, 0);
 	if (!cols.IsNull() && form != "view") {
 		for (auto &item : ListValue::GetChildren(cols)) {
 			auto &fields = StructValue::GetChildren(item);
@@ -825,8 +907,8 @@ bool CatalogBackend::LookupRelation(const Principal &principal, const string &vn
 	// that may not do it (an ingest role's `insert` only, an object grant's '{}') lifts no other role's policy
 	GrantUnion grants;
 	vector<std::pair<string, GrantPolicy>> united; // spec 146: each role's own, for RoleUnionWidens
-	auto role_column = result->ColumnCount() - 1;
-	for (idx_t row = 0; row < result->RowCount(); row++) {
+	auto role_column = result_rows.ColumnCount() - 1;
+	for (idx_t row = 0; row < result_rows.Count(); row++) {
 		if (result_rows.GetValue(11, row).GetValue<int64_t>() != prio) {
 			break; // ordered by prio; the losing interpretation starts here
 		}
@@ -852,11 +934,11 @@ bool CatalogBackend::LookupRelation(const Principal &principal, const string &vn
 	}
 	ApplyGrantPolicy(vname, grants, object_columns, out);
 	NoteUnionWidens(out.canonical.empty() ? vname : out.canonical, capability, united, known);
-	ReadWriteValueRows(out);
+	ReadWriteValueRows(result_rows, out);
 	if (!out.is_view) { // a view reads what its body reads: the constructor's (spec 138), and refuses an AT
-		ApplyGrantVersions(united, result->Collection().GetValue(result->ColumnCount() - 3, 0).ToString(),
-		                   result->Collection().GetValue(result->ColumnCount() - 2, 0).ToString(),
-		                   out.canonical.empty() ? vname : out.canonical, capability, out);
+		ApplyGrantVersions(united, result_rows.GetValue(result_rows.ColumnCount() - 3, 0).ToString(),
+		                   result_rows.GetValue(result_rows.ColumnCount() - 2, 0).ToString(),
+		                   out.canonical.empty() ? vname : out.canonical, capability, out, &result_rows);
 	}
 	return true;
 }
@@ -895,16 +977,37 @@ string PhysicalWriteValue(const string &expr, const vector<std::pair<string, str
 
 } // namespace
 
-void CatalogBackend::ReadWriteValueRows(TablePolicy &out) {
+PolicyRows CatalogBackend::WriteValueRowsFromSql(const string &vcat, const string &vname) {
+	return PolicyRows(*Query("SELECT \"verb\", \"column\", \"expr\" FROM " + Tbl("relation_write_values") + " WHERE " +
+	                         KeyEqSql("\"vcat\"", Lit(vcat)) + " AND " + KeyEqSql("\"vname\"", Lit(vname)) +
+	                         " ORDER BY \"verb\", \"pos\""));
+}
+
+void CatalogBackend::ReadWriteValueRows(const PolicyRows &resolved, TablePolicy &out) {
 	if (function_mode || out.canonical.empty()) {
 		return; // a driver's source has no such slot: nothing is computed on its writes
 	}
 	string vcat, vname;
 	NamePath::SplitHeadKey(out.canonical, vcat, vname);
-	auto rows = Query("SELECT \"verb\", \"column\", \"expr\" FROM " + Tbl("relation_write_values") + " WHERE " +
-	                  KeyEqSql("\"vcat\"", Lit(vcat)) + " AND " + KeyEqSql("\"vname\"", Lit(vname)) +
-	                  " ORDER BY \"verb\", \"pos\"");
-	ResultRows read(*rows);
+	// spec 203: the object's chunk carries them (the list its query made: verb, then pos)
+	PolicyRows read;
+	read.columns = 3;
+	read.from_chunks = resolved.from_chunks;
+	read.version = resolved.version;
+	auto object = resolved.objects.find(ChunkKey(vcat, vname));
+	if (!resolved.from_chunks || object == resolved.objects.end()) {
+		read = WriteValueRowsFromSql(vcat, vname);
+	} else {
+		auto &list = object->second->row[ObjectChunk::WRITE_VALUES];
+		if (!list.IsNull()) {
+			for (auto &item : ListValue::GetChildren(list)) {
+				read.rows.push_back(StructValue::GetChildren(item));
+			}
+		}
+		if (resolver_compare) {
+			CompareRows("write values", out.canonical, WriteValueRowsFromSql(vcat, vname), read);
+		}
+	}
 	for (idx_t row = 0; row < read.Count(); row++) {
 		auto verb = read.GetValue(0, row).ToString();
 		auto column = read.GetValue(1, row).ToString();
@@ -919,9 +1022,18 @@ void CatalogBackend::ReadWriteValueRows(TablePolicy &out) {
 	}
 }
 
+PolicyRows CatalogBackend::GrantVersionRowsFromSql(const vector<string> &roles, const string &vcat,
+                                                   const string &vname) {
+	return PolicyRows(*Query("SELECT g.\"role\", oc.\"versions\", g.\"versions\" FROM " + Tbl("role_catalogs") +
+	                         " g LEFT JOIN " + Tbl("role_object_caps") +
+	                         " oc ON oc.\"role\" = g.\"role\" AND oc.\"vcat\" = g.\"vcat\" AND " +
+	                         KeyEqSql("oc.\"vname\"", Lit(vname)) + " WHERE " + KeyEqSql("g.\"vcat\"", Lit(vcat)) +
+	                         " AND g.\"role\" IN (" + LitList(roles) + ")"));
+}
+
 void CatalogBackend::ApplyGrantVersions(const vector<std::pair<string, GrantPolicy>> &united, const string &vcat,
                                         const string &vname, const string &object, const string &capability,
-                                        TablePolicy &out) {
+                                        TablePolicy &out, const PolicyRows *resolved) {
 	if (function_mode || united.empty()) {
 		return;
 	}
@@ -929,15 +1041,15 @@ void CatalogBackend::ApplyGrantVersions(const vector<std::pair<string, GrantPoli
 	for (auto &role : united) {
 		roles.push_back(role.first);
 	}
-	auto result =
-	    Query("SELECT g.\"role\", oc.\"versions\", g.\"versions\" FROM " + Tbl("role_catalogs") + " g LEFT JOIN " +
-	          Tbl("role_object_caps") + " oc ON oc.\"role\" = g.\"role\" AND oc.\"vcat\" = g.\"vcat\" AND " +
-	          KeyEqSql("oc.\"vname\"", Lit(vname)) + " WHERE " + KeyEqSql("g.\"vcat\"", Lit(vcat)) +
-	          " AND g.\"role\" IN (" + LitList(roles) + ")");
-	ResultRows rows(*result);
+	// spec 203: each role's rows from the role chunks the relation's rows were made from - one version
+	auto rows = resolved && resolved->from_chunks ? GrantVersionRowsFromChunks(*resolved, roles, vcat, vname)
+	                                              : GrantVersionRowsFromSql(roles, vcat, vname);
+	if (resolver_compare && rows.from_chunks) {
+		CompareRows("versions", vname, GrantVersionRowsFromSql(roles, vcat, vname), rows);
+	}
 	vector<string> stated;
 	std::unordered_map<string, string> by_role;
-	for (idx_t row = 0; row < result->RowCount(); row++) {
+	for (idx_t row = 0; row < rows.Count(); row++) {
 		auto object_versions = rows.GetValue(1, row);
 		auto catalog_versions = rows.GetValue(2, row);
 		auto text = !object_versions.IsNull()    ? object_versions.ToString()
@@ -977,7 +1089,7 @@ void CatalogBackend::ApplyGrantVersions(const vector<std::pair<string, GrantPoli
 	}
 }
 
-void CatalogBackend::ApplyTypeFacts(ResultRows &row, TablePolicy &out) {
+void CatalogBackend::ApplyTypeFacts(const PolicyRows &row, TablePolicy &out) {
 	auto alias_types = row.GetValue(14, 0);
 	auto enum_types = row.GetValue(15, 0);
 	auto facts = row.GetValue(16, 0);
@@ -1423,7 +1535,7 @@ bool CatalogBackend::LookupSchemaAlias(const Principal &principal, const string 
 	           prefix_match(Lit(vname), "sa.\"alias_path\"") +
 	           ") ORDER BY prio, length(sa.\"alias_path\") DESC, g.\"role\"";
 	auto result = Query(sql);
-	ResultRows result_rows(*result);
+	PolicyRows result_rows(*result);
 	if (result->RowCount() == 0) {
 		return false;
 	}
@@ -1486,7 +1598,7 @@ bool CatalogBackend::LookupSchemaAlias(const Principal &principal, const string 
 	NoteUnionWidens(NamePath::JoinKeys(vcat, alias_path), capability, united, {});
 	// spec 167: an object grant on the table under the alias, else the catalog grant's
 	ApplyGrantVersions(united, vcat, NamePath::JoinKeys(alias_path, tail), NamePath::JoinKeys(vcat, alias_path),
-	                   capability, out);
+	                   capability, out, nullptr); // the alias reading is SQL's (phase 3 moves it)
 	return true;
 }
 
@@ -1527,20 +1639,7 @@ void CatalogBackend::NoteUnionWidens(const string &object, const string &capabil
 	}
 }
 
-bool CatalogBackend::ResolveFunction(const Principal &principal, const string &vname, bool table_kind,
-                                     TablePolicy &out) {
-	if (principal.roles.empty()) {
-		return false;
-	}
-	EnsureFresh();
-	auto kind = table_kind ? "table" : "scalar";
-	auto key = RoleSig(principal) + "\x1f" + kind + "\x1f" + StringUtil::Lower(vname);
-	uint64_t read_at; // spec 147 review: what is computed across a version change is answered, not kept
-	auto cache_key = CacheKey(key, read_at);
-	if (auto kept = Kept<CachedPolicy>("acl_functions", cache_key)) {
-		out = kept->second;
-		return kept->first;
-	}
+PolicyRows CatalogBackend::FunctionRowsFromSql(const Principal &principal, const string &vname, const char *kind) {
 	string head, rest;
 	SplitName(vname, head, rest);
 	string qualified_cond = head.empty()
@@ -1557,16 +1656,37 @@ bool CatalogBackend::ResolveFunction(const Principal &principal, const string &v
 	           " WHERE f.\"kind\" = '" + kind + "' AND ((" + qualified_cond +
 	           ") OR (g.\"is_main\" = true AND (SELECT unique_main FROM main_ok) AND " +
 	           KeyEqSql("f.\"vname\"", Lit(vname)) + ")) ORDER BY prio, g.\"role\"";
-	auto result = Query(sql);
-	ResultRows result_rows(*result);
+	return PolicyRows(*Query(sql));
+}
+
+bool CatalogBackend::ResolveFunction(const Principal &principal, const string &vname, bool table_kind,
+                                     TablePolicy &out) {
+	if (principal.roles.empty()) {
+		return false;
+	}
+	EnsureFresh();
+	auto kind = table_kind ? "table" : "scalar";
+	auto key = RoleSig(principal) + "\x1f" + kind + "\x1f" + StringUtil::Lower(vname);
+	uint64_t read_at; // spec 147 review: what is computed across a version change is answered, not kept
+	auto cache_key = CacheKey(key, read_at);
+	if (auto kept = Kept<CachedPolicy>("acl_functions", cache_key)) {
+		out = kept->second;
+		return kept->first;
+	}
+	// spec 203: the rows from the policy's chunks, the driver's from its callbacks
+	auto result_rows =
+	    function_mode ? FunctionRowsFromSql(principal, vname, kind) : FunctionRowsFromChunks(principal, vname, kind);
+	if (resolver_compare && result_rows.from_chunks) {
+		CompareRows("function", vname, FunctionRowsFromSql(principal, vname, kind), result_rows);
+	}
 	TablePolicy policy;
-	bool found = result->RowCount() > 0;
+	bool found = result_rows.Count() > 0;
 	if (found) {
 		auto vcat = result_rows.GetValue(0, 0).ToString();
 		auto prio = result_rows.GetValue(11, 0).GetValue<int64_t>();
 		// spec 116: one function or none (see LookupRelation)
 		auto fvname = result_rows.GetValue(12, 0).ToString();
-		for (idx_t row = 1; row < result->RowCount(); row++) {
+		for (idx_t row = 1; row < result_rows.Count(); row++) {
 			if (result_rows.GetValue(11, row).GetValue<int64_t>() != prio) {
 				break;
 			}
@@ -1578,7 +1698,7 @@ bool CatalogBackend::ResolveFunction(const Principal &principal, const string &v
 			}
 		}
 		idx_t end = 1;
-		while (end < result->RowCount() && result_rows.GetValue(11, end).GetValue<int64_t>() == prio) {
+		while (end < result_rows.Count() && result_rows.GetValue(11, end).GetValue<int64_t>() == prio) {
 			end++;
 		}
 		FunctionPolicyFrom(result_rows, 0, end, vname, table_kind, policy);
@@ -1609,8 +1729,8 @@ string CatalogBackend::FunctionRowColumns(const string &prio_expr, bool schema_l
 	       prio_expr + " AS prio, f.\"vname\" AS fvname, g.\"role\" AS grole";
 }
 
-void CatalogBackend::FunctionPolicyFrom(ResultRows &rows, idx_t begin, idx_t end, const string &vname, bool table_kind,
-                                        TablePolicy &policy) {
+void CatalogBackend::FunctionPolicyFrom(const PolicyRows &rows, idx_t begin, idx_t end, const string &vname,
+                                        bool table_kind, TablePolicy &policy) {
 	auto vcat = rows.GetValue(0, begin).ToString();
 	auto form = rows.GetValue(1, begin).ToString();
 	auto target = rows.GetValue(2, begin);
@@ -1698,7 +1818,7 @@ void CatalogBackend::ResolveFunctions(const Principal &principal, const vector<V
 		           "k.kkind JOIN grants g ON g.\"vcat\" = f.\"vcat\"" +
 		           oc_join + " ORDER BY f.\"vcat\", f.\"vname\", f.\"kind\", g.\"role\"";
 		auto result = Query(sql);
-		ResultRows rows(*result);
+		PolicyRows rows(*result);
 		idx_t begin = 0;
 		while (begin < rows.Count()) {
 			auto group = std::make_tuple(rows.GetValue(0, begin).ToString(), rows.GetValue(12, begin).ToString(),
@@ -2506,6 +2626,14 @@ string CatalogBackend::Migrate() {
 		if (at != ACL_SCHEMA_VERSION) {
 			throw BinderException("acl_migrate_catalog: the steps end at %lld, this build is %d", at,
 			                      ACL_SCHEMA_VERSION);
+		}
+		// spec 203: a step may rewrite the policy's rows - a serving node reads them again, as after any write (its
+		// chunks are the version's)
+		auto bump = con.Query("UPDATE " + Tbl("meta") +
+		                      " SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR)"
+		                      " WHERE \"key\" = 'policy_version'");
+		if (bump->HasError()) {
+			throw BinderException("acl_migrate_catalog: %s", bump->GetError());
 		}
 		auto stamp = con.Query("SELECT \"value\" FROM " + Tbl("meta") + " WHERE \"key\" = 'schema_version'");
 		if (stamp->HasError() || stamp->RowCount() != 1 ||

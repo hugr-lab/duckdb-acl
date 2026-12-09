@@ -196,6 +196,19 @@ jobs:
           make test-integration 2>&1 | tee integration.log
           scripts/ci/assert_ran.sh integration.log 8 200 'require-env ACL_(PG|DUCKLAKE)_DSN'
 
+      # spec 203: every resolution made twice - from the policy's chunks and by the resolver's SQL - and compared.
+      # A difference is written to stderr and fails its statement; a caller that swallows the error (a listing, a
+      # lineage tag) still leaves the line in the log, hence the grep.
+      - name: Resolver comparison (spec 203)
+        env:
+          ACL_RESOLVER_COMPARE: "1"
+        run: |
+          build/release/test/unittest 'test/sql/*' > compare.log 2>&1 || { tail -80 compare.log; exit 1; }
+          scripts/ci/assert_ran.sh compare.log 50 3000
+          make test-integration > compare-integration.log 2>&1 || { tail -80 compare-integration.log; exit 1; }
+          scripts/ci/assert_ran.sh compare-integration.log 8 200 'require-env ACL_(PG|DUCKLAKE)_DSN'
+          if grep -A8 'ACL_RESOLVER_COMPARE mismatch' compare.log compare-integration.log; then exit 1; fi
+
       # spec 043 through the door: one served process, several client processes, real sources - the
       # postgres and ducklake legs and the postgres x ducklake pair (mssql has no service here and
       # skips by name). The harness fails by itself when no leg ran; this insists on all three.

@@ -1,0 +1,305 @@
+# name: test/sql/acl_policy_chunks.test
+# description: spec 203 phase 2 - a role set is answered from the policy's chunks (a role's grants, the names, an
+#   object): a write is read by the next statement; the caps chain's blank terms, the longest schema grant, the MAIN
+#   reading per role, an object grant on a function, two spellings of one name, chunks of two versions never combined.
+#   CI runs every file once more with ACL_RESOLVER_COMPARE=1 (the resolver's SQL beside the chunks, compared).
+# group: [sql]
+
+require acl
+
+statement ok
+SET GLOBAL acl_jwks_locations = 'test/idp/';
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.t(id INTEGER, note VARCHAR);
+
+statement ok
+INSERT INTO phys.main.t VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG d;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.t AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE d.t AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r WITH (select) MAIN;
+
+# --- a write is read by the next statement: a role's chunk is its version's ------------------------------
+
+query I
+ACL ROLE "r" SELECT count(*) FROM t;
+----
+3
+
+# `main.t` names what `t` does
+query I
+ACL ROLE "r" SELECT count(*) FROM main.t;
+----
+3
+
+statement ok
+ACL ADMIN GRANT TABLE c.t TO ROLE r RLS (id > 1);
+
+query I
+ACL ROLE "r" SELECT count(*) FROM t;
+----
+2
+
+statement ok
+ACL ADMIN REVOKE TABLE c.t FROM ROLE r;
+
+query I
+ACL ROLE "r" SELECT count(*) FROM t;
+----
+3
+
+# --- the caps chain: a blank object caps is no term; the LONGEST schema grant decides, a blank one too ------
+# (the writers refuse a blank caps: these rows are the operator's own SQL, adopted by the version)
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s.u AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s.sub.v AS phys.main.t;
+
+statement ok
+INSERT INTO store.acl.role_object_caps ("role", "vcat", "vname", "caps") VALUES ('r', 'c', 't', ' ');
+
+statement ok
+INSERT INTO store.acl.role_schemas ("role", "vcat", "schema_path", "caps") VALUES ('r', 'c', 's', '{"select": true, "insert": true}'), ('r', 'c', 's.sub', '');
+
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
+
+# t: the object grant's caps is blank - the catalog grant's (select)
+statement error
+ACL ROLE "r" INSERT INTO t VALUES (4, 'd');
+----
+insert on "t" is not allowed
+
+# s.u: the schema grant s holds insert
+statement ok
+ACL ROLE "r" INSERT INTO s.u VALUES (4, 'd');
+
+# s.sub.v: the longest schema grant (s.sub) is blank - the catalog grant's, never s's
+statement error
+ACL ROLE "r" INSERT INTO s.sub.v VALUES (5, 'e');
+----
+insert on "s.sub.v" is not allowed
+
+# --- the MAIN reading is each role's own: a role holding the catalog, not as its MAIN, adds nothing to it ----
+
+statement ok
+ACL ADMIN CREATE ROLE r2;
+
+statement ok
+ACL ADMIN CREATE ROLE r3;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r2 WITH (select) MAIN RLS 'id = 1';
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r3 WITH (select) RLS 'id = 2';
+
+statement ok
+SELECT acl_define_issuer('test/idp/cat', '{"url": "test/idp/cat", "client": {"audiences": ["api://acl-test"], "roles_from": ["roles"]}}');
+
+# roles ["r2","r3"]: the bare name is r2's reading alone
+query I
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9jYXQiLCJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwic3ViIjoidSIsInJvbGVzIjpbInIyIiwicjMiXX0.gbclN0eqNn6oQMEqqNmvuER3MV-LsiPXb5zpYHs8UeLWc3LujPSuBctMwR1kfXiJzRw0wCJzQYJgG-uhtbtXfF-QPsNlQRS9gadDaMtKhIkC7pkffLQhfRPccROMN0ZrWZ2LMvAv6rnsPHh49GQxTg6gRvMvOlLICa9qoAU6NAYJMUnewfaIo2DQb81zSAvRkIfSnscXHqis070MqkGC3PDgTm0kEIrzTxJDmSmryucXIEE3OP8cHGzfzsS3Vh-ZzMsQLcfKmX1502lS5_Y6kmMnOoM8JVILngfhLkCdy0MlugJPCC7R633SJeGuLfoRDOf_HeXSpvPumkOeASmU2A' SELECT id FROM t ORDER BY id;
+----
+1
+
+# the qualified name is both roles'
+query I
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9jYXQiLCJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwic3ViIjoidSIsInJvbGVzIjpbInIyIiwicjMiXX0.gbclN0eqNn6oQMEqqNmvuER3MV-LsiPXb5zpYHs8UeLWc3LujPSuBctMwR1kfXiJzRw0wCJzQYJgG-uhtbtXfF-QPsNlQRS9gadDaMtKhIkC7pkffLQhfRPccROMN0ZrWZ2LMvAv6rnsPHh49GQxTg6gRvMvOlLICa9qoAU6NAYJMUnewfaIo2DQb81zSAvRkIfSnscXHqis070MqkGC3PDgTm0kEIrzTxJDmSmryucXIEE3OP8cHGzfzsS3Vh-ZzMsQLcfKmX1502lS5_Y6kmMnOoM8JVILngfhLkCdy0MlugJPCC7R633SJeGuLfoRDOf_HeXSpvPumkOeASmU2A' SELECT id FROM c.t ORDER BY id;
+----
+1
+2
+
+# two MAIN catalogs between them: no MAIN reading at all
+statement ok
+ACL ADMIN GRANT CATALOG d TO ROLE r3 WITH (select) MAIN;
+
+statement error
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9jYXQiLCJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwic3ViIjoidSIsInJvbGVzIjpbInIyIiwicjMiXX0.gbclN0eqNn6oQMEqqNmvuER3MV-LsiPXb5zpYHs8UeLWc3LujPSuBctMwR1kfXiJzRw0wCJzQYJgG-uhtbtXfF-QPsNlQRS9gadDaMtKhIkC7pkffLQhfRPccROMN0ZrWZ2LMvAv6rnsPHh49GQxTg6gRvMvOlLICa9qoAU6NAYJMUnewfaIo2DQb81zSAvRkIfSnscXHqis070MqkGC3PDgTm0kEIrzTxJDmSmryucXIEE3OP8cHGzfzsS3Vh-ZzMsQLcfKmX1502lS5_Y6kmMnOoM8JVILngfhLkCdy0MlugJPCC7R633SJeGuLfoRDOf_HeXSpvPumkOeASmU2A' SELECT id FROM t;
+----
+no access to object "t"
+
+query I
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9jYXQiLCJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwic3ViIjoidSIsInJvbGVzIjpbInIyIiwicjMiXX0.gbclN0eqNn6oQMEqqNmvuER3MV-LsiPXb5zpYHs8UeLWc3LujPSuBctMwR1kfXiJzRw0wCJzQYJgG-uhtbtXfF-QPsNlQRS9gadDaMtKhIkC7pkffLQhfRPccROMN0ZrWZ2LMvAv6rnsPHh49GQxTg6gRvMvOlLICa9qoAU6NAYJMUnewfaIo2DQb81zSAvRkIfSnscXHqis070MqkGC3PDgTm0kEIrzTxJDmSmryucXIEE3OP8cHGzfzsS3Vh-ZzMsQLcfKmX1502lS5_Y6kmMnOoM8JVILngfhLkCdy0MlugJPCC7R633SJeGuLfoRDOf_HeXSpvPumkOeASmU2A' SELECT id FROM c.t ORDER BY id;
+----
+1
+2
+
+# --- an object grant on a function: its caps decide the call --------------------------------------------
+
+statement ok
+ACL ADMIN ADD SCALAR c.up MACRO upper(acl_arg(1));
+
+query T
+ACL ROLE "r" SELECT up('x');
+----
+X
+
+statement ok
+ACL ADMIN GRANT TABLE c.up TO ROLE r CAPS '{}';
+
+statement error
+ACL ROLE "r" SELECT up('x');
+----
+select on scalar function "up" is not allowed
+
+# --- two spellings of one name (a row written past the one-spelling rule) are refused, never merged --------
+
+statement ok
+INSERT INTO store.acl.relations ("vcat", "vname", "form", "phys") VALUES ('c', 'T', 'alias', 'phys.main.t');
+
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
+
+statement error
+ACL ROLE "r" SELECT count(*) FROM t;
+----
+ambiguous name "t"
+
+# --- chunks of two versions are never combined --------------------------------------------------------------
+# role ra reads c.w (the names and the object are read at this version); another node then drops c.w - its row and
+# its object grants in one commit - and this node has not looked at the version yet. Role rb, narrowed by its object
+# grant, first comes now: its grants read past the drop must not meet the object read before it (the object, no
+# longer narrowed, in full); the resolution reads by SQL until the node adopts the version.
+
+statement ok
+CREATE TABLE phys.main.w(id INTEGER);
+
+statement ok
+INSERT INTO phys.main.w VALUES (1), (2), (3);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.w AS phys.main.w;
+
+statement ok
+ACL ADMIN CREATE ROLE ra;
+
+statement ok
+ACL ADMIN CREATE ROLE rb;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE ra WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE rb WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.w TO ROLE rb RLS (id = 1);
+
+query I
+ACL ROLE "ra" SELECT count(*) FROM w;
+----
+3
+
+statement ok
+SET GLOBAL acl_version_check_interval = 3600000;
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM store.acl.role_object_caps WHERE "vcat" = 'c' AND "vname" = 'w';
+
+statement ok
+DELETE FROM store.acl.relations WHERE "vcat" = 'c' AND "vname" = 'w';
+
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
+
+statement ok
+COMMIT;
+
+statement error
+ACL ROLE "rb" SELECT count(*) FROM w;
+----
+no access to object "w"
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
+# --- what the chunks do not answer is read in one snapshot ----------------------------------------------------
+# c2.s is a live schema alias over phys.main; c2.s.x is an object of its own under it, with its own RLS. Role rc holds
+# c only (its chunk read at this version); another node grants it c2 and this node has not looked yet. rc's chunk has
+# no c2, so no relation answers - the alias reading must not see the grant while the relation reading did not: one
+# snapshot reads both (the object, with its RLS), never the alias over the raw table.
+
+statement ok
+CREATE TABLE phys.main.x(id INTEGER);
+
+statement ok
+INSERT INTO phys.main.x VALUES (1), (2), (3);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c2;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c2.s AS phys.main;
+
+statement ok
+ACL ADMIN ADD TABLE phys.main.x AS c2.s.x RLS (id = 1);
+
+statement ok
+ACL ADMIN CREATE ROLE rc;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE rc WITH (select) MAIN;
+
+query I
+ACL ROLE "rc" SELECT count(*) > 0 FROM c.s.u;
+----
+true
+
+statement ok
+SET GLOBAL acl_version_check_interval = 3600000;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO store.acl.role_catalogs ("role", "vcat", "is_main", "caps") VALUES ('rc', 'c2', false, '{"select": true}');
+
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
+
+statement ok
+COMMIT;
+
+query I
+ACL ROLE "rc" SELECT count(*) FROM c2.s.x;
+----
+1
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;

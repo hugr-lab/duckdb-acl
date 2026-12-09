@@ -6,6 +6,7 @@
 #pragma once
 
 #include "acl_policy.hpp"
+#include "acl_policy_chunks.hpp"
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
@@ -588,14 +589,17 @@ struct CatalogBackend {
 	string RelationsSource(const Principal &principal, const vector<string> &names);
 	//! spec 099: the casts a relation's read needs - its type facts (columns 14..16 of the lookup)
 	//! under its own policy, else the node's; a view's are applied by ApplyGrantPolicy
-	void ApplyTypeFacts(ResultRows &row, TablePolicy &out);
+	void ApplyTypeFacts(const PolicyRows &row, TablePolicy &out);
 	//! spec 167: the versions the roles whose rows the policy united (`united`) read of object `vname` of `vcat` - each
 	//! role's object grant's VERSIONS, else its catalog grant's, united (UniteVersions); a driver states none
 	//! (`CURRENT`, spec 168)
 	//! A role reading every version beside a limited one whose rows or columns differ unites into cells neither reads
 	//! (the history of the limited role's slice): reported as spec 146's union widening, `object` / `capability` its
+	//! `resolved`: the relation's rows when they came from chunks (the versions are read from the same role chunks),
+	//! else nullptr (by SQL)
 	void ApplyGrantVersions(const vector<std::pair<string, GrantPolicy>> &united, const string &vcat,
-	                        const string &vname, const string &object, const string &capability, TablePolicy &out);
+	                        const string &vname, const string &object, const string &capability, TablePolicy &out,
+	                        const PolicyRows *resolved);
 	string ColumnsSource(const Principal &principal, const vector<string> &names);
 	string AliasesSource(const Principal &principal);
 	string FunctionsSource(const Principal &principal, const vector<string> &names);
@@ -665,7 +669,7 @@ struct CatalogBackend {
 	//! Fold the six policy columns of one result row into the chain of one role. A NULL `rls_checked`
 	//! is a row written before spec 027 existed, and counts as unchecked: `acl_refresh_schema` judges
 	//! those and fills the verdict in.
-	static GrantPolicy RowPolicy(const ResultRows &result_rows, idx_t row, idx_t first_column);
+	static GrantPolicy RowPolicy(const PolicyRows &result_rows, idx_t row, idx_t first_column);
 
 	//! Split a written name into its qualified interpretation; empty head = no qualified branch
 	static void SplitName(const string &vname, string &head, string &rest);
@@ -678,7 +682,8 @@ struct CatalogBackend {
 	//! One JOIN resolves the object: both name interpretations, the unique-main guard, the per-role
 	//! effective caps (object override beats the catalog default) and the projected columns (as a
 	//! list() aggregate) come back in a single result - the engine does the selection.
-	bool LookupRelation(const Principal &principal, const string &vname, TablePolicy &out, const string &capability);
+	bool LookupRelation(const Principal &principal, const string &vname, const PolicyRows &result_rows,
+	                    TablePolicy &out, const string &capability);
 
 	//! Compose the grant chain onto the object's own definition (spec 011). A grant only narrows: its
 	//! predicate is AND-ed onto the object's, its column list intersects the object's, and on the
@@ -713,7 +718,7 @@ struct CatalogBackend {
 	//! spec 147: whether the principal's roles hold any object grant / any schema grant with caps - a level none
 	//! holds is left out of a caps chain built for many rows (its term is NULL for every one of them)
 	void PrincipalCapsLevels(const Principal &principal, bool &object_level, bool &schema_level);
-	void FunctionPolicyFrom(ResultRows &rows, idx_t begin, idx_t end, const string &vname, bool table_kind,
+	void FunctionPolicyFrom(const PolicyRows &rows, idx_t begin, idx_t end, const string &vname, bool table_kind,
 	                        TablePolicy &policy);
 
 	//! A grant narrows a table function the same way it narrows a relation, only the result is not a
@@ -863,7 +868,48 @@ struct CatalogBackend {
 	//! source does not bind here; `error` gets why the list did not bind over a source that does
 	string DuplicateName(const string &source, const DeclaredList &list, string *error = nullptr);
 	//! spec 172: the object's ON INSERT / ON UPDATE values into `out` (by its canonical name, its renames applied)
-	void ReadWriteValueRows(TablePolicy &out);
+	void ReadWriteValueRows(const PolicyRows &resolved, TablePolicy &out);
+	PolicyRows WriteValueRowsFromSql(const string &vcat, const string &vname);
+
+	//! spec 203 phase 2: the policy's chunks (acl_policy_chunks.hpp), built lazily per version, and the rows the
+	//! resolver's SQL makes, made from them in C++ - the same columns, the same order (prio, then role)
+	bool resolver_compare = ResolverCompareRequested();
+	static bool ResolverCompareRequested();
+	PolicyRows RelationRowsFromSql(const Principal &principal, const string &vname);
+	PolicyRows RelationRowsFromChunks(const Principal &principal, const string &vname);
+	PolicyRows FunctionRowsFromSql(const Principal &principal, const string &vname, const char *kind);
+	PolicyRows FunctionRowsFromChunks(const Principal &principal, const string &vname, const char *kind);
+	PolicyRows GrantVersionRowsFromSql(const vector<string> &roles, const string &vcat, const string &vname);
+	//! the versions' rows from the role chunks the relation's rows were made from (`resolved.roles`)
+	PolicyRows GrantVersionRowsFromChunks(const PolicyRows &resolved, const vector<string> &roles, const string &vcat,
+	                                      const string &vname);
+	//! the epoch and the policy version this node answers now, read together (a resolution takes them once)
+	void Adopted(uint64_t &epoch, int64_t &adopted);
+	//! `queries` read in ONE transaction with the policy version - the version they were read at
+	int64_t ReadSnapshot(const vector<string> &queries, vector<PolicyRows> &out);
+	//! `body` with every Query of this thread on ONE transaction of the store, given the policy version it reads first
+	//! (-1: none); inside one already, the same transaction
+	void InSnapshot(const std::function<void(int64_t version)> &body);
+	//! the stored policy version (-1: none), read with Query
+	int64_t StoredVersion();
+	//! The loaders: what `epoch` keeps, and what is missing read in one snapshot. A snapshot of another version than
+	//! `adopted` (a write committed since the node adopted it) is neither kept nor used: `consistent` turns false and
+	//! the resolution reads by SQL until the node adopts the new version - chunks of two versions are never combined.
+	//! The roles' chunks in the order given (a role holding nothing: an empty chunk)
+	vector<shared_ptr<const RoleChunk>> RoleChunks(const vector<string> &roles, uint64_t epoch, int64_t adopted,
+	                                               bool &consistent);
+	shared_ptr<const NameIndex> Names(uint64_t epoch, int64_t adopted, bool &consistent);
+	//! the relations by ChunkKey; one not in the policy is absent
+	std::unordered_map<string, shared_ptr<const ObjectChunk>>
+	ObjectChunks(const vector<std::pair<string, string>> &keys, uint64_t epoch, int64_t adopted, bool &consistent);
+	std::unordered_map<string, shared_ptr<const FunctionChunk>>
+	FunctionChunks(const vector<std::pair<string, string>> &keys, const string &kind, uint64_t epoch, int64_t adopted,
+	               bool &consistent);
+	//! ACL_RESOLVER_COMPARE: the SQL's rows and the chunks' must be the same - rows compared whole (each value with its
+	//! type), the run of (prio, role) in order, a list without an order (the type facts) as a set; a difference is
+	//! written to stderr and fails the statement. Rows the chunks made at a version the store has moved past since
+	//! are no difference (the SQL read the newer one).
+	void CompareRows(const char *what, const string &name, const PolicyRows &sql, const PolicyRows &chunks);
 
 	//! Whether a relation has a column of that name. False only when the relation itself binds and the
 	//! column does not: a source that cannot be reached at all answers true, since it cannot answer.

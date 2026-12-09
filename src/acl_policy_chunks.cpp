@@ -1,0 +1,735 @@
+//===----------------------------------------------------------------------===//
+// acl_policy_chunks.cpp
+//
+// Spec 203 phase 2: the policy's chunks and the resolver's rows made from them. A chunk is read in one transaction
+// with the policy version the first time a resolution needs it, and kept for that version in duckdb's object cache
+// (weighed into the pool, evicted by it, dropped by the idle sweep) only when it is the version the node adopted: a
+// role's grants (only the roles that reach this node), the names of the relations and functions, an object, a
+// function. A resolution takes one epoch and combines only that epoch's chunks - one version's rows, as the old
+// resolver's one statement read one snapshot. The rows a role set needs are put together here - the same columns,
+// values and order the resolver's SQL gives (RelationRowsFromSql, FunctionRowsFromSql), so the assembly reads them
+// unchanged. ACL_RESOLVER_COMPARE=1 makes both and compares them.
+//===----------------------------------------------------------------------===//
+
+#include "acl_policy_catalog.hpp"
+#include "acl_name_path.hpp"
+#include "duckdb/common/printer.hpp"
+
+#include <cstdlib>
+
+namespace duckdb {
+namespace acl {
+namespace acl_detail {
+
+namespace {
+
+constexpr idx_t ENTRY_BYTES = 64; // a map entry's own bookkeeping, roughly
+
+vector<string> SortedRoles(const vector<string> &roles) {
+	auto sorted = roles; // by bytes: the order the SQL's ORDER BY g."role" gives
+	std::sort(sorted.begin(), sorted.end());
+	sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+	return sorted;
+}
+
+string Text(const Value &value) {
+	return value.IsNull() ? string() : value.ToString();
+}
+
+//! KeyPrefixSql in C++: `key` lies strictly under `path` - a byte check equal to the SQL's character one for any
+//! valid UTF-8, since the fold changes only ASCII letters
+bool KeyUnder(const string &key, const string &path) {
+	return key.size() > path.size() && key[path.size()] == '.' && KeyFold(key.substr(0, path.size())) == KeyFold(path);
+}
+
+//! the role's schema caps for an object: its schema grant of the catalog with the LONGEST path the name lies under,
+//! that row's own caps (`nullif(trim(caps), '')`) - a blank longest row is NULL, never a shorter row's caps
+Value SchemaCaps(const RoleChunk &chunk, const string &vcat, const string &vname) {
+	const RoleChunk::Schema *best = nullptr;
+	for (auto &schema : chunk.schemas) {
+		if (schema.vcat == vcat && KeyUnder(vname, schema.path) && (!best || schema.length > best->length)) {
+			best = &schema;
+		}
+	}
+	return best ? best->caps : Value(LogicalType::VARCHAR);
+}
+
+//! the role's object grant on (vcat, vname), both exact (the policy's joins compare exactly)
+const RoleChunk::Object *ObjectGrant(const RoleChunk &chunk, const string &vcat, const string &vname) {
+	auto range = chunk.objects_by_name.equal_range(RoleChunk::ObjectKey(vcat, vname));
+	for (auto it = range.first; it != range.second; ++it) {
+		auto &object = chunk.objects[it->second];
+		if (object.vname == vname) {
+			return &object;
+		}
+	}
+	return nullptr;
+}
+
+//! the resolver's `unique_main`: the role set's MAIN grants name exactly one catalog
+bool UniqueMain(const vector<shared_ptr<const RoleChunk>> &chunks) {
+	std::set<string> mains;
+	for (auto &chunk : chunks) {
+		for (auto &grant : chunk->catalogs) {
+			if (grant.is_main) {
+				mains.insert(grant.vcat);
+			}
+		}
+	}
+	return mains.size() == 1;
+}
+
+//! the six policy columns of GrantPolicyExprs for one role's catalog grant and object grant (absent: NULLs, the
+//! columns struct of two NULLs - what the LEFT JOIN gives)
+void AppendGrantPolicy(vector<Value> &row, const RoleChunk::Catalog &grant, const RoleChunk::Object *object) {
+	row.push_back(grant.rls);
+	row.push_back(grant.columns);
+	row.push_back(grant.rls_checked);
+	if (object) {
+		row.push_back(object->rls);
+		row.push_back(object->ocols);
+		row.push_back(object->rls_checked);
+	} else {
+		child_list_t<Value> none;
+		none.emplace_back("c", Value(LogicalType::VARCHAR));
+		none.emplace_back("m", Value(LogicalType::VARCHAR));
+		row.push_back(Value(LogicalType::VARCHAR));
+		row.push_back(Value::STRUCT(std::move(none)));
+		row.push_back(Value(LogicalType::BOOLEAN));
+	}
+}
+
+//! CapsExpr: the object grant's caps, else the longest schema grant's, else the catalog grant's as stored
+Value RowCaps(const RoleChunk &chunk, const RoleChunk::Catalog &grant, const RoleChunk::Object *object,
+              const string &vcat, const string &vname) {
+	if (object && !object->caps.IsNull()) {
+		return object->caps;
+	}
+	auto schema = SchemaCaps(chunk, vcat, vname);
+	return schema.IsNull() ? grant.caps : schema;
+}
+
+struct BuiltRow {
+	int64_t prio;
+	idx_t role; // the index in the sorted roles: their byte order
+	vector<Value> values;
+};
+
+PolicyRows Ordered(vector<BuiltRow> built, idx_t columns) {
+	// ORDER BY prio, g."role"
+	std::stable_sort(built.begin(), built.end(), [](const BuiltRow &a, const BuiltRow &b) {
+		return a.prio != b.prio ? a.prio < b.prio : a.role < b.role;
+	});
+	PolicyRows out;
+	out.columns = columns;
+	for (auto &row : built) {
+		out.rows.push_back(std::move(row.values));
+	}
+	return out;
+}
+
+} // namespace
+
+bool CatalogBackend::ResolverCompareRequested() {
+	auto requested = std::getenv("ACL_RESOLVER_COMPARE");
+	return requested && string(requested) == "1";
+}
+
+void CatalogBackend::Adopted(uint64_t &epoch, int64_t &adopted) {
+	lock_guard<mutex> guard(lock);
+	epoch = cache_epoch;
+	adopted = version;
+}
+
+int64_t CatalogBackend::ReadSnapshot(const vector<string> &queries, vector<PolicyRows> &out) {
+	// the old resolver read the grants and the object in ONE statement - one snapshot; a chunk's tables are read in one
+	// transaction for the same reason (a revoke or a drop deletes rows of several tables in one commit). The version is
+	// read before and after: a store whose transaction is no snapshot (READ COMMITTED - SQL Server's default) shows a
+	// write committed in between as a moved version (every writer bumps it in its own transaction)
+	int64_t read_at = -1;
+	InSnapshot([&](int64_t before) {
+		for (auto &sql : queries) {
+			out.emplace_back(*Query(sql));
+		}
+		read_at = before == StoredVersion() ? before : -1;
+	});
+	return read_at;
+}
+
+vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<string> &roles, uint64_t epoch,
+                                                               int64_t adopted, bool &consistent) {
+	vector<shared_ptr<const RoleChunk>> out(roles.size());
+	auto key_of = [&](const string &role) {
+		return std::to_string(epoch) + "\x1f" + "role\x1f" + role;
+	};
+	std::unordered_map<string, shared_ptr<RoleChunk>> missing;
+	for (idx_t i = 0; i < roles.size(); i++) {
+		out[i] = Kept<RoleChunk>("acl_role_chunk", key_of(roles[i]));
+		if (!out[i] && !missing.count(roles[i])) {
+			missing[roles[i]] = make_shared_ptr<RoleChunk>();
+		}
+	}
+	if (missing.empty()) {
+		return out;
+	}
+	vector<string> names;
+	for (auto &entry : missing) {
+		names.push_back(entry.first);
+	}
+	auto in = " WHERE \"role\" IN (" + LitList(names) + ")";
+	vector<PolicyRows> read;
+	auto read_at = ReadSnapshot(
+	    {"SELECT \"role\", \"vcat\", \"is_main\", \"caps\", \"rls\", \"columns\", \"rls_checked\", \"versions\" FROM " +
+	         Tbl("role_catalogs") + in,
+	     "SELECT \"role\", \"vcat\", \"schema_path\", length(\"schema_path\"), nullif(trim(\"caps\"), '') FROM " +
+	         Tbl("role_schemas") + in,
+	     "SELECT \"role\", \"vcat\", \"vname\", nullif(trim(\"caps\"), ''), \"rls\", struct_pack(c := \"columns\", m "
+	     ":= "
+	     "\"masks\"), \"rls_checked\", \"versions\" FROM " +
+	         Tbl("role_object_caps") + in},
+	    read);
+	// a row whose role is not one asked for as written (a store comparing names in another collation) is not this
+	// role's: roles compare exactly
+	auto chunk_of = [&](const Value &role) -> RoleChunk * {
+		auto entry = missing.find(Text(role));
+		return entry == missing.end() ? nullptr : entry->second.get();
+	};
+	for (auto &row : read[0].rows) {
+		if (auto chunk = chunk_of(row[0])) {
+			RoleChunk::Catalog grant;
+			grant.vcat = Text(row[1]);
+			grant.is_main = !row[2].IsNull() && row[2].GetValue<bool>();
+			grant.caps = row[3];
+			grant.rls = row[4];
+			grant.columns = row[5];
+			grant.rls_checked = row[6];
+			grant.versions = row[7];
+			chunk->catalogs.push_back(std::move(grant));
+		}
+	}
+	for (auto &row : read[1].rows) {
+		if (auto chunk = chunk_of(row[0])) {
+			RoleChunk::Schema schema;
+			schema.vcat = Text(row[1]);
+			schema.path = Text(row[2]);
+			schema.length = row[3].IsNull() ? 0 : row[3].GetValue<int64_t>();
+			schema.caps = row[4];
+			chunk->schemas.push_back(std::move(schema));
+		}
+	}
+	for (auto &row : read[2].rows) {
+		if (auto chunk = chunk_of(row[0])) {
+			RoleChunk::Object object;
+			object.vcat = Text(row[1]);
+			object.vname = Text(row[2]);
+			object.caps = row[3];
+			object.rls = row[4];
+			object.ocols = row[5];
+			object.rls_checked = row[6];
+			object.versions = row[7];
+			chunk->objects.push_back(std::move(object));
+		}
+	}
+	if (read_at < 0 || read_at != adopted) {
+		consistent = false; // a write since the node adopted its version: neither kept nor used
+	}
+	for (auto &entry : missing) {
+		auto &chunk = *entry.second;
+		idx_t bytes = sizeof(RoleChunk) + entry.first.size();
+		for (auto &grant : chunk.catalogs) {
+			bytes += sizeof(grant) + grant.vcat.size() + ValueBytes(grant.caps) + ValueBytes(grant.rls) +
+			         ValueBytes(grant.columns) + ValueBytes(grant.versions);
+		}
+		for (auto &schema : chunk.schemas) {
+			bytes += sizeof(schema) + schema.vcat.size() + schema.path.size() + ValueBytes(schema.caps);
+		}
+		for (idx_t i = 0; i < chunk.objects.size(); i++) {
+			auto &object = chunk.objects[i];
+			chunk.objects_by_name.emplace(RoleChunk::ObjectKey(object.vcat, object.vname), i);
+			bytes += sizeof(object) + ENTRY_BYTES + 2 * (object.vcat.size() + object.vname.size()) +
+			         ValueBytes(object.caps) + ValueBytes(object.rls) + ValueBytes(object.ocols) +
+			         ValueBytes(object.versions);
+		}
+		chunk.bytes = bytes;
+		if (consistent) {
+			Keep<RoleChunk>("acl_role_chunk", key_of(entry.first), epoch, entry.second, bytes);
+		}
+	}
+	for (idx_t i = 0; i < roles.size(); i++) {
+		if (!out[i]) {
+			out[i] = missing[roles[i]];
+		}
+	}
+	return out;
+}
+
+shared_ptr<const NameIndex> CatalogBackend::Names(uint64_t epoch, int64_t adopted, bool &consistent) {
+	auto cache_key = std::to_string(epoch) + "\x1f" + "names";
+	if (auto kept = Kept<NameIndex>("acl_name_index", cache_key)) {
+		return kept;
+	}
+	vector<PolicyRows> read;
+	auto read_at = ReadSnapshot({"SELECT \"vcat\", \"vname\" FROM " + Tbl("relations"),
+	                             "SELECT \"vcat\", \"vname\", \"kind\" FROM " + Tbl("functions")},
+	                            read);
+	auto index = make_shared_ptr<NameIndex>();
+	idx_t bytes = sizeof(NameIndex);
+	for (auto &row : read[0].rows) {
+		auto vcat = Text(row[0]);
+		auto vname = Text(row[1]);
+		bytes += ENTRY_BYTES + vcat.size() + 2 * vname.size();
+		index->relations[KeyFold(vname)].emplace_back(std::move(vcat), std::move(vname));
+	}
+	for (auto &row : read[1].rows) {
+		auto vcat = Text(row[0]);
+		auto vname = Text(row[1]);
+		auto kind = Text(row[2]);
+		bytes += ENTRY_BYTES + vcat.size() + 2 * vname.size() + kind.size();
+		index->functions[KeyFold(vname) + "\x1f" + kind].emplace_back(std::move(vcat), std::move(vname));
+	}
+	index->bytes = bytes;
+	if (read_at < 0 || read_at != adopted) {
+		consistent = false;
+	} else {
+		Keep<NameIndex>("acl_name_index", cache_key, epoch, index, bytes);
+	}
+	return index;
+}
+
+std::unordered_map<string, shared_ptr<const ObjectChunk>>
+CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, uint64_t epoch, int64_t adopted,
+                             bool &consistent) {
+	std::unordered_map<string, shared_ptr<const ObjectChunk>> out;
+	auto key_of = [&](const string &object) {
+		return std::to_string(epoch) + "\x1f" + "object\x1f" + object;
+	};
+	std::set<string> missing;
+	string where;
+	for (auto &key : keys) {
+		auto object = ChunkKey(key.first, key.second);
+		if (auto kept = Kept<ObjectChunk>("acl_object_chunk", key_of(object))) {
+			out[object] = kept;
+		} else if (missing.insert(object).second) {
+			where += (where.empty() ? "" : " OR ") + string("(r.\"vcat\" = ") + Lit(key.first) +
+			         " AND r.\"vname\" = " + Lit(key.second) + ")";
+		}
+	}
+	if (missing.empty()) {
+		return out;
+	}
+	// LookupRelation's object columns, the same expressions (the type facts ordered here: the SQL's list is not)
+	auto sql =
+	    "SELECT r.\"form\", r.\"phys\", r.\"view_sql\", r.\"rls\","
+	    " (SELECT list(struct_pack(cname := c.\"name\", cexpr := c.\"expr\") ORDER BY c.\"pos\") FROM " +
+	    Tbl("relation_columns") +
+	    " c WHERE c.\"vcat\" = r.\"vcat\" AND c.\"vname\" = r.\"vname\"),"
+	    " r.\"rls_checked\", r.\"alias_types\", r.\"enum_types\","
+	    " (SELECT list(struct_pack(tcol := t.\"column\", tbase := t.\"as_base\", tvarchar := t.\"as_varchar\","
+	    " tboth := t.\"as_both\") ORDER BY t.\"column\") FROM " +
+	    Tbl("relation_types") +
+	    " t WHERE t.\"vcat\" = r.\"vcat\" AND t.\"vname\" = r.\"vname\"),"
+	    " r.\"query\", r.\"vcat\", r.\"vname\","
+	    // ReadWriteValueRows' rows: the object's computed values, matched as names compare
+	    " (SELECT list(struct_pack(verb := w.\"verb\", wcol := w.\"column\", wexpr := w.\"expr\") ORDER BY w.\"verb\","
+	    " w.\"pos\") FROM " +
+	    Tbl("relation_write_values") + " w WHERE " + KeyEqSql("w.\"vcat\"", "r.\"vcat\"") + " AND " +
+	    KeyEqSql("w.\"vname\"", "r.\"vname\"") + ") FROM " + Tbl("relations") + " r WHERE " + where;
+	vector<PolicyRows> read;
+	auto read_at = ReadSnapshot({sql}, read);
+	if (read_at < 0 || read_at != adopted) {
+		consistent = false;
+	}
+	for (auto &row : read[0].rows) {
+		auto object = ChunkKey(Text(row[ObjectChunk::VCAT]), Text(row[ObjectChunk::VNAME]));
+		if (!missing.count(object)) {
+			continue;
+		}
+		auto chunk = make_shared_ptr<ObjectChunk>();
+		chunk->bytes = sizeof(ObjectChunk) + object.size();
+		for (auto &value : row) {
+			chunk->bytes += ValueBytes(value);
+		}
+		chunk->row = std::move(row);
+		if (consistent) {
+			Keep<ObjectChunk>("acl_object_chunk", key_of(object), epoch, chunk, chunk->bytes);
+		}
+		out[object] = chunk;
+	}
+	return out;
+}
+
+std::unordered_map<string, shared_ptr<const FunctionChunk>>
+CatalogBackend::FunctionChunks(const vector<std::pair<string, string>> &keys, const string &kind, uint64_t epoch,
+                               int64_t adopted, bool &consistent) {
+	std::unordered_map<string, shared_ptr<const FunctionChunk>> out;
+	auto key_of = [&](const string &function) {
+		return std::to_string(epoch) + "\x1f" + "function\x1f" + kind + "\x1f" + function;
+	};
+	std::set<string> missing;
+	string where;
+	for (auto &key : keys) {
+		auto function = ChunkKey(key.first, key.second);
+		if (auto kept = Kept<FunctionChunk>("acl_function_chunk", key_of(function))) {
+			out[function] = kept;
+		} else if (missing.insert(function).second) {
+			where += (where.empty() ? "" : " OR ") + string("(f.\"vcat\" = ") + Lit(key.first) +
+			         " AND f.\"vname\" = " + Lit(key.second) + ")";
+		}
+	}
+	if (missing.empty()) {
+		return out;
+	}
+	vector<PolicyRows> read;
+	auto read_at = ReadSnapshot({"SELECT f.\"vcat\", f.\"form\", f.\"target\", f.\"template\", f.\"vname\" FROM " +
+	                             Tbl("functions") + " f WHERE f.\"kind\" = " + Lit(kind) + " AND (" + where + ")"},
+	                            read);
+	if (read_at < 0 || read_at != adopted) {
+		consistent = false;
+	}
+	for (auto &row : read[0].rows) {
+		auto function = ChunkKey(Text(row[FunctionChunk::VCAT]), Text(row[FunctionChunk::VNAME]));
+		if (!missing.count(function)) {
+			continue;
+		}
+		auto chunk = make_shared_ptr<FunctionChunk>();
+		chunk->bytes = sizeof(FunctionChunk) + function.size();
+		for (auto &value : row) {
+			chunk->bytes += ValueBytes(value);
+		}
+		chunk->row = std::move(row);
+		if (consistent) {
+			Keep<FunctionChunk>("acl_function_chunk", key_of(function), epoch, chunk, chunk->bytes);
+		}
+		out[function] = chunk;
+	}
+	return out;
+}
+
+PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, const string &vname) {
+	static constexpr idx_t COLUMNS = 21; // RelationRowsFromSql's select list
+	// one epoch for the whole resolution: every chunk it keeps was read at the version this node adopted
+	uint64_t epoch;
+	int64_t adopted;
+	Adopted(epoch, adopted);
+	bool consistent = true;
+	string head, rest;
+	SplitName(vname, head, rest);
+	// `main.orders` names what `orders` does (RelationRowsFromSql)
+	auto unqualified = StringUtil::CIEquals(head, "main") && !rest.empty() ? rest : vname;
+	// the store has moved past the adopted version: no rows from chunks - ResolveTable reads by SQL, in one snapshot
+	PolicyRows stale;
+	stale.columns = COLUMNS;
+	auto roles = SortedRoles(principal.roles);
+	auto chunks = RoleChunks(roles, epoch, adopted, consistent);
+	if (!consistent) {
+		return stale;
+	}
+	PolicyRows out;
+	out.columns = COLUMNS;
+	out.from_chunks = true;
+	out.version = adopted;
+	for (idx_t r = 0; r < roles.size(); r++) {
+		out.roles[roles[r]] = chunks[r];
+	}
+	std::set<string> held; // a relation answers only in a catalog one of the roles holds (JOIN grants)
+	for (auto &chunk : chunks) {
+		for (auto &grant : chunk->catalogs) {
+			held.insert(grant.vcat);
+		}
+	}
+	if (held.empty()) {
+		return out;
+	}
+	auto names = Names(epoch, adopted, consistent);
+	if (!consistent) {
+		return stale;
+	}
+	vector<std::pair<string, string>> candidates;
+	auto add = [&](const string &name) {
+		auto found = names->relations.find(KeyFold(name));
+		if (found == names->relations.end()) {
+			return;
+		}
+		for (auto &candidate : found->second) {
+			if (held.count(candidate.first) &&
+			    std::find(candidates.begin(), candidates.end(), candidate) == candidates.end()) {
+				candidates.push_back(candidate);
+			}
+		}
+	};
+	if (!head.empty()) {
+		add(rest);
+	}
+	add(unqualified);
+	if (candidates.empty()) {
+		return out;
+	}
+	auto objects = ObjectChunks(candidates, epoch, adopted, consistent);
+	if (!consistent) {
+		return stale;
+	}
+	bool unique_main = UniqueMain(chunks);
+	auto folded_head = KeyFold(head);
+	auto folded_rest = KeyFold(rest);
+	auto folded_unqualified = KeyFold(unqualified);
+	vector<BuiltRow> built;
+	for (auto &candidate : candidates) {
+		auto found = objects.find(ChunkKey(candidate.first, candidate.second));
+		if (found == objects.end()) {
+			continue; // not in the policy (the names are this version's: a row gone mid-read is not)
+		}
+		auto &object = found->second->row;
+		auto folded_name = KeyFold(candidate.second);
+		bool qualified = !head.empty() && KeyFold(candidate.first) == folded_head && folded_name == folded_rest;
+		bool main_name = folded_name == folded_unqualified;
+		for (idx_t r = 0; r < roles.size(); r++) {
+			auto &chunk = *chunks[r];
+			for (auto &grant : chunk.catalogs) {
+				if (grant.vcat != candidate.first || !(qualified || (grant.is_main && unique_main && main_name))) {
+					continue;
+				}
+				auto oc = ObjectGrant(chunk, candidate.first, candidate.second);
+				BuiltRow row {qualified ? 1 : 2, r, {}};
+				auto &values = row.values;
+				values.reserve(COLUMNS);
+				values.push_back(object[ObjectChunk::FORM]);
+				values.push_back(object[ObjectChunk::PHYS]);
+				values.push_back(object[ObjectChunk::VIEW_SQL]);
+				values.push_back(object[ObjectChunk::RLS]);
+				values.push_back(RowCaps(chunk, grant, oc, candidate.first, candidate.second));
+				AppendGrantPolicy(values, grant, oc);
+				values.push_back(Value::INTEGER(qualified ? 1 : 2));
+				values.push_back(object[ObjectChunk::COLS]);
+				values.push_back(object[ObjectChunk::RLS_CHECKED]);
+				values.push_back(object[ObjectChunk::ALIAS_TYPES]);
+				values.push_back(object[ObjectChunk::ENUM_TYPES]);
+				values.push_back(object[ObjectChunk::FACTS]);
+				values.push_back(object[ObjectChunk::QUERY]);
+				values.push_back(object[ObjectChunk::VCAT]);
+				values.push_back(object[ObjectChunk::VNAME]);
+				values.push_back(Value(roles[r]));
+				built.push_back(std::move(row));
+			}
+		}
+	}
+	auto ordered = Ordered(std::move(built), COLUMNS);
+	out.rows = std::move(ordered.rows);
+	out.objects = std::move(objects);
+	return out;
+}
+
+PolicyRows CatalogBackend::FunctionRowsFromChunks(const Principal &principal, const string &vname, const char *kind) {
+	static constexpr idx_t COLUMNS = 14; // FunctionRowColumns
+	uint64_t epoch;
+	int64_t adopted;
+	Adopted(epoch, adopted);
+	bool consistent = true;
+	string head, rest;
+	SplitName(vname, head, rest);
+	auto roles = SortedRoles(principal.roles);
+	auto chunks = RoleChunks(roles, epoch, adopted, consistent);
+	if (!consistent) {
+		return FunctionRowsFromSql(principal, vname, kind);
+	}
+	PolicyRows out;
+	out.columns = COLUMNS;
+	out.from_chunks = true;
+	out.version = adopted;
+	std::set<string> held;
+	for (auto &chunk : chunks) {
+		for (auto &grant : chunk->catalogs) {
+			held.insert(grant.vcat);
+		}
+	}
+	if (held.empty()) {
+		return out;
+	}
+	auto names = Names(epoch, adopted, consistent);
+	if (!consistent) {
+		return FunctionRowsFromSql(principal, vname, kind);
+	}
+	vector<std::pair<string, string>> candidates;
+	auto add = [&](const string &name) {
+		auto found = names->functions.find(KeyFold(name) + "\x1f" + kind);
+		if (found == names->functions.end()) {
+			return;
+		}
+		for (auto &candidate : found->second) {
+			if (held.count(candidate.first) &&
+			    std::find(candidates.begin(), candidates.end(), candidate) == candidates.end()) {
+				candidates.push_back(candidate);
+			}
+		}
+	};
+	if (!head.empty()) {
+		add(rest);
+	}
+	add(vname); // the MAIN reading of a function is the whole written name
+	if (candidates.empty()) {
+		return out;
+	}
+	auto functions = FunctionChunks(candidates, kind, epoch, adopted, consistent);
+	if (!consistent) {
+		return FunctionRowsFromSql(principal, vname, kind);
+	}
+	bool unique_main = UniqueMain(chunks);
+	auto folded_head = KeyFold(head);
+	auto folded_rest = KeyFold(rest);
+	auto folded_vname = KeyFold(vname);
+	vector<BuiltRow> built;
+	for (auto &candidate : candidates) {
+		auto found = functions.find(ChunkKey(candidate.first, candidate.second));
+		if (found == functions.end()) {
+			continue;
+		}
+		auto &function = found->second->row;
+		auto folded_name = KeyFold(candidate.second);
+		bool qualified = !head.empty() && KeyFold(candidate.first) == folded_head && folded_name == folded_rest;
+		bool main_name = folded_name == folded_vname;
+		for (idx_t r = 0; r < roles.size(); r++) {
+			auto &chunk = *chunks[r];
+			for (auto &grant : chunk.catalogs) {
+				if (grant.vcat != candidate.first || !(qualified || (grant.is_main && unique_main && main_name))) {
+					continue;
+				}
+				// a function's object grant is its name's: the join has no kind
+				auto oc = ObjectGrant(chunk, candidate.first, candidate.second);
+				BuiltRow row {qualified ? 1 : 2, r, {}};
+				auto &values = row.values;
+				values.reserve(COLUMNS);
+				values.push_back(function[FunctionChunk::VCAT]);
+				values.push_back(function[FunctionChunk::FORM]);
+				values.push_back(function[FunctionChunk::TARGET]);
+				values.push_back(function[FunctionChunk::TEMPLATE]);
+				values.push_back(RowCaps(chunk, grant, oc, candidate.first, candidate.second));
+				AppendGrantPolicy(values, grant, oc);
+				values.push_back(Value::INTEGER(qualified ? 1 : 2));
+				values.push_back(function[FunctionChunk::VNAME]);
+				values.push_back(Value(roles[r]));
+				built.push_back(std::move(row));
+			}
+		}
+	}
+	auto ordered = Ordered(std::move(built), COLUMNS);
+	out.rows = std::move(ordered.rows);
+	return out;
+}
+
+PolicyRows CatalogBackend::GrantVersionRowsFromChunks(const PolicyRows &resolved, const vector<string> &roles,
+                                                      const string &vcat, const string &vname) {
+	// ApplyGrantVersions' rows: each role's catalog grant of the catalog and its object grant on the name, both
+	// matched as names compare - from the role chunks the relation's rows were made from
+	PolicyRows out;
+	out.columns = 3;
+	out.from_chunks = true;
+	out.version = resolved.version;
+	auto folded_vcat = KeyFold(vcat);
+	for (auto &role : SortedRoles(roles)) {
+		auto found = resolved.roles.find(role);
+		if (found == resolved.roles.end()) {
+			continue; // not a role of the principal: it has no row in the SQL's either
+		}
+		auto &chunk = *found->second;
+		for (auto &grant : chunk.catalogs) {
+			if (KeyFold(grant.vcat) != folded_vcat) {
+				continue;
+			}
+			bool matched = false;
+			auto range = chunk.objects_by_name.equal_range(RoleChunk::ObjectKey(grant.vcat, vname));
+			for (auto it = range.first; it != range.second; ++it) {
+				out.rows.push_back({Value(role), chunk.objects[it->second].versions, grant.versions});
+				matched = true;
+			}
+			if (!matched) {
+				out.rows.push_back({Value(role), Value(LogicalType::VARCHAR), grant.versions});
+			}
+		}
+	}
+	return out;
+}
+
+void CatalogBackend::CompareRows(const char *what, const string &name, const PolicyRows &sql,
+                                 const PolicyRows &chunks) {
+	string kind(what);
+	bool relation = kind == "relation";
+	bool ordered = relation || kind == "function";
+	auto cell = [&](const Value &value, idx_t column) {
+		if (value.IsNull()) {
+			return string("\x01NULL");
+		}
+		auto text = value.ToString();
+		if (relation && column == 16 && value.type().id() == LogicalTypeId::LIST) {
+			vector<string> items; // the type facts: the SQL's list has no order
+			for (auto &item : ListValue::GetChildren(value)) {
+				items.push_back(item.ToString());
+			}
+			std::sort(items.begin(), items.end());
+			text = "[" + StringUtil::Join(items, ", ") + "]";
+		}
+		return value.type().ToString() + ":" + text;
+	};
+	auto lines = [&](const PolicyRows &rows) {
+		vector<string> out;
+		for (auto &row : rows.rows) {
+			string line;
+			for (idx_t column = 0; column < row.size(); column++) {
+				line += (column ? " | " : "") + cell(row[column], column);
+			}
+			out.push_back(line);
+		}
+		return out;
+	};
+	auto runs = [&](const PolicyRows &rows) {
+		vector<string> out; // the (prio, role) of each row, in order: the assembly unites in it
+		for (auto &row : rows.rows) {
+			out.push_back(row[11].ToString() + "/" + row.back().ToString());
+		}
+		return out;
+	};
+	auto a = lines(sql);
+	auto b = lines(chunks);
+	bool same = a.size() == b.size();
+	if (same && ordered) {
+		same = runs(sql) == runs(chunks);
+	}
+	if (same && kind != "write values") {
+		std::sort(a.begin(), a.end());
+		std::sort(b.begin(), b.end());
+	}
+	if (same) {
+		same = a == b;
+	}
+	if (same) {
+		return;
+	}
+	{
+		// the chunks are one version's (the one the node adopted); the SQL read the store as it is now - a write that
+		// moved the version since is no difference
+		auto stored = MetaValue("policy_version");
+		int64_t now = -1;
+		try {
+			now = std::stoll(stored);
+		} catch (...) {
+			now = -1; // unreadable: reported below
+		}
+		if (now >= 0 && now != chunks.version) {
+			return;
+		}
+	}
+	string report = "ACL_RESOLVER_COMPARE mismatch: " + kind + " \"" + name + "\"\n  sql:\n";
+	for (auto &line : lines(sql)) {
+		report += "    " + line + "\n";
+	}
+	report += "  chunks:\n";
+	for (auto &line : lines(chunks)) {
+		report += "    " + line + "\n";
+	}
+	Printer::Print(OutputStream::STREAM_STDERR, report);
+	throw BinderException("acl: ACL_RESOLVER_COMPARE - the policy's chunks answer the %s \"%s\" otherwise than the "
+	                      "resolver's SQL",
+	                      kind, name);
+}
+
+} // namespace acl_detail
+} // namespace acl
+} // namespace duckdb

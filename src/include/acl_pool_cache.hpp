@@ -207,12 +207,31 @@ inline idx_t TextBytes(const string &text) {
 	return sizeof(string) + text.capacity();
 }
 
-//! What a Value holds, roughly: the value and a text's characters
+//! What a Value holds, roughly: the value, a text's characters, a list's or a struct's children
 inline idx_t ValueBytes(const Value &value) {
-	if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
+	if (value.IsNull()) {
 		return sizeof(Value);
 	}
-	return sizeof(Value) + StringValue::Get(value).size();
+	switch (value.type().id()) {
+	case LogicalTypeId::VARCHAR:
+		return sizeof(Value) + StringValue::Get(value).size();
+	case LogicalTypeId::LIST: {
+		idx_t bytes = sizeof(Value);
+		for (auto &child : ListValue::GetChildren(value)) {
+			bytes += ValueBytes(child);
+		}
+		return bytes;
+	}
+	case LogicalTypeId::STRUCT: {
+		idx_t bytes = sizeof(Value);
+		for (auto &child : StructValue::GetChildren(value)) {
+			bytes += ValueBytes(child);
+		}
+		return bytes;
+	}
+	default:
+		return sizeof(Value);
+	}
 }
 
 } // namespace acl
