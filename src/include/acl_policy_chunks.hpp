@@ -23,6 +23,7 @@ namespace acl {
 
 struct ObjectChunk;
 struct RoleChunk;
+struct NameIndex;
 
 //! a chunk's key for (vcat, vname): the catalog length-prefixed, so no character of a name can make two keys one
 inline string ChunkKey(const string &vcat, const string &vname) {
@@ -61,6 +62,7 @@ struct PolicyRows {
 	bool from_chunks = false;
 	int64_t version = -1;
 	std::unordered_map<string, shared_ptr<const RoleChunk>> roles;
+	shared_ptr<const NameIndex> names; // the names the rows were looked up in (none: no role holds a catalog)
 	std::unordered_map<string, shared_ptr<const ObjectChunk>> objects; // by ChunkKey (exact)
 };
 
@@ -109,6 +111,14 @@ struct NameIndex {
 	std::unordered_map<string, vector<std::pair<string, string>>> relations;
 	//! folded vname \x1f kind -> (vcat, vname) of every function so named
 	std::unordered_map<string, vector<std::pair<string, string>>> functions;
+	//! the live schema aliases (`schemas` rows with a phys_path)
+	struct Alias {
+		string vcat;
+		string path;
+		int64_t length = 0; // length(path): the longest alias wins
+		string phys;
+	};
+	vector<Alias> aliases;
 	idx_t bytes = 0;
 };
 

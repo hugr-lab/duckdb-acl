@@ -1,6 +1,6 @@
 # Spec 203: a role set resolved from cached policy chunks, and acl's memory in the pool, measured
 
-- **Status**: accepted (the owner, 2026-12-08); phases 1 and 2 implemented
+- **Status**: accepted (the owner, 2026-12-08); phases 1-3 implemented (phase 4: the SQL path removed after a release)
 - **Date**: 2026-12-08
 - **Author**: hugr lab (the owner, 2026-12-08: "keep them as duckdb chunks (tables) in the cache, already built, so
   they can be selected directly with duckdb's vectorized operations; the memory for 2,000 roles is acceptable, but it
@@ -284,6 +284,49 @@ rule) costs ~0.5 ms more on a new object (4.3 ms without it), nothing measurable
   read the library's object cache (its own layout), and no SQL lists it; the bench's `OBJECT_CACHE` row shows what is
   held.
 
+## Phase 3, built (2026-12-09)
+
+Measured first (a trace of the store's queries on the bench's catalog): a new role set of roles the node has seen runs
+**no** query; a role the node has not seen runs nine once a version - its chunk (three tables and the version twice),
+whether it is known (one), its rights (three). Moving the last four onto the role's chunk would save a query or two per
+new role, once a version: not done. What still runs SQL per call is what phase 3 moves:
+
+- **The schema alias reading** (`LookupSchemaAlias`): a relation the chunks do not show is looked up under the live
+  aliases by SQL - once per role set and name, and in a snapshot of its own. The aliases (`schemas` rows with a
+  `phys_path`: vcat, path, its length, phys_path) join the names chunk (one snapshot with the names); a role set's rows
+  are put together like a relation's - the qualified reading (`KeyEq(vcat, head)` and `rest` under the alias), the MAIN
+  reading (the row's `is_main`, the set's `unique_main`, the whole name under the alias), the object grant matched
+  FOLDED on `path_case` (`rest` when the alias's catalog folds to `head`, else the written name), the schema grant on
+  `path_case`, ordered by prio, the alias's length (longest first), role - and the same assembly reads them; the versions
+  from the same role chunks. A resolution's relation reading and alias reading are then one epoch's chunks: no snapshot
+  needed unless the store moved past them (then both by SQL in one, as now).
+- **A role set's catalog-level reads that decide how a name is read** - its catalogs (`HeldCatalogs`: is a name's
+  first part a catalog), its MAIN catalog (`MainCatalog`: a function called by a short name), whether the MAIN grant
+  holds a capability (`PrincipalMainCap`: `temp`, `explain`, `secrets`, `ingest`): a `GrantsCte` query each call
+  today; from the role chunks of the adopted version (the version the name is then resolved at), else by SQL. A
+  capability revoked on another node is therefore refused once this node adopts the write, as every grant the resolver
+  reads - no longer at once.
+- **Kept by SQL**: the reads whose answer is spliced into a listing's SQL that reads the store as it is now -
+  `PrincipalCapsLevels` (which caps-chain levels a listing keeps) and `PrincipalCatalogsWithCap` (the `lineage`
+  catalogs that filter the definitions listing): answered from the adopted version, a level dropped would leave out a
+  term of a grant written since, and the listing would show what neither version shows.
+- Each with its SQL kept as the reference and compared under `ACL_RESOLVER_COMPARE=1`.
+- Not moved: `GrantDecisions` (`platform.effective_rights`, an operator's listing - its SQL is the resolver's
+  expressions, compared by its own tests); function mode (callbacks).
+- The SQL path goes after a release under the comparison job (a phase 4).
+
+As built: `AliasRowsFromChunks` (the rows `AliasRowsFromSql` gives, from the role chunks and the names chunk a
+relation's rows were looked up in - no read of its own) and `LookupSchemaAlias` the assembly over either; `ResolveTable`
+reads the relation, then the alias, from one epoch's chunks, and both by SQL in one snapshot when the store moved past
+it. `HeldCatalogs`, `MainCatalog` and `PrincipalMainCap` keep their SQL as `by_sql`, answer from `RoleSetChunks` at the
+adopted version and compare (`CompareText`); `PrincipalCapsLevels` and `PrincipalCatalogsWithCap` stay SQL (a review
+found the mix a listing would make). A trace of the store's queries: a seen role reading two more names under a live alias runs none (it
+ran the alias's SQL for each). `acl_policy_chunks.test` adds an object grant under an alias read qualified and by the
+MAIN reading, a name under the alias no relation declares, a relation declared under it (the relation, not the alias),
+a schema grant on the alias's path deciding a write under it, a MAIN capability (`temp`) held with one MAIN catalog and refused with two - and fails when the alias's grants are read
+on the whole name instead of `path_case`, or a MAIN capability is answered without `unique_main` (both checked). The
+snapshot case of phase 2 now answers the adopted version (no access) and, once the node adopts the write, the new one.
+
 ## Enforcement & security
 
 The rows are the same rows: the chunks hold what the queries read, each chunk one snapshot of the version the node
@@ -318,5 +361,6 @@ absent from the query. The comparison mode proves it on the whole suite before t
    the entries that read the source or the node, the idle sweep - and the bench's memory section. Built.
 2. The chunks and the C++ assembly for `LookupRelation` / `ResolveFunction`, their versions and write values, with the
    comparison mode and its CI job.
-3. `LookupSchemaAlias`, the small reads (known roles, rights, claims, the MAIN catalog, `GrantDecisions`) from the
-   same chunks; the SQL path removed after a release under the comparison job.
+3. `LookupSchemaAlias` and a role set's catalog-level reads from the same chunks (known roles, rights and claims stay
+   cached per role: measured, no gain worth the change).
+4. The SQL path removed after a release under the comparison job.

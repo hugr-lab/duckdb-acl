@@ -199,13 +199,15 @@ duckdb's object cache (specs 189, 203). Each weighs its estimated bytes into the
 `OBJECT_CACHE` row), and the pool evicts the least recently used when it needs room, so `memory_limit` bounds them: an
 evicted entry is computed again on its next use. A changed version leaves the old entries unread; they go first.
 
-The resolver reads the policy the same way (spec 203): a role's grants, the names of the relations and functions, and
-each object it resolves are read once per version, the first time a statement needs them, and a principal's roles are
-answered from them - a role that never reaches the node is never read, and a new combination of roles seen before
-costs no query. Each is read in one transaction with `policy_version` and used only at the version the node adopted, so
-no answer combines two versions. An edit made with your own SQL into these tables must bump `policy_version` in the same
-transaction, as every writer does (and `acl_migrate_catalog`): an edit that does not is read piecemeal - what a node
-read before it stays, what it reads first after it is new - until the version moves.
+The resolver reads the policy the same way (spec 203): a role's grants, the names of the relations and functions with
+the live schema aliases, and each object it resolves are read once per version, the first time a statement needs them,
+and a principal's roles are answered from them - a role that never reaches the node is never read, and a new combination
+of roles seen before costs no query. Each is read in one transaction with `policy_version` and used only at the version
+the node adopted, so no answer combines two versions. An edit made with your own SQL into these tables must bump
+`policy_version` in the same transaction, as every writer does (and `acl_migrate_catalog`): an edit that does not is
+read piecemeal - what a node read before it stays, what it reads first after it is new - until the version moves. A
+capability on the MAIN grant (`temp`, `explain`, `secrets`, `ingest`) is judged at the adopted version too: one revoked
+on another node is refused once this node adopts the write.
 
 The version is the policy's, not the sources': what is read from a source or the node - an object's comments and tags
 for the Arrow schema, a role set's callable functions (an extension loaded adds some) - is read again once older than

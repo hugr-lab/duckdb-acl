@@ -435,16 +435,53 @@ vector<string> CatalogBackend::GrantedCatalogs(const Principal &principal) {
 	return catalogs;
 }
 
+namespace {
+
+//! spec 203: the catalogs of a role set's MAIN grants (one: its MAIN catalog - `unique_main`)
+std::set<string> MainCatalogsOf(const vector<shared_ptr<const RoleChunk>> &chunks) {
+	std::set<string> mains;
+	for (auto &chunk : chunks) {
+		for (auto &grant : chunk->catalogs) {
+			if (grant.is_main) {
+				mains.insert(grant.vcat);
+			}
+		}
+	}
+	return mains;
+}
+
+} // namespace
+
 vector<string> CatalogBackend::HeldCatalogs(const Principal &principal) {
 	vector<string> catalogs;
 	if (principal.roles.empty()) {
 		return catalogs;
 	}
 	EnsureFresh();
-	auto result = Query(GrantsCte(principal) + "SELECT DISTINCT \"vcat\" FROM grants ORDER BY 1");
-	ResultRows rows(*result);
-	for (idx_t row = 0; row < result->RowCount(); row++) {
-		catalogs.push_back(rows.GetValue(0, row).ToString());
+	auto by_sql = [&]() {
+		vector<string> held;
+		auto result = Query(GrantsCte(principal) + "SELECT DISTINCT \"vcat\" FROM grants ORDER BY 1");
+		ResultRows rows(*result);
+		for (idx_t row = 0; row < result->RowCount(); row++) {
+			held.push_back(rows.GetValue(0, row).ToString());
+		}
+		return held;
+	};
+	vector<shared_ptr<const RoleChunk>> chunks;
+	int64_t at;
+	if (function_mode || !RoleSetChunks(principal, chunks, at)) {
+		return by_sql();
+	}
+	std::set<string> held; // DISTINCT, ORDER BY 1 (bytes)
+	for (auto &chunk : chunks) {
+		for (auto &grant : chunk->catalogs) {
+			held.insert(grant.vcat);
+		}
+	}
+	catalogs.assign(held.begin(), held.end());
+	if (resolver_compare) {
+		CompareText("the held catalogs", "a role set", StringUtil::Join(by_sql(), ","), StringUtil::Join(catalogs, ","),
+		            at);
 	}
 	return catalogs;
 }
@@ -454,9 +491,22 @@ string CatalogBackend::MainCatalog(const Principal &principal) {
 		return string();
 	}
 	EnsureFresh();
-	auto result = Query(GrantsCte(principal) + "SELECT DISTINCT \"vcat\" FROM grants WHERE \"is_main\" = true AND "
-	                                           "(SELECT unique_main FROM main_ok)");
-	return result->RowCount() == 1 ? ResultRows(*result).GetValue(0, 0).ToString() : string();
+	auto by_sql = [&]() {
+		auto result = Query(GrantsCte(principal) + "SELECT DISTINCT \"vcat\" FROM grants WHERE \"is_main\" = true AND "
+		                                           "(SELECT unique_main FROM main_ok)");
+		return result->RowCount() == 1 ? ResultRows(*result).GetValue(0, 0).ToString() : string();
+	};
+	vector<shared_ptr<const RoleChunk>> chunks;
+	int64_t at;
+	if (function_mode || !RoleSetChunks(principal, chunks, at)) {
+		return by_sql();
+	}
+	auto mains = MainCatalogsOf(chunks);
+	auto main = mains.size() == 1 ? *mains.begin() : string();
+	if (resolver_compare) {
+		CompareText("the MAIN catalog", "a role set", by_sql(), main, at);
+	}
+	return main;
 }
 
 string CatalogBackend::GrantsCte(const Principal &principal) {
@@ -689,26 +739,31 @@ bool CatalogBackend::ResolveTable(const Principal &principal, const string &vnam
 	auto by_sql = [&]() {
 		found = LookupRelation(principal, vname, RelationRowsFromSql(principal, vname), policy, capability);
 	};
-	auto by_alias = [&]() {
-		if (!found && LookupSchemaAlias(principal, vname, policy, capability)) {
+	auto alias_from = [&](const PolicyRows &alias_rows) {
+		if (!found && LookupSchemaAlias(principal, vname, alias_rows, policy, capability)) {
 			found = true;
 			policy.from_schema_alias = true;
 		}
+	};
+	auto by_alias = [&]() {
+		alias_from(AliasRowsFromSql(principal, vname));
 	};
 	if (function_mode) {
 		by_sql();
 		by_alias();
 	} else {
-		// spec 203: the adopted version's chunks; what they do not answer - the relation when the store has moved past
-		// that version, the schema alias reading (still SQL) - is read in ONE snapshot, and the relation again in it
-		// unless the snapshot is the chunks' version: no answer is made of two versions
+		// spec 203: the relation reading, then the alias reading, from the adopted version's chunks - one epoch's; when
+		// a chunk it needed was read past that version (the store moved), both by SQL in ONE snapshot: no answer is
+		// made of two versions
 		auto rows = RelationRowsFromChunks(principal, vname);
-		found = rows.from_chunks && LookupRelation(principal, vname, rows, policy, capability);
-		if (!found) {
-			InSnapshot([&](int64_t version) {
-				if (!rows.from_chunks || version != rows.version) {
-					by_sql();
-				}
+		if (rows.from_chunks) {
+			found = LookupRelation(principal, vname, rows, policy, capability);
+			if (!found) {
+				alias_from(AliasRowsFromChunks(principal, vname, rows));
+			}
+		} else {
+			InSnapshot([&](int64_t) {
+				by_sql();
 				by_alias();
 			});
 		}
@@ -1506,8 +1561,7 @@ void CatalogBackend::ApplyGrantPolicy(const string &vname, const GrantUnion &gra
 	out.subquery_form = true; // a narrowed read is a projection, so it needs the subquery shape
 }
 
-bool CatalogBackend::LookupSchemaAlias(const Principal &principal, const string &vname, TablePolicy &out,
-                                       const string &capability) {
+PolicyRows CatalogBackend::AliasRowsFromSql(const Principal &principal, const string &vname) {
 	string head, rest;
 	SplitName(vname, head, rest);
 	auto prefix_match = [](const string &path, const string &alias_expr) {
@@ -1534,18 +1588,27 @@ bool CatalogBackend::LookupSchemaAlias(const Principal &principal, const string 
 	           qualified_cond + ") OR (g.\"is_main\" = true AND (SELECT unique_main FROM main_ok) AND " +
 	           prefix_match(Lit(vname), "sa.\"alias_path\"") +
 	           ") ORDER BY prio, length(sa.\"alias_path\") DESC, g.\"role\"";
-	auto result = Query(sql);
-	PolicyRows result_rows(*result);
-	if (result->RowCount() == 0) {
+	return PolicyRows(*Query(sql));
+}
+
+bool CatalogBackend::LookupSchemaAlias(const Principal &principal, const string &vname, const PolicyRows &result_rows,
+                                       TablePolicy &out, const string &capability) {
+	// spec 203: `result_rows` from the chunks a relation's rows were looked up in, or by SQL - the same columns
+	if (resolver_compare && result_rows.from_chunks) {
+		CompareRows("alias", vname, AliasRowsFromSql(principal, vname), result_rows);
+	}
+	string head, rest;
+	SplitName(vname, head, rest);
+	if (result_rows.Count() == 0) {
 		return false;
 	}
-	auto prio = result->Collection().GetValue(10, 0).GetValue<int64_t>();
-	auto vcat = result->Collection().GetValue(0, 0).ToString();
-	auto alias_path = result->Collection().GetValue(1, 0).ToString();
+	auto prio = result_rows.GetValue(10, 0).GetValue<int64_t>();
+	auto vcat = result_rows.GetValue(0, 0).ToString();
+	auto alias_path = result_rows.GetValue(1, 0).ToString();
 	auto &path = prio == 1 ? rest : vname;
 	// spec 116: one object or none - two aliases of the winning reading that match equally (a driver's
 	// `Raw` and `raw`) are refused, never merged
-	for (idx_t row = 1; row < result->RowCount(); row++) {
+	for (idx_t row = 1; row < result_rows.Count(); row++) {
 		if (result_rows.GetValue(10, row).GetValue<int64_t>() != prio ||
 		    NamePath::KeySize(result_rows.GetValue(1, row).ToString()) != NamePath::KeySize(alias_path)) {
 			break; // ordered by prio, then by the alias's length: a shorter alias loses to the longest
@@ -1569,13 +1632,13 @@ bool CatalogBackend::LookupSchemaAlias(const Principal &principal, const string 
 	        .ToKey();
 	out.subquery_form = false;
 	out.writable = true; // an aliased schema maps onto real tables
-	out.phys = NamePath::JoinKeys(result->Collection().GetValue(2, 0).ToString(), tail);
+	out.phys = NamePath::JoinKeys(result_rows.GetValue(2, 0).ToString(), tail);
 	// spec 112 §3: the object a live alias reaches is named like any other - where dbt writes
 	out.canonical = NamePath::JoinKeys(vcat, NamePath::JoinKeys(alias_path, tail));
 	// rows of the same winning alias differ only by role: union their caps and grant policies
 	GrantUnion grants;
 	vector<std::pair<string, GrantPolicy>> united; // spec 146: each role's own, for RoleUnionWidens
-	for (idx_t row = 0; row < result->RowCount(); row++) {
+	for (idx_t row = 0; row < result_rows.Count(); row++) {
 		if (result_rows.GetValue(10, row).GetValue<int64_t>() != prio ||
 		    result_rows.GetValue(0, row).ToString() != vcat || result_rows.GetValue(1, row).ToString() != alias_path) {
 			continue;
@@ -1598,7 +1661,7 @@ bool CatalogBackend::LookupSchemaAlias(const Principal &principal, const string 
 	NoteUnionWidens(NamePath::JoinKeys(vcat, alias_path), capability, united, {});
 	// spec 167: an object grant on the table under the alias, else the catalog grant's
 	ApplyGrantVersions(united, vcat, NamePath::JoinKeys(alias_path, tail), NamePath::JoinKeys(vcat, alias_path),
-	                   capability, out, nullptr); // the alias reading is SQL's (phase 3 moves it)
+	                   capability, out, &result_rows);
 	return true;
 }
 
@@ -1712,6 +1775,8 @@ bool CatalogBackend::ResolveFunction(const Principal &principal, const string &v
 }
 
 void CatalogBackend::PrincipalCapsLevels(const Principal &principal, bool &object_level, bool &schema_level) {
+	// spec 203: by SQL, never from the chunks - its answer shapes a listing's SQL that reads the store as it is now
+	// (a level answered from the adopted version would drop a term of a grant written since)
 	object_level = HasObjectCaps() && !principal.roles.empty() &&
 	               Query("SELECT 1 FROM " + Tbl("role_object_caps") + " WHERE \"role\" IN (" +
 	                     LitList(principal.roles) + ") LIMIT 1")
@@ -1891,19 +1956,40 @@ bool CatalogBackend::PrincipalMainCap(const Principal &principal, const string &
 		return false;
 	}
 	EnsureFresh();
-	auto sql = GrantsCte(principal) +
-	           "SELECT \"caps\" FROM grants WHERE \"is_main\" = true AND (SELECT unique_main FROM main_ok)";
-	auto result = Query(sql);
-	ResultRows result_rows(*result);
-	for (idx_t row = 0; row < result->RowCount(); row++) {
-		if (EffectiveCaps(result_rows.GetValue(0, row)).count(capability)) {
-			return true;
+	auto by_sql = [&]() {
+		auto sql = GrantsCte(principal) +
+		           "SELECT \"caps\" FROM grants WHERE \"is_main\" = true AND (SELECT unique_main FROM main_ok)";
+		auto result = Query(sql);
+		ResultRows result_rows(*result);
+		for (idx_t row = 0; row < result->RowCount(); row++) {
+			if (EffectiveCaps(result_rows.GetValue(0, row)).count(capability)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	vector<shared_ptr<const RoleChunk>> chunks;
+	int64_t at;
+	if (function_mode || !RoleSetChunks(principal, chunks, at)) {
+		return by_sql();
+	}
+	bool held = false;
+	if (MainCatalogsOf(chunks).size() == 1) { // unique_main: the MAIN grants' caps, every role's
+		for (auto &chunk : chunks) {
+			for (auto &grant : chunk->catalogs) {
+				held = held || (grant.is_main && EffectiveCaps(grant.caps).count(capability));
+			}
 		}
 	}
-	return false;
+	if (resolver_compare) {
+		CompareText("a MAIN capability", capability, by_sql() ? "held" : "-", held ? "held" : "-", at);
+	}
+	return held;
 }
 
 vector<string> CatalogBackend::PrincipalCatalogsWithCap(const Principal &principal, const string &capability) {
+	// spec 203: by SQL, never from the chunks - its answer (the `lineage` catalogs) filters a listing's SQL that reads
+	// the store as it is now
 	vector<string> out;
 	if (principal.roles.empty()) {
 		return out;
