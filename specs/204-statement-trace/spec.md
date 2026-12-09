@@ -137,8 +137,9 @@ audit as `correlation_id`, beside `trace_id` (a protocol change in tresor and a 
   - The same with no trace: a minted one (A), or none (B).
   - The next statement on the same connection sees none.
 - acl, `acl_audit.test`: a minted trace on the statement's events, marked (A).
-- tresor: its test stub publishes a trace with no session (`acl_stub_trace_*` settings); `audit.test` checks the
-  header and the event on a node's call, and nothing when nothing is published. tresor-server: the audit keeps the
+- tresor (its #108, spec 054): its test stub publishes a trace with or without a session (`acl_stub_traceparent` /
+  `acl_stub_correlation`; `acl_stub_publish_trace = false` for the case with only a session view); `audit.test` checks
+  the header and the event on a node's call, and nothing when nothing is published. tresor-server: the audit keeps the
   incoming `trace_id`.
 - Stand: `CREATE USER` from DBeaver. acl's `admin` event, tresor's `write` / `grant` events and tresor-server's audit
   show one `trace_id`.
