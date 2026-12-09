@@ -279,3 +279,9 @@ ACL ROLE "r" SELECT count(*) FROM duckdb_schemas() WHERE parent_schema_oid IS NO
 ----
 1
 
+# spec 205: duckdb_schemas names a nested schema by its leaf - a filter on that leaf narrows nothing, it is no path
+query II
+ACL ROLE "r" SELECT database_name, schema_name FROM duckdb_schemas() WHERE schema_name = 'eu';
+----
+c	eu
+

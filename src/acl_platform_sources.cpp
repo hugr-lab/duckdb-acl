@@ -168,6 +168,7 @@ struct SourcesBind : TableFunctionData {
 
 struct SourcesState : GlobalTableFunctionState {
 	vector<vector<Value>> rows;
+	shared_ptr<const vector<vector<Value>>> kept; // rows a cache holds (read in place of `rows`)
 	idx_t next = 0;
 };
 
@@ -305,9 +306,10 @@ unique_ptr<GlobalTableFunctionState> SourcesInit(ClientContext &context, TableFu
 
 void SourcesScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 	auto &state = data.global_state->Cast<SourcesState>();
+	auto &rows = state.kept ? *state.kept : state.rows;
 	idx_t count = 0;
-	while (state.next < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
-		auto &row = state.rows[state.next++];
+	while (state.next < rows.size() && count < STANDARD_VECTOR_SIZE) {
+		auto &row = rows[state.next++];
 		for (idx_t c = 0; c < row.size(); c++) {
 			output.data[c].SetValue(count, row[c]);
 		}
@@ -839,7 +841,7 @@ unique_ptr<FunctionData> PrincipalRelationsBindFn(ClientContext &, TableFunction
 unique_ptr<GlobalTableFunctionState> PrincipalRelationsInit(ClientContext &, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<PrincipalRelationsBind>();
 	auto state = make_uniq<SourcesState>();
-	state->rows = bind.store->ListingObjects(bind.roles, bind.scope, bind.version, bind.functions);
+	state->kept = bind.store->ListingObjects(bind.roles, bind.scope, bind.version, bind.functions);
 	return std::move(state);
 }
 
@@ -873,7 +875,6 @@ unique_ptr<FunctionData> PrincipalAliasesBindFn(ClientContext &, TableFunctionBi
 	                                                                  {"obj_columns", LogicalType::VARCHAR},
 	                                                                  {"shown", LogicalType::BOOLEAN},
 	                                                                  {"reads", LogicalType::BOOLEAN},
-	                                                                  {"holds", LogicalType::BOOLEAN},
 	                                                                  {"inserts", LogicalType::BOOLEAN}}) {
 		names.push_back(Identifier(column.first));
 		types.push_back(column.second);

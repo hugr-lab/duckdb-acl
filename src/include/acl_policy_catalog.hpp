@@ -705,12 +705,13 @@ struct CatalogBackend {
 	//! spec 205 step 4: the relations (or the functions) a listing shows (`acl_principal_objects`) - per visible object
 	//! in `scope`, the distinct (catalog list, object column test) pairs of the rows that read (else of every visible
 	//! row), with whether some row reads / inserts and a function's bare reading: (vcat, vname, kind, bare, reads,
-	//! inserts, cat_columns, obj_columns). At `version` - the one the listing was built at - or refused
-	vector<vector<Value>> ListingObjectRows(const vector<string> &roles, const ListingScope &scope, int64_t version,
-	                                        bool functions);
+	//! inserts, cat_columns, obj_columns). At `version` - the one the listing was built at - or refused. Kept per
+	//! version, role set, scope and kind (`acl_listing_objects`): a tool lists again, a listing reads several surfaces
+	shared_ptr<const vector<vector<Value>>> ListingObjectRows(const vector<string> &roles, const ListingScope &scope,
+	                                                          int64_t version, bool functions);
 	//! spec 205 step 4: the live schema aliases a listing shows and the chains of the tables under them
 	//! (`acl_principal_aliases`) - rows (kind 'alias' | 'object', vcat, path, phys_path, fvname - an object's folded
-	//! name, role, cat_columns, obj_columns, shown, reads, holds, inserts): an alias row per (alias, role row), an
+	//! name, role, cat_columns, obj_columns, shown, reads, inserts): an alias row per (alias, role row), an
 	//! object row per object grant on a name directly under an alias that no relation names. At `version` or refused
 	vector<vector<Value>> ListingAliasRows(const vector<string> &roles, const ListingScope &scope, int64_t version);
 	//! the role set's chunks, one version's (ChunkRows' rule); `version` the one they were read at

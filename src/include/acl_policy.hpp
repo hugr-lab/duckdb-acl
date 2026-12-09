@@ -868,8 +868,8 @@ struct PolicyStore {
 	                     const ListingScope &scope = ListingScope());
 	//! spec 205 step 4: `acl_principal_objects` - the relations (or functions) a listing built at `version` shows for
 	//! `roles` in `scope` (CatalogBackend::ListingObjectRows); refused without a policy catalog
-	vector<vector<Value>> ListingObjects(const vector<string> &roles, const ListingScope &scope, int64_t version,
-	                                     bool functions);
+	shared_ptr<const vector<vector<Value>>> ListingObjects(const vector<string> &roles, const ListingScope &scope,
+	                                                       int64_t version, bool functions);
 	//! spec 205 step 4: `acl_principal_aliases` (CatalogBackend::ListingAliasRows)
 	vector<vector<Value>> ListingAliases(const vector<string> &roles, const ListingScope &scope, int64_t version);
 	//! spec 143: what a principal's listings say about one object - its comment and tags, each column's - for a

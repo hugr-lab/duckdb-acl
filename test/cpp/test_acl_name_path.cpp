@@ -171,6 +171,17 @@ int main(int argc, char *argv[]) {
 			}
 		});
 
+		Scenario("KeySize: the quick count of a key with no quoted part is the parser's", [&] {
+			std::vector<std::string> keys = {"t",    "s.t",       "a.b.c",        "",        ".",    "a.",    ".a",
+			                                 "a..b", "\"a.b\".c", "a.\"b\"\"c\"", "\"a.b\"", "a\"b", "\"open"};
+			for (auto &key : keys) {
+				duckdb::acl::NamePath path;
+				std::string error;
+				auto parsed = duckdb::acl::NamePath::TryFromKey(key, path, error) ? path.Size() : 0;
+				Check(duckdb::acl::NamePath::KeySize(key) == parsed, "KeySize agrees with TryFromKey: '" + key + "'");
+			}
+		});
+
 		Scenario("one fold: the SQL comparison answers what C++ (and duckdb's catalog) answers", [&] {
 			std::vector<std::pair<std::string, std::string>> pairs = {
 			    {"Order Items", "order ITEMS"},

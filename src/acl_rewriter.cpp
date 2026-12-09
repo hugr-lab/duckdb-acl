@@ -3881,9 +3881,8 @@ private:
 		                             : kind == "schemata"                                      ? "catalog_name"
 		                             : duck || kind == "duckdb_schemas" || kind == "databases" ? "database_name"
 		                                                                                       : nullptr;
-		const char *schema_column = info                                                     ? "table_schema"
-		                            : kind == "schemata" || duck || kind == "duckdb_schemas" ? "schema_name"
-		                                                                                     : nullptr;
+		// duckdb_schemas names a nested schema by its leaf (`eu` of `raw.eu`), no path: its schema_name narrows nothing
+		const char *schema_column = info ? "table_schema" : kind == "schemata" || duck ? "schema_name" : nullptr;
 		const char *name_column = info || kind == "duckdb_tables" || kind == "duckdb_columns" ? "table_name"
 		                          : kind == "duckdb_views"                                    ? "view_name"
 		                                                                                      : nullptr;

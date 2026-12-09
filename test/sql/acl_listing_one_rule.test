@@ -2,7 +2,9 @@
 # description: spec 205 step 4 - a listing reads the resolver's rule (the policy's chunks), never one of its own: a
 #   role set with two MAIN catalogs reads no bare name, so SHOW TABLES lists none and SHOW SCHEMAS marks no schema
 #   current; a live alias under a schema grant of '{}' on its parent (no row at its own path) is hidden, as its read is
-#   refused; a listing over a store that never reads one version is refused, never mixed
+#   refused; a table under a live alias is judged by the role's object grant on it, else the alias's chain; a listing
+#   on a node that has not adopted the store's version yet answers; a listing over a store that
+#   never reads one version is refused, never mixed
 # group: [sql]
 
 require acl
@@ -116,6 +118,84 @@ ACL ROLE "ra" SELECT * FROM a.live.t;
 query T
 ACL ROLE "ra" SELECT table_name FROM information_schema.tables WHERE table_schema = 'a.live' ORDER BY ALL;
 ----
+
+# --- a table under a live alias is judged by the role's object grant on it where one names it, else by the alias's
+# chain - as its read is (the listing judged the alias's chain alone)
+
+statement ok
+ACL ADMIN GRANT TABLE c.a.live.u TO ROLE ra WITH (select);
+
+query I
+ACL ROLE "ra" SELECT count(*) FROM a.live.u;
+----
+0
+
+query T
+ACL ROLE "ra" SELECT table_name FROM information_schema.tables WHERE table_schema = 'a.live' ORDER BY ALL;
+----
+u
+
+query TT
+ACL ROLE "ra" SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'a.live' ORDER BY ALL;
+----
+u	id
+
+statement ok
+ACL ADMIN CREATE ROLE rb;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE rb WITH (select) MAIN;
+
+statement ok
+INSERT INTO store.acl.role_object_caps ("role", "vcat", "vname", "caps") VALUES ('rb', 'c', 'a.live.t', '{}');
+
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
+
+statement error
+ACL ROLE "rb" SELECT * FROM a.live.t;
+----
+
+query T
+ACL ROLE "rb" SELECT table_name FROM information_schema.tables WHERE table_schema = 'a.live' ORDER BY ALL;
+----
+u
+
+query TT
+ACL ROLE "rb" SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'a.live' ORDER BY ALL;
+----
+u	id
+
+# --- another node wrote: the store's version moved past the one this node adopted, inside the check interval -
+# (a listing reads the store's version when it is built, so it answers at once - it was refused until the interval
+# passed, and running it again did not help)
+
+statement ok
+SET GLOBAL acl_version_check_interval = 3600000;
+
+query T
+ACL ROLE "r2" SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' ORDER BY ALL;
+----
+t
+
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
+
+query T
+ACL ROLE "r2" SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' ORDER BY ALL;
+----
+t
+
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
+
+query T
+ACL ROLE "r2" SELECT count(*) > 0 FROM duckdb_functions();
+----
+true
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
 
 # --- a store that never reads one version: the listing is refused ---------------------------------------------
 

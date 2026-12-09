@@ -83,6 +83,11 @@ bool KeyUnder(const string &key, const string &path) {
 	return key.size() > path.size() && key[path.size()] == '.' && KeyFold(key.substr(0, path.size())) == KeyFold(path);
 }
 
+//! a stored text as VARCHAR - already one (the common case) without the cast machinery a cast builds each call
+Value AsText(const Value &value) {
+	return value.type().id() == LogicalTypeId::VARCHAR ? value : value.DefaultCastAs(LogicalType::VARCHAR);
+}
+
 //! the role's schema caps for an object: its schema grant of the catalog with the LONGEST path the name lies under,
 //! that row's own caps (`nullif(trim(caps), '')`) - a blank longest row is NULL, never a shorter row's caps
 Value SchemaCaps(const RoleChunk &chunk, const string &vcat, const string &vname) {
@@ -170,7 +175,6 @@ public:
 		bool shown;
 		bool reads;
 		bool inserts;
-		bool holds; // any capability (an explicit nothing lifts no list, not even a write-only principal's)
 	};
 	const Judgment &Of(const Value &caps) {
 		if (caps.IsNull()) {
@@ -182,12 +186,11 @@ public:
 			return found->second;
 		}
 		auto trimmed = SqlTrim(text);
-		Judgment judgment {trimmed.empty() || trimmed != "{}", false, false, false};
+		Judgment judgment {trimmed.empty() || trimmed != "{}", false, false};
 		try {
 			auto effective = EffectiveCaps(caps);
 			judgment.reads = effective.count("select") > 0;
 			judgment.inserts = effective.count("insert") > 0;
-			judgment.holds = !effective.empty();
 		} catch (std::exception &) { // NOLINT: a caps that does not read holds nothing (the read refuses it)
 		}
 		return judged.emplace(text, judgment).first->second;
@@ -195,7 +198,7 @@ public:
 
 private:
 	std::unordered_map<string, Judgment> judged;
-	Judgment null_caps {true, true, true, true};
+	Judgment null_caps {true, true, true};
 };
 
 //! each role's catalog grants by catalog - looked up once an object, never scanned
@@ -1162,8 +1165,9 @@ PolicyRows CatalogBackend::GrantVersionRowsFromChunks(const PolicyRows &resolved
 	return out;
 }
 
-vector<vector<Value>> CatalogBackend::ListingObjectRows(const vector<string> &principal_roles,
-                                                        const ListingScope &listing, int64_t version, bool functions) {
+shared_ptr<const vector<vector<Value>>> CatalogBackend::ListingObjectRows(const vector<string> &principal_roles,
+                                                                          const ListingScope &listing, int64_t version,
+                                                                          bool functions) {
 	// spec 205 step 4: what a listing shows of the relations (or the functions) - which the principal's roles see,
 	// whether one reads or writes, a function's bare reading, and the column lists that narrow its columns - by the
 	// resolver's rule over the chunks of the version the listing was built at: only the objects in the query's scope,
@@ -1177,6 +1181,18 @@ vector<vector<Value>> CatalogBackend::ListingObjectRows(const vector<string> &pr
 		throw stale();
 	}
 	auto roles = SortedRoles(principal_roles);
+	// kept per version (the epoch), role set, scope and kind; each part length-prefixed, as RoleSig writes roles
+	auto key = std::to_string(scope.epoch) + "\x1f" + (functions ? "f" : "r");
+	const vector<string> &sorted_roles = roles;
+	for (auto list : {&sorted_roles, &listing.catalogs, &listing.schemas, &listing.tables}) {
+		key += "\x1f";
+		for (auto &item : *list) {
+			key += std::to_string(item.size()) + ":" + item + ";";
+		}
+	}
+	if (auto kept = Kept<vector<vector<Value>>>("acl_listing_objects", key)) {
+		return kept;
+	}
 	auto chunks = RoleChunks(roles, scope);
 	std::set<string> held;
 	for (auto &chunk : chunks) {
@@ -1184,9 +1200,10 @@ vector<vector<Value>> CatalogBackend::ListingObjectRows(const vector<string> &pr
 			held.insert(grant.vcat);
 		}
 	}
-	vector<vector<Value>> out;
+	auto built = make_shared_ptr<vector<vector<Value>>>();
+	auto &out = *built;
 	if (held.empty()) {
-		return out;
+		return built;
 	}
 	auto names = Names(scope);
 	if (!scope.consistent) {
@@ -1243,6 +1260,8 @@ vector<vector<Value>> CatalogBackend::ListingObjectRows(const vector<string> &pr
 		bool reads;
 	};
 	vector<Visible> rows;
+	vector<optional_ptr<const RoleChunk::Object>> objects;      // a role's object grant rows on one name, reused
+	std::unordered_map<string, Value> vcat_values, kind_values; // one VARCHAR value each, shared by the rows
 	// a function's bare reading: a flat name of the one MAIN catalog (VisibleFunctions' `bare`)
 	bool unique_main = UniqueMain(chunks);
 	auto &listed = functions ? names->functions : names->relations;
@@ -1255,9 +1274,10 @@ vector<vector<Value>> CatalogBackend::ListingObjectRows(const vector<string> &pr
 			if (!held.count(vcat) || !in_scope(vcat, vname)) {
 				continue;
 			}
-			bool flat = NamePath::KeySize(vname) <= 1;
+			// a key with no '.' is one part; one with a '.' is parsed (a quoted part may hold one) - only when asked
+			int flat = vname.find('.') == string::npos ? 1 : -1;
 			bool bare = false;
-			auto object_key = RoleChunk::ObjectKey(vcat, vname); // once an object
+			string object_key; // once an object, when a role holds object grants
 			rows.clear();
 			bool any_reads = false, any_inserts = false;
 			for (idx_t r = 0; r < roles.size(); r++) {
@@ -1267,11 +1287,16 @@ vector<vector<Value>> CatalogBackend::ListingObjectRows(const vector<string> &pr
 				}
 				auto &chunk = *chunks[r];
 				// the role's object grant rows on the name (exact), else none
-				vector<optional_ptr<const RoleChunk::Object>> objects;
-				auto range = chunk.objects_by_name.equal_range(object_key);
-				for (auto it = range.first; it != range.second; ++it) {
-					if (chunk.objects[it->second].vname == vname) {
-						objects.push_back(&chunk.objects[it->second]);
+				objects.clear();
+				if (!chunk.objects_by_name.empty()) {
+					if (object_key.empty()) {
+						object_key = RoleChunk::ObjectKey(vcat, vname);
+					}
+					auto range = chunk.objects_by_name.equal_range(object_key);
+					for (auto it = range.first; it != range.second; ++it) {
+						if (chunk.objects[it->second].vname == vname) {
+							objects.push_back(&chunk.objects[it->second]);
+						}
 					}
 				}
 				if (objects.empty()) {
@@ -1295,7 +1320,12 @@ vector<vector<Value>> CatalogBackend::ListingObjectRows(const vector<string> &pr
 						}
 						any_reads = any_reads || judgment.reads;
 						any_inserts = any_inserts || judgment.inserts;
-						bare = bare || (grant.is_main && unique_main && flat);
+						if (!bare && grant.is_main && unique_main) {
+							if (flat < 0) {
+								flat = NamePath::KeySize(vname) <= 1 ? 1 : 0;
+							}
+							bare = flat == 1;
+						}
 						auto &obj_columns = oc && !oc->ocols.IsNull() && oc->ocols.type().id() == LogicalTypeId::STRUCT
 						                        ? StructValue::GetChildren(oc->ocols)[0]
 						                        : no_columns;
@@ -1307,23 +1337,33 @@ vector<vector<Value>> CatalogBackend::ListingObjectRows(const vector<string> &pr
 				continue;
 			}
 			// spec 145: the rows that read narrow the listing; none does (write-only) - every visible row's lists
-			std::set<std::pair<string, string>> seen;
+			std::set<std::pair<string, string>> seen; // the distinct pairs (one row - the common case - is distinct)
+			Value vname_value(vname);
+			auto &vcat_value = vcat_values.emplace(vcat, Value(vcat)).first->second;
+			auto &kind_value = kind_values.emplace(kind, Value(kind)).first->second;
 			for (auto &row : rows) {
 				if (any_reads && !row.reads) {
 					continue;
 				}
 				auto &cat_columns = row.cat_columns.get();
 				auto &obj_columns = row.obj_columns.get();
-				if (!seen.insert({text_of(cat_columns), text_of(obj_columns)}).second) {
+				if (rows.size() > 1 && !seen.insert({text_of(cat_columns), text_of(obj_columns)}).second) {
 					continue;
 				}
-				out.push_back({Value(vcat), Value(vname), Value(kind), Value::BOOLEAN(bare), Value::BOOLEAN(any_reads),
-				               Value::BOOLEAN(any_inserts), cat_columns.DefaultCastAs(LogicalType::VARCHAR),
-				               obj_columns.DefaultCastAs(LogicalType::VARCHAR)});
+				out.push_back({vcat_value, vname_value, kind_value, Value::BOOLEAN(bare), Value::BOOLEAN(any_reads),
+				               Value::BOOLEAN(any_inserts), AsText(cat_columns), AsText(obj_columns)});
 			}
 		}
 	}
-	return out;
+	idx_t bytes = key.size();
+	for (auto &row : out) {
+		bytes += sizeof(row);
+		for (auto &value : row) {
+			bytes += ValueBytes(value);
+		}
+	}
+	Keep<vector<vector<Value>>>("acl_listing_objects", key, scope.epoch, built, bytes);
+	return built;
 }
 
 vector<vector<Value>> CatalogBackend::ListingAliasRows(const vector<string> &principal_roles,
@@ -1381,10 +1421,8 @@ vector<vector<Value>> CatalogBackend::ListingAliasRows(const vector<string> &pri
 	auto emit = [&](const char *kind, const NameIndex::Alias &alias, const Value &fvname, const string &role,
 	                const RoleChunk::Catalog &grant, const Value &obj_columns, const CapsJudge::Judgment &judgment) {
 		out.push_back({Value(kind), Value(alias.vcat), Value(alias.path), alias.phys, fvname, Value(role),
-		               grant.columns.DefaultCastAs(LogicalType::VARCHAR),
-		               obj_columns.DefaultCastAs(LogicalType::VARCHAR), Value::BOOLEAN(judgment.shown),
-		               Value::BOOLEAN(judgment.reads), Value::BOOLEAN(judgment.holds),
-		               Value::BOOLEAN(judgment.inserts)});
+		               AsText(grant.columns), AsText(obj_columns), Value::BOOLEAN(judgment.shown),
+		               Value::BOOLEAN(judgment.reads), Value::BOOLEAN(judgment.inserts)});
 	};
 	for (auto &alias : names->aliases) {
 		if (!in_scope(alias.vcat, alias.path)) {

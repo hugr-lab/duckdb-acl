@@ -25,7 +25,7 @@ vector<CatalogBackend::VisibleFunction> CatalogBackend::VisibleFunctions(const P
 	// - the resolver's rule over the chunks (acl_principal_objects' rows); their facts read at the same version
 	auto version = AdoptedScope().version;
 	std::map<std::tuple<string, string, string>, bool> visible; // (vcat, vname, kind) -> bare; ORDER BY 1, 2, 3
-	for (auto &row : ListingObjectRows(principal.roles, ListingScope(), version, true)) {
+	for (auto &row : *ListingObjectRows(principal.roles, ListingScope(), version, true)) {
 		auto &bare = visible[std::make_tuple(row[0].ToString(), row[1].ToString(), row[2].ToString())];
 		bare = bare || (!row[3].IsNull() && row[3].GetValue<bool>());
 	}
@@ -151,7 +151,9 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// spec 205 step 4: the relations' and the functions' visibility, writability and column lists come from the
 	// policy's chunks of the version adopted now (acl_principal_objects, the resolver's rule, only the objects in the
 	// scope and the principal's own roles); the facts this SQL reads of the policy tables must be that version too
-	// (vcheck)
+	// (vcheck) - so the version is read now, never the interval's adopted one: another node's write would refuse
+	// every listing here until the next check
+	Recheck();
 	EnsureFresh();
 	auto listing_version = AdoptedScope().version;
 	auto lit_list = [](const vector<string> &values) {
@@ -171,7 +173,8 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    ", palias AS MATERIALIZED (SELECT * FROM acl_principal_aliases(" + lit_list(principal.roles) + ", " +
 	    lit_list(scope.catalogs) + ", " + lit_list(scope.schemas) + ", " + std::to_string(listing_version) +
 	    ")), vcheck AS (SELECT CASE WHEN \"value\" = " + Lit(std::to_string(listing_version)) +
-	    " THEN true ELSE error('acl: the policy changed while the listing was built - run it again') END AS current"
+	    " THEN true ELSE error('acl: the policy changed while the listing was built - run it again (a prepared "
+	    "listing: prepare it again)') END AS current"
 	    " FROM " +
 	    Tbl("meta") + " WHERE \"key\" = 'policy_version')";
 	// spec 039: a declared-list object whose source lost a column is MARKED, not narrowed. The
@@ -417,9 +420,9 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// on that schema (its own grant if it has one, otherwise the catalog's) - without this filter a
 	// role granted an explicit nothing would still read the names out of the source
 	// spec 205: the live aliases some row of the principal's sees - acl_principal_aliases' rows (the resolver's chain:
-	// the longest schema grant over a name under the alias, else the catalog's)
+	// the longest schema grant over a name under the alias, else the catalog's), or an object grant under one shows
 	string aliases = "aliases AS (SELECT DISTINCT p.vcat AS vcat, p.path AS path, " + KeyPartsSql("p.phys_path") +
-	                 " AS parts FROM palias p WHERE p.kind = 'alias' AND p.shown AND (SELECT current FROM vcheck))";
+	                 " AS parts FROM palias p WHERE p.shown AND (SELECT current FROM vcheck))";
 	// a schema exists for the principal when something inside it does - a relation, an alias, or a
 	// function it can see (spec 115) - and so does every schema above a nested one, so a tool can build
 	// the tree from the parents
@@ -704,8 +707,17 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// read-only SUBQUERY form
 	string object_insertable = "CASE WHEN o.form = 'alias' AND EXISTS (SELECT 1 FROM prel p WHERE p.vcat = o.vcat AND "
 	                           "p.vname = o.stored_name AND p.inserts) THEN 'YES' ELSE 'NO' END AS is_insertable_into";
-	string alias_insertable = "CASE WHEN EXISTS (SELECT 1 FROM palias p WHERE p.kind = 'alias' AND p.vcat = a.vcat AND"
-	                          " p.path = a.path AND p.inserts) THEN 'YES' ELSE 'NO' END AS is_insertable_into";
+	// spec 205: a table under a live alias (`a`, its physical row `i`) is judged per role as its read is - the role's
+	// object grant on `<alias>.<table>` where one names it (acl_principal_aliases' object rows), else the alias's chain
+	string alias_object = "a.path || '.' || " + KeyQuotePartSql("i.\"table_name\"");
+	string alias_rows =
+	    "(SELECT ar.role AS role, ar.cat_columns AS cat, orow.obj_columns AS obj, coalesce(orow.shown, ar.shown) AS "
+	    "shown,"
+	    " coalesce(orow.reads, ar.reads) AS reads, coalesce(orow.inserts, ar.inserts) AS inserts FROM palias ar LEFT"
+	    " JOIN palias orow ON orow.kind = 'object' AND orow.vcat = ar.vcat AND orow.role = ar.role AND orow.fvname = " +
+	    KeyFoldSql(alias_object) + " WHERE ar.kind = 'alias' AND ar.vcat = a.vcat AND ar.path = a.path)";
+	string alias_insertable = "CASE WHEN EXISTS (SELECT 1 FROM " + alias_rows +
+	                          " x WHERE x.inserts) THEN 'YES' ELSE 'NO' END AS is_insertable_into";
 	// the comment is the virtual object's own: a physical comment describes the physical table, and
 	// may say things about it the role is not reading (spec 035)
 	// spec 136: an object over a source that could not be read stays listed - with no physical row, as a
@@ -725,7 +737,9 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    KeyQuotePartSql("i.\"table_name\"") + " AS table_name, " + alias_insertable + ") FROM aliases a JOIN " +
 	    itables +
 	    " i ON i.\"table_catalog\" = a.parts[1] AND i.\"table_schema\" = a.parts[2]"
-	    " WHERE len(a.parts) = 2"
+	    " WHERE len(a.parts) = 2 AND EXISTS (SELECT 1 FROM " +
+	    alias_rows +
+	    " x WHERE x.shown)"
 	    // review 144: an object a relation of the catalog names is that relation's - the relation wins the read
 	    " AND NOT EXISTS (SELECT 1 FROM " +
 	    Tbl("relations") + " ar WHERE ar.\"vcat\" = a.vcat AND " + KeyFoldSql("ar.\"vname\"") + " = " +
@@ -788,23 +802,13 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// spec 144: a live alias's object is read under the grants of its catalog, each role's two levels (RowPolicy): the
 	// catalog grant's list and the role's object grant on the object, under the alias - a column the read does not
 	// return is not listed. No list of the principal's names anything: nothing to narrow (the common case is free)
-	string alias_object = "a.path || '.' || " + KeyQuotePartSql("i.\"table_name\"");
-	// spec 145 / 205: the rows that read the object, or - a write-only principal - every row that holds anything: per
-	// role row of the alias, its object grant's chain where one names the object (acl_principal_aliases' object rows),
-	// else the alias's
-	string alias_grants =
-	    "(SELECT x.role, x.cat, x.obj, x.reads, x.holds, bool_or(x.reads) OVER () AS any_reads FROM (SELECT ar.role AS "
-	    "role, ar.cat_columns AS cat, orow.obj_columns AS obj, coalesce(orow.reads, ar.reads) AS reads,"
-	    " coalesce(orow.holds, ar.holds) AS holds FROM palias ar LEFT JOIN palias orow ON orow.kind = 'object' AND"
-	    " orow.vcat = ar.vcat AND orow.role = ar.role AND orow.fvname = " +
-	    KeyFoldSql(alias_object) +
-	    " WHERE ar.kind = 'alias' AND ar.vcat = a.vcat AND ar.path = a.path) x) ag WHERE (ag.reads OR (NOT"
-	    " ag.any_reads AND ag.holds))";
-	string alias_visible = !catalog_lists && !alias_object_lists
-	                           ? string()
-	                           : " AND EXISTS (SELECT 1 FROM " + alias_grants + " AND " + keeps_catalog("ag.cat") +
-	                                 (alias_object_lists ? " AND " + keeps("ag.obj", "i.\"column_name\"") : string()) +
-	                                 ")";
+	// spec 145 / 205: the rows that read the object, or - a write-only principal - every row that shows it (alias_rows:
+	// a role's object grant's chain where one names the object, else the alias's); none: the table is not listed
+	string alias_grants = "(SELECT x.*, bool_or(x.reads) OVER () AS any_reads FROM " + alias_rows +
+	                      " x) ag WHERE (ag.reads OR (NOT ag.any_reads AND ag.shown))";
+	string alias_visible = " AND EXISTS (SELECT 1 FROM " + alias_grants +
+	                       (catalog_lists ? " AND " + keeps_catalog("ag.cat") : string()) +
+	                       (alias_object_lists ? " AND " + keeps("ag.obj", "i.\"column_name\"") : string()) + ")";
 	// review 144: an object a relation of the catalog names is that relation's, read through it (LookupRelation wins
 	// over an alias) - the alias leg leaves it alone
 	alias_visible += " AND NOT EXISTS (SELECT 1 FROM " + Tbl("relations") + " ar WHERE ar.\"vcat\" = a.vcat AND " +
@@ -1309,8 +1313,8 @@ bool PolicyStore::MetadataListing(const Principal &principal, const string &surf
 	return true;
 }
 
-vector<vector<Value>> PolicyStore::ListingObjects(const vector<string> &roles, const ListingScope &scope,
-                                                  int64_t version, bool functions) {
+shared_ptr<const vector<vector<Value>>>
+PolicyStore::ListingObjects(const vector<string> &roles, const ListingScope &scope, int64_t version, bool functions) {
 	if (!catalog) {
 		throw BinderException("acl: acl_principal_objects needs a policy catalog");
 	}
