@@ -252,8 +252,8 @@ SET GLOBAL acl_version_check_interval = 0;
 # --- what the chunks do not answer is read in one snapshot ----------------------------------------------------
 # c2.s is a live schema alias over phys.main; c2.s.x is an object of its own under it, with its own RLS. Role rc holds
 # c only (its chunk read at this version); another node grants it c2 and this node has not looked yet. rc's chunk has
-# no c2, so no relation answers - the alias reading must not see the grant while the relation reading did not: one
-# snapshot reads both (the object, with its RLS), never the alias over the raw table.
+# no c2, so no relation answers - and the alias reading must not see the grant while the relation reading did not: both
+# read the adopted version (no access), never the alias over the raw table (all its rows).
 
 statement ok
 CREATE TABLE phys.main.x(id INTEGER);
@@ -296,10 +296,93 @@ UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE
 statement ok
 COMMIT;
 
+# the adopted version's answer: rc holds no c2 there - neither the relation nor the alias reads it
+statement error
+ACL ROLE "rc" SELECT count(*) FROM c2.s.x;
+----
+no access to object "c2.s.x"
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
+# the new version adopted: the object, with its RLS
 query I
 ACL ROLE "rc" SELECT count(*) FROM c2.s.x;
 ----
 1
 
+# --- the alias reading from the same chunks: an object grant on a name under a live alias ---------------------
+
 statement ok
-SET GLOBAL acl_version_check_interval = 0;
+CREATE TABLE phys.main.y(id INTEGER);
+
+statement ok
+INSERT INTO phys.main.y VALUES (1), (2), (3);
+
+statement ok
+ACL ADMIN CREATE ROLE ry;
+
+statement ok
+ACL ADMIN GRANT CATALOG c2 TO ROLE ry WITH (select) MAIN;
+
+statement ok
+INSERT INTO store.acl.role_object_caps ("role", "vcat", "vname", "rls") VALUES ('ry', 'c2', 's.y', 'id = 2');
+
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
+
+# qualified: the alias of the catalog c2 names, the object grant on s.y
+query I
+ACL ROLE "ry" SELECT id FROM c2.s.y;
+----
+2
+
+# the MAIN reading: the whole name under the alias of the MAIN catalog
+query I
+ACL ROLE "ry" SELECT id FROM s.y;
+----
+2
+
+# a name under the alias that no relation declares and no grant narrows: the source's table, the catalog grant's
+query I
+ACL ROLE "ry" SELECT count(*) FROM s.w;
+----
+3
+
+# a relation declared under the alias is the relation (its own RLS), not the alias
+query I
+ACL ROLE "ry" SELECT count(*) FROM s.x;
+----
+1
+
+# a schema grant on the alias's path decides a name under it (read on the name under the alias)
+statement error
+ACL ROLE "ry" INSERT INTO s.w VALUES (9);
+----
+insert on "s.w" is not allowed
+
+statement ok
+INSERT INTO store.acl.role_schemas ("role", "vcat", "schema_path", "caps") VALUES ('ry', 'c2', 's', '{"select": true, "insert": true}');
+
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
+
+statement ok
+ACL ROLE "ry" INSERT INTO s.w VALUES (9);
+
+statement ok
+ACL ROLE "ry" INSERT INTO c2.s.w VALUES (10);
+
+# --- a MAIN capability is the MAIN grant's, and only with one MAIN catalog ------------------------------------
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r2 WITH (select, temp) MAIN RLS 'id = 1';
+
+statement ok
+ACL ROLE "r2" CREATE TEMP TABLE scratch(i INTEGER);
+
+# roles ["r2","r3"]: r3's MAIN is d - two MAIN catalogs, no MAIN grant, no temp
+statement error
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9jYXQiLCJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwic3ViIjoidSIsInJvbGVzIjpbInIyIiwicjMiXX0.gbclN0eqNn6oQMEqqNmvuER3MV-LsiPXb5zpYHs8UeLWc3LujPSuBctMwR1kfXiJzRw0wCJzQYJgG-uhtbtXfF-QPsNlQRS9gadDaMtKhIkC7pkffLQhfRPccROMN0ZrWZ2LMvAv6rnsPHh49GQxTg6gRvMvOlLICa9qoAU6NAYJMUnewfaIo2DQb81zSAvRkIfSnscXHqis070MqkGC3PDgTm0kEIrzTxJDmSmryucXIEE3OP8cHGzfzsS3Vh-ZzMsQLcfKmX1502lS5_Y6kmMnOoM8JVILngfhLkCdy0MlugJPCC7R633SJeGuLfoRDOf_HeXSpvPumkOeASmU2A' CREATE TEMP TABLE scratch2(i INTEGER);
+----
+temporary objects need the temp capability on the MAIN catalog grant

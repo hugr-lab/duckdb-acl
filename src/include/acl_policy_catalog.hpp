@@ -693,7 +693,16 @@ struct CatalogBackend {
 
 	//! The longest granted schema-alias prefix, picked by the query (ORDER BY prefix length);
 	//! the matched prefix RENAMEs into the physical schema, the binder validates existence.
-	bool LookupSchemaAlias(const Principal &principal, const string &vname, TablePolicy &out, const string &capability);
+	bool LookupSchemaAlias(const Principal &principal, const string &vname, const PolicyRows &result_rows,
+	                       TablePolicy &out, const string &capability);
+	//! spec 203: the alias reading's rows - by SQL, or from the chunks a relation's rows were looked up in (the same
+	//! epoch: no read of its own)
+	PolicyRows AliasRowsFromSql(const Principal &principal, const string &vname);
+	PolicyRows AliasRowsFromChunks(const Principal &principal, const string &vname, const PolicyRows &resolved);
+	//! the role set's chunks at the version the node adopted; false when the store moved past it (read by SQL then)
+	bool RoleSetChunks(const Principal &principal, vector<shared_ptr<const RoleChunk>> &out, int64_t &version);
+	//! ACL_RESOLVER_COMPARE for a catalog-level read: its answer by SQL and from the chunks, as text
+	void CompareText(const char *what, const string &name, const string &sql, const string &chunks, int64_t version);
 	//! spec 146: report a union of roles that widens (RoleUnionWidens) through `on_union_widens` - the roles by name,
 	//! their predicates normalized (parsed and printed); `known` = the object's columns, empty when unknown
 	void NoteUnionWidens(const string &object, const string &capability,

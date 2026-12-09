@@ -270,7 +270,9 @@ shared_ptr<const NameIndex> CatalogBackend::Names(uint64_t epoch, int64_t adopte
 	}
 	vector<PolicyRows> read;
 	auto read_at = ReadSnapshot({"SELECT \"vcat\", \"vname\" FROM " + Tbl("relations"),
-	                             "SELECT \"vcat\", \"vname\", \"kind\" FROM " + Tbl("functions")},
+	                             "SELECT \"vcat\", \"vname\", \"kind\" FROM " + Tbl("functions"),
+	                             "SELECT \"vcat\", \"path\", length(\"path\"), \"phys_path\" FROM " + Tbl("schemas") +
+	                                 " WHERE \"phys_path\" IS NOT NULL"},
 	                            read);
 	auto index = make_shared_ptr<NameIndex>();
 	idx_t bytes = sizeof(NameIndex);
@@ -286,6 +288,15 @@ shared_ptr<const NameIndex> CatalogBackend::Names(uint64_t epoch, int64_t adopte
 		auto kind = Text(row[2]);
 		bytes += ENTRY_BYTES + vcat.size() + 2 * vname.size() + kind.size();
 		index->functions[KeyFold(vname) + "\x1f" + kind].emplace_back(std::move(vcat), std::move(vname));
+	}
+	for (auto &row : read[2].rows) {
+		NameIndex::Alias alias;
+		alias.vcat = Text(row[0]);
+		alias.path = Text(row[1]);
+		alias.length = row[2].IsNull() ? 0 : row[2].GetValue<int64_t>();
+		alias.phys = Text(row[3]);
+		bytes += ENTRY_BYTES + alias.vcat.size() + alias.path.size() + alias.phys.size();
+		index->aliases.push_back(std::move(alias));
 	}
 	index->bytes = bytes;
 	if (read_at < 0 || read_at != adopted) {
@@ -444,6 +455,7 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 	if (!consistent) {
 		return stale;
 	}
+	out.names = names;
 	vector<std::pair<string, string>> candidates;
 	auto add = [&](const string &name) {
 		auto found = names->relations.find(KeyFold(name));
@@ -615,6 +627,116 @@ PolicyRows CatalogBackend::FunctionRowsFromChunks(const Principal &principal, co
 	return out;
 }
 
+PolicyRows CatalogBackend::AliasRowsFromChunks(const Principal &principal, const string &vname,
+                                               const PolicyRows &resolved) {
+	static constexpr idx_t COLUMNS = 12; // AliasRowsFromSql's select list
+	PolicyRows out;
+	out.columns = COLUMNS;
+	out.from_chunks = true;
+	out.version = resolved.version;
+	out.roles = resolved.roles;
+	if (!resolved.names) {
+		return out; // no role holds a catalog: no alias answers (JOIN grants)
+	}
+	string head, rest;
+	SplitName(vname, head, rest);
+	auto roles = SortedRoles(principal.roles);
+	vector<shared_ptr<const RoleChunk>> chunks;
+	for (auto &role : roles) {
+		chunks.push_back(resolved.roles.at(role));
+	}
+	bool unique_main = UniqueMain(chunks);
+	auto folded_head = KeyFold(head);
+	struct AliasRow {
+		BuiltRow row;
+		int64_t length;
+	};
+	vector<AliasRow> built;
+	for (auto &alias : resolved.names->aliases) {
+		auto folded_vcat = KeyFold(alias.vcat);
+		// AliasRowsFromSql's readings: `rest` under the alias of the catalog `head` names, or the whole name under an
+		// alias of the MAIN catalog; the object and schema grants are read on `path_case`
+		bool qualified = !head.empty() && folded_vcat == folded_head && KeyUnder(rest, alias.path);
+		bool main_under = KeyUnder(vname, alias.path);
+		auto &path_case = folded_vcat == folded_head ? rest : vname;
+		for (idx_t r = 0; r < roles.size(); r++) {
+			auto &chunk = *chunks[r];
+			for (auto &grant : chunk.catalogs) {
+				if (grant.vcat != alias.vcat || !(qualified || (grant.is_main && unique_main && main_under))) {
+					continue;
+				}
+				auto add = [&](const RoleChunk::Object *oc) {
+					AliasRow entry {{qualified ? 1 : 2, r, {}}, alias.length};
+					auto &values = entry.row.values;
+					values.reserve(COLUMNS);
+					values.push_back(Value(alias.vcat));
+					values.push_back(Value(alias.path));
+					values.push_back(Value(alias.phys));
+					values.push_back(RowCaps(chunk, grant, oc, alias.vcat, path_case));
+					AppendGrantPolicy(values, grant, oc);
+					values.push_back(Value::INTEGER(qualified ? 1 : 2));
+					values.push_back(Value(roles[r]));
+					built.push_back(std::move(entry));
+				};
+				// the object grant on the name under the alias, matched as names compare (the SQL's join folds here)
+				bool matched = false;
+				auto range = chunk.objects_by_name.equal_range(RoleChunk::ObjectKey(alias.vcat, path_case));
+				for (auto it = range.first; it != range.second; ++it) {
+					add(&chunk.objects[it->second]);
+					matched = true;
+				}
+				if (!matched) {
+					add(nullptr);
+				}
+			}
+		}
+	}
+	// ORDER BY prio, length(alias_path) DESC, g."role"
+	std::stable_sort(built.begin(), built.end(), [](const AliasRow &a, const AliasRow &b) {
+		if (a.row.prio != b.row.prio) {
+			return a.row.prio < b.row.prio;
+		}
+		if (a.length != b.length) {
+			return a.length > b.length;
+		}
+		return a.row.role < b.row.role;
+	});
+	for (auto &entry : built) {
+		out.rows.push_back(std::move(entry.row.values));
+	}
+	return out;
+}
+
+bool CatalogBackend::RoleSetChunks(const Principal &principal, vector<shared_ptr<const RoleChunk>> &out,
+                                   int64_t &version) {
+	uint64_t epoch;
+	Adopted(epoch, version);
+	bool consistent = true;
+	out = RoleChunks(SortedRoles(principal.roles), epoch, version, consistent);
+	return consistent;
+}
+
+void CatalogBackend::CompareText(const char *what, const string &name, const string &sql, const string &chunks,
+                                 int64_t version) {
+	if (sql == chunks) {
+		return;
+	}
+	int64_t now = -1;
+	try {
+		now = std::stoll(MetaValue("policy_version"));
+	} catch (...) {
+		now = -1;
+	}
+	if (now >= 0 && now != version) {
+		return; // the store moved past the chunks' version since: the SQL read the newer one
+	}
+	Printer::Print(OutputStream::STREAM_STDERR, "ACL_RESOLVER_COMPARE mismatch: " + string(what) + " \"" + name +
+	                                                "\"\n  sql:    " + sql + "\n  chunks: " + chunks + "\n");
+	throw BinderException("acl: ACL_RESOLVER_COMPARE - the policy's chunks answer %s for \"%s\" otherwise than the "
+	                      "resolver's SQL",
+	                      what, name);
+}
+
 PolicyRows CatalogBackend::GrantVersionRowsFromChunks(const PolicyRows &resolved, const vector<string> &roles,
                                                       const string &vcat, const string &vname) {
 	// ApplyGrantVersions' rows: each role's catalog grant of the catalog and its object grant on the name, both
@@ -652,7 +774,8 @@ void CatalogBackend::CompareRows(const char *what, const string &name, const Pol
                                  const PolicyRows &chunks) {
 	string kind(what);
 	bool relation = kind == "relation";
-	bool ordered = relation || kind == "function";
+	bool alias = kind == "alias";
+	bool ordered = relation || kind == "function" || alias;
 	auto cell = [&](const Value &value, idx_t column) {
 		if (value.IsNull()) {
 			return string("\x01NULL");
@@ -680,9 +803,17 @@ void CatalogBackend::CompareRows(const char *what, const string &name, const Pol
 		return out;
 	};
 	auto runs = [&](const PolicyRows &rows) {
-		vector<string> out; // the (prio, role) of each row, in order: the assembly unites in it
+		vector<string> out; // the (prio, [the alias,] role) of each row, in order: the assembly unites in it
 		for (auto &row : rows.rows) {
-			out.push_back(row[11].ToString() + "/" + row.back().ToString());
+			if (alias) {
+				idx_t length = 0; // length(alias_path): characters, as the SQL orders by
+				for (auto c : row[1].ToString()) {
+					length += (static_cast<uint8_t>(c) & 0xC0) != 0x80;
+				}
+				out.push_back(row[10].ToString() + "/" + std::to_string(length) + "/" + row.back().ToString());
+			} else {
+				out.push_back(row[11].ToString() + "/" + row.back().ToString());
+			}
 		}
 		return out;
 	};
