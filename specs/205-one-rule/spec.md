@@ -188,8 +188,14 @@ principal holding 1 / 10 / 100 of them):
 | Flight: one table's schema (11 rows) | | 234 ms | 316 ms | 1,409 ms |
 
 (`metadata_scale.py`, 200 sources x 150 tables, one role: 16 - 63 ms a listing - small catalogs are not the problem.)
-Step 4 is accepted when these fall, the growth with the roles first: one table's schema or one schema's tables at 100
-roles should cost what they cost at one.
+Step 4 is accepted when these fall - for the ordinary principal first (the owner: "a user does not hold 100 roles at
+once in ordinary conditions, so it must be faster" - one to a few roles): at one role, one table's schema costs 234 ms
+today, of which ~42 ms is parsing and planning the listing's SQL text and the rest computing the whole catalog's
+visibility and column lists (20,000 relations, 110,000 column rows) for a query that asked for one table. And no
+listing's cost may depend on how many roles the policy holds (the owner: "it must not depend on the number of roles -
+all of them, not a given user's") - only on the objects in the query's scope and the principal's own roles: the role
+chunks are the principal's roles', the names and objects hold no role. Measured on the bench's catalog with 1,000
+roles and with 10,000.
 
 ### Step 5 - the SQL rule goes
 
