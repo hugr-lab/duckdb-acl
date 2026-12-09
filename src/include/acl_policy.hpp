@@ -1488,9 +1488,10 @@ struct PolicyStore {
 	//! The same, kept 60 s in the instance's object cache (a ticket is verified on every Flight call), a miss too
 	bool CachedNativeUser(const string &login, NativeUser &out);
 	void ForgetNativeUser(const string &login);
-	//! Writes the user's secret into `user.storage` (a replace keeps nothing of the old one but what `user` carries)
-	void WriteNativeUser(const NativeUser &user, bool replace);
-	bool DropNativeUser(const string &login, const string &storage);
+	//! Writes the user's secret into `user.storage` (a replace keeps nothing of the old one but what `user` carries);
+	//! `trace` is the calling statement's (spec 204), carried onto the write's own connection
+	void WriteNativeUser(const NativeUser &user, bool replace, const AclStatementTrace *trace = nullptr);
+	bool DropNativeUser(const string &login, const string &storage, const AclStatementTrace *trace = nullptr);
 	//! Every user where users live, without verifiers or keys
 	vector<NativeUser> NativeUsers();
 	//! `acl_user_ticket_lifetime` (GLOBAL, seconds)

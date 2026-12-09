@@ -4,6 +4,8 @@
 
 #include "acl_session_hooks.hpp"
 
+#include "acl_policy.hpp"
+
 #include <chrono>
 
 namespace duckdb {
@@ -112,6 +114,70 @@ bool PublishStatementSession(ClientContext &context, AclSessionView view) {
 	}
 	state->Publish(std::move(view));
 	return true;
+}
+
+bool PublishStatementTrace(ClientContext &context, AclStatementTrace trace) {
+	string why;
+	auto state = AclConnection::Reach(context, why);
+	if (!state) {
+		return false;
+	}
+	state->PublishTrace(std::move(trace));
+	return true;
+}
+
+bool CurrentStatementTrace(ClientContext &context, AclStatementTrace &out) {
+	auto state = context.registered_state->Get<AclConnection>(AclConnection::StateKey());
+	if (!state || state->contract_magic != AclConnectionContract::MAGIC ||
+	    state->contract_version != AclConnectionContract::VERSION) {
+		return false;
+	}
+	return state->CurrentTrace(out);
+}
+
+bool WellFormedTraceparent(const string &text) {
+	// 00-<32 hex>-<16 hex>-<2 hex>: lowercase hex, neither id all zeros (W3C trace context, version 00)
+	if (text.size() != 55 || text.compare(0, 3, "00-") != 0 || text[35] != '-' || text[52] != '-') {
+		return false;
+	}
+	auto hex = [&](idx_t from, idx_t count, bool nonzero) {
+		bool any = false;
+		for (idx_t i = from; i < from + count; i++) {
+			auto c = text[i];
+			if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+				return false;
+			}
+			any = any || c != '0';
+		}
+		return any || !nonzero;
+	};
+	return hex(3, 32, true) && hex(36, 16, true) && hex(53, 2, false);
+}
+
+string MintTraceparent() {
+	string trace;
+	string span;
+	// lowercase hex, as W3C writes it (duckdb's hex table is uppercase)
+	do {
+		trace = StringUtil::Lower(MintRandomHex(16));
+	} while (trace.find_first_not_of('0') == string::npos);
+	do {
+		span = StringUtil::Lower(MintRandomHex(8));
+	} while (span.find_first_not_of('0') == string::npos);
+	return "00-" + trace + "-" + span + "-00";
+}
+
+StatementTraceScope::StatementTraceScope(ClientContext &context_p, const AclStatementTrace *trace)
+    : context(context_p) {
+	if (trace && (!trace->traceparent.empty() || !trace->correlation_id.empty())) {
+		published = PublishStatementTrace(context, *trace);
+	}
+}
+
+StatementTraceScope::~StatementTraceScope() {
+	if (published) {
+		WithdrawStatementSession(context);
+	}
 }
 
 void WithdrawStatementSession(ClientContext &context) {

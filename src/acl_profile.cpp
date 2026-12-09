@@ -543,6 +543,9 @@ public:
 	int64_t began_us = 0;
 	//! spec 078: this state put a session on the connection's AclConnection for the running statement
 	bool published_session = false;
+	//! spec 204: and the statement's trace (a session or not) - a trace another scope published (acl's own work on
+	//! this connection) is not this state's to take
+	bool published_trace = false;
 	//! spec 155: the texts this connection ran for a principal (not NATIVE, not the anonymous operator), by hash, with
 	//! the physical names their rewrite substituted - an execution of one is a principal's statement whether or not
 	//! its note is still here (a gateway's prepared statement executed after other work on the connection). Bounded,
@@ -643,7 +646,20 @@ public:
 		preparing = false;
 		physical_lineage.reset();
 		// spec 078: a statement under a session shows it on its connection while it runs, and nothing
-		// else does - on a gateway's shared connection the next statement may be another principal's
+		// else does - on a gateway's shared connection the next statement may be another principal's.
+		// spec 204: and every decided statement shows its trace there, with or without a session
+		if (published_session || published_trace) {
+			WithdrawStatementSession(context); // the session and the trace both come off
+			published_session = false;
+			published_trace = false;
+		}
+		if (has_note && (!note.proto.traceparent.empty() || !note.proto.correlation_id.empty())) {
+			AclStatementTrace trace;
+			trace.traceparent = WellFormedTraceparent(note.proto.traceparent) ? note.proto.traceparent : string();
+			trace.correlation_id = note.proto.correlation_id;
+			trace.minted = note.proto.trace_minted;
+			published_trace = PublishStatementTrace(context, std::move(trace));
+		}
 		if (has_note && !note.proto.session.empty()) {
 			AclSessionView view;
 			view.session_id = note.proto.session;
@@ -654,9 +670,6 @@ public:
 			view.correlation_id = note.proto.correlation_id;
 			view.traceparent = note.proto.traceparent;
 			published_session = PublishStatementSession(context, std::move(view));
-		} else if (published_session) {
-			WithdrawStatementSession(context);
-			published_session = false;
 		}
 		if (!has_note) {
 			return; // nobody's statement: the profiler stays as the last decided one left it
@@ -689,10 +702,12 @@ public:
 			ActivateAclGrammar(context);
 		} catch (...) {
 		}
-		if (published_session) {
-			// spec 078: whatever ended the statement - done, failed, interrupted - its session comes off
+		if (published_session || published_trace) {
+			// spec 078: whatever ended the statement - done, failed, interrupted - its session comes off, and
+			// its trace with it (spec 204)
 			WithdrawStatementSession(context);
 			published_session = false;
+			published_trace = false;
 		}
 		try {
 			Emit(context, error);

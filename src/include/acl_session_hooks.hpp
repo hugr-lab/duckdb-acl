@@ -72,8 +72,31 @@ public:
 //! A statement under a session is about to run on `context`: its session goes on the connection
 //! (AclConnection::Publish). False when the connection state could not be reached (another contract).
 bool PublishStatementSession(ClientContext &context, AclSessionView view);
-//! The statement ended (or the next one runs under no session): the session comes off.
+//! The statement ended (or the next one runs under no session): the session comes off, and the statement's trace
+//! with it (spec 204).
 void WithdrawStatementSession(ClientContext &context);
+//! spec 204: the running statement's trace goes on `context` (AclConnection::PublishTrace) - with or without a
+//! session. False when the connection state could not be reached (another contract).
+bool PublishStatementTrace(ClientContext &context, AclStatementTrace trace);
+//! spec 204: the trace of the statement running on `context`, or false (nothing published, another contract)
+bool CurrentStatementTrace(ClientContext &context, AclStatementTrace &out);
+//! spec 204: a W3C traceparent acl sends on - version 00, 32 + 16 lowercase hex ids not all zero, two hex flags
+bool WellFormedTraceparent(const string &text);
+//! spec 204: a traceparent for a statement the caller sent none for - random trace and span ids, flags 00
+string MintTraceparent();
+
+//! spec 204: acl's own work for a statement, on a connection of acl's (a native user's write into the secrets
+//! service): the statement's trace is published there while the scope lives, so what that work calls carries it.
+//! A connection acl decides nothing on keeps it: its QueryBegin withdraws only what it published itself.
+class StatementTraceScope {
+public:
+	StatementTraceScope(ClientContext &context, const AclStatementTrace *trace);
+	~StatementTraceScope();
+
+private:
+	ClientContext &context;
+	bool published = false;
+};
 
 } // namespace acl
 } // namespace duckdb

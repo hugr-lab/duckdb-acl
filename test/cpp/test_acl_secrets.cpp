@@ -48,6 +48,22 @@ std::vector<std::string> TakeCalls() {
 	return out;
 }
 
+//! spec 204: the statement's trace each call saw on its connection (tresor reads the same), `<traceparent>|<correlation
+//! id>|<minted>` - apart from the calls, so the calls read as before
+std::vector<std::string> traces;
+
+void RecordTrace(const std::string &trace) {
+	std::lock_guard<std::mutex> guard(calls_lock);
+	traces.push_back(trace);
+}
+
+std::vector<std::string> TakeTraces() {
+	std::lock_guard<std::mutex> guard(calls_lock);
+	auto out = traces;
+	traces.clear();
+	return out;
+}
+
 //! The calls heard, for a message
 std::string Joined(const std::vector<std::string> &calls_heard) {
 	std::string out;
@@ -84,6 +100,12 @@ unique_ptr<FunctionData> ServiceBind(ClientContext &context, TableFunctionBindIn
 	acl::AclSessionView view;
 	if (connection && connection->Current(view)) {
 		call += " as session " + view.session_id;
+	}
+	acl::AclStatementTrace trace;
+	if (connection && connection->CurrentTrace(trace)) {
+		RecordTrace(trace.traceparent + "|" + trace.correlation_id + "|" + (trace.minted ? "minted" : "given"));
+	} else {
+		RecordTrace("none");
 	}
 	Record(call);
 	if (!input.inputs.empty() && input.inputs[0].ToString() == "missing") {
@@ -280,6 +302,46 @@ int main(int argc, char *argv[]) {
 			Check(One(con, "SELECT acl_user_sign_in('carol', 'c-pass-2') LIKE 'acl1.%'") == "true", "carol signs in");
 			Exec(con, "ACL ADMIN DROP USER carol");
 			Check(TakeCalls().empty(), "a drop grants nothing (the service drops the secret's grants with it)");
+			Exec(con, "SET GLOBAL acl_nodes_principal = ''");
+		});
+
+		Scenario("the node's write for a statement carries the statement's trace to the service (spec 204)", [&] {
+			if (One(con, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'acl_flight_serve'") == "0") {
+				std::cout << "  skip: native users need a build with the doors\n";
+				return;
+			}
+			Exec(con, "SET GLOBAL acl_nodes_principal = 'group:acl-nodes'");
+			TakeCalls();
+			TakeTraces();
+			// the caller's trace: the grant the node runs as itself, on its own connection, carries it
+			const std::string parent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+			Exec(con, "ACL ADMIN TRACE 'req-7' PARENT '" + parent + "' CREATE USER erin PASSWORD 'e-pass' IN corp");
+			auto seen = TakeTraces();
+			Check(seen == std::vector<std::string> {parent + "|req-7|given"},
+			      "the grant carries the caller's trace: " + Joined(seen));
+			TakeCalls();
+			// no trace sent: acl mints one, marks it, and the service sees the same trace the statement's event carries
+			Exec(con, "ACL ADMIN CREATE USER fay PASSWORD 'f-pass' IN corp");
+			seen = TakeTraces();
+			Check(seen.size() == 1 && seen[0].size() > 58 && seen[0].substr(0, 3) == "00-" &&
+			          seen[0].substr(52, 4) == "-00|" && seen[0].substr(seen[0].size() - 7) == "|minted",
+			      "a minted, unsampled trace: " + Joined(seen));
+			auto minted = seen.empty() ? std::string() : seen[0].substr(0, 55);
+			Check(One(con, "SELECT count(*) FROM acl_audit_events() WHERE kind = 'admin' AND trace_minted AND "
+			               "traceparent = '" +
+			                   minted + "'") != "0",
+			      "the statement's event carries the trace the service saw: " + minted);
+			TakeCalls();
+			// the node's own work for nobody's statement carries none, and no statement's trace outlives it
+			Check(One(con, "SELECT ok FROM corp.main.whoami()") == "true", "a direct call of the operator's");
+			seen = TakeTraces();
+			Check(seen == std::vector<std::string> {"none"},
+			      "nothing published outside a decided statement: " + Joined(seen));
+			TakeCalls();
+			Exec(con, "ACL ADMIN DROP USER erin");
+			Exec(con, "ACL ADMIN DROP USER fay");
+			TakeCalls();
+			TakeTraces();
 			Exec(con, "SET GLOBAL acl_nodes_principal = ''");
 		});
 

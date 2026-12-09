@@ -57,7 +57,12 @@ script refused the session, or failed under `CONTINUE` - spec 181), `source_erro
   `acl_traceparent` on its connection first), and on a door's bound connection the door's call
   context - a Flight client's `x-correlation-id` and `traceparent` headers, else what the client set on
   its session (`SetSessionOptions`, a quack client's `SET` - spec 068's allowlist), else the session's
-  record (spec 200). Every event of that statement carries both.
+  record (spec 200). Every event of that statement carries both. A statement whose caller sent no
+  `traceparent` gets one the node makes (random ids, flags `00`, not sampled), marked `trace_minted` on its
+  events (spec 204). The statement's trace goes on with the work it causes: tresor sends it to its service
+  as the `traceparent` header, also for what the node writes as itself (a native user and its grant), so
+  acl's event and the secrets service's audit carry one `trace_id`. A minted trace makes no span of its own
+  in acl-otel's `linked` mode.
 - **Node identity** - `acl_node_id` (default `<hostname>:<pid>`) is on every event and metric row, so
   a fleet's streams merge without ambiguity. Nodes never share audit state; a central view is the
   collector's job (spec 069, "In a fleet"). The routing name a front reads, `acl_node_label`, is a

@@ -1,6 +1,6 @@
 # Spec 204: one trace from a statement to the secrets service - the statement's trace on its connection
 
-- **Status**: accepted (the owner, 2026-12-09: option A - acl mints a trace a statement lacks)
+- **Status**: accepted (the owner, 2026-12-09: option A - acl mints a trace a statement lacks); acl's side implemented
 - **Date**: 2026-12-09
 - **Author**: the owner (2026-12-09, reviewing the stand: "an OTel trace to follow the chain" - who created a native
   user and how it reached tresor) and the agent
@@ -142,6 +142,29 @@ audit as `correlation_id`, beside `trace_id` (a protocol change in tresor and a 
   incoming `trace_id`.
 - Stand: `CREATE USER` from DBeaver. acl's `admin` event, tresor's `write` / `grant` events and tresor-server's audit
   show one `trace_id`.
+
+## As built (acl, 2026-12-09)
+
+- duckdb-ext-common pinned to v0.18.0 (its spec 021: ACLC 3, ACLA 4).
+- **Minting**: `MintTraceWhenMissing` (acl_parser_override.cpp) runs where a decision takes its trace, on both the
+  prefix path and the bound path. A missing `traceparent` becomes `MintTraceparent()` (acl_session_hooks.cpp:
+  `00-<32 hex>-<16 hex>-00`, lowercase, ids from `MintRandomHex`, never all zeros), and `trace_minted` is set on the
+  batch's proto, so every event of the statement and its note carry both.
+- **Publishing**: `AclProfileState::QueryBegin` publishes `AclStatementTrace` for every statement with a note
+  (`PublishStatementTrace`) and withdraws what it published at the next QueryBegin and at QueryEnd
+  (`published_trace` beside `published_session`; `Withdraw()` takes both). A caller's `traceparent` that is not
+  well formed (`WellFormedTraceparent`) is published as none. Its event keeps it as given (spec 069's bound).
+- **Carrying**: `StatementTraceScope` publishes the caller's trace on acl's own connection and withdraws it when the
+  scope ends. `WriteNativeUser` and `DropNativeUser` take the calling statement's trace (`CallerTrace` in the four
+  user scalars), so the secret's write and `grant_secret` carry it. That connection's own QueryBegin withdraws only
+  what it published itself.
+- **Seeing it**: `acl_audit_events()` and `platform.audit_events` have a `trace_minted` column; the JSON line carries
+  `"trace_minted": true` when set. Documented in website/docs/observability.md and platform-catalog.md.
+- **Test**: `test_acl_secrets.cpp`, against the fake service, which records the trace each call sees.
+  - The caller's `TRACE` / `PARENT` reach the grant.
+  - With no trace sent, a minted, unsampled one does, and it equals the `traceparent` of the statement's event marked
+    `trace_minted`.
+  - An operator's direct call sees none.
 
 ## Alternatives considered
 

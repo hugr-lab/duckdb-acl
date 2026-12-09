@@ -477,25 +477,10 @@ vector<PlatformView> BuildViews() {
 	     "why lineage is or is not sent (spec 112)"},
 	    {"audit_events",
 	     PV::NODE,
-	     {{"ts", TSZ},
-	      {"seq", I},
-	      {"kind", V},
-	      {"level", V},
-	      {"door", V},
-	      {"session", V},
-	      {"subject", V},
-	      {"issuer", V},
-	      {"roles", LV},
-	      {"statement", V},
-	      {"objects", OBJECTS},
-	      {"verdict", V},
-	      {"reason_code", V},
-	      {"reason", V},
-	      {"correlation_id", V},
-	      {"traceparent", V},
-	      {"rows", I},
-	      {"duration_us", I},
-	      {"detail", V}},
+	     {{"ts", TSZ},          {"seq", I},          {"kind", V},        {"level", V},       {"door", V},
+	      {"session", V},       {"subject", V},      {"issuer", V},      {"roles", LV},      {"statement", V},
+	      {"objects", OBJECTS}, {"verdict", V},      {"reason_code", V}, {"reason", V},      {"correlation_id", V},
+	      {"traceparent", V},   {"trace_minted", B}, {"rows", I},        {"duration_us", I}, {"detail", V}},
 	     "the node's recent audit events - its ring (spec 069; the history is the sinks')"},
 	};
 }
@@ -2871,7 +2856,7 @@ string FunctionBody(const string &view) {
 	if (view == "audit_events") {
 		return "SELECT \"ts\", \"seq\", \"kind\", \"level\", \"door\", \"session\", \"subject\", \"issuer\","
 		       " \"roles\", \"statement\", \"objects\", \"verdict\", \"reason_code\", \"reason\", \"correlation_id\","
-		       " \"traceparent\", \"rows\", \"duration_us\", \"detail\" FROM acl_audit_events()";
+		       " \"traceparent\", \"trace_minted\", \"rows\", \"duration_us\", \"detail\" FROM acl_audit_events()";
 	}
 	if (view == "drain") {
 		return "SELECT acl_drain_status() = 'draining' AS \"draining\", acl_session_count() AS \"sessions\"";

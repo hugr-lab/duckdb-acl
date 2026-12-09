@@ -777,6 +777,9 @@ string AuditEventJson(const AuditEvent &event) {
 	field("reason", event.reason);
 	field("correlation_id", event.correlation_id);
 	field("traceparent", event.traceparent);
+	if (event.trace_minted) {
+		field("trace_minted", "true", false); // spec 204: acl made the traceparent - the caller sent none
+	}
 	field("rewrite_us", std::to_string(event.rewrite_us), false);
 	field("rows", std::to_string(event.rows), false);
 	field("duration_us", std::to_string(event.duration_us), false);
@@ -864,6 +867,7 @@ unique_ptr<FunctionData> AuditEventsBind(ClientContext &, TableFunctionBindInput
 	column("reason", LogicalType::VARCHAR);
 	column("correlation_id", LogicalType::VARCHAR);
 	column("traceparent", LogicalType::VARCHAR);
+	column("trace_minted", LogicalType::BOOLEAN); // spec 204
 	column("rewrite_us", LogicalType::INTEGER);
 	column("rows", LogicalType::BIGINT);
 	column("duration_us", LogicalType::BIGINT);
@@ -934,6 +938,7 @@ void AuditEventsScan(ClientContext &, TableFunctionInput &data, DataChunk &outpu
 		output.data[col++].SetValue(count, NullableVarchar(event.reason));
 		output.data[col++].SetValue(count, NullableVarchar(event.correlation_id));
 		output.data[col++].SetValue(count, NullableVarchar(event.traceparent));
+		output.data[col++].SetValue(count, Value::BOOLEAN(event.trace_minted));
 		output.data[col++].SetValue(count, event.rewrite_us < 0
 		                                       ? Value(LogicalType::INTEGER)
 		                                       : Value::INTEGER(NumericCast<int32_t>(event.rewrite_us)));
