@@ -298,6 +298,16 @@ private:
 inline string KeyFoldSql(const string &expr) {
 	return "system.main.acl_key_fold(" + expr + ")";
 }
+//! KeyFoldSql in C++: the ASCII letters A-Z to a-z, every other byte as it is (acl_key_fold's rule)
+inline string KeyFold(const string &key) {
+	string out = key;
+	for (auto &c : out) {
+		if (c >= 'A' && c <= 'Z') {
+			c = static_cast<char>(c - 'A' + 'a');
+		}
+	}
+	return out;
+}
 //! Two key expressions name the same thing (case-insensitively, as duckdb's catalog compares)
 inline string KeyEqSql(const string &a, const string &b) {
 	return KeyFoldSql(a) + " = " + KeyFoldSql(b);

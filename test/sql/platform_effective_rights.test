@@ -450,8 +450,15 @@ ACL ADMIN GRANT TABLE c."T.x" TO ROLE w COLUMNS (* EXCLUDE (sku));
 ----
 <REGEX>:.*the grant's COLUMNS leaves no column of .*T\.x.*
 
+# the operator's own rows are read when the version moves: checked at every statement here
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
 statement ok
 INSERT INTO store.acl.role_object_caps ("role", "vcat", "vname", "caps", "rls", "columns") VALUES ('w', 'c', '"T.x"', NULL, '', '* EXCLUDE (sku)');
+
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
 
 query TT
 ACL ROLE "pol" SELECT columns, masks FROM platform.effective_rights('w', 'c', '"T.x"');

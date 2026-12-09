@@ -535,6 +535,9 @@ AT (TIMESTAMP => TIMESTAMPTZ '2026-06-30 00:00:00.000000+00')
 statement ok
 UPDATE store.acl.role_object_caps SET versions = 'AT (VERSION => (SELECT 2))' WHERE role = 'old';
 
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
+
 statement error
 ACL ROLE "old" SELECT * FROM t;
 ----

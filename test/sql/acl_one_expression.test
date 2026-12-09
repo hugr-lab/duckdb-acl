@@ -210,9 +210,16 @@ spec 148
 statement ok
 ACL ADMIN ADD SCALAR c.s2 MACRO 'upper(acl_arg(1))';
 
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
 # a row stored past the check (the operator's own SQL into the policy tables) is reported, never run by the probes
 statement ok
 UPDATE store.acl.role_object_caps SET "rls" = 'id > 0 FROM range(3) j' WHERE "role" = 'r' AND "vname" = 't';
+
+# the operator's own write is adopted as any write is: by the policy version
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
 
 query I
 SELECT count(*) > 0 FROM acl_check_catalog('c') WHERE detail LIKE '%spec 148%';
@@ -228,6 +235,10 @@ spec 148
 # spec 158: a stored MASK is re-read by duckdb's parser at every read - one that does not read is reported and refuses
 statement ok
 UPDATE store.acl.role_object_caps SET "rls" = '', "masks" = 'note AS j AS m FROM range(3) j' WHERE "role" = 'r' AND "vname" = 't';
+
+# the operator's own write is adopted as any write is: by the policy version
+statement ok
+UPDATE store.acl.meta SET "value" = (CAST("value" AS BIGINT) + 1)::VARCHAR WHERE "key" = 'policy_version';
 
 query I
 SELECT count(*) FROM acl_check_catalog('c') WHERE problem = 'columns_unreadable' AND object = 't';

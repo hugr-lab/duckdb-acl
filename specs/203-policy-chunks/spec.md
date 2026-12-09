@@ -1,6 +1,6 @@
 # Spec 203: a role set resolved from cached policy chunks, and acl's memory in the pool, measured
 
-- **Status**: accepted (the owner, 2026-12-08); phase 1 implemented
+- **Status**: accepted (the owner, 2026-12-08); phases 1 and 2 implemented
 - **Date**: 2026-12-08
 - **Author**: hugr lab (the owner, 2026-12-08: "keep them as duckdb chunks (tables) in the cache, already built, so
   they can be selected directly with duckdb's vectorized operations; the memory for 2,000 roles is acceptable, but it
@@ -140,11 +140,156 @@ Then the SQL path goes.
   temporary blocks of the resolver's SQL until the buffer pool purges them. Phase 2 runs no SQL per role set, so they
   go with it.
 
+## Phase 2, built (2026-12-09)
+
+What the resolver's SQL computes today was mapped line by line (`LookupRelation`, `LookupSchemaAlias`,
+`ResolveFunction`, `ApplyGrantVersions`, `ReadWriteValueRows`, and the small reads on `ResolveTable`'s path); phase 2
+answers the same rows from chunks, in C++, and hands them to the same assembly.
+
+### The chunks
+
+Each kept as the rows its query answered - duckdb `Value`s, NULLs and types as the SQL gave them
+(`acl_policy_chunks.hpp`: `RoleChunk`, `NameIndex`, `ObjectChunk`, `FunctionChunk`) - in an `ObjectCache` entry whose
+weight is their bytes (`ValueBytes`, a list's and a struct's children counted) plus the index: reserved in the pool
+through the object cache, evicted by it; keyed by the epoch; built the first time it is needed (the missing roles of a
+set together), never ahead. A role set reads a handful of rows by key, never a scan, so
+the rows are kept as values rather than as a `ColumnDataCollection`. The values the SQL computes from a row are computed
+by the chunk's query with the same expressions - `nullif(trim(caps), '')` for the object and schema terms,
+`struct_pack(c := columns, m := masks)`, the lists of columns, type facts (ordered here) and write values - so C++ never
+re-implements SQL's `trim` or a list's shape.
+
+**One version's rows, never two.** The old resolver read the grants and the object in one statement - one snapshot. A
+chunk's tables are read in ONE transaction with `meta.policy_version`, read before and after them (`ReadSnapshot` on
+`InSnapshot`: a revoke or a drop deletes rows of several tables in one commit; a store whose transaction is no
+snapshot - READ COMMITTED, SQL Server's default - shows a write in between as a moved version, every writer bumping it
+in its own transaction), and a chunk is kept and used only when that is the version the node adopted (`Adopted`: the
+epoch and the version, read together, once a resolution; an unread version, -1, never matches). What the chunks do not
+answer is read by SQL in ONE snapshot (`InSnapshot`: every `Query` of the thread on one transaction): the relation
+again when the snapshot is not the chunks' version (the store moved past it), the schema alias reading (still SQL), and
+then the versions and the write values of what it found - so a relation the adopted version's chunks do not show is
+never answered by an alias reading a newer grant (the raw table under it, without the object's own policy). So every chunk of an epoch is that epoch's version, and a resolution combines one epoch's
+only - a role's grants read after an object was dropped never meet the object read before it (its grants gone, the
+object in full). The versions and the write values are read from the same role and object chunks the rows were made
+from (`PolicyRows::roles`, `::objects`); a chunk's key length-prefixes the catalog (`ChunkKey`), so no character of a
+name makes two keys one.
+
+
+| chunk | key | rows | built when |
+|---|---|---|---|
+| a role | role (exact) | every grant of the role: its `role_catalogs` rows (vcat, is_main, caps, rls, columns, rls_checked, versions), its `role_schemas` rows (vcat, schema_path, caps - blank caps kept: they still win the longest prefix) and its `role_object_caps` rows (vcat, vname, caps, rls, columns, masks, rls_checked, versions) | a principal holding the role is first resolved on this node |
+| the names | - | the (vcat, vname, kind) of every relation and function, indexed by the folded name | the first resolution of the version |
+| an object | (vcat, vname) exact | its `relations` row, `relation_columns` (pos order), `relation_types`, `relation_write_values` (verb, pos order) - no role | the object is first resolved |
+| a function | (vcat, vname, kind) | its `functions` row | the function is first resolved |
+
+Everything a role holds is the role's chunk, and nothing in an object's chunk depends on a role: a role that never
+reaches the node (its resource group places it elsewhere) costs nothing, and no product of objects and roles is ever
+built. The catalog-wide answers other paths read from the same rows (`unique_main`, the MAIN catalog,
+`ManageCatalogs`, `PrincipalMainCap`) come from the roles' chunks too (phase 3 moves those readers).
+
+### The variants, measured
+
+On the bench's catalog (20,000 relations, 1,000 roles, 10,000 object grants; the duckdb CLI, wall time with its own
+printing):
+
+| | a query | how often |
+|---|---|---|
+| today: the resolver's SQL, the role set inlined | 6.6 ms | every new role set x object (14 ms a statement with the versions' and write values' reads and the assembly) |
+| the same SQL for every role, kept | 6.7 ms, ~1,000 rows / ~226 KB an object | once an object - 1.8 GB over 8,000 objects; roles that never come to the node included |
+| a role's chunk | 0.5 ms | once a role |
+| an object's chunk (exact key) | 3 ms | once an object |
+| the names | 7 ms (20,000 names) | once a version |
+
+A new role set whose roles and objects were seen before runs no SQL.
+
+### A role set answered
+
+For a written name (`SplitHeadKey`: head, rest; `unqualified` = rest after `main.`), from the name chunk the
+candidates; for each candidate and each role of the set in byte order whose chunk holds the candidate's catalog (`g`):
+
+- the qualified reading (folded vcat = head, folded vname = rest) is prio 1; the MAIN reading - this ROW's `is_main`
+  and the set's `unique_main` (over every catalog the set holds), folded vname = unqualified - prio 2;
+- caps = `coalesce(nullif(sqltrim(oc.caps), ''), <schema caps>, g.caps)` - `oc` the role's object grant on the
+  candidate (exact vcat and vname), `sqltrim` SQL's `trim` (Unicode space separators only, not `\t` / `\n`), the
+  catalog term untrimmed; schema caps = the role's schema row of the catalog with the LONGEST path the name lies under
+  (folded prefix), its own caps `nullif(sqltrim(...), '')` - a blank longest row gives NULL, never a shorter row's
+  caps;
+- the six policy columns as `GrantPolicyExprs` gives them (`oc` absent: the struct of two NULLs, so `ReadColumns("",
+  "")` runs - all columns, no mask);
+- the rows ordered by prio, then role (bytes) - the order the assembly's union, masks and error texts follow.
+
+The rows go to the existing assembly unchanged (the ambiguity check first and never cached; caps over every winning
+row, the policy over the rows holding the capability - `select` for a function; `ApplyGrantPolicy`;
+`NoteUnionWidens` on a miss only), then the versions (the object's versions if non-NULL - `''` counts -, else the
+catalog's, else `''`; the object's row matched FOLDED, as today) and the write values (folded, verb then pos) - from
+the same chunks. The schema alias reading (`LookupSchemaAlias`: an open-ended tail) keeps its SQL in phase 2 and moves
+in phase 3, with `path_case` chosen by `vcat == head` as today.
+
+Function mode (spec 008) keeps its SQL: its slots are callbacks.
+
+### Equivalence
+
+`ACL_RESOLVER_COMPARE=1` (an environment variable read when the backend is made; never a SQL setting) builds the rows
+both ways where they are read - a relation's and a function's rows (`RelationRowsFromSql` / `…FromChunks`,
+`FunctionRowsFromSql` / `…FromChunks`), the versions' rows, the write values' - and compares them before the one
+assembly runs (so no audit runs twice): the run of (prio, role) in order, the rows as a set (the type facts' list as a
+set - the SQL's has no order). A difference is written to stderr (`ACL_RESOLVER_COMPARE mismatch`) and fails the
+statement; rows the chunks made at a version the store has since moved past are no difference (the chunks answer the
+adopted version, the SQL the rows as they are now - the version compared as a number). Each value is compared with its
+type. CI's linux job runs
+`test/sql/*` and the integration scenarios with it and greps the log (a listing or a lineage tag swallows the error).
+Known: the "exact" joins follow duckdb's `default_collation` in SQL and bytes in C++ - the chunks are the rule (roles
+and policy keys compare exactly, spec 116 / 152).
+
+### What it changed beside the resolver
+
+- **An operator's own SQL into the policy tables must bump the version** - in the same transaction, as every writer
+  does: an edit that does not is read piecemeal (what a node read before it stays, what it reads first after it is
+  new) until the version moves. `acl_migrate_catalog` now bumps `policy_version` too (a step may rewrite the rows).
+- **The listing of functions and a call may differ for a moment**: `ResolveFunctions` (a listing's, SQL) reads the
+  store as it is, `ResolveFunction` (a call's, chunks) the adopted version - until the node adopts a write, at most
+  `acl_version_check_interval`.
+
+### Measured
+
+`test/bench/catalog_scale.py`'s memory section, before (phase 1) and after:
+
+| | a statement | RSS at the end | `OBJECT_CACHE` |
+|---|---|---|---|
+| 8,000 distinct tables, 1 role | 9.4 -> 4.9 ms | 2,445 -> 2,457 MiB (`BASE_TABLE` 2,038) | 22 -> 31 MiB |
+| 1,000 distinct role sets, one table | 14.5 -> 2.4 ms | 401 -> 367 MiB | 3 -> 12 MiB |
+| 2,000 distinct role sets, one table | 15.0 -> 1.4 ms | 417 -> 370 MiB | 5 -> 15 MiB |
+
+RSS no longer grows with the role sets (+3 MiB from 1,000 to 2,000, +16 before): what grew was duckdb's bookkeeping of
+the resolver's SQL, outside the pool; what the chunks hold is in it. A chunk read in one transaction (the snapshot
+rule) costs ~0.5 ms more on a new object (4.3 ms without it), nothing measurable on a new role set.
+
+### Its tests
+
+- The suite and the integration scenarios under `ACL_RESOLVER_COMPARE=1` (CI).
+- `acl_policy_chunks.test`: a write read by the next statement (a role's chunk is its version's); a blank object caps
+  is no term; the longest schema grant decides, a blank one too (never a shorter one's caps); the MAIN reading is each
+  role's own, and two MAIN catalogs between the roles give none; an object grant on a function decides the call; two
+  spellings of one name are refused as ambiguous; chunks of two versions are never combined (a role whose object grant
+  narrows an object first comes after another node dropped the object and its grants in one commit, before this node
+  adopted the version: refused, never the object in full); what the chunks do not answer is read in one snapshot (a
+  role granted a catalog by another node reads an object under a live schema alias with the object's own RLS, never the
+  raw table through the alias). It fails when the chunks pick the shortest schema grant, read the MAIN catalog without
+  the row's own `is_main`, keep a chunk of a version the node has not adopted, or read the alias without the relation
+  in the same snapshot (each checked).
+- `acl_one_expression.test`, `platform_effective_rights.test`, `acl_versioned_tables.test`, `acl_two_part_phys.test`
+  write the operator's own rows into the policy tables: each now bumps `policy_version` after them (with the check at
+  every statement) - they had passed only because the role's chunk happened to be read after the rows.
+- The bench's memory section (above).
+- Not built: a C++ test that an untouched object has no chunk and an evicted one is built again - a test binary cannot
+  read the library's object cache (its own layout), and no SQL lists it; the bench's `OBJECT_CACHE` row shows what is
+  held.
+
 ## Enforcement & security
 
-The rows are the same rows: the chunks hold what the queries read, at the same version, and the assembly after them is
-the one that runs today. A version change starts a new epoch, so no chunk built under an older policy is read again; a
-chunk evicted is rebuilt from the catalog, never guessed. A role absent from a chunk holds no grant there, as a row
+The rows are the same rows: the chunks hold what the queries read, each chunk one snapshot of the version the node
+adopted, and the assembly after them is the one that runs today. A chunk of another version is never kept and never
+combined with this one's (the resolution reads by SQL then); a version change starts a new epoch, so no chunk built
+under an older policy is read again; a chunk evicted is rebuilt from the catalog, never guessed. A role absent from a chunk holds no grant there, as a row
 absent from the query. The comparison mode proves it on the whole suite before the SQL path is removed.
 
 ## Testing
@@ -153,9 +298,7 @@ absent from the query. The comparison mode proves it on the whole suite before t
   `duckdb_memory()` by tag and the process's RSS at its end, and the same under a `memory_limit`; targets - a new role
   set's first statement under 2 ms, RSS outside the pool not growing with role sets, RSS under a limit within the
   native process's + a constant.
-- The suite under `ACL_RESOLVER_COMPARE=1` (CI).
-- A C++ test: chunks built lazily (an untouched object has none), evicted under a small `memory_limit` and rebuilt, a
-  policy write starting a new epoch; the floors bounded.
+- The suite under `ACL_RESOLVER_COMPARE=1` (CI) and `acl_policy_chunks.test` (phase 2, above).
 - The TTL: an object's description built again after the TTL (a comment changed in the source is seen then, not
   before); a role set's callable functions see a function an extension added after the TTL; an entry unused for the
   TTL is gone after the sweep; `0` keeps the version as the only bound.
@@ -173,5 +316,7 @@ absent from the query. The comparison mode proves it on the whole suite before t
 
 1. The memory accounting of what exists - the per-role-set maps as `ObjectCache` entries with a weight, the TTL on
    the entries that read the source or the node, the idle sweep - and the bench's memory section. Built.
-2. The chunks and the C++ assembly for `LookupRelation` / `ResolveFunction`, with the comparison mode.
-3. `LookupSchemaAlias` and the small reads; the SQL path removed after a release under the comparison job.
+2. The chunks and the C++ assembly for `LookupRelation` / `ResolveFunction`, their versions and write values, with the
+   comparison mode and its CI job.
+3. `LookupSchemaAlias`, the small reads (known roles, rights, claims, the MAIN catalog, `GrantDecisions`) from the
+   same chunks; the SQL path removed after a release under the comparison job.

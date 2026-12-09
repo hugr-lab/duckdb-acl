@@ -46,6 +46,7 @@ set(EXTENSION_SOURCES
     ${ACL_ROOT}/src/acl_list_items.cpp
     ${ACL_ROOT}/src/acl_policy.cpp
     ${ACL_ROOT}/src/acl_policy_catalog.cpp
+    ${ACL_ROOT}/src/acl_policy_chunks.cpp
     ${ACL_ROOT}/src/acl_catalog_admin.cpp
     ${ACL_ROOT}/src/acl_catalog_maintenance.cpp
     ${ACL_ROOT}/src/acl_sql_text.cpp
