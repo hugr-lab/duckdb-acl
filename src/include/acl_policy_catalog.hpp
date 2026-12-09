@@ -705,6 +705,11 @@ struct CatalogBackend {
 	                                             const char *function_kind);
 	//! a driver's live schema aliases (its `schema_aliases` callback over the principal's catalogs)
 	vector<NameIndex::Alias> DriverAliases(const Principal &principal);
+	//! spec 205 step 4: the relations a listing shows (`acl_principal_relations`) - per visible object in `scope`, the
+	//! distinct (catalog list, object column test) pairs of the rows that read (else of every visible row), with
+	//! whether some row reads / inserts: (vcat, vname, reads, inserts, cat_columns, obj_columns). At `version` - the
+	//! one the listing was built at - or refused
+	vector<vector<Value>> ListingRelationRows(const vector<string> &roles, const ListingScope &scope, int64_t version);
 	//! the role set's chunks, one version's (ChunkRows' rule); `version` the one they were read at
 	void RoleSetChunks(const Principal &principal, vector<shared_ptr<const RoleChunk>> &out, int64_t &version);
 	//! ACL_RESOLVER_COMPARE for a catalog-level read: its answer by SQL and from the chunks, as text

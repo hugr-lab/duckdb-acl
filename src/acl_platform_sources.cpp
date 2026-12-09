@@ -784,6 +784,61 @@ bool SourceGranted(const vector<string> &sources, const vector<string> &parts, b
 	return false;
 }
 
+//! acl_principal_relations(roles, catalogs, schemas, tables, version) (spec 205 step 4): what a listing shows of the
+//! relations for a principal's roles - written into a listing's SQL by MetadataListingSql, never by a principal
+//! (acl_* is the never set): PolicyStore::ListingRelations' rows
+struct PrincipalRelationsBind : TableFunctionData {
+	shared_ptr<PolicyStore> store;
+	vector<string> roles;
+	ListingScope scope;
+	int64_t version = -1;
+};
+
+struct PrincipalRelationsInfo : TableFunctionInfo {
+	explicit PrincipalRelationsInfo(shared_ptr<PolicyStore> store_p) : store(std::move(store_p)) {
+	}
+	shared_ptr<PolicyStore> store;
+};
+
+unique_ptr<FunctionData> PrincipalRelationsBindFn(ClientContext &, TableFunctionBindInput &input,
+                                                  vector<LogicalType> &types, vector<Identifier> &names) {
+	auto bind = make_uniq<PrincipalRelationsBind>();
+	bind->store = input.info->Cast<PrincipalRelationsInfo>().store;
+	auto strings = [&](idx_t at) {
+		vector<string> out;
+		if (input.inputs.size() > at && !input.inputs[at].IsNull()) {
+			for (auto &value : ListValue::GetChildren(input.inputs[at])) {
+				if (!value.IsNull()) {
+					out.push_back(value.ToString());
+				}
+			}
+		}
+		return out;
+	};
+	bind->roles = strings(0);
+	bind->scope.catalogs = strings(1);
+	bind->scope.schemas = strings(2);
+	bind->scope.tables = strings(3);
+	bind->version = input.inputs.size() > 4 && !input.inputs[4].IsNull() ? input.inputs[4].GetValue<int64_t>() : -1;
+	for (auto &column : vector<std::pair<const char *, LogicalType>> {{"vcat", LogicalType::VARCHAR},
+	                                                                  {"vname", LogicalType::VARCHAR},
+	                                                                  {"reads", LogicalType::BOOLEAN},
+	                                                                  {"inserts", LogicalType::BOOLEAN},
+	                                                                  {"cat_columns", LogicalType::VARCHAR},
+	                                                                  {"obj_columns", LogicalType::VARCHAR}}) {
+		names.push_back(Identifier(column.first));
+		types.push_back(column.second);
+	}
+	return std::move(bind);
+}
+
+unique_ptr<GlobalTableFunctionState> PrincipalRelationsInit(ClientContext &, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<PrincipalRelationsBind>();
+	auto state = make_uniq<SourcesState>();
+	state->rows = bind.store->ListingRelations(bind.roles, bind.scope, bind.version);
+	return std::move(state);
+}
+
 void RegisterAclPlatformSources(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {
 	for (auto columns : {false, true}) {
 		auto name = string(columns ? "acl_platform_attached_columns" : "acl_platform_attached");
@@ -805,6 +860,13 @@ void RegisterAclPlatformSources(ExtensionLoader &loader, const shared_ptr<Policy
 		                       PhysicalInit);
 		physical.function_info = make_shared_ptr<PhysicalInfo>(store, kind);
 		loader.RegisterFunction(physical);
+	}
+	{
+		auto list = LogicalType::LIST(LogicalType::VARCHAR);
+		TableFunction relations(Identifier("acl_principal_relations"), {list, list, list, list, LogicalType::BIGINT},
+		                        SourcesScan, PrincipalRelationsBindFn, PrincipalRelationsInit);
+		relations.function_info = make_shared_ptr<PrincipalRelationsInfo>(store);
+		loader.RegisterFunction(relations);
 	}
 	for (auto grant : {true, false}) {
 		auto name = grant ? "acl_grant_source" : "acl_revoke_source";

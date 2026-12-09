@@ -37,6 +37,46 @@ string Text(const Value &value) {
 	return value.IsNull() ? string() : value.ToString();
 }
 
+//! SQL's trim: the Unicode space separators (Zs) at both ends - not C++'s whitespace (a tab stays, NBSP goes)
+string SqlTrim(const string &text) {
+	auto space_at = [&](idx_t at, bool backward) -> idx_t { // the length of a Zs code point there, else 0
+		static const vector<string> spaces = {" ",           "\xc2\xa0", "\xe1\x9a\x80", "\xe2\x80\xaf", "\xe2\x81\x9f",
+		                                      "\xe3\x80\x80"};
+		for (auto &space : spaces) {
+			if (backward ? (at >= space.size() && text.compare(at - space.size(), space.size(), space) == 0)
+			             : text.compare(at, space.size(), space) == 0) {
+				return space.size();
+			}
+		}
+		// U+2000..U+200A: e2 80 80..8a
+		if (backward ? (at >= 3 && static_cast<uint8_t>(text[at - 3]) == 0xe2 &&
+		                static_cast<uint8_t>(text[at - 2]) == 0x80 && static_cast<uint8_t>(text[at - 1]) <= 0x8a &&
+		                static_cast<uint8_t>(text[at - 1]) >= 0x80)
+		             : (at + 3 <= text.size() && static_cast<uint8_t>(text[at]) == 0xe2 &&
+		                static_cast<uint8_t>(text[at + 1]) == 0x80 && static_cast<uint8_t>(text[at + 2]) >= 0x80 &&
+		                static_cast<uint8_t>(text[at + 2]) <= 0x8a)) {
+			return 3;
+		}
+		return 0;
+	};
+	idx_t begin = 0, end = text.size();
+	while (begin < end) {
+		auto length = space_at(begin, false);
+		if (!length) {
+			break;
+		}
+		begin += length;
+	}
+	while (end > begin) {
+		auto length = space_at(end, true);
+		if (!length) {
+			break;
+		}
+		end -= length;
+	}
+	return text.substr(begin, end - begin);
+}
+
 //! KeyPrefixSql in C++: `key` lies strictly under `path` - a byte check equal to the SQL's character one for any
 //! valid UTF-8, since the fold changes only ASCII letters
 bool KeyUnder(const string &key, const string &path) {
@@ -972,6 +1012,197 @@ PolicyRows CatalogBackend::GrantVersionRowsFromChunks(const PolicyRows &resolved
 			}
 			if (!matched) {
 				out.rows.push_back({Value(role), Value(LogicalType::VARCHAR), grant.versions});
+			}
+		}
+	}
+	return out;
+}
+
+vector<vector<Value>> CatalogBackend::ListingRelationRows(const vector<string> &principal_roles,
+                                                          const ListingScope &listing, int64_t version) {
+	// spec 205 step 4: what a listing shows of the relations - which the principal's roles see, whether one reads or
+	// writes, and the column lists that narrow its columns - by the resolver's rule over the chunks of the version the
+	// listing was built at: only the objects in the query's scope, only the principal's roles (never the policy's)
+	auto scope = AdoptedScope();
+	auto stale = [&]() {
+		NoteDenyReason(Reason::SOURCE_ERROR);
+		return BinderException("acl: the policy changed while the listing was built - run it again");
+	};
+	if (scope.version != version) {
+		throw stale();
+	}
+	auto roles = SortedRoles(principal_roles);
+	auto chunks = RoleChunks(roles, scope);
+	std::set<string> held;
+	for (auto &chunk : chunks) {
+		for (auto &grant : chunk->catalogs) {
+			held.insert(grant.vcat);
+		}
+	}
+	vector<vector<Value>> out;
+	if (held.empty()) {
+		return out;
+	}
+	auto names = Names(scope);
+	if (!scope.consistent) {
+		throw stale();
+	}
+	// the scope as the listing's SQL reads it: a catalog and a table as one part (quoted when it must be), a schema as
+	// shown - here with its descendants too, so a schema that exists only above a nested one stays listed
+	auto folded = [](const vector<string> &values, bool schema) {
+		std::set<string> out;
+		for (auto &value : values) {
+			out.insert(KeyFold(schema ? NamePath::FromDisplay(value) : NamePath::QuotePart(value)));
+		}
+		return out;
+	};
+	auto catalogs = folded(listing.catalogs, false);
+	auto schemas = folded(listing.schemas, true);
+	auto tables = folded(listing.tables, false);
+	auto in_scope = [&](const string &vcat, const string &vname) {
+		if (!catalogs.empty() && !catalogs.count(KeyFold(vcat))) {
+			return false;
+		}
+		if (schemas.empty() && tables.empty()) {
+			return true;
+		}
+		string parent, leaf;
+		if (!NamePath::SplitLeaf(vname, parent, leaf)) {
+			return true; // a name that is no key narrows nothing (the listing's own filter decides)
+		}
+		if (!tables.empty() && !tables.count(KeyFold(NamePath::QuotePart(leaf)))) { // the leaf as a key part
+			return false;
+		}
+		if (!schemas.empty()) {
+			auto schema = KeyFold(parent.empty() ? string("main") : parent);
+			bool under = schemas.count(schema) > 0;
+			for (auto &asked : schemas) {
+				under = under || (schema.size() > asked.size() && schema[asked.size()] == '.' &&
+				                  schema.compare(0, asked.size(), asked) == 0);
+			}
+			if (!under) {
+				return false;
+			}
+		}
+		return true;
+	};
+	// a caps text judged once: shown unless it is the explicit nothing '{}' (spec 012 - a grant holding no capability
+	// true still shows the object: spec 035 / 136), its capabilities by EffectiveCaps (the resolver's). Keyed by the
+	// text itself (no copy to look one up): a listing judges objects x roles, the texts are few
+	struct Judgment {
+		bool shown;
+		bool reads;
+		bool inserts;
+	};
+	std::unordered_map<string, Judgment> judged;
+	Judgment null_caps {true, true, true}; // NULL: every data capability (spec 012)
+	auto judge = [&](const Value &caps) -> const Judgment & {
+		if (caps.IsNull()) {
+			return null_caps;
+		}
+		auto &text = StringValue::Get(caps);
+		auto found = judged.find(text);
+		if (found != judged.end()) {
+			return found->second;
+		}
+		// the listing's `visible`: blank or anything but '{}' - trimmed as SQL's trim does
+		auto trimmed = SqlTrim(text);
+		Judgment judgment {trimmed.empty() || trimmed != "{}", false, false};
+		try {
+			auto effective = EffectiveCaps(caps);
+			judgment.reads = effective.count("select") > 0;
+			judgment.inserts = effective.count("insert") > 0;
+		} catch (std::exception &) { // NOLINT: a caps that does not read holds nothing (the read refuses it)
+		}
+		return judged.emplace(text, judgment).first->second;
+	};
+	auto text_of = [](const Value &value) {
+		return value.IsNull() ? string("\x01") : StringValue::Get(value);
+	};
+	// each role's catalog grants by catalog - looked up once a relation, never scanned
+	vector<std::unordered_map<string, vector<std::reference_wrapper<const RoleChunk::Catalog>>>> grants_of(
+	    roles.size());
+	for (idx_t r = 0; r < roles.size(); r++) {
+		for (auto &grant : chunks[r]->catalogs) {
+			grants_of[r][grant.vcat].push_back(std::cref(grant));
+		}
+	}
+	Value no_columns(LogicalType::VARCHAR);
+	struct Visible {
+		std::reference_wrapper<const Value> cat_columns;
+		std::reference_wrapper<const Value> obj_columns;
+		bool reads;
+	};
+	vector<Visible> rows;
+	for (auto &entry : names->relations) {
+		for (auto &relation : entry.second) {
+			auto &vcat = relation.first;
+			auto &vname = relation.second;
+			if (!held.count(vcat) || !in_scope(vcat, vname)) {
+				continue;
+			}
+			auto object_key = RoleChunk::ObjectKey(vcat, vname); // once a relation
+			rows.clear();
+			bool any_reads = false, any_inserts = false;
+			for (idx_t r = 0; r < roles.size(); r++) {
+				auto held_grants = grants_of[r].find(vcat);
+				if (held_grants == grants_of[r].end()) {
+					continue;
+				}
+				auto &chunk = *chunks[r];
+				// the role's object grant rows on the name (exact), else none
+				vector<optional_ptr<const RoleChunk::Object>> objects;
+				auto range = chunk.objects_by_name.equal_range(object_key);
+				for (auto it = range.first; it != range.second; ++it) {
+					if (chunk.objects[it->second].vname == vname) {
+						objects.push_back(&chunk.objects[it->second]);
+					}
+				}
+				if (objects.empty()) {
+					objects.push_back(nullptr);
+				}
+				// the longest schema grant's caps, read only when an object grant leaves it to them
+				bool schema_read = false;
+				Value schema_caps;
+				for (auto &grant_ref : held_grants->second) {
+					auto &grant = grant_ref.get();
+					for (auto &oc : objects) {
+						bool own = oc && !oc->caps.IsNull();
+						if (!own && !schema_read) {
+							schema_caps = SchemaCaps(chunk, vcat, vname);
+							schema_read = true;
+						}
+						// RowCaps: the object grant's caps, else the longest schema grant's, else the catalog grant's
+						auto &judgment = judge(own ? oc->caps : (schema_caps.IsNull() ? grant.caps : schema_caps));
+						if (!judgment.shown) {
+							continue; // the explicit nothing '{}': not shown (spec 012)
+						}
+						any_reads = any_reads || judgment.reads;
+						any_inserts = any_inserts || judgment.inserts;
+						auto &obj_columns = oc && !oc->ocols.IsNull() && oc->ocols.type().id() == LogicalTypeId::STRUCT
+						                        ? StructValue::GetChildren(oc->ocols)[0]
+						                        : no_columns;
+						rows.push_back(Visible {std::cref(grant.columns), std::cref(obj_columns), judgment.reads});
+					}
+				}
+			}
+			if (rows.empty()) {
+				continue;
+			}
+			// spec 145: the rows that read narrow the listing; none does (write-only) - every visible row's lists
+			std::set<std::pair<string, string>> seen;
+			for (auto &row : rows) {
+				if (any_reads && !row.reads) {
+					continue;
+				}
+				auto &cat_columns = row.cat_columns.get();
+				auto &obj_columns = row.obj_columns.get();
+				if (!seen.insert({text_of(cat_columns), text_of(obj_columns)}).second) {
+					continue;
+				}
+				out.push_back({Value(vcat), Value(vname), Value::BOOLEAN(any_reads), Value::BOOLEAN(any_inserts),
+				               cat_columns.DefaultCastAs(LogicalType::VARCHAR),
+				               obj_columns.DefaultCastAs(LogicalType::VARCHAR)});
 			}
 		}
 	}
