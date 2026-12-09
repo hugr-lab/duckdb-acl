@@ -856,6 +856,55 @@ arrow::Status StatementModeOfCall(const flight::ServerCallContext &context, bool
 	return arrow::Status::OK();
 }
 
+//! spec 206: which account a password sign-in is. `x-acl-sign-in: native` - a user of the node's own, its password
+//! never sent to an IdP; `idp` - an identity provider's account, which the node never judges itself; for that, which
+//! of several password clients by `x-acl-issuer` (the door's name for the issuer, or its URL) and `x-acl-client` (the
+//! client's name). Naming one is an IdP account. None of them: the node's own user first, then the one password client
+//! (specs 064, 192).
+struct SignInAccount {
+	enum class Kind { ANY, NATIVE, IDP };
+	Kind kind = Kind::ANY;
+	string issuer;
+	string client;
+};
+
+arrow::Status SignInAccountOf(const flight::ServerCallContext &context, SignInAccount &account) {
+	for (const auto &header : context.incoming_headers()) {
+		string name(header.first);
+		if (StringUtil::CIEquals(name, "x-acl-sign-in")) {
+			auto value = StringUtil::Lower(string(header.second));
+			if (value == "native") {
+				account.kind = SignInAccount::Kind::NATIVE;
+			} else if (value == "idp") {
+				account.kind = SignInAccount::Kind::IDP;
+			} else {
+				return arrow::Status::Invalid("acl: x-acl-sign-in is native or idp");
+			}
+		} else if (StringUtil::CIEquals(name, "x-acl-issuer")) {
+			account.issuer = string(header.second);
+		} else if (StringUtil::CIEquals(name, "x-acl-client")) {
+			account.client = string(header.second);
+		}
+	}
+	if (!account.issuer.empty() || !account.client.empty()) {
+		if (account.kind == SignInAccount::Kind::NATIVE) {
+			return arrow::Status::Invalid(
+			    "acl: x-acl-issuer and x-acl-client name an identity provider's account, not a user of the node's own");
+		}
+		account.kind = SignInAccount::Kind::IDP;
+	}
+	return arrow::Status::OK();
+}
+
+//! spec 206: whether an issuer is the one a client named - the door's name for it in any case, or its URL with or
+//! without the trailing slash
+bool NamesIssuer(const string &named, const PolicyStore::DoorIssuer &issuer) {
+	auto bare = [](const string &url) {
+		return StringUtil::EndsWith(url, "/") ? url.substr(0, url.size() - 1) : url;
+	};
+	return StringUtil::CIEquals(named, issuer.name) || bare(named) == bare(issuer.url);
+}
+
 string TokenFromHeaders(const flight::ServerCallContext &context) {
 	for (const auto &header : context.incoming_headers()) {
 		if (!StringUtil::CIEquals(string(header.first), AUTH_HEADER)) {
@@ -1159,6 +1208,12 @@ public:
 			                               "acl: the password handshake needs a TLS door "
 			                               "(acl_flight_serve with a certificate) - refused over cleartext");
 		}
+		SignInAccount account;
+		auto named = SignInAccountOf(context, account);
+		if (!named.ok()) {
+			state->store->AuditDoor("flight", "handshake", false, "principal", named.message());
+			return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated, named.message());
+		}
 		// Every store read below goes to the policy source, and a source fails by throwing a message
 		// that can name a DSN or a catalog (spec 040 addendum). This handshake answers a caller who has
 		// not authenticated yet - by construction, it is how they try to - so the text stays in the
@@ -1167,24 +1222,39 @@ public:
 			// spec 095: the ONE client of the node that runs the password flow. A user's password goes to
 			// exactly one IdP - never tried at one customer's IdP after another's (a password client per
 			// IdP would hand B's users' passwords to A's token endpoint) - so several are refused, and the
-			// door says which; a driver that names its IdP is the follow-up. Its client secret, if any,
-			// is read from the secrets service for this call only.
+			// door says which, unless the client names one (spec 206: x-acl-issuer / x-acl-client). Its
+			// client secret, if any, is read from the secrets service for this call only.
 			struct Candidate {
 				string url;
 				PolicyStore::DoorClient client;
 			};
 			vector<Candidate> candidates;
-			for (auto &issuer : state->store->DoorIssuers(true)) {
-				for (auto &client : issuer.clients) {
-					if (!client.client_id.empty() &&
-					    std::find(client.flows.begin(), client.flows.end(), "password") != client.flows.end()) {
-						candidates.push_back({issuer.url, client});
+			if (account.kind != SignInAccount::Kind::NATIVE) {
+				for (auto &issuer : state->store->DoorIssuers(true)) {
+					if (!account.issuer.empty() && !NamesIssuer(account.issuer, issuer)) {
+						continue;
+					}
+					for (auto &client : issuer.clients) {
+						if (!account.client.empty() && !StringUtil::CIEquals(account.client, client.name)) {
+							continue;
+						}
+						if (!client.client_id.empty() &&
+						    std::find(client.flows.begin(), client.flows.end(), "password") != client.flows.end()) {
+							candidates.push_back({issuer.url, client});
+						}
 					}
 				}
 			}
 			// spec 192: a native user of that login is the node's to judge - the password never leaves it, a wrong one
-			// never goes on to an IdP. An unknown login goes on to the IdP's password client when there is one
-			auto native = state->store->NativeSignIn(user, password, "flight", !candidates.empty());
+			// never goes on to an IdP. An unknown login goes on to the IdP's password client when there is one. Spec
+			// 206: a sign-in that names a native user never goes on (an unknown login is a wrong password, in its
+			// time); one that names an IdP account is never judged here
+			PolicyStore::SignInResult native;
+			native.outcome = "unknown";
+			if (account.kind != SignInAccount::Kind::IDP) {
+				native = state->store->NativeSignIn(user, password, "flight",
+				                                    account.kind == SignInAccount::Kind::ANY && !candidates.empty());
+			}
 			if (!native.ticket.empty()) {
 				*middleware = std::make_shared<PasswordHandshakeMiddleware>(native.ticket);
 				state->store->AuditDoor("flight", "handshake", true, string(), string(), string(), &native.principal);
@@ -1198,7 +1268,10 @@ public:
 				                                   : "acl: authentication failed");
 			}
 			string refusal;
-			if (candidates.empty()) {
+			if (candidates.empty() && (!account.issuer.empty() || !account.client.empty())) {
+				refusal = "acl: no client here named by x-acl-issuer / x-acl-client runs the password flow "
+				          "(FLOWS (password))";
+			} else if (candidates.empty()) {
 				refusal = "acl: no client here runs the password flow (FLOWS (password)), so the door cannot run the "
 				          "password grant - authenticate with a bearer token instead";
 			} else if (candidates.size() > 1) {
@@ -1207,8 +1280,8 @@ public:
 					names.push_back(candidate.client.name);
 				}
 				refusal = "acl: several clients run the password flow (" + StringUtil::Join(names, ", ") +
-				          "), so the door cannot tell whose IdP the password is for - keep FLOWS (password) on "
-				          "one client, or authenticate with a bearer token";
+				          "), so the door cannot tell whose IdP the password is for - name one with x-acl-issuer / "
+				          "x-acl-client, keep FLOWS (password) on one client, or authenticate with a bearer token";
 			} else {
 				auto &candidate = candidates[0];
 				auto ep = DiscoverEndpointsCached(*state->store, candidate.url);

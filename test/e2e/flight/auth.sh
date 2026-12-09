@@ -198,6 +198,32 @@ case "$got" in *"authentication failed"*) ;; *) fail "a native user's wrong pass
 got="$(ask "$URI" password alice wonder "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
 echo "$got" | grep -q "'n': \[3\]" || fail "an IdP user's handshake broke beside native users: $got"
 
+# --- spec 206: the sign-in names its account ---------------------------------------------------------
+# a node's own user, named: signs in; an IdP's user named as one is refused here, its password never sent on
+got="$(ask "$URI" password-as native - - nat native-pw "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
+echo "$got" | grep -q "'n': \[3\]" || fail "a native user named as one did not sign in: $got"
+got="$(ask "$URI" password-as native - - alice wonder "SELECT 1" --tls-roots "$TMP/cert.pem")"
+case "$got" in *"refused the password grant"*) fail "a sign-in that named a native user went to the IdP: $got";; esac
+case "$got" in *"authentication failed"*) ;; *) fail "an unknown native login was not refused: $got";; esac
+# an IdP account, named: the IdP judges it, even for a login the node has a user of
+got="$(ask "$URI" password-as idp - - alice wonder "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
+echo "$got" | grep -q "'n': \[3\]" || fail "an IdP account named as one did not sign in: $got"
+got="$(ask "$URI" password-as idp - - nat native-pw "SELECT 1" --tls-roots "$TMP/cert.pem")"
+case "$got" in *"refused the password grant"*) ;; *) fail "an IdP sign-in was judged by the node's own users: $got";; esac
+# ... its issuer named by URL (a trailing slash or not), or a name the door does not have
+got="$(ask "$URI" password-as - "$IDP/" - alice wonder "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
+echo "$got" | grep -q "'n': \[3\]" || fail "a sign-in naming its issuer by URL did not sign in: $got"
+got="$(ask "$URI" password-as idp nosuch - alice wonder "SELECT 1" --tls-roots "$TMP/cert.pem")"
+case "$got" in *"no client here named by x-acl-issuer"*) ;; *) fail "an unknown issuer named was not refused: $got";; esac
+# a native user named together with an issuer, or an account this door does not know, says so
+got="$(ask "$URI" password-as native "$IDP" - nat native-pw "SELECT 1" --tls-roots "$TMP/cert.pem")"
+case "$got" in *"not a user of the node's own"*) ;; *) fail "native + an issuer was not refused: $got";; esac
+got="$(ask "$URI" password-as someone - - alice wonder "SELECT 1" --tls-roots "$TMP/cert.pem")"
+case "$got" in *"x-acl-sign-in is native or idp"*) ;; *) fail "an unknown account kind was not refused: $got";; esac
+# discovery lists the password client's flow, for a tool to name it
+got="$(ask "$URI" discover --tls-roots "$TMP/cert.pem")"
+echo "$got" | grep -q '"flows":\["password"' || fail "discovery does not list the password flow: $got"
+
 # --- the cleartext door refuses the password before anything reads it ------------------------------
 got="$(ask "$PLAIN_URI" password alice wonder "SELECT 1")"
 case "$got" in *"needs a TLS door"*) ;; *) fail "a cleartext door accepted a password handshake: $got";; esac
@@ -263,4 +289,4 @@ grep -q 'COUNTER acl.door.discoveries.*"result":"denied".*1' "$TMP/server.log" \
 
 echo "SELECT acl_flight_stop('$URI'); SELECT acl_flight_stop('$PLAIN_URI');" >&3
 
-echo "PASS: discovery answered unauthenticated from the live policy, the password handshake earned the tenant's slice (an IdP user's and a native user's), the IdP's refusals were surfaced, the cleartext door refused, the bearer path held, and a broken policy source refused both paths without a word about itself"
+echo "PASS: discovery answered unauthenticated from the live policy, the password handshake earned the tenant's slice (an IdP user's and a native user's), the IdP's refusals were surfaced, a sign-in named its account (spec 206), the cleartext door refused, the bearer path held, and a broken policy source refused both paths without a word about itself"

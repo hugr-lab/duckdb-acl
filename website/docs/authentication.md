@@ -409,8 +409,9 @@ The Handshake RPC answers two pre-auth questions unauthenticated (spec 064):
   ```
 
   Every issuer the node can resolve now is named; its clients are listed when they carry a client id
-  and a driver flow (`authcode`, `device`) - a client id is public even when it is kept in a secret;
-  a client secret is never read for it. The document is cached for 10 s within one policy version
+  and a flow a client can pick: `authcode` and `device` (the driver runs them), `password` (the door runs
+  that grant for a client the sign-in names - spec 206). A client id is public even when it is kept in a
+  secret; a client secret is never read for it. The document is cached for 10 s within one policy version
   (the callers are unauthenticated); the endpoints come from the IdP's own OIDC discovery, cached
   per instance in its object cache (300 s, a failure 30 s; spec 191) - an unreachable IdP leaves its issuer
   named and endpoint-less, and an issuer whose URL is in a secret that cannot be read now is left out.
@@ -426,11 +427,25 @@ The Handshake RPC answers two pre-auth questions unauthenticated (spec 064):
   The IdP's access token is verified offline exactly like any bearer and handed back in the response
   header `authorization: Bearer <token>` - where stock JDBC, ADBC and pyarrow's
   `authenticate_basic_token` read it. The base64 may come with or without its `=` padding (spec 089:
-  arrow-go, under ADBC's Go and Python drivers, sends none). The password is used once, neither logged nor stored. Refusals
+  arrow-go, under ADBC's Go and Python drivers, sends none). The password is used once, neither logged nor stored.
+- **The account a sign-in names** (spec 206), headers on the same Handshake:
+  - `x-acl-sign-in: native` - a user of the node's own. An unknown login is refused like a wrong password, in the
+    same time; the password never goes to an IdP.
+  - `x-acl-sign-in: idp` - an identity provider's account. The node does not judge it against its own users, even
+    for a login it has a user of.
+  - `x-acl-issuer` (the door's name for the issuer, or its URL) and `x-acl-client` (the client's name) name which
+    of several password clients, and imply `idp`. With a name, several password clients are no longer a refusal:
+    the client chose the IdP. Naming one together with `native` is refused.
+  - None of these: the node's own user first, then the one password client, as above. Any other value of
+    `x-acl-sign-in` is refused. The headers pass through the platform's front untouched.
+
+  Refusals
   are named: *"the password handshake needs a TLS door (acl_flight_serve with a certificate) -
   refused over cleartext"*, *"no client here runs the password flow (FLOWS (password)), so the door cannot
   run the password grant - authenticate with a bearer token instead"*, *"several clients run the
-  password flow (a, b), so the door cannot tell whose IdP the password is for - …"*, *"the token
+  password flow (a, b), so the door cannot tell whose IdP the password is for - name one with
+  x-acl-issuer / x-acl-client, …"*, *"no client here named by x-acl-issuer / x-acl-client runs the
+  password flow"*, *"x-acl-sign-in is native or idp"*, *"the token
   endpoint of X is not a location this node reads: …"*, *"OIDC discovery against X failed: ..."*, *"the
   IdP at X refused the password grant: ..."* (an IdP with ROPC off answers
   `unsupported_grant_type`), *"the token the IdP at X answered does not verify against this door's
@@ -481,7 +496,8 @@ under the user's key. A ticket goes wherever a token goes: a Flight call's beare
 
 - **Flight.** `authorization: Basic <login:password>` on the Handshake, over TLS. A login the node knows is decided by
   the node and answered with the ticket as the bearer; a wrong password never goes on to an IdP. A login the node
-  does not know takes spec 064's path, the IdP's password grant.
+  does not know takes spec 064's path, the IdP's password grant. A client that knows which it is names it (spec 206):
+  `x-acl-sign-in: native` is judged by the node alone, `idp` by the IdP alone (the DBeaver plugin's sign-in mode).
 - **quack.** A TLS quack door is the token endpoint of its users: `GET /.well-known/openid-configuration` names
   `POST <door>/acl/token`, the OAuth password grant and nothing else. So the provider secret signs in unchanged:
 

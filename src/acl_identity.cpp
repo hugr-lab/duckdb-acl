@@ -319,7 +319,8 @@ bool IsKnownFlow(const string &flow) {
 }
 
 bool IsDriverFlow(const string &flow) {
-	return flow == "authcode" || flow == "device";
+	// spec 206: `password` too - the door runs that grant, and a tool lists the clients it may name (x-acl-client)
+	return flow == "authcode" || flow == "device" || flow == "password";
 }
 
 string DiscoveryLocation(const string &url) {

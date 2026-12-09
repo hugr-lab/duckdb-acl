@@ -86,6 +86,18 @@ elif check == "password":
     user, password, sql = args[2], args[3], args[4]
     pair = client.authenticate_basic_token(user, password)
     print(run(sql, [pair]))
+elif check == "password-as":
+    # spec 206: the account the sign-in names - x-acl-sign-in, x-acl-issuer, x-acl-client ("-" leaves one out)
+    account, issuer, named_client, user, password, sql = args[2], args[3], args[4], args[5], args[6], args[7]
+    headers = []
+    for key, value in (("x-acl-sign-in", account), ("x-acl-issuer", issuer), ("x-acl-client", named_client)):
+        if value != "-":
+            headers.append((key.encode(), value.encode()))
+    try:
+        pair = client.authenticate_basic_token(user, password, options=fl.FlightCallOptions(headers=headers))
+        print(run(sql, [pair]))
+    except fl.FlightError as e:
+        print("refused: " + type(e).__name__ + ": " + str(e))
 elif check == "password-raw":
     import base64
 
