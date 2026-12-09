@@ -76,7 +76,8 @@ struct IdentityModel {
 	optional_ptr<const IdentityClient> Client(const string &name) const;
 };
 
-//! The flows a client may name, and which of them a driver runs (and discovery therefore lists)
+//! The flows a client may name, and which of them discovery lists: those a driver runs, and spec 206's password
+//! grant the door runs for a client a driver names
 bool IsKnownFlow(const string &flow);
 bool IsDriverFlow(const string &flow);
 

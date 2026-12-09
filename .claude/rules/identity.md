@@ -92,3 +92,12 @@ create, `SET …`, a new password), to the nodes' principal `acl_nodes_principal
 `RequireNodesPrincipal`) with the service's own `grant_secret` (`ServiceSecretCall`, shared with spec 082's GRANT
 SECRET): every node reads a user as itself and the service hands a value only to whom it is granted; without the setting
 no user is written to a service (spec 192's addendum; test `test_acl_secrets.cpp`).
+
+**Spec 206 - the account a password sign-in names**: the Flight Handshake reads `x-acl-sign-in: native | idp` and
+`x-acl-issuer` / `x-acl-client` beside `authorization: Basic` (`SignInAccountOf`, acl_flight_door.cpp). `native` =
+`NativeSignIn` alone without fall-through (an unknown login is a wrong password, in its time); `idp` = no native check,
+the IdP's password grant; an issuer (the door's name in any case, or its URL with or without the trailing slash -
+`NamesIssuer`) or a client (its name) narrows the password clients to those named and implies `idp`, so several are no
+longer refused when one is named; a name beside `native` or another value is refused. None = spec 192's order.
+`discover-auth` lists a client's `password` flow (`IsDriverFlow`). The platform's front forwards the headers. Test
+`test/e2e/flight/auth.sh`.

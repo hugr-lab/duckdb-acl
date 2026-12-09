@@ -255,7 +255,8 @@ What the door serves, every RPC authenticated per call from the `authorization: 
   document the quack door serves at `/.well-known/quack-auth`. A `Handshake` carrying `authorization: Basic
   <user:password>` signs a native user in, or runs the IdP's password grant as the node's one client with
   `FLOWS (password)`, and answers the token in the response header `authorization: Bearer <token>` - on a TLS door
-  only. See [Authentication](authentication.md#discovery-and-the-password-handshake-on-the-flight-door).
+  only. `x-acl-sign-in: native | idp` and `x-acl-issuer` / `x-acl-client` name the account and the password
+  client (spec 206). See [Authentication](authentication.md#discovery-and-the-password-handshake-on-the-flight-door).
 
 Refusals a client sees: `acl: authentication failed` for a missing, unverifiable or expired-at-open
 token (and nothing more); `acl: node is draining - not accepting new sessions` (gRPC UNAVAILABLE)
