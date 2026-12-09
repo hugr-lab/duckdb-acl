@@ -14,6 +14,7 @@
 #include "acl_connection.hpp"
 
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/random_engine.hpp"
 
 #include <atomic>
 #include <deque>
@@ -83,7 +84,7 @@ bool CurrentStatementTrace(ClientContext &context, AclStatementTrace &out);
 //! spec 204: a W3C traceparent acl sends on - version 00, 32 + 16 lowercase hex ids not all zero, two hex flags
 bool WellFormedTraceparent(const string &text);
 //! spec 204: a traceparent for a statement the caller sent none for - random trace and span ids, flags 00
-string MintTraceparent();
+string MintTraceparent(RandomEngine &random);
 
 //! spec 204: acl's own work for a statement, on a connection of acl's (a native user's write into the secrets
 //! service): the statement's trace is published there while the scope lives, so what that work calls carries it.

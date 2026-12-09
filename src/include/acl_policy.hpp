@@ -20,6 +20,7 @@
 #include "acl_pool_cache.hpp"
 #include "acl_users.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -676,6 +677,9 @@ struct PolicyStore {
 	std::unordered_set<string> quack_lineage_reported;
 	//! spec 078: the session opens and closes, delivered to acl_connection.hpp's observers
 	SessionNotifier session_notices;
+	//! spec 204: the ids of the traces acl makes - the instance's, seeded from the OS (`random_device` per statement
+	//! cost two opens of it on the query path; a client's engine follows its `setseed`); its own lock
+	RandomEngine trace_ids;
 	//! Declared BEFORE a method's lock_guard, so its destructor runs after the lock is released: the
 	//! closes the method queued are delivered outside the store's lock.
 	struct DeliverSessionNotices {

@@ -147,9 +147,13 @@ audit as `correlation_id`, beside `trace_id` (a protocol change in tresor and a 
 
 - duckdb-ext-common pinned to v0.18.0 (its spec 021: ACLC 3, ACLA 4).
 - **Minting**: `MintTraceWhenMissing` (acl_parser_override.cpp) runs where a decision takes its trace, on both the
-  prefix path and the bound path. A missing `traceparent` becomes `MintTraceparent()` (acl_session_hooks.cpp:
-  `00-<32 hex>-<16 hex>-00`, lowercase, ids from `MintRandomHex`, never all zeros), and `trace_minted` is set on the
-  batch's proto, so every event of the statement and its note carry both.
+  prefix path and the bound path. The prefix path first takes the connection's `acl_correlation_id` /
+  `acl_traceparent` for what the prefix leaves out, as the bound path and the profile already did; otherwise a minted
+  trace would have hidden a gateway's setting from the profile. A missing `traceparent` becomes
+  `MintTraceparent(store.trace_ids)` (acl_session_hooks.cpp: `00-<32 hex>-<16 hex>-00`, lowercase, never all
+  zeros). The ids come from the instance's `RandomEngine` (seeded from the OS, its own lock): a `random_device` per
+  statement cost two opens of it on the query path, and a client's engine follows its `setseed`. `trace_minted` is
+  set on the batch's proto, so every event of the statement and its note carry both.
 - **Publishing**: `AclProfileState::QueryBegin` publishes `AclStatementTrace` for every statement with a note
   (`PublishStatementTrace`) and withdraws what it published at the next QueryBegin and at QueryEnd
   (`published_trace` beside `published_session`; `Withdraw()` takes both). A caller's `traceparent` that is not
@@ -160,7 +164,11 @@ audit as `correlation_id`, beside `trace_id` (a protocol change in tresor and a 
   what it published itself.
 - **Seeing it**: `acl_audit_events()` and `platform.audit_events` have a `trace_minted` column; the JSON line carries
   `"trace_minted": true` when set. Documented in website/docs/observability.md and platform-catalog.md.
-- **Test**: `test_acl_secrets.cpp`, against the fake service, which records the trace each call sees.
+- **Known limit**: a prepared statement keeps the trace it was decided under (its note), minted or given, for each
+  execution - as a caller's trace already was.
+- **Tests**: `acl_audit.test` - minted traces well formed, unsampled, marked, distinct; the caller's never marked; a
+  prefix without markers takes the connection's settings and mints nothing. `test_acl_secrets.cpp`, against the fake
+  service, which records the trace each call sees.
   - The caller's `TRACE` / `PARENT` reach the grant.
   - With no trace sent, a minted, unsampled one does, and it equals the `traceparent` of the statement's event marked
     `trace_minted`.

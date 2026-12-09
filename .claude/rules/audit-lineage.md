@@ -94,13 +94,15 @@ sessions refuses on a node where nobody publishes them.
 
 **Spec 204 - one trace from a statement to the secrets service** (ext-common spec 021: ACLC 3, ACLA 4): a decided
 statement the caller sent no `traceparent` gets one acl makes (`MintTraceWhenMissing` where the decision takes its
-trace - `MintTraceparent`, random lowercase ids, flags 00), marked `AuditEvent::trace_minted`; `QueryBegin` publishes
-`AclStatementTrace` for every statement with a note, session or not (`PublishStatementTrace`, `published_trace`),
-QueryEnd withdraws it with the session; acl's own work for a statement carries it onto its connection
-(`StatementTraceScope`: `WriteNativeUser` / `DropNativeUser`, the caller's trace by `CallerTrace`), so tresor sends it
-to tresor-server for the node's own writes too. A caller's malformed traceparent is published as none
-(`WellFormedTraceparent`). `acl_audit_events()` / `platform.audit_events` carry `trace_minted`. tresor (its spec 054)
-reads `CurrentTrace` for every caller; acl-otel keeps a minted trace as not the caller's. Test `test_acl_secrets.cpp`.
+trace - the prefix path first takes the connection's `acl_correlation_id` / `acl_traceparent`;
+`MintTraceparent(PolicyStore::trace_ids)`, the instance's `RandomEngine`, lowercase ids, flags 00), marked
+`AuditEvent::trace_minted`; `QueryBegin` publishes `AclStatementTrace` for every statement with a note, session or not
+(`PublishStatementTrace`, `published_trace`), QueryEnd withdraws it with the session; acl's own work for a statement
+carries it onto its connection (`StatementTraceScope`: `WriteNativeUser` / `DropNativeUser`, the caller's trace by
+`CallerTrace`), so tresor sends it to tresor-server for the node's own writes too. A caller's malformed traceparent is
+published as none (`WellFormedTraceparent`). `acl_audit_events()` / `platform.audit_events` carry `trace_minted`. tresor
+(its spec 054) reads `CurrentTrace` for every caller; acl-otel keeps a minted trace as not the caller's. A prepared
+statement keeps its decision's trace. Tests `acl_audit.test`, `test_acl_secrets.cpp`.
 
 **Spec 107 — lineage for OpenLineage**: the node emits a `lineage` event kind (ext-common spec 014, `acl_audit` v3:
 `AuditLineage`, delivered only to sinks with `WantsLineage()` and to its own ring `acl_lineage_events()`, never the

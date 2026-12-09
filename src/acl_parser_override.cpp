@@ -55,9 +55,9 @@ namespace {
 //! spec 204: a statement the caller sent no traceparent for gets one acl makes (random ids, flags 00), marked
 //! `trace_minted` on its events - so the node's own work for it (a write into the secrets service) carries one trace
 //! from acl's event to tresor-server's audit
-void MintTraceWhenMissing(AuditEvent &proto) {
+void MintTraceWhenMissing(PolicyStore &store, AuditEvent &proto) {
 	if (proto.traceparent.empty()) {
-		proto.traceparent = MintTraceparent();
+		proto.traceparent = MintTraceparent(store.trace_ids);
 		proto.trace_minted = true;
 	}
 }
@@ -955,7 +955,7 @@ ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, vector<uniqu
 	BoundContext(store, binding, *options.context, prefix);
 	audit.proto.correlation_id = prefix.correlation_id;
 	audit.proto.traceparent = prefix.traceparent;
-	MintTraceWhenMissing(audit.proto);
+	MintTraceWhenMissing(store, audit.proto);
 	if (session) {
 		audit.OnSession(store, binding.value);
 	}
@@ -1246,7 +1246,17 @@ unique_ptr<SQLStatement> DecidePrefixedStatement(ParserOptions &options, Prefixe
 		auto prefix = PrefixOf(read.head);
 		audit.proto.correlation_id = prefix.correlation_id;
 		audit.proto.traceparent = prefix.traceparent;
-		MintTraceWhenMissing(audit.proto);
+		// what the prefix leaves out, the connection's own acl_correlation_id / acl_traceparent say (the bound path
+		// and the profile read them too) - before a trace is minted in their place
+		string set_cid, set_tp;
+		TraceFromContext(context, set_cid, set_tp);
+		if (audit.proto.correlation_id.empty()) {
+			audit.proto.correlation_id = BoundTrace(set_cid);
+		}
+		if (audit.proto.traceparent.empty()) {
+			audit.proto.traceparent = BoundTrace(set_tp);
+		}
+		MintTraceWhenMissing(*store, audit.proto);
 		if (prefix.kind == AclPrefix::Kind::SESSION) {
 			audit.OnSession(*store, prefix.value); // known before anything is judged: a refusal names it too
 		} else if (on_native) {

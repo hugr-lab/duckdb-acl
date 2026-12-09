@@ -408,6 +408,20 @@ SELECT reason FROM acl_audit_events() WHERE seq > getvariable('seq0') AND reason
 ----
 acl_rewrite: the statement did not parse (its text is not recorded)
 
+# spec 204: a statement whose caller sent no trace carries one the node made - well formed, unsampled, marked,
+# never two the same; the caller's own is never marked
+query III
+SELECT count(*) > 0, count(DISTINCT traceparent) = count(*),
+       bool_and(regexp_full_match(traceparent, '00-[0-9a-f]{32}-[0-9a-f]{16}-00'))
+FROM acl_audit_events() WHERE seq > getvariable('seq0') AND kind IN ('statement', 'admin') AND trace_minted;
+----
+true	true	true
+
+query I
+SELECT trace_minted FROM acl_audit_events() WHERE seq > getvariable('seq0') AND correlation_id = 'req-42';
+----
+false
+
 # the issuer of a token nobody verified is the caller's to make up: quoted values of a principal
 # refusal are blanked before the event
 statement error
@@ -690,6 +704,30 @@ statement error
 ACL ROLE "analyst" SET acl_audit_level = 'off';
 ----
 <REGEX>:.*SET.*
+
+# spec 204: what the prefix leaves out, the connection's own acl_traceparent / acl_correlation_id say - nothing is minted then
+statement ok
+SET SESSION acl_traceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+
+statement ok
+SET SESSION acl_correlation_id = 'req-43';
+
+statement ok
+ACL ROLE "analyst" SELECT 1;
+
+statement ok
+RESET SESSION acl_traceparent;
+
+statement ok
+RESET SESSION acl_correlation_id;
+
+statement ok
+SELECT acl_audit_flush();
+
+query III
+SELECT correlation_id, traceparent, trace_minted FROM acl_audit_events() WHERE kind = 'statement' ORDER BY seq DESC LIMIT 1;
+----
+req-43	00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01	false
 
 # --- a source that stops answering: the statement is refused as source_error, and counted --------
 

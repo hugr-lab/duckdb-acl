@@ -4,8 +4,6 @@
 
 #include "acl_session_hooks.hpp"
 
-#include "acl_policy.hpp"
-
 #include <chrono>
 
 namespace duckdb {
@@ -154,17 +152,29 @@ bool WellFormedTraceparent(const string &text) {
 	return hex(3, 32, true) && hex(36, 16, true) && hex(53, 2, false);
 }
 
-string MintTraceparent() {
-	string trace;
-	string span;
-	// lowercase hex, as W3C writes it (duckdb's hex table is uppercase)
-	do {
-		trace = StringUtil::Lower(MintRandomHex(16));
-	} while (trace.find_first_not_of('0') == string::npos);
-	do {
-		span = StringUtil::Lower(MintRandomHex(8));
-	} while (span.find_first_not_of('0') == string::npos);
-	return "00-" + trace + "-" + span + "-00";
+string MintTraceparent(RandomEngine &random) {
+	uint64_t trace_high;
+	uint64_t trace_low;
+	uint64_t span;
+	{
+		lock_guard<mutex> guard(random.lock);
+		do {
+			trace_high = random.NextRandomInteger64();
+			trace_low = random.NextRandomInteger64();
+		} while (trace_high == 0 && trace_low == 0); // W3C: an all-zero id is invalid
+		do {
+			span = random.NextRandomInteger64();
+		} while (span == 0);
+	}
+	auto hex = [](uint64_t value) {
+		static constexpr const char *DIGITS = "0123456789abcdef"; // lowercase, as W3C writes it
+		string out(16, '0');
+		for (idx_t i = 16; i > 0; i--, value >>= 4) {
+			out[i - 1] = DIGITS[value & 0x0F];
+		}
+		return out;
+	};
+	return "00-" + hex(trace_high) + hex(trace_low) + "-" + hex(span) + "-00";
 }
 
 StatementTraceScope::StatementTraceScope(ClientContext &context_p, const AclStatementTrace *trace)
