@@ -33,11 +33,12 @@ concurrency:
   group: pages
   cancel-in-progress: true
 
+# Two jobs: deploy-pages lists the run's artifacts, and right after an upload in the same job the listing was
+# sometimes still empty ("No artifacts named github-pages", 2026-12-03 and 2026-12-09). A job of its own starts
+# after the upload has finished. A failed deploy can be rerun alone; a rerun of a one-job run uploaded a second
+# artifact of the same name, which deploy refuses.
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -117,5 +118,12 @@ jobs:
         with:
           path: website/build
 
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v4
