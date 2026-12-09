@@ -943,17 +943,19 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		bool views = surface == "duckdb_views";
 		// the columns the role reads, used for both the count and the synthesized DDL - so
 		// `DESCRIBE`, the columns listing and `sql` cannot describe three different objects
-		string of_this_table = " FROM vcolumns c WHERE c.table_catalog = t.table_catalog"
-		                       " AND c.table_schema = t.table_schema AND c.table_name = t.table_name";
-		string column_count = "(SELECT count(*)" + of_this_table + ")::BIGINT AS column_count";
+		// spec 205: one aggregation of the columns by table (tcols), joined once - never three subqueries a table
+		string column_count = "coalesce(tc.n, 0)::BIGINT AS column_count";
 		auto quoted = [](const string &expr) {
 			return "'\"' || replace(" + expr + ", '\"', '\"\"') || '\"'";
 		};
 		// what the role reads, spelled as DDL a client can parse and bind - never the physical
 		// `CREATE TABLE`, which names the physical object and its full set of columns
-		string ddl = "(SELECT 'CREATE TABLE ' || " + quoted(KeyUnquoteSql("t.table_name")) + " || '(' || string_agg(" +
-		             quoted("c.column_name") + " || ' ' || c.data_type, ', ' ORDER BY c.ordinal_position)" +
-		             " || ');'" + of_this_table + ")";
+		string ddl = "tc.ddl";
+		string table_columns = "tcols AS (SELECT c.table_catalog, c.table_schema, c.table_name, count(*) AS n,"
+		                       " 'CREATE TABLE ' || " +
+		                       quoted(KeyUnquoteSql("c.table_name")) + " || '(' || string_agg(" +
+		                       quoted("c.column_name") + " || ' ' || c.data_type, ', ' ORDER BY c.ordinal_position)" +
+		                       " || ');' AS ddl FROM vcolumns c GROUP BY 1, 2, 3)";
 		string head = string("SELECT t.table_catalog AS database_name, ") + database_oid("t.table_catalog") +
 		              " AS database_oid, t.table_schema AS schema_name, " +
 		              schema_oid("t.table_catalog", "t.table_schema") + " AS schema_oid, t.table_name AS " +
@@ -988,9 +990,11 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		// vcolumns is the same fold every other answer here uses)
 		// the filter is the tables branch's own: only there is `sql` synthesized from the columns,
 		// and a view whose shape was never probed must stay listed (its read still answers)
-		return prelude + ", vcolumns AS (" + kept_columns + ") " +
-		       named(head + tail + " FROM (" + tables_sql + ") t WHERE t.table_type " + (views ? "=" : "<>") +
-		                 " 'VIEW'" + (views ? string() : " AND EXISTS (SELECT 1" + of_this_table + ")"),
+		return prelude + ", vcolumns AS (" + kept_columns + "), " + table_columns + " " +
+		       named(head + tail + " FROM (" + tables_sql +
+		                 ") t LEFT JOIN tcols tc ON tc.table_catalog = t.table_catalog AND tc.table_schema ="
+		                 " t.table_schema AND tc.table_name = t.table_name WHERE t.table_type " +
+		                 (views ? "=" : "<>") + " 'VIEW'" + (views ? string() : " AND tc.n IS NOT NULL"),
 		             {{"database_name", Shown::CATALOG},
 		              {"schema_name", Shown::SCHEMA},
 		              {views ? "view_name" : "table_name", Shown::NAME}});
