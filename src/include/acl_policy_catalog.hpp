@@ -634,9 +634,6 @@ struct CatalogBackend {
 	};
 	//! one per name of `vnames`, in that order - one query for all of them
 	vector<GrantDecisionRow> GrantDecisions(const string &role, const string &vcat, const vector<string> &vnames);
-	//! The same visibility test as an object's, written against a `functions f` row instead of a
-	//! `relations r` one - a function is granted like any other object of the catalog.
-	string FunctionVisibleExpr(bool object_level = true, bool schema_level = true);
 	//! spec 098: a virtual function a principal can see - what its `duckdb_functions()` row is built of
 	struct VisibleFunction {
 		string vcat;
@@ -744,9 +741,6 @@ struct CatalogBackend {
 	                                const vector<idx_t> &asked, vector<ResolvedVirtualFunction> &out);
 	//! the resolver's select list for a function's rows (prio as given), and the policy from one function's rows
 	string FunctionRowColumns(const string &prio_expr, bool schema_level = true);
-	//! spec 147: whether the principal's roles hold any object grant / any schema grant with caps - a level none
-	//! holds is left out of a caps chain built for many rows (its term is NULL for every one of them)
-	void PrincipalCapsLevels(const Principal &principal, bool &object_level, bool &schema_level);
 	void FunctionPolicyFrom(const PolicyRows &rows, idx_t begin, idx_t end, const string &vname, bool table_kind,
 	                        TablePolicy &policy);
 

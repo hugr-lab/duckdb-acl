@@ -79,10 +79,27 @@ instead of `translate` in `KeyFoldSql`, and the Flight door's catalog answers sl
 (`StreamOf`); `test/bench/door_catalog.py` measures the doors' catalog) (bench `test/bench/catalog_scale.py`: 10,000 tables /
 views / table functions, 1,000 roles; build its catalog grants BEFORE the objects - each RLS grant probes every
 relation). The read side: `KnownRoles` cached per policy version (`known_roles_cache`; a gateway statement asked per
-claimed role); the functions listing - `ResolveFunctions` (256 stored keys a query, `FunctionPolicyFrom` =
-ResolveFunction's per-row step, never written to the per-name cache), rows from `acl_principal_function_rows(roles,
+claimed role); the functions listing - `ResolveFunctions` (spec 205: `ResolveFunctionsFromChunks`,
+`FunctionPolicyFrom` = ResolveFunction's per-row step, never written to the per-name cache), rows from `acl_principal_function_rows(roles,
 quack_door, columns)` (never set, 2,048 a chunk, oids by `Hash<string_t>` as `OidOf` writes them), `NarrowedColumns`
 from `TablePolicy::granted_items` (no DESCRIBE but for a mask that reads a column, once per shape), `callable_cache` per
-role set + version, `VisibleFunctions` grouped before its per-function reads; the relation listings - `objects` by a
-semi-join, `greaders` / `glists` instead of per-role self-joins, `PrincipalCapsLevels` leaves out a caps-chain level the
-roles hold no row of. Test `acl_catalog_scale.test`.
+role set + version, `VisibleFunctions` grouped before its per-function reads; the relation listings - spec 205's
+producers. Test `acl_catalog_scale.test`.
+
+**Spec 205 — a listing judges by the resolver's rule** (step 4): what a principal sees and with which caps comes from
+the role chunks and the names chunk of the version the listing is built at (`AdoptedScope().version`), never a caps
+chain in SQL. Two producers (acl_platform_sources.cpp; `acl_*`, so the never set - only generated listing SQL calls
+them): `acl_principal_objects(roles, catalogs, schemas, tables, version, functions)` (`ListingObjectRows` →
+vcat, vname, kind, bare, reads, inserts, cat_columns, obj_columns; `prel` relations, `pfun` functions) and
+`acl_principal_aliases(roles, catalogs, schemas, version)` (`ListingAliasRows`: per live alias and role the chain a
+name under it reads - `SchemaCaps` of `path.x`, the longest prefix -, and per object grant directly under an alias that
+no relation names its own; `palias`), each `MATERIALIZED`, only the objects in the listing's scope (`ListingScope`:
+catalogs folded, a schema as a prefix with its descendants, a table by `KeyFold(QuotePart(leaf))`) and only the
+principal's roles - the cost follows those, not the policy's roles. Shown unless the caps text is `'{}'` (`SqlTrim`, a
+`{"select": false}` grant is listed and refused on read - the owner's rule); reads / inserts / holds by `EffectiveCaps`
+(`CapsJudge`, memoized per caps text; `GrantsByCatalog` a role's catalog grants by a map). `vcheck` compares the stored
+`policy_version` with the build's (`error()`: `the policy changed while …`), so a listing is one version. `SHOW
+SCHEMAS` / `SHOW TABLES` take `MainCatalog` (two MAIN catalogs: none current, no bare name). `stated_lists`,
+`catalog_lists` / `alias_object_lists` from the same chunks. The renumbering window is the columns surfaces' only;
+duckdb_tables / _views count and describe columns by one aggregation (`tcols`). Test `acl_listing_one_rule.test`; bench
+`door_catalog.py` (numbers in the spec).

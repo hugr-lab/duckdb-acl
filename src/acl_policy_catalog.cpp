@@ -690,11 +690,6 @@ vector<CatalogBackend::GrantDecisionRow> CatalogBackend::GrantDecisions(const st
 	return out;
 }
 
-string CatalogBackend::FunctionVisibleExpr(bool object_level, bool schema_level) {
-	auto caps = CapsExpr("f.\"vname\"", "f.\"vcat\"", object_level, schema_level);
-	return "(" + caps + " IS NULL OR trim(" + caps + ") = '' OR trim(" + caps + ") <> '{}')";
-}
-
 string CatalogBackend::GrantPolicyExprs() {
 	// spec 158: an object grant's COLUMNS and MASK travel as one struct, so no index of the readers moves
 	return function_mode ? "NULL AS crls, NULL AS ccols, false AS cchk, NULL AS orls, NULL AS ocols,"
@@ -1794,19 +1789,6 @@ bool CatalogBackend::ResolveFunction(const Principal &principal, const string &v
 		out = policy;
 	}
 	return found;
-}
-
-void CatalogBackend::PrincipalCapsLevels(const Principal &principal, bool &object_level, bool &schema_level) {
-	// spec 203: by SQL, never from the chunks - its answer shapes a listing's SQL that reads the store as it is now
-	// (a level answered from the adopted version would drop a term of a grant written since)
-	object_level = HasObjectCaps() && !principal.roles.empty() &&
-	               Query("SELECT 1 FROM " + Tbl("role_object_caps") + " WHERE \"role\" IN (" +
-	                     LitList(principal.roles) + ") LIMIT 1")
-	                       ->RowCount() > 0;
-	schema_level = !function_mode && !principal.roles.empty() &&
-	               Query("SELECT 1 FROM " + Tbl("role_schemas") + " WHERE \"role\" IN (" + LitList(principal.roles) +
-	                     ") AND coalesce(trim(\"caps\"), '') <> '' LIMIT 1")
-	                       ->RowCount() > 0;
 }
 
 string CatalogBackend::FunctionRowColumns(const string &prio_expr, bool schema_level) {
