@@ -1,6 +1,6 @@
 # Spec 207: calls in the user's context
 
-- **Status**: draft
+- **Status**: draft (part 1 built: the mechanism, `acl_user_call`, `acl_user_call_scalar`)
 - **Date**: 2026-12-10
 - **Author**: duckdb-acl (research: design/084-user-secret-calls)
 
@@ -60,13 +60,18 @@ One mechanism (`acl_user_call.{hpp,cpp}`), whichever way a call reaches it:
   its calls. A call's connection is no session of its own: not counted (`acl_max_sessions`, a group's
   `max_sessions`), not listed (`acl_sessions()`), never moved or given a cookie, no session script runs there; it reads
   the session's record (USE, view-as refused) but none of the door connection's state (temp tables, variables, SETs).
-- **A session is required.** A gateway's per-statement prefix (`ACL ROLE`, `ACL TOKEN`) carries no session, so no
-  token a secrets service could act with: a call in the user's context there is refused (never the node's secrets in
-  its place). A native user's session has no IdP token either: the service's refusal is the call's error.
+- **A session and a service acting for it are required.** A gateway's per-statement prefix (`ACL ROLE`, `ACL TOKEN`)
+  carries no session, so no token a secrets service could act with: a call there is refused. The service resolves the
+  user's secrets only where it acts for sessions AND the connection is the user's context (tresor spec 056: both
+  conditions; without ACT_FOR_SESSIONS it serves the node's): acl refuses a call on a node where no service observes
+  the sessions (`session_notices.ObserverCount()` - the observer a service acting for sessions registers), so a call
+  never reads with the node's secrets in the user's place. A native user's session has no IdP token: the service's
+  refusal is the call's error.
 - **One level.** On a call's connection an `AS USER` grant admits as a plain grant (the call is already in the
-  user's context: a reader's `read_*` there is not routed again), and an `acl_user_call*` reached there (a virtual
-  view defined with one, read inside another's text) expands in place as a subquery: a call's connection never
-  opens another, so a call cannot recurse; opening one from a call's connection is an internal error.
+  user's context: a reader's `read_*` there is not routed again), and a call's connection never opens another: an
+  object read inside a call's text that is itself defined with a call is refused ("calls do not nest"), so a call
+  cannot recurse. Expanding such a call in place (the rewriter splicing its text, rewritten as the reader's) is a
+  follow-up.
 - **What runs there** is never the client's text: an administrator's call text (case 1) or the call the rewriter
   built from the principal's (case 2), its arguments as values (prepared parameters), wrapped as `SELECT <columns>
   FROM (<call>) WHERE <pushed predicates>`. The arguments are evaluated by the caller's binder.
@@ -76,18 +81,18 @@ One mechanism (`acl_user_call.{hpp,cpp}`), whichever way a call reaches it:
   BLOCKED) and queues chunks, the caller's threads taking them in parallel and parking while the queue is empty (an
   async task / a taskless BLOCKED - their workers are the call's workers); each chunk a batch index, so duckdb's
   order-preserving operators keep the call's order.
-- **Scalar form** (`acl_user_call_scalar`): its text is `SELECT <one expression>` with no FROM; the expression's `$n`
-  become columns (`p1, …`, on duckdb's parse) and one statement is prepared per execution - `SELECT <expr> FROM (SELECT
-  unnest($1) AS p1, …)` - and run once per input chunk with the chunk's argument columns as lists, the order of rows
-  kept; volatile (never folded on the caller's connection); its type from the prepare with the arguments' types. Its
-  arguments come from rows: the per-row (LATERAL) form.
+- **Scalar form** (`acl_user_call_scalar`): its text is `SELECT <one expression>` with no FROM and no subquery; the
+  expression's `$n` become columns (`p1, …`, on duckdb's parse) of `SELECT (<expr>) FROM (SELECT unnest($1::T1[]) AS
+  p1, …)`, prepared once per thread on its own call connection (made at the thread's first chunk) and executed once
+  per input chunk with the chunk's argument columns as lists - the order of rows kept, NULLs passed in; volatile and
+  fallible (never folded on the caller's connection); its type from the prepare with the arguments' types. Its
+  arguments come from rows: the per-row (LATERAL) form. The caller's interrupt is carried for the thread's whole call.
 - **Ending.** A LIMIT closes the call (its stream closed, its statement rolled back, no error); the caller's interrupt
   is carried to the call's connection until its first rows (a bind, a first open may take long) and seen between
   chunks after; an error of the call is raised as the function raised it (`ErrorData::Throw`, its type kept), an
   interrupt of the caller as an INTERRUPT.
 - **Audit.** The statement on a call's connection is decided as the reader's and has its own decision and profile
-  events, with the caller's trace (spec 204) and `detail = user_call`; the caller's decision names the call (the
-  function or the object, never a path or an argument value).
+  events, with the caller's session and trace (spec 204); the caller's decision names the object it read.
 
 ### Case 1: in a virtual object's definition
 
@@ -108,8 +113,9 @@ reader's statement on the call's connection: an object using it does nothing for
 itself, whoever wrote the definition. Unlike the rest of a virtual object it is no facade: the reader needs the rights
 to what is inside (the readers it calls, the objects it reads). Where written, the text must parse as ONE `SELECT`
 (no DML, DDL, ATTACH, COPY, PRAGMA, SET). The values passed in are the reader's: a file struct with `file_size`,
-`etag`, `last_modified` or `validate_external_file_cache` among them is refused (below). `acl_user_call` /
-`acl_user_call_scalar` are in the never set for a principal's own text; the body judge
+`etag`, `last_modified` or `validate_external_file_cache` among them is refused (below). A definition using a call declares its result (`RETURNS`): its shape is the reader's, so it cannot be probed where it
+is written (with no session the call refuses; the policy-store check judges such a body by its text). `acl_user_call`
+/ `acl_user_call_scalar` are in the never set for a principal's own text; the body judge
 (`AuthorizeBodies`) admits them in an administrator's definition and the stored body carries them as a marker the
 rewriter expands only from a template (as `acl_guard`); a principal's own view (spec 169) refuses them. The text
 inside is the administrator's, read by duckdb's parser where written (it must prepare); its `$n` are the values after
@@ -201,8 +207,9 @@ connection) and an httplib server serving one file to one token:
   and (AS USER) a local path;
 - a call's text runs as the reader: a reader without the readers it calls is refused inside, an object of another
   catalog not held is not found; an administrator's definition cannot exceed the reader;
-- one level: a reader's `read_*` under an AS USER grant inside a call is not routed again; a view defined with
-  `acl_user_call` read inside another call expands in place; no second call connection is opened;
+- one level: an object defined with a call read inside another call's text is refused; no second call connection is
+  opened; (part 2) a reader's `read_*` under an AS USER grant inside a call is not routed again;
+- no service acting for sessions: a call refused, never the node's secrets;
 - COPY FROM / COPY TO: the target's lookups the user's, the source's the node's; a prefix not granted refused.
 
 sqllogictest: the grant forms (`AS USER`, `GRANT COPY TO`), the never set, a principal's view refusing the call, the
