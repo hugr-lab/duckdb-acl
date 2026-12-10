@@ -263,6 +263,18 @@ int main() {
 			Check(connections() == baseline, "after a refused call");
 		});
 
+		Scenario("the scalar form: per row (LATERAL), in order, across chunks", [&] {
+			Exec(setup, "ACL ADMIN CREATE VIRTUAL SCALAR c.up(x VARCHAR) RETURNS VARCHAR AS "
+			            "acl_user_call_scalar('SELECT upper($1) || ''!''', acl_arg(1))");
+			auto small = under("SELECT string_agg(c.up(v), ',' ORDER BY i) FROM (VALUES (1, 'a'), (2, 'b'), (3, NULL)) "
+			                   "t(i, v)");
+			Check(small == "A!,B!", "each row's value, NULL passing through: " + small);
+			auto many = under("SELECT count(*) FILTER (WHERE c.up(CAST(range AS VARCHAR)) = CAST(range AS VARCHAR) || "
+			                  "'!') FROM range(10000)");
+			Check(many == "10000", "10000 rows, five chunks, each row its own answer: " + many);
+			Check(connections() == baseline, "after the scalar calls");
+		});
+
 		Scenario("a principal cannot write the call itself; calls do not nest", [&] {
 			auto direct = under("SELECT * FROM acl_user_call('SELECT 1 AS x')");
 			Check(Has(direct, "ERROR"), "a principal's own acl_user_call refused: " + direct);

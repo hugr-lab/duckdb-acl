@@ -19,6 +19,11 @@
 #include "duckdb/common/open_file_info.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/partition_info.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/execution/expression_executor_state.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
@@ -715,6 +720,204 @@ void UserCallScan(ClientContext &context, TableFunctionInput &input, DataChunk &
 	}
 }
 
+//===--------------------------------------------------------------------===//
+// The scalar form: acl_user_call_scalar('SELECT <one expression of $1, …>', values…)
+//===--------------------------------------------------------------------===//
+
+const char *const SCALAR_NAME = "acl_user_call_scalar";
+
+//! A type a value of which duckdb may open as a file with its own metadata (a STRUCT, or one inside)
+bool MayCarryFile(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::ARRAY:
+	case LogicalTypeId::MAP:
+	case LogicalTypeId::VARIANT:
+		return true;
+	default:
+		return false;
+	}
+}
+
+struct UserCallScalarData : public FunctionData {
+	//! the statement each chunk runs: the expression over the rows its values arrive in, one list per value
+	string text;
+	vector<LogicalType> types;
+	unique_ptr<FunctionData> Copy() const override {
+		auto copy = make_uniq<UserCallScalarData>();
+		copy->text = text;
+		copy->types = types;
+		return std::move(copy);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return text == other.Cast<UserCallScalarData>().text;
+	}
+};
+
+//! The scalar call's text read by duckdb's parser - `SELECT <one expression>` with no FROM - and its $n made the
+//! columns of a set of rows: `SELECT (<expr>) AS __acl_value FROM (SELECT unnest($1::T1[]) AS p1, …) AS __acl_rows`
+string ScalarStatement(const string &text, const vector<LogicalType> &types) {
+	vector<unique_ptr<SQLStatement>> statements;
+	{
+		AclParseGuard guard;
+		Parser parser(ParserOptions::Builtin());
+		parser.ParseQuery(text);
+		statements = std::move(parser.statements);
+	}
+	auto one_expression = [&]() {
+		if (statements.size() != 1 || statements[0]->type != StatementType::SELECT_STATEMENT) {
+			return false;
+		}
+		auto &node = *statements[0]->Cast<SelectStatement>().node;
+		if (node.type != QueryNodeType::SELECT_NODE || !node.modifiers.empty() || !node.cte_map.map.empty()) {
+			return false;
+		}
+		auto &select = node.Cast<SelectNode>();
+		return select.select_list.size() == 1 &&
+		       (!select.from_table || select.from_table->type == TableReferenceType::EMPTY_FROM) &&
+		       !select.where_clause && select.groups.group_expressions.empty() && !select.having && !select.qualify;
+	};
+	if (!one_expression()) {
+		throw InvalidInputException("%s: the call's text must be SELECT <one expression> with no FROM", SCALAR_NAME);
+	}
+	auto &select = statements[0]->Cast<SelectStatement>().node->Cast<SelectNode>();
+	auto expression = std::move(select.select_list[0]);
+	std::function<void(unique_ptr<ParsedExpression> &)> walk = [&](unique_ptr<ParsedExpression> &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::PARAMETER) {
+			auto name = expr->Cast<ParameterExpression>().Identifier().GetIdentifierName();
+			idx_t position = 0;
+			for (auto c : name) {
+				if (c < '0' || c > '9') {
+					throw InvalidInputException("%s: the call's text takes positional parameters ($1, $2, ...) only",
+					                            SCALAR_NAME);
+				}
+				position = position * 10 + idx_t(c - '0');
+			}
+			if (position == 0 || position > types.size()) {
+				throw InvalidInputException("%s: $%s has no value in the call", SCALAR_NAME, name);
+			}
+			expr = make_uniq<ColumnRefExpression>(Identifier("p" + std::to_string(position)));
+			return;
+		}
+		if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			throw InvalidInputException("%s: the call's expression holds no subquery", SCALAR_NAME);
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expr, walk);
+	};
+	walk(expression);
+	string rows;
+	if (types.empty()) {
+		rows = "SELECT range AS p0 FROM range($1)"; // no values: one row per caller's row, its count the parameter
+	} else {
+		for (idx_t i = 0; i < types.size(); i++) {
+			auto position = std::to_string(i + 1);
+			rows += string(i ? ", " : "SELECT ") + "unnest($" + position +
+			        "::" + LogicalType::LIST(types[i]).ToString() + ") AS p" + position;
+		}
+	}
+	auto statement = "SELECT (" + expression->ToString() + ") AS __acl_value FROM (" + rows + ") AS __acl_rows";
+	// read back by the parser: what runs is what duckdb prints of what it read
+	return ParseOwn(statement)->ToString();
+}
+
+unique_ptr<FunctionData> UserCallScalarBind(BindScalarFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &arguments = input.GetArguments();
+	if (arguments.empty() || !arguments[0]->IsFoldable()) {
+		throw BinderException("%s: the call's text must be a constant", SCALAR_NAME);
+	}
+	auto data = make_uniq<UserCallScalarData>();
+	for (idx_t i = 1; i < arguments.size(); i++) {
+		auto type = arguments[i]->GetReturnType();
+		data->types.push_back(type.id() == LogicalTypeId::SQLNULL ? LogicalType::VARCHAR : type);
+	}
+	data->text = ScalarStatement(input.GetNonNullConstant(0).ToString(), data->types);
+	// the result's type from the call's prepare in the user's context
+	UserCallScope scope(context);
+	auto prepared = scope.Con().Prepare(data->text);
+	if (prepared->HasError()) {
+		prepared->GetErrorObject().Throw();
+	}
+	if (!prepared->MetadataAvailable() || prepared->GetTypes().size() != 1) {
+		throw InvalidInputException("%s: the call's expression has no known type", SCALAR_NAME);
+	}
+	input.GetBoundFunction().SetReturnType(prepared->GetTypes()[0]);
+	return std::move(data);
+}
+
+//! A thread's call: its connection and the prepared statement, made at its first chunk, gone with the state
+struct UserCallScalarLocal : public FunctionLocalState {
+	unique_ptr<UserCallScope> scope;
+	unique_ptr<PreparedStatement> prepared;
+	unique_ptr<InterruptCarrier> carrier; // each chunk runs to its end: the caller's interrupt carried throughout
+	~UserCallScalarLocal() override {
+		carrier.reset();
+		prepared.reset();
+		scope.reset();
+	}
+};
+
+unique_ptr<FunctionLocalState> UserCallScalarInit(ExpressionState &state, const BoundFunctionExpression &expr,
+                                                  FunctionData *bind_data) {
+	return make_uniq<UserCallScalarLocal>();
+}
+
+void UserCallScalarFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &data = state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<UserCallScalarData>();
+	auto &local = ExecuteFunctionState::GetFunctionState(state)->Cast<UserCallScalarLocal>();
+	auto &context = state.GetContext();
+	auto count = args.size();
+	if (!local.scope) {
+		local.scope = make_uniq<UserCallScope>(context);
+		local.prepared = local.scope->Con().Prepare(data.text);
+		if (local.prepared->HasError()) {
+			local.prepared->GetErrorObject().Throw();
+		}
+		local.carrier = make_uniq<InterruptCarrier>(context, local.scope->Context());
+	}
+	vector<Value> values;
+	if (data.types.empty()) {
+		values.push_back(Value::BIGINT(NumericCast<int64_t>(count)));
+	}
+	for (idx_t i = 0; i < data.types.size(); i++) {
+		auto &column = args.data[i + 1];
+		vector<Value> items;
+		items.reserve(count);
+		for (idx_t row = 0; row < count; row++) {
+			items.push_back(column.GetValue(row).DefaultCastAs(data.types[i]));
+		}
+		if (MayCarryFile(data.types[i])) {
+			RefuseFileMetadata(items);
+		}
+		values.push_back(Value::LIST(data.types[i], std::move(items)));
+	}
+	auto answer = local.prepared->Execute(values);
+	if (answer->HasError()) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		answer->GetErrorObject().Throw();
+	}
+	idx_t offset = 0;
+	while (auto chunk = answer->Fetch()) {
+		if (chunk->size() == 0) {
+			break;
+		}
+		if (offset + chunk->size() > count) {
+			break;
+		}
+		VectorOperations::Copy(chunk->data[0], result, chunk->size(), 0, offset);
+		offset += chunk->size();
+	}
+	if (answer->HasError()) {
+		answer->GetErrorObject().Throw();
+	}
+	if (offset != count) {
+		throw InvalidInputException("%s: the call answered %llu values for %llu rows", SCALAR_NAME, offset, count);
+	}
+}
+
 } // namespace
 
 void RegisterAclUserCall(ExtensionLoader &loader) {
@@ -725,6 +928,13 @@ void RegisterAclUserCall(ExtensionLoader &loader) {
 	function.pushdown_complex_filter = UserCallPushdown;
 	function.get_partition_data = UserCallPartition;
 	loader.RegisterFunction(function);
+	ScalarFunction scalar(Identifier(SCALAR_NAME), {LogicalType::VARCHAR}, LogicalType::ANY, UserCallScalarFunction,
+	                      UserCallScalarBind, nullptr, UserCallScalarInit);
+	scalar.GetSignature().AddArgs("values", LogicalType::ANY); // the values of the expression's $1, $2, ...
+	scalar.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	scalar.SetVolatile(); // never folded on the caller's connection: each row is the user's call
+	scalar.SetFallible();
+	loader.RegisterFunction(scalar);
 }
 
 } // namespace acl
