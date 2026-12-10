@@ -52,11 +52,12 @@ ACL ROLE "r" WITH a AS (SELECT * FROM b), b AS (SELECT 1 AS id) SELECT * FROM a;
 ----
 no access to object "b"
 
-# a file named as its own CTE
+# a file named as its own CTE: the self reference is the file (duckdb's reading), a reader this role is not granted
+# (spec 207: a name no virtual object answers is the call duckdb's replacement scan makes of it, judged as written)
 statement error
 ACL ROLE "r" WITH "__TEST_DIR__/cte_scope.csv" AS (SELECT * FROM "__TEST_DIR__/cte_scope.csv") SELECT * FROM "__TEST_DIR__/cte_scope.csv";
 ----
-no access to object
+table function "read_csv_auto" is not allowed
 
 # what duckdb scopes as a CTE still reads as one
 query I

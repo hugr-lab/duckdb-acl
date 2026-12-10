@@ -1,6 +1,7 @@
 # Spec 207: calls in the user's context
 
-- **Status**: draft (part 1 built: the mechanism, `acl_user_call`, `acl_user_call_scalar`)
+- **Status**: draft (part 1 built: the mechanism, `acl_user_call`, `acl_user_call_scalar`; part 2 built: the grant
+  AS USER)
 - **Date**: 2026-12-10
 - **Author**: duckdb-acl (research: design/084-user-secret-calls)
 
@@ -129,12 +130,17 @@ ACL ADMIN GRANT FUNCTION read_json TABLE TO ROLE analyst AS USER;
 ACL ADMIN GRANT COPY TO 's3://exports/analyst/' TO ROLE analyst AS USER;
 ```
 
-A function grant `AS USER` (`role_function_grants.context = 'user'`, a category grant likewise; schema step) admits
-the call as today and marks it: the rewriter replaces the principal's `read_*(…)` with the table form of the call. A
-`FROM '<path>'` that names no virtual object is resolved as duckdb's binder does (`Binder::BindWithReplacementScan`:
-the connection's replacement scans, then the database's; the alias as the binder sets it) into the function call it
-stands for, which the function gate then judges like a written one - a call, a plain read, or a refusal (today such a
-name is refused as an unknown object). Roles differing (one AS USER, one not)
+A function grant `AS USER` (`function_grants.context = 'user'`, a category grant likewise; schema v30, `min_reader`
+30 - an older build would admit it as an ordinary grant, wider than granted; `acl_grant_function[_category](role, x,
+allowed, 'user')`; a deny takes no context) admits the call as today and marks the decision
+(`FunctionDecision::user_context`, the model's `keys_user` / `categories_user`). The rewriter routes a table call
+admitted so into `acl_user_call_routed('SELECT * FROM <key>($1, …, name := $k)', args…)` - the same call, its first
+value a remote path - and a scalar into `acl_user_call_scalar('SELECT <key>($1, …)', args…)` (a plain scalar only: an
+aggregate's FILTER / ORDER BY / DISTINCT is refused). A `FROM '<path>'` that names no virtual object is resolved as
+duckdb's binder does (`Binder::BindWithReplacementScan`: the connection's replacement scans, then the database's; the
+alias as the binder sets it) into the function call it stands for (`parquet_scan`, `read_csv_auto`, …), which the
+function gate then judges like a written one - a routed call, a plain read, or a refusal naming the function (it was
+refused as an unknown object). Roles differing (one AS USER, one not)
 unite to AS USER: the user's context is never widened into the node's. A function without such a grant runs as today,
 with the node's secrets.
 

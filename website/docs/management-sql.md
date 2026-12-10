@@ -1018,7 +1018,15 @@ ACL ADMIN GRANT FUNCTION lake.main.peek TABLE TO ROLE analyst;  -- an admin's ma
 ACL ADMIN DENY FUNCTION CATEGORY base TO ROLE quarantine;       -- takes back what every role holds
 ACL ADMIN REVOKE FUNCTION CATEGORY spatial FROM ALL ROLES;      -- spatial is nobody's from now on
 ACL ADMIN DROP FUNCTION CATEGORY IF EXISTS sequences;           -- with its members and grants
+ACL ADMIN GRANT FUNCTION CATEGORY readers TO ROLE analyst AS USER;  -- read with the analyst's own secrets (spec 207)
 ```
+
+`AS USER` (spec 207) admits the call in the user's context: a principal's `read_parquet(…)` - or a file named in FROM,
+`FROM 's3://…/x.parquet'`, which is the reader duckdb reads it with - runs on a connection of acl's bound to the
+principal's session, where a secrets service acting for sessions resolves the principal's own secrets; its first
+argument must be a remote path (the node's disk is guarded by no user's secret). A scalar granted so runs per row the
+same way. Without `AS USER` a call reads with the node's secrets, as before. A role granting a key AS USER makes it the
+user's whatever another of the principal's roles grants; a deny takes no `AS USER`.
 
 The bulk form is a native statement (the operator's own connection, or `ACL NATIVE` under a passthrough
 principal): `SELECT acl_function_category_add('myext', list(function_name || CASE WHEN function_type IN
