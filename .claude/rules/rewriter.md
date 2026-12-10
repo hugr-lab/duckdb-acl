@@ -199,7 +199,8 @@ refuse - `versions_differ`); `VersionedAt` refuses a client's AT under CURRENT /
 window's constant TIMESTAMP (`CASE … ELSE error()`, none = `least(now, end)`); `SourceAt` puts the AT on the base table
 under the subquery forms (it was dropped there), a parameter refused there (spec 159's guard binds alone); a view
 refuses an AT and a VERSIONS grant; `RefuseVersionedWrite`: AT / BETWEEN write nothing. Test
-`acl_versioned_tables.test`.
+`acl_versioned_tables.test`; over an Iceberg REST catalog's snapshots (spec 209: iceberg + avro in the
+`ACL_INTEGRATION_ICEBERG` build, `make docker-up-iceberg`) `integration/acl_iceberg.test`.
 
 **Spec 169 — a principal's view reads under its reader's grants** (a mask is the reader's): a principal's `CREATE VIEW`
 stores `relations.query` (schema v26, min_reader 26) - the view as written, each relation qualified to its canonical

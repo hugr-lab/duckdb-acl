@@ -157,4 +157,4 @@ it. It checks that:
 
 - `platform.effective_rights` / `check_grant` do not show the versions.
 - `ALTER GRANT … SET VERSIONS`: today a re-grant changes them.
-- Iceberg is not exercised here: no Iceberg catalog in the test build.
+- Iceberg is exercised since spec 209: a REST catalog in the integration build (`integration/acl_iceberg.test`).

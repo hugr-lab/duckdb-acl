@@ -86,6 +86,25 @@ if(DEFINED ENV{ACL_INTEGRATION_MSSQL} AND NOT MINGW AND NOT ${WASM_ENABLED})
     )
 endif()
 
+# Iceberg (spec 209) for the integration scenarios: a REST catalog's tables under the ACL - the read forms, a grant's
+# VERSIONS over snapshots, the scan functions' gate. A separate opt-in: iceberg brings aws-sdk-cpp, roaring and jansson
+# through the merged vcpkg manifest. Both pins are duckdb v2.0.1's own (.github/config/extensions/{iceberg,avro}.cmake),
+# avro with duckdb's patches; iceberg reads its manifests through avro, so both are linked into the test build. hugr-node
+# reads these blocks for the extensions a node installs.
+if(DEFINED ENV{ACL_INTEGRATION_ICEBERG} AND NOT MINGW AND NOT ${WASM_ENABLED})
+    duckdb_extension_load(avro
+        GIT_URL https://github.com/duckdb/duckdb-avro
+        GIT_TAG 4176191c961fe5c0763976b8b869e30ba0e93054
+        SUBMODULES third_party/avro-c
+        APPLY_PATCHES
+    )
+    duckdb_extension_load(iceberg
+        GIT_URL https://github.com/duckdb/duckdb-iceberg
+        GIT_TAG f979b5b28a044c49c38a26636ac01bc1f7047fa5
+    )
+    duckdb_extension_statically_link(avro iceberg)
+endif()
+
 # The quack door (specs/041): duckdb's own client/server protocol, built here so the door can be
 # tested against a real server rather than only through its callbacks. Opt-in via ACL_QUACK=1, since
 # it pulls openssl/curl through vcpkg and quack itself is pre-release - the contract we plug into
