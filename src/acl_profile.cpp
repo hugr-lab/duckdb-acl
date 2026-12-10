@@ -669,6 +669,8 @@ public:
 			view.expires_at = note.session_expires_at;
 			view.correlation_id = note.proto.correlation_id;
 			view.traceparent = note.proto.traceparent;
+			// spec 207: whose secrets read it - the user's only on acl's call connection
+			view.user_context = IsUserCallConnection(context);
 			published_session = PublishStatementSession(context, std::move(view));
 		}
 		if (!has_note) {

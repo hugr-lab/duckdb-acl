@@ -413,6 +413,22 @@ ACL ADMIN CREATE VIRTUAL SCALAR sales.created_scalar(text VARCHAR) RETURNS VARCH
 ACL ADMIN ADD SCALAR sales.tag MACRO acl_arg(1) || '@' || acl_claim('tenant');
 ```
 
+**A call in the user's context** (spec 207): a definition reads with the node's secrets, except what it wraps in
+`acl_user_call('<SELECT …>', values…)` (a table) or `acl_user_call_scalar('SELECT <expression>', values…)` (a value
+per row). That text runs as the reader's own statement - the reader's grants, virtual names and functions - on a
+connection of acl's bound to the reader's session, where a secrets service acting for sessions (tresor's
+`ACT_FOR_SESSIONS`) resolves the reader's own secrets. `$1`, `$2`, … are the values after the text. The definition
+declares its result (`RETURNS`), and it needs a session: a gateway's per-statement prefix is refused. On a node whose
+secrets service does not act for sessions (or that has none) the call reads with the node's secrets, as everything does
+there.
+
+```sql
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION lake.files(path VARCHAR) RETURNS TABLE (id BIGINT)
+    AS SELECT * FROM acl_user_call('SELECT * FROM read_parquet($1)', acl_arg(1));
+ACL ADMIN CREATE VIRTUAL SCALAR lake.tagged(x VARCHAR) RETURNS VARCHAR
+    AS acl_user_call_scalar('SELECT upper($1)', acl_arg(1));
+```
+
 Functions: `acl_add_table_function(vcat, vname, sql_template[, params, returns[, comment[, mode[, pk_csv]]]])`,
 `acl_add_table_function_alias(vcat, vname, target[, '', '', comment[, mode]])`,
 `acl_add_scalar(vcat, vname, expr_template[, params, returns[, comment[, mode]]])`,

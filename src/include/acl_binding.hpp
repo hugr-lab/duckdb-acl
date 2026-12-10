@@ -45,7 +45,7 @@ public:
 	enum class Kind : uint8_t { SESSION, ROLE };
 
 	AclBinding(Kind kind, string value, string door, case_insensitive_map_t<string> claims = {},
-	           string door_connection = string());
+	           string door_connection = string(), bool user_call = false);
 
 	//! a door's session (its handle) or a role
 	const Kind kind;
@@ -56,6 +56,10 @@ public:
 	const case_insensitive_map_t<string> claims;
 	//! the quack door's connection id - what the request headers it noted are kept by (spec 107)
 	const string door_connection;
+	//! spec 207: acl's own connection for a call in the user's context, bound to the reader's session - what runs
+	//! there is published with `user_context` (the secrets service resolves the user's secrets there and nowhere
+	//! else) and opens no call of its own. Set only by acl's code (BindUserCall)
+	const bool user_call;
 
 	BoundCall Call() const;
 	void SetCall(BoundCall call);
@@ -101,6 +105,10 @@ void ActivateAclGrammar(ClientContext &context);
 //! Binds `context`'s connection to a door's session. Throws if the connection is bound already.
 void BindSession(ClientContext &context, const string &handle, const string &door,
                  const string &door_connection = string());
+//! spec 207: binds acl's own connection for a call in the user's context to the reader's session. Throws if bound.
+void BindUserCall(ClientContext &context, const string &handle, const string &door);
+//! spec 207: `context` is acl's connection for a call in the user's context
+bool IsUserCallConnection(ClientContext &context);
 //! Binds `context`'s connection to a role (acl_bind_role). Throws if the connection is bound already.
 void BindRole(ClientContext &context, const string &role, case_insensitive_map_t<string> claims);
 

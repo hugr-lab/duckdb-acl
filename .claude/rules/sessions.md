@@ -8,6 +8,8 @@ paths:
   - "src/acl_node_load.cpp"
   - "src/acl_wait_term.cpp"
   - "src/acl_binding.cpp"
+  - "src/acl_user_call.cpp"
+  - "src/include/acl_user_call.hpp"
   - "src/include/acl_session_*.hpp"
   - "src/include/acl_node_load.hpp"
   - "src/include/acl_node_label.hpp"
@@ -174,3 +176,22 @@ expands statements, on the connection's own thread) blocks until SIGTERM (answer
 interrupt (Ctrl-C), then the rest of the node's file runs; the SIGTERM handler is installed for the wait only (Windows:
 the console's Ctrl-C / Ctrl-Break, `console`); one wait per process. The wait's transaction touches only the default
 database: a node starts in memory and attaches what it serves. Tests `test_acl_wait_term.cpp`, `acl_wait_term.test`.
+
+**Spec 207 — a call in the user's context** (part 1; ext-common spec 022, ACLC 4): `AclSessionView::user_context` is
+true only for a statement on acl's call connection, so a secrets service acting for sessions (tresor spec 056: AND
+`ACT_FOR_SESSIONS`) resolves the user's secrets there and the node's on a door's connection. `acl_user_call('<one
+SELECT>', values…)` (table) / `acl_user_call_scalar('SELECT <one expression>', values…)` (per chunk, LATERAL) in an
+administrator's definition (`RETURNS` declared; never in a principal's text - the `acl_*` never set): the text read by
+duckdb's parser, its `$n` the values as literals duckdb prints (`CallStatement` / `ScalarStatement`), sent as TEXT to
+`UserCallScope` - a connection bound to the reader's session (`BindUserCall`: an `AclBinding` with `user_call`, the
+handle found by the ops id, `PolicyStore::SessionHandleForCall`; view-as refused) and so decided as the reader's own
+statement; `enable_http_metadata_cache` off and the node's `s3_*` credential settings empty there before anything runs;
+a scope (RAII: interrupted, off the registry, destroyed whatever ended the call - bind and execution each their own, no
+prepared statement keeps one); `PolicyStore::user_calls` (`UserCallRegistry`, gauge `acl.user_calls.open`) -
+`SessionClosed` interrupts a session's calls. Refused: no session (a gateway's prefix), a value that is a file with its
+own metadata (`CarriesFileMetadata`: a STRUCT with
+`filename` and `file_size` / `etag` / `last_modified` / `validate_external_file_cache`, in LIST / MAP / VARIANT too),
+and a call from a call's connection ("calls do not nest" - one level). The table form streams through one pump with
+batch indexes (order kept), pushes projection and column-constant comparisons, carries the caller's interrupt until
+the first rows; errors keep their type, a LIMIT closes without one. Test `test_acl_user_call.cpp` (a fake service, an
+httplib server serving one token).

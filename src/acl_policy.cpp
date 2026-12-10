@@ -601,6 +601,7 @@ bool PolicyStore::SessionDeclaredViewAs(const string &id) {
 //! Caller holds the lock; the event itself takes nothing of the store's.
 void PolicyStore::SessionClosed(const Session &session, const char *how, int64_t now, const string &note) {
 	session_notices.QueueClose(session.id, how); // spec 078: delivered once the lock is released
+	user_calls.InterruptSession(session.id);     // spec 207: a session that ends ends its calls
 	// spec 175: every removal passes here - the end of a session is the node's last activity until another. A record
 	// swept as idle or expired ended when it was last used, not when the sweep found it (a sweep is no activity)
 	bool lapsed = how && (string(how) == "idle" || string(how) == "expired");
@@ -991,6 +992,24 @@ bool PolicyStore::SessionRefOf(const string &handle, SessionRef &out) {
 	out.expires_at = entry->second.expires_at;
 	out.limits = entry->second.limits;
 	return true;
+}
+
+bool PolicyStore::SessionHandleForCall(const string &id, string &handle, string &door, string &why) {
+	lock_guard<mutex> guard(lock);
+	for (auto &entry : sessions) {
+		if (entry.second.id != id) {
+			continue;
+		}
+		if (!entry.second.view_as.empty()) {
+			why = "a view-as session reads metadata only";
+			return false;
+		}
+		handle = entry.first;
+		door = entry.second.door;
+		return true;
+	}
+	why = "the session is gone";
+	return false;
 }
 
 bool PolicyStore::SetSessionProfile(const string &id, int8_t level) {

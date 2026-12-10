@@ -77,8 +77,8 @@ before it submits, `QueryBegin` on the gateway path) and never over a client's o
 result closed before anything ended it (a superseded or cancelled stream) is ABORTED - rolled back in autocommit - and
 its profile is the same, `detail = 'aborted'`.
 
-**Spec 078 — the acl_connection contract** (duckdb-ext-common spec 005, `contracts/acl_connection.hpp`, magic `ACLC` v3
-since spec 204 / tag v0.18.0; consumer tresor's delegation): `AclConnection` (a ClientContextState, key
+**Spec 078 — the acl_connection contract** (duckdb-ext-common spec 005, `contracts/acl_connection.hpp`, magic `ACLC` v4
+since spec 207 / ext-common v0.19.0 - `user_context`; consumer tresor's delegation): `AclConnection` (a ClientContextState, key
 `acl_connection`) names the session a statement runs under - published at QueryBegin from the override's note
 (`proto.session`, set only by `ACL SESSION`; the note carries opened/expires from `SessionRefOf`) and withdrawn at
 QueryEnd whatever ended it, so a gateway's shared connection never shows one principal's session to the next;
@@ -89,7 +89,7 @@ queued in `SessionClosed` - every removal's seam - and flushed after the lock by
 each closing method's lock_guard; reasons client / idle / expired / killed / door_stopped / shutdown (the store's
 destructor). An observer that throws is counted, never fails an open; gauges `acl.sessions.observers` (-1 = another
 contract version), `.observer_failures`, `.observer_slow` (>100 ms). Never the handle, never a stored token. **Spec
-081**: acl marks the registry at load (`MarkPublisher("duckdb-acl <build> (ACLC 3)")`), so a consumer that must act for
+081**: acl marks the registry at load (`MarkPublisher("duckdb-acl <build> (ACLC <n>)")`), so a consumer that must act for
 sessions refuses on a node where nobody publishes them.
 
 **Spec 204 - one trace from a statement to the secrets service** (ext-common spec 021: ACLC 3, ACLA 4): a decided
