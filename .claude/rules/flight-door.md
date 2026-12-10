@@ -30,7 +30,7 @@ protocol ADBC and JDBC drivers speak. A statement is a single-use **reservation*
 bound once at GetFlightInfo, redeemable at DoGet only by the principal fingerprint that made it. The catalog RPCs answer
 the principal's catalog (spec 046), bulk ingest appends as the door's own load, set on the session's bound connection
 (spec 049; spec 200: no text form). **Spec 050**: a session IS a duckdb connection — identified by the door's own CSPRNG
-cookie (a cookie-less call gets a per-call session; a client has a durable one from its second call on), held as a
+cookie (a cookie-less call gets a per-call session - ending with the call, or with the stream of its result, spec 207's addendum: `KeepTransient` / `HoldTransient`; a client has a durable one from its second call on), held as a
 `Connection` per session and executed on under a per-session lock. On it, **session temp tables**: `CREATE TEMP TABLE`
 under the explicit `temp` capability of the MAIN catalog grant (never in the unstated default), bare names resolve
 virtual-first then via a direct no-transaction read of the connection's temp catalog (the thread-local exec-context seam

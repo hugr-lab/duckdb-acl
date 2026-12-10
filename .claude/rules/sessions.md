@@ -194,4 +194,6 @@ own metadata (`CarriesFileMetadata`: a STRUCT with
 and a call from a call's connection ("calls do not nest" - one level). The table form streams through one pump with
 batch indexes (order kept), pushes projection and column-constant comparisons, carries the caller's interrupt until
 the first rows; errors keep their type, a LIMIT closes without one. Test `test_acl_user_call.cpp` (a fake service, an
-httplib server serving one token).
+httplib server serving one token). A Flight client without a cookie: its per-call session lives as long as the stream
+of its result (the call's scope is made as the rows are pulled; `KeepTransient` / `HoldTransient` in the door; e2e
+`c.who_calls()`).

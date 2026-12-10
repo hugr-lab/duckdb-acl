@@ -94,6 +94,10 @@ ACL ADMIN GRANT SCHEMA c.stage2 TO ROLE analyst WITH (select, insert, create, in
 -- empty outside the DDL checks (after run.sh's GetDbSchemas, adbc_client.py): GetDbSchemas lists no empty expansion
 ACL ADMIN CREATE VIRTUAL SCHEMA c.made FROM memory.made_home;
 ACL ADMIN GRANT SCHEMA c.made TO ROLE analyst WITH (select, create, drop);
+-- spec 207's addendum: a call in the user's context, read through the door - its statement executes as the rows are
+-- pulled, after a cookie-less DoGet's call returned: the call's session must still be there
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.who_calls() RETURNS TABLE (who VARCHAR) AS
+    SELECT * FROM acl_user_call('SELECT ''the reader'' AS who');
 SET GLOBAL acl_allow_anonymous_admin=false;
 
 SELECT acl_flight_serve('${ACL_E2E_URI}');

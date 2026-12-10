@@ -93,6 +93,12 @@ echo "$got" | grep -q "'n': \[0\]" || fail "another tenant's rows were visible: 
 got="$(ask "SELECT getvariable('e2e_region') AS region")"
 echo "$got" | grep -q "'region': \['north'\]" || fail "the role's session script did not run before the statement: $got"
 
+# --- spec 207's addendum: a call in the user's context through the door - a cookie-less client's DoGet session lives as
+# long as its stream, so the call (made as the rows are pulled) finds it; it ended with the RPC and the call said
+# "the session is gone"
+got="$(ask "SELECT who FROM c.who_calls()")"
+echo "$got" | grep -q "'who': \['the reader'\]" || fail "a cookie-less client's call in the user's context: $got"
+
 # --- the physical object is refused by the same path that refuses it anywhere ----------------------
 got="$(ask "SELECT * FROM memory.main.orders")"
 echo "$got" | grep -q "no access to object" || fail "the physical name was not refused: $got"
