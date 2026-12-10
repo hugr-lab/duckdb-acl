@@ -562,6 +562,18 @@ The token model - who verifies, who acquires, the admin's flow menu, session tok
 
 ## 5. Doors and sessions
 
+**Whose secrets read a statement** (spec 207). A session is published on the connection a statement runs on, so a
+secrets service knows who runs it; it resolves the user's own secrets only on a connection acl marks the user's context
+(`user_context`, acl_connection ACLC 4) and only when it acts for sessions (tresor's `ACT_FOR_SESSIONS`). acl marks one
+kind of connection: its own, for a call an administrator wrote into a definition (`acl_user_call`,
+`acl_user_call_scalar`). Everything else a session reads - a DuckLake table, an attached source, a reader granted the
+ordinary way - is read with the node's secrets. A call's text runs as the reader's statement (the reader's grants, not
+the definition author's), on a connection that lives as long as the call; the node-wide HTTP metadata cache is off
+there, so each file it opens is asked of the server with the reader's credentials, and a value that is a file carrying
+its own metadata (`file_size`, `etag`, `last_modified`, `validate_external_file_cache`) - which would skip that
+request and be served what another reader cached - is refused. A call needs a session and a service acting for it: a
+gateway's prefix, or a node with no such service, is refused rather than served the node's secrets.
+
 **Handles, tickets and cookies are bearer credentials**, and they come from one minter.
 `MintRandomHex` reads `std::random_device` - the OS CSPRNG on glibc, libc++
 and MSVC - and checks the device is not deterministic (MinGW before GCC 9.2 "returned a fixed
