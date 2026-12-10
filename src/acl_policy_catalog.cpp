@@ -2144,7 +2144,8 @@ shared_ptr<const FunctionCategoryModel> CatalogBackend::FunctionModel() {
 		bool allowed = !allowed_value.IsNull() && allowed_value.GetValue<bool>();
 		auto role = grants_rows.GetValue(0, row).ToString();
 		auto category = grants_rows.GetValue(1, row).ToString();
-		// spec 207: the eighth column, where the source has one (a function-driver slot keeps the seven of its contract)
+		// spec 207: the eighth column, where the source has one (a function-driver slot keeps the seven of its
+		// contract)
 		bool user_context = false;
 		if (grants->ColumnCount() > 7) {
 			auto context_value = grants_rows.GetValue(7, row);
