@@ -43,10 +43,17 @@ reader cached are then served with no request at all.
 One mechanism (`acl_user_call.{hpp,cpp}`), whichever way a call reaches it:
 
 - **Its connection.** Made at the call's bind, kept by its bind data for the call's life: the bind (a reader lists and
-  opens its files) and the execution run there. The statement's session is published on it (`PublishStatementSession`)
-  with the statement's trace; `enable_http_metadata_cache` is set off there (`SET SESSION`, before anything runs: a
-  connection's settings take no lock, so they are never changed while a query runs). acl publishes the session on no
-  other connection of a statement (below).
+  opens its files) and the execution run there. It is **bound to the reader's session** the way a door binds the
+  connection it serves (spec 200, `BindSession`), marked a call's connection (`AclBinding`, set by acl's code only - no
+  statement, door or gateway sets it): whatever runs there acl decides as the reader's own statement - the reader's
+  function gate, the reader's virtual names, never the operator's rights. The binding publishes the session (tresor
+  delegates there) with the statement's trace; `enable_http_metadata_cache` is set off there (`SET SESSION`, before
+  anything runs: a connection's settings take no lock, so they are never changed while a query runs). acl publishes
+  the session on no other connection of a statement (below).
+- **One level.** On a call's connection an `AS USER` grant admits as a plain grant (the call is already in the
+  user's context: a reader's `read_*` there is not routed again), and an `acl_user_call*` reached there (a virtual
+  view defined with one, read inside another's text) expands in place as a subquery: a call's connection never
+  opens another, so a call cannot recurse; opening one from a call's connection is an internal error.
 - **What runs there** is never the client's text: an administrator's call text (case 1) or the call the rewriter
   built from the principal's (case 2), its arguments as values (prepared parameters), wrapped as `SELECT <columns>
   FROM (<call>) WHERE <pushed predicates>`. The arguments are evaluated by the caller's binder.
@@ -82,8 +89,12 @@ ACL ADMIN CREATE VIRTUAL SCALAR lake.fetch(url VARCHAR) RETURNS VARCHAR
     AS acl_user_call_scalar('SELECT http_get($1)', acl_arg(1));
 ```
 
-What runs inside is the administrator's, as any view's or template's SQL is: acl does not inspect the call's text or
-its arguments (no file-struct or path rule - the definition decides what may be read and how). `acl_user_call` /
+The text is written in the reader's terms - virtual names and the functions a reader may call - and runs as the
+reader's statement on the call's connection: an object using it does nothing for a reader the reader could not do
+itself, whoever wrote the definition. Unlike the rest of a virtual object it is no facade: the reader needs the rights
+to what is inside (the readers it calls, the objects it reads). Where written, the text must parse as ONE `SELECT`
+(no DML, DDL, ATTACH, COPY, PRAGMA, SET). The values passed in are the reader's: a file struct with `file_size`,
+`etag`, `last_modified` or `validate_external_file_cache` among them is refused (below). `acl_user_call` /
 `acl_user_call_scalar` are in the never set for a principal's own text; the body judge
 (`AuthorizeBodies`) admits them in an administrator's definition and the stored body carries them as a marker the
 rewriter expands only from a template (as `acl_guard`); a principal's own view (spec 169) refuses them. The text
@@ -105,7 +116,8 @@ database's; the alias as the binder sets it) - with the table form of the call. 
 unite to AS USER: the user's context is never widened into the node's. A function without such a grant runs as today,
 with the node's secrets.
 
-The principal writes these arguments, so the rewriter judges them before the call is built (case 2 only): an argument
+The principal writes these arguments, so they are judged before the call runs (here, and for the values passed into an
+administrator's call): an argument
 holding a file struct with `file_size`, `etag`, `last_modified` or `validate_external_file_cache` - a STRUCT with a
 `filename` field, duckdb's own test (`OpenFileInfo::FromValue`), inside a LIST or a VARIANT too - is refused (with it
 the open sends no request, and the bytes another reader cached are served); a path must be remote (a URL scheme a
@@ -133,14 +145,15 @@ works as before for clients outside an acl node.
 ## Enforcement & security
 
 - The user's context is opt-in by the administrator, per object or per grant; the default is the node's, as today.
-- A call's statement is acl's: arguments are values, never text (no injection; the rewriter adds no parameter to the
-  client's statement - the call's are its own statement's); a principal cannot name `acl_user_call*` / `acl_user_rows`.
+- Nothing runs with the operator's rights on a call's connection: it is bound to the reader's session and every
+  statement there is decided as the reader's. Arguments are values, never text (no injection; the rewriter adds no
+  parameter to the client's statement - the call's are its own statement's); a principal cannot name
+  `acl_user_call*` / `acl_user_rows`; a call's connection opens no other call (one level, no recursion).
 - The metadata cache is off where the user's secrets resolve, so every open asks the server with them; in a
   principal's call (case 2) a file struct that would skip that request is refused, and a local path; an
   administrator's call (case 1) is the administrator's to write. duckdb's file cache stays on and shared: a read
   that passed the HEAD with the user's credentials may be served bytes another reader fetched - the user may read
   that object.
-- The call's connection is unbound and runs unprefixed: what runs there is the rewriter's statement, judged before.
 - Settings a call's connection reads are the node's GLOBAL ones (`s3_*` keys included, which httpfs falls back to
   without a secret): the call's connection sets them empty locally.
 
@@ -154,9 +167,13 @@ connection) and an httplib server serving one file to one token:
 - a DuckLake-like read under a session resolves as the node (no session published on the statement's connection);
 - schema, streaming, projection / filter pushdown, order (`LIMIT … OFFSET`, `row_number()`), LIMIT closes without an
   error, interrupt as INTERRUPT (also before the first rows), the function's error type kept;
-- the metadata cache on globally: the call still asks the server (a 401 for a reader without the token); in a call
-  under an AS USER grant a file struct with `file_size` / `etag` / `last_modified` / `validate_external_file_cache`
-  refused, and a local path; an administrator's `acl_user_call` text not inspected;
+- the metadata cache on globally: the call still asks the server (a 401 for a reader without the token); a file
+  struct with `file_size` / `etag` / `last_modified` / `validate_external_file_cache` among a call's values refused,
+  and (AS USER) a local path;
+- a call's text runs as the reader: a reader without the readers it calls is refused inside, an object of another
+  catalog not held is not found; an administrator's definition cannot exceed the reader;
+- one level: a reader's `read_*` under an AS USER grant inside a call is not routed again; a view defined with
+  `acl_user_call` read inside another call expands in place; no second call connection is opened;
 - COPY FROM / COPY TO: the target's lookups the user's, the source's the node's; a prefix not granted refused.
 
 sqllogictest: the grant forms (`AS USER`, `GRANT COPY TO`), the never set, a principal's view refusing the call, the
