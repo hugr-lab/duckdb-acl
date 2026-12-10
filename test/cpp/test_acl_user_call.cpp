@@ -263,6 +263,39 @@ int main() {
 			Check(connections() == baseline, "after a refused call");
 		});
 
+		Scenario("a principal cannot write the call itself; calls do not nest", [&] {
+			auto direct = under("SELECT * FROM acl_user_call('SELECT 1 AS x')");
+			Check(Has(direct, "ERROR"), "a principal's own acl_user_call refused: " + direct);
+			Exec(setup, "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.outer_f(path VARCHAR) RETURNS TABLE (id BIGINT) AS "
+			            "SELECT * FROM acl_user_call('SELECT * FROM c.files($1)', acl_arg(1))");
+			auto nested = under("SELECT count(*) FROM c.outer_f('" + server.Url() + "')");
+			Check(Has(nested, "do not nest"), "a call reading an object defined with a call is refused: " + nested);
+			Check(connections() == baseline, "after a nested call refused");
+		});
+
+		Scenario("a session that ends interrupts its running call", [&] {
+			// a long call: three billion rows hashed inside the call, nothing matching
+			std::string text = "SELECT range AS id FROM range(300000000) WHERE md5(CAST(range AS VARCHAR)) = 'x'";
+			Exec(setup, "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.long_f() RETURNS TABLE (id BIGINT) AS SELECT * FROM "
+			            "acl_user_call('" +
+			                StringUtil::Replace(text, "'", "''") + "')");
+			std::string killed;
+			std::thread kill([&] {
+				std::this_thread::sleep_for(std::chrono::milliseconds(400));
+				Connection admin(db);
+				killed = One(admin, "SELECT acl_session_kill(json_extract_string(acl_sessions(), '$[0].id'))");
+			});
+			auto started = std::chrono::steady_clock::now();
+			auto answer = under("SELECT count(*) FROM c.long_f()");
+			auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
+			              .count();
+			kill.join();
+			Check(Has(answer, "ERROR") && !Has(answer, "Binder Error") && ms < 5000,
+			      "the call ended with the session: " + std::to_string(ms) + " ms, " + answer.substr(0, 160) +
+			          " (killed: " + killed + ")");
+			Check(connections() == baseline, "after the session ended");
+		});
+
 		Scenario("a gateway's per-statement prefix carries no session: refused", [&] {
 			auto answer = One(con, "ACL ROLE \"analyst\" " + via_call);
 			Check(Has(answer, "needs a session"), "refused: " + answer);

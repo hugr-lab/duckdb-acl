@@ -116,8 +116,11 @@ public:
 			throw InvalidInputException("%s: acl is not loaded in this instance", CALL_NAME);
 		}
 		if (IsUserCallConnection(caller)) {
-			// a call's statement expands a nested call in place (the rewriter): reaching here is acl's own error
-			throw InternalException("acl: a call's connection opens no call of its own (spec 207)");
+			// one level: a call's connection opens no call of its own (no recursion, ever) - an object read inside a
+			// call's text that is itself defined with a call is refused
+			throw InvalidInputException("%s: a call in the user's context reads an object that is itself defined with "
+			                            "one - calls do not nest",
+			                            CALL_NAME);
 		}
 		string why;
 		auto published = AclConnection::Reach(caller, why);
