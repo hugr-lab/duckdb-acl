@@ -8,9 +8,11 @@
 
 A principal's statement reads with the node's secrets. Some reads must use the user's own: a remote file the user
 may read and the node may not, a service that must see which user asked. A secrets service that acts for sessions
-(tresor's delegation) gives a session's lookups the user's secrets, but only for what runs where acl publishes the
-session. This spec makes that place explicit and narrow: a **call in the user's context** runs on a connection of its
-own, the session published there and nowhere else, and returns its rows to the statement that made it. Two ways lead
+(tresor's delegation) gives a session's lookups the user's secrets. This spec makes the place where it does explicit and
+narrow: a **call in the user's context** runs on a connection of its own, which acl marks the user's context (the
+acl_connection contract, ACLC 4) - the only connection so marked - and returns its rows to the statement that made it.
+The service delegates there and reads with the node's secrets on every other connection, a session's door connection
+included. Two ways lead
 to one: an administrator writes it into a virtual object's definition (`acl_user_call`, `acl_user_call_scalar`), or a
 grant says a function (a reader, `COPY`) is called in the user's context and the rewriter routes the principal's call
 there. Everything else - DuckLake's data files, attached sources, a reader granted the ordinary way - reads with the
@@ -42,14 +44,25 @@ reader cached are then served with no request at all.
 
 One mechanism (`acl_user_call.{hpp,cpp}`), whichever way a call reaches it:
 
-- **Its connection.** Made at the call's bind, kept by its bind data for the call's life: the bind (a reader lists and
-  opens its files) and the execution run there. It is **bound to the reader's session** the way a door binds the
-  connection it serves (spec 200, `BindSession`), marked a call's connection (`AclBinding`, set by acl's code only - no
-  statement, door or gateway sets it): whatever runs there acl decides as the reader's own statement - the reader's
-  function gate, the reader's virtual names, never the operator's rights. The binding publishes the session (tresor
-  delegates there) with the statement's trace; `enable_http_metadata_cache` is set off there (`SET SESSION`, before
-  anything runs: a connection's settings take no lock, so they are never changed while a query runs). acl publishes
-  the session on no other connection of a statement (below).
+- **Its connection.** It is **bound to the reader's session** the way a door binds the connection it serves (spec 200,
+  `BindSession`), marked a call's connection (`AclBinding`, set by acl's code only - no statement, door or gateway sets
+  it): whatever runs there acl decides as the reader's own statement - the reader's function gate, the reader's virtual
+  names, never the operator's rights. A statement there publishes the session with `user_context` set (below) and the
+  caller's trace; `enable_http_metadata_cache` and the credential settings httpfs falls back to without a secret
+  (`s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, …) are set off / empty there (`SET SESSION`, before
+  anything runs: a connection's settings take no lock, so they are never changed while a query runs).
+- **Its lifetime is a scope** (RAII, `UserCallConnection`): the bind takes one for the prepare (a reader lists and opens
+  its files to know the shape) and drops it when the bind returns; an execution takes its own in the call's global
+  state and drops it when the state goes - the end, a LIMIT, an error, an interrupt, an exception thrown while it
+  starts. Dropping one interrupts what still runs there, closes its stream, unbinds it and destroys the connection, in
+  that order, never throwing. A prepared statement keeps no connection between its executions. The instance keeps a
+  registry of the open ones (by session; gauge `acl.user_calls.open`): a session that closes or is killed interrupts
+  its calls. A call's connection is no session of its own: not counted (`acl_max_sessions`, a group's
+  `max_sessions`), not listed (`acl_sessions()`), never moved or given a cookie, no session script runs there; it reads
+  the session's record (USE, view-as refused) but none of the door connection's state (temp tables, variables, SETs).
+- **A session is required.** A gateway's per-statement prefix (`ACL ROLE`, `ACL TOKEN`) carries no session, so no
+  token a secrets service could act with: a call in the user's context there is refused (never the node's secrets in
+  its place). A native user's session has no IdP token either: the service's refusal is the call's error.
 - **One level.** On a call's connection an `AS USER` grant admits as a plain grant (the call is already in the
   user's context: a reader's `read_*` there is not routed again), and an `acl_user_call*` reached there (a virtual
   view defined with one, read inside another's text) expands in place as a subquery: a call's connection never
@@ -63,17 +76,18 @@ One mechanism (`acl_user_call.{hpp,cpp}`), whichever way a call reaches it:
   BLOCKED) and queues chunks, the caller's threads taking them in parallel and parking while the queue is empty (an
   async task / a taskless BLOCKED - their workers are the call's workers); each chunk a batch index, so duckdb's
   order-preserving operators keep the call's order.
-- **Scalar form** (`acl_user_call_scalar`): volatile (never folded on the caller's connection), one execution per
-  input chunk - `SELECT <expr>(p1, …) FROM (SELECT unnest($1) AS p1, …)` with the chunk's argument columns as lists -
-  the order of rows kept; its type from the prepare with the arguments' types. Its arguments come from rows: the
-  per-row (LATERAL) form.
+- **Scalar form** (`acl_user_call_scalar`): its text is `SELECT <one expression>` with no FROM; the expression's `$n`
+  become columns (`p1, …`, on duckdb's parse) and one statement is prepared per execution - `SELECT <expr> FROM (SELECT
+  unnest($1) AS p1, …)` - and run once per input chunk with the chunk's argument columns as lists, the order of rows
+  kept; volatile (never folded on the caller's connection); its type from the prepare with the arguments' types. Its
+  arguments come from rows: the per-row (LATERAL) form.
 - **Ending.** A LIMIT closes the call (its stream closed, its statement rolled back, no error); the caller's interrupt
   is carried to the call's connection until its first rows (a bind, a first open may take long) and seen between
   chunks after; an error of the call is raised as the function raised it (`ErrorData::Throw`, its type kept), an
   interrupt of the caller as an INTERRUPT.
-- **Audit.** The call's statement is acl's own work for the principal's statement: it carries the statement's trace
-  (spec 204), and the decision event of the statement names the call (the function and its capability, never a path
-  or an argument value).
+- **Audit.** The statement on a call's connection is decided as the reader's and has its own decision and profile
+  events, with the caller's trace (spec 204) and `detail = user_call`; the caller's decision names the call (the
+  function or the object, never a path or an argument value).
 
 ### Case 1: in a virtual object's definition
 
@@ -110,37 +124,44 @@ ACL ADMIN GRANT COPY TO 's3://exports/analyst/' TO ROLE analyst AS USER;
 ```
 
 A function grant `AS USER` (`role_function_grants.context = 'user'`, a category grant likewise; schema step) admits
-the call as today and marks it: the rewriter replaces the principal's `read_*(…)` - and `FROM '<url>'`, which it
-resolves as duckdb's binder does (`Binder::BindWithReplacementScan`: the connection's replacement scans, then the
-database's; the alias as the binder sets it) - with the table form of the call. Roles differing (one AS USER, one not)
+the call as today and marks it: the rewriter replaces the principal's `read_*(…)` with the table form of the call. A
+`FROM '<path>'` that names no virtual object is resolved as duckdb's binder does (`Binder::BindWithReplacementScan`:
+the connection's replacement scans, then the database's; the alias as the binder sets it) into the function call it
+stands for, which the function gate then judges like a written one - a call, a plain read, or a refusal (today such a
+name is refused as an unknown object). Roles differing (one AS USER, one not)
 unite to AS USER: the user's context is never widened into the node's. A function without such a grant runs as today,
 with the node's secrets.
 
-The principal writes these arguments, so they are judged before the call runs (here, and for the values passed into an
-administrator's call): an argument
+The reader writes these values, so they are judged before they reach the call - at the bind of the table form, per
+chunk in the scalar form, here and for the values passed into an administrator's call: an argument
 holding a file struct with `file_size`, `etag`, `last_modified` or `validate_external_file_cache` - a STRUCT with a
 `filename` field, duckdb's own test (`OpenFileInfo::FromValue`), inside a LIST or a VARIANT too - is refused (with it
-the open sends no request, and the bytes another reader cached are served); a path must be remote (a URL scheme a
-secret type serves) - a local path is the node's disk, which no user's secret guards. The arguments are constants (a
-scalar subquery the rewriter moves out first).
+the open sends no request, and the bytes another reader cached are served); under an AS USER grant a path must be
+remote (`FileSystem::IsRemoteFile`, duckdb's own judgment) - a local path is the node's disk, which no user's secret
+guards. The arguments of a table call are constants (a scalar subquery the rewriter moves out first).
 
 - **COPY FROM** under a principal (refused today) becomes `INSERT INTO <t> SELECT * FROM <call of read_<format>(path,
   options)>`: the read in the user's context when its reader is granted AS USER; the insert through the ordinary path
   (`insert`, the grant's predicate - spec 024).
 - **COPY TO** needs a `GRANT COPY TO '<prefix>'` (`role_copy_targets`): the target must start with a granted prefix.
-  `AS USER` - a file target, not transactional: the client's query runs on a reading connection under the principal's
-  policy, `COPY (SELECT * FROM acl_user_rows('<id>')) TO <target>` on the call's connection pulls its rows (no queue,
-  the writer drives the reader's tasks); the node's secrets never write it. Without `AS USER` - a transactional target
+  `AS USER` - a file target, not transactional: the client's query runs on a reading connection bound to the reader
+  but not marked the user's context (its reads are the node's, as on the door's connection), and `COPY (SELECT * FROM
+  acl_user_rows('<id>')) TO <target>` on the call's connection - marked - pulls its rows (no queue, the writer drives
+  the reader's tasks); the node's secrets never write it. `acl_user_rows` is admitted only on a call's connection, for
+  a channel its call opened; both connections are scopes, as above. Without `AS USER` - a transactional target
   (an attached database): the statement runs on the client's connection, in its transaction. A COPY with no granted
   prefix stays refused; `EXPORT DATABASE` stays refused.
 
-### Where the session is published
+### The user's context in the contract (ACLC 4)
 
-`AclProfileState::QueryBegin` publishes the statement's trace on its connection as today, the session only for the
-statements that act on the secrets service as the user (`ACL CREATE / DROP SECRET`, `ACL GRANT / REVOKE SECRET`, spec
-082 - the service records the user as the owner). Every other statement's lookups are the node's: a session is
-published for a lookup only on a call's connection. tresor is unchanged - "a session published, so delegate" - and
-works as before for clients outside an acl node.
+acl publishes the session on a statement's connection as today (spec 078) - the secrets service still sees who runs
+it (its own calls, the owner of a secret a principal creates, its audit). duckdb-ext-common adds one field to what is
+published, `AclSessionView::user_context` (contract version 4): true only for a statement on a call's connection.
+The secrets service acting for sessions (tresor's `ACT_FOR_SESSIONS`) answers a lookup with delegation only where it
+is true, and with the node's secrets on any other connection - a door's included, so DuckLake's data files and
+everything else a session reads outside a call are the node's. Outside an acl node nothing is published and tresor
+is what it is for any client. The order: duckdb-ext-common (ACLC 4) first, then acl and tresor re-pinned to it (and
+acl-otel, the headers kept identical), tresor's rule in its own spec.
 
 ## Enforcement & security
 
@@ -156,6 +177,9 @@ works as before for clients outside an acl node.
   that object.
 - Settings a call's connection reads are the node's GLOBAL ones (`s3_*` keys included, which httpfs falls back to
   without a secret): the call's connection sets them empty locally.
+- A call's connection never outlives its call: a scope that interrupts, closes, unbinds and destroys it whatever
+  ended the call; a session that ends interrupts its calls; no prepared statement holds one.
+- No session, no user's context: under a gateway's prefix a call is refused, never run with the node's secrets.
 
 ## Testing
 
@@ -164,7 +188,12 @@ connection) and an httplib server serving one file to one token:
 
 - a call's lookups are the user's, on the call's connection; the statement's other reads (an attached file, a reader
   without AS USER) the node's, on its own;
-- a DuckLake-like read under a session resolves as the node (no session published on the statement's connection);
+- a fake service reading the contract sees `user_context` false on the statement's connection (a session's door
+  connection included) and true only on the call's;
+- the connections come back to what they were (duckdb's connection manager) after a call that ended, a LIMIT, an
+  error, an interrupt, a bind that threw, a prepared statement executed twice and dropped; a killed session interrupts
+  its running call; `acl_sessions()` and the session counts do not see a call's connection;
+- a call under `ACL ROLE` / `ACL TOKEN` refused;
 - schema, streaming, projection / filter pushdown, order (`LIMIT … OFFSET`, `row_number()`), LIMIT closes without an
   error, interrupt as INTERRUPT (also before the first rows), the function's error type kept;
 - the metadata cache on globally: the call still asks the server (a 401 for a reader without the token); a file
@@ -186,7 +215,8 @@ rewrite of `read_*` / `FROM '<url>'` / COPY in `EXPLAIN`.
 - One flag per statement (the whole statement in the user's context): a statement reading a DuckLake table and a
   user's file at once needs both secrets.
 - A marker on the executing thread around the function's callbacks: a file may be opened on another thread.
-- tresor deciding by a new contract field (ACLC 4): tresor is universal; acl decides where the session is published.
+- acl publishing the session only on a call's connection (tresor unchanged): the service would lose the user on the
+  door's connection - its own calls, a created secret's owner, its audit.
 - Switching the metadata cache off for every statement under a session: the decision depends on the query.
 - A sink of our own for COPY TO (a queue fed by the client's connection): keeps the client's transaction, but the
   queue's writer cannot BLOCK; kept for later if the transaction matters.
