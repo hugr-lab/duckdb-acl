@@ -47,12 +47,9 @@ One mechanism (`acl_user_call.{hpp,cpp}`), whichever way a call reaches it:
   with the statement's trace; `enable_http_metadata_cache` is set off there (`SET SESSION`, before anything runs: a
   connection's settings take no lock, so they are never changed while a query runs). acl publishes the session on no
   other connection of a statement (below).
-- **What runs there** is a statement acl builds, never the client's text: the function call with its arguments as
-  values (prepared parameters), `SELECT <columns> FROM (<call>) WHERE <pushed predicates>`. The arguments are evaluated
-  by the caller's binder (constants; a scalar subquery the rewriter moves out first); an argument holding a file
-  struct with `file_size`, `etag`, `last_modified` or `validate_external_file_cache` - a STRUCT with a `filename`
-  field, duckdb's own test (`OpenFileInfo::FromValue`), inside a LIST or a VARIANT too - is refused: with it the
-  open sends no request. A path must be remote (a URL scheme a secret type serves); a local path is refused.
+- **What runs there** is never the client's text: an administrator's call text (case 1) or the call the rewriter
+  built from the principal's (case 2), its arguments as values (prepared parameters), wrapped as `SELECT <columns>
+  FROM (<call>) WHERE <pushed predicates>`. The arguments are evaluated by the caller's binder.
 - **Table form** (`acl_user_call`): the result's names and types from the prepare; projection and the comparisons of a
   column with a constant pushed into the built statement (the caller keeps applying its filters); rows streamed by one
   pump that participates in the call's execution as duckdb's own consumer does (`ExecuteTask`, `WaitForTask` when
@@ -85,7 +82,9 @@ ACL ADMIN CREATE VIRTUAL SCALAR lake.fetch(url VARCHAR) RETURNS VARCHAR
     AS acl_user_call_scalar('SELECT http_get($1)', acl_arg(1));
 ```
 
-`acl_user_call` / `acl_user_call_scalar` are in the never set for a principal's own text; the body judge
+What runs inside is the administrator's, as any view's or template's SQL is: acl does not inspect the call's text or
+its arguments (no file-struct or path rule - the definition decides what may be read and how). `acl_user_call` /
+`acl_user_call_scalar` are in the never set for a principal's own text; the body judge
 (`AuthorizeBodies`) admits them in an administrator's definition and the stored body carries them as a marker the
 rewriter expands only from a template (as `acl_guard`); a principal's own view (spec 169) refuses them. The text
 inside is the administrator's, read by duckdb's parser where written (it must prepare); its `$n` are the values after
@@ -105,6 +104,13 @@ resolves as duckdb's binder does (`Binder::BindWithReplacementScan`: the connect
 database's; the alias as the binder sets it) - with the table form of the call. Roles differing (one AS USER, one not)
 unite to AS USER: the user's context is never widened into the node's. A function without such a grant runs as today,
 with the node's secrets.
+
+The principal writes these arguments, so the rewriter judges them before the call is built (case 2 only): an argument
+holding a file struct with `file_size`, `etag`, `last_modified` or `validate_external_file_cache` - a STRUCT with a
+`filename` field, duckdb's own test (`OpenFileInfo::FromValue`), inside a LIST or a VARIANT too - is refused (with it
+the open sends no request, and the bytes another reader cached are served); a path must be remote (a URL scheme a
+secret type serves) - a local path is the node's disk, which no user's secret guards. The arguments are constants (a
+scalar subquery the rewriter moves out first).
 
 - **COPY FROM** under a principal (refused today) becomes `INSERT INTO <t> SELECT * FROM <call of read_<format>(path,
   options)>`: the read in the user's context when its reader is granted AS USER; the insert through the ordinary path
@@ -129,8 +135,9 @@ works as before for clients outside an acl node.
 - The user's context is opt-in by the administrator, per object or per grant; the default is the node's, as today.
 - A call's statement is acl's: arguments are values, never text (no injection; the rewriter adds no parameter to the
   client's statement - the call's are its own statement's); a principal cannot name `acl_user_call*` / `acl_user_rows`.
-- The metadata cache is off where the user's secrets resolve, so every open asks the server with them; a file struct
-  that would skip that request is refused; a local path is refused. duckdb's file cache stays on and shared: a read
+- The metadata cache is off where the user's secrets resolve, so every open asks the server with them; in a
+  principal's call (case 2) a file struct that would skip that request is refused, and a local path; an
+  administrator's call (case 1) is the administrator's to write. duckdb's file cache stays on and shared: a read
   that passed the HEAD with the user's credentials may be served bytes another reader fetched - the user may read
   that object.
 - The call's connection is unbound and runs unprefixed: what runs there is the rewriter's statement, judged before.
@@ -147,8 +154,9 @@ connection) and an httplib server serving one file to one token:
 - a DuckLake-like read under a session resolves as the node (no session published on the statement's connection);
 - schema, streaming, projection / filter pushdown, order (`LIMIT … OFFSET`, `row_number()`), LIMIT closes without an
   error, interrupt as INTERRUPT (also before the first rows), the function's error type kept;
-- the metadata cache on globally: the call still asks the server (a 401 for a reader without the token); a file
-  struct with `file_size` / `etag` / `last_modified` / `validate_external_file_cache` refused; a local path refused;
+- the metadata cache on globally: the call still asks the server (a 401 for a reader without the token); in a call
+  under an AS USER grant a file struct with `file_size` / `etag` / `last_modified` / `validate_external_file_cache`
+  refused, and a local path; an administrator's `acl_user_call` text not inspected;
 - COPY FROM / COPY TO: the target's lookups the user's, the source's the node's; a prefix not granted refused.
 
 sqllogictest: the grant forms (`AS USER`, `GRANT COPY TO`), the never set, a principal's view refusing the call, the
