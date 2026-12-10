@@ -164,6 +164,25 @@ guards. The arguments of a table call are constants (a scalar subquery the rewri
   (an attached database): the statement runs on the client's connection, in its transaction. A COPY with no granted
   prefix stays refused; `EXPORT DATABASE` stays refused.
 
+### A Flight call's session lives as long as its stream (addendum, 2026-12-10)
+
+Found on the platform demo once the IdP granted the nodes' delegation: a call read through the Flight door by a client
+that keeps no cookie failed with `acl_user_call: the session is gone`. Such a client gets a session per call. Its
+`DoGet` redeems the statement reserved at `GetFlightInfo` and names its own session to it (spec 066's addendum). The
+call's execution scope is made as the rows are pulled, when the table function's state initializes. That is after the
+`DoGet` handler returned, and the per-call session ended with the handler. Its secrets service's grant was revoked with
+it, so even a handle kept from the bind would have read with nothing. Before the delegation worked, the call failed
+earlier, at the bind's read of the file, and the gap did not show.
+
+- A per-call session now ends with its call, or, when the call hands out a stream of its result, with the stream.
+- `UnderSession` keeps the session's closing scope by handle while the call runs (`FlightDoorState::KeepTransient`).
+  `StreamStatement` hands it to the stream's reader (`HoldTransient`, `AclResultReader::KeepSession`), and the reader
+  releases it last, after its `End`.
+- While kept, a pull touches the session like a durable one's. A session the operator killed, or one past its
+  lifetime, ends its stream at the next pull.
+- Test: the Flight e2e reads `c.who_calls()` (an `acl_user_call` in a definition) with the cookie-less client. It
+  failed without this.
+
 ### The user's context in the contract (ACLC 4)
 
 acl publishes the session on a statement's connection as today (spec 078) - the secrets service still sees who runs

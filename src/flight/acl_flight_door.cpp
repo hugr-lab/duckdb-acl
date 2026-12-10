@@ -291,6 +291,8 @@ struct FlightDoorState {
 		}
 	};
 	std::unordered_map<string, shared_ptr<SessionConn>> session_conns;
+	//! spec 207's addendum: the per-call sessions whose call is running, by handle (KeepTransient)
+	unordered_map<string, std::weak_ptr<void>> transient_scopes;
 	int64_t last_conn_sweep = 0;
 	//! spec 070: result streams open right now on this door's connections (the gauge)
 	std::atomic<int64_t> open_streams {0};
@@ -528,6 +530,22 @@ struct FlightDoorState {
 		session_conns.erase(handle);
 	}
 
+	//! spec 207's addendum: a per-call session's close, while its call runs - a stream of the call's result takes it
+	//! (HoldTransient) and the session then ends with the stream, not with the call
+	void KeepTransient(const string &handle, const std::shared_ptr<void> &scope) {
+		std::lock_guard<std::mutex> guard(lock);
+		transient_scopes[handle] = scope;
+	}
+	void ForgetTransient(const string &handle) {
+		std::lock_guard<std::mutex> guard(lock);
+		transient_scopes.erase(handle);
+	}
+	std::shared_ptr<void> HoldTransient(const string &handle) {
+		std::lock_guard<std::mutex> guard(lock);
+		auto found = transient_scopes.find(handle);
+		return found == transient_scopes.end() ? nullptr : found->second.lock();
+	}
+
 	//! Connections whose session is gone (swept, expired, admin-killed) go with it - and ONE clock
 	//! rules both: the session's own liveness. The connection deliberately has no idle clock of its
 	//! own, because the metadata RPCs keep a session warm without executing on its connection, and a
@@ -614,8 +632,8 @@ public:
 		}
 		// a pull is the session's activity (its idle clock) - and a session that is gone, killed by
 		// the operator or expired, takes its stream with it at the next pull. A per-call session (no
-		// cookie) closed at its RPC's end by design; its stream is the reader's alone.
-		if (durable && !state->store->SessionTouch(handle)) {
+		// cookie) lives as long as this stream (spec 207's addendum: `kept`) and is judged the same way
+		if ((durable || kept) && !state->store->SessionTouch(handle)) {
 			End("superseded", "acl: the session ended");
 			return arrow::Status::Cancelled("acl: the session ended");
 		}
@@ -751,6 +769,19 @@ private:
 	int64_t rows = 0;
 	bool cap_reached = false;
 	bool ended = false;
+
+public:
+	//! spec 207's addendum: a per-call session ends with its result's stream - the statement executes as the rows
+	//! are pulled, and a call in the user's context needs the session (its handle, its secrets service's grant) until
+	//! then. Declared last: released (the session closed) after End and before the state goes
+	void KeepSession(std::shared_ptr<void> scope) {
+		kept = scope != nullptr;
+		session = std::move(scope);
+	}
+
+private:
+	bool kept = false;
+	std::shared_ptr<void> session;
 };
 
 //! Who a principal *is*, for owning door state across calls: the sorted roles and claims. Two tokens
@@ -3024,6 +3055,7 @@ public:
 		auto reader =
 		    std::make_shared<AclResultReader>(state, std::move(reservation), std::move(slot), std::move(schema),
 		                                      std::move(properties), context, handle, ClientSentCookie(context));
+		reader->KeepSession(state->HoldTransient(handle));
 		try {
 			return std::make_unique<flight::RecordBatchStream>(reader);
 		} catch (...) {
@@ -3372,7 +3404,17 @@ private:
 				SendState(context, handle);
 				return answer;
 			}
-			SessionScope scope(*state, handle);
+			// a per-call session ends with its call - or, when the call hands out a stream of its result, with the
+			// stream (spec 207's addendum: HoldTransient)
+			auto scope = std::make_shared<SessionScope>(*state, handle);
+			state->KeepTransient(handle, scope);
+			struct Forget {
+				FlightDoorState &doors;
+				const string &key;
+				~Forget() {
+					doors.ForgetTransient(key);
+				}
+			} forget {*state, handle};
 			state->store->SessionMarkPerCall(handle);
 			ARROW_RETURN_NOT_OK(DeclaredViewAs(context, handle));
 			ARROW_RETURN_NOT_OK(DeclaredNative(context, handle));
