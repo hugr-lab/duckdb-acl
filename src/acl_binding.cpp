@@ -12,9 +12,9 @@ namespace duckdb {
 namespace acl {
 
 AclBinding::AclBinding(Kind kind_p, string value_p, string door_p, case_insensitive_map_t<string> claims_p,
-                       string door_connection_p)
+                       string door_connection_p, bool user_call_p)
     : kind(kind_p), value(std::move(value_p)), door(std::move(door_p)), claims(std::move(claims_p)),
-      door_connection(std::move(door_connection_p)) {
+      door_connection(std::move(door_connection_p)), user_call(user_call_p) {
 }
 
 BoundCall AclBinding::Call() const {
@@ -97,6 +97,16 @@ void ActivateAclGrammar(ClientContext &context) {
 void BindSession(ClientContext &context, const string &handle, const string &door, const string &door_connection) {
 	Bind(context, make_shared_ptr<AclBinding>(AclBinding::Kind::SESSION, handle, door, case_insensitive_map_t<string>(),
 	                                          door_connection));
+}
+
+void BindUserCall(ClientContext &context, const string &handle, const string &door) {
+	Bind(context, make_shared_ptr<AclBinding>(AclBinding::Kind::SESSION, handle, door, case_insensitive_map_t<string>(),
+	                                          string(), true));
+}
+
+bool IsUserCallConnection(ClientContext &context) {
+	auto binding = AclBinding::Get(context);
+	return binding && binding->user_call;
 }
 
 void BindRole(ClientContext &context, const string &role, case_insensitive_map_t<string> claims) {

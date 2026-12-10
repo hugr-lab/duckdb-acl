@@ -14,6 +14,7 @@
 #include "acl_identity.hpp"
 #include "acl_principal.hpp"
 #include "acl_session_hooks.hpp"
+#include "acl_user_call.hpp"
 #include "acl_stream_budget.hpp"
 #include "acl_stream_pool.hpp"
 #include "acl_pool_bytes.hpp"
@@ -677,6 +678,8 @@ struct PolicyStore {
 	std::unordered_set<string> quack_lineage_reported;
 	//! spec 078: the session opens and closes, delivered to acl_connection.hpp's observers
 	SessionNotifier session_notices;
+	//! spec 207: the open connections of calls in the user's context
+	UserCallRegistry user_calls;
 	//! spec 204: the ids of the traces acl makes - the instance's, seeded from the OS (`random_device` per statement
 	//! cost two opens of it on the query path; a client's engine follows its `setseed`); its own lock
 	RandomEngine trace_ids;
@@ -1363,6 +1366,9 @@ struct PolicyStore {
 		ResourceLimits limits;
 	};
 	bool SessionRefOf(const string &handle, SessionRef &out);
+	//! spec 207: the handle of a live session by its ops id, for acl's own call connection bound to it - never handed
+	//! to SQL. False (and `why`) for an unknown session or one in view-as (a view-as session reads metadata only)
+	bool SessionHandleForCall(const string &id, string &handle, string &door, string &why);
 	//! spec 074 slice 3: the operator's profile level on a session by its ops id (-1 clears it);
 	//! false for an unknown session.
 	bool SetSessionProfile(const string &id, int8_t level);

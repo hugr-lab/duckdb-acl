@@ -28,6 +28,7 @@
 #include "acl_node_label.hpp"
 #include "acl_node_load.hpp"
 #include "acl_wait_term.hpp"
+#include "acl_user_call.hpp"
 #include "acl_platform.hpp"
 #include "duckdb/common/helper.hpp"
 
@@ -489,6 +490,11 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 				return locked ? ((locked->session_notices).*what)() : int64_t(0);
 			};
 		};
+		hooks->Gauges().Register("acl.user_calls.open", {}, "{call}",
+		                         "connections open for calls in the user's context (spec 207)", [weak_store]() {
+			                         auto locked = weak_store.lock();
+			                         return locked ? locked->user_calls.Open() : int64_t(0);
+		                         });
 		hooks->Gauges().Register("acl.sessions.observers", {}, "{observer}",
 		                         "session observers registered (acl_connection.hpp); -1 = another contract version",
 		                         read(&acl::SessionNotifier::ObserverCount));
@@ -562,6 +568,7 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	acl::RegisterAclProfile(loader, store);           // spec 074: the execution profile, on every connection
 	acl::RegisterAclNodeLoad(loader, store);          // spec 079: acl_node_load(), the orchestrator's report
 	acl::RegisterAclWaitTerm(loader);                 // spec 199: PRAGMA acl_wait_term, a node's file's last line
+	acl::RegisterAclUserCall(loader);                 // spec 207: a call in the user's context
 	acl::RegisterAclPlatform(loader, store);          // spec 117: the platform catalog's node views, conversions
 	// the node's own gauges (spec 069): how long it has been up, and which build it is
 	{
