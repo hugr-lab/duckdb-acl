@@ -49,3 +49,15 @@ honour column alias lists. A `meta` grant no longer hands out the engine's listi
 linked module (hugr-node: `hugr_node_`) adds its operator-only functions to the never set at load; every never-set
 judgment reads it. A compiled `acl_cluster_*` table-function call is audited by its name (`ClusterAuditObject`). Test
 `test_acl_never_set_prefix.cpp`.
+
+**Spec 207 part 2 — a function granted AS USER**: `GRANT FUNCTION [CATEGORY] … TO ROLE r AS USER` (`AclAsUser`; a DENY
+takes none) / `acl_grant_function[_category](role, x, allowed, 'user')` store `function_grants.context = 'user'` (schema
+v30, `min_reader` 30; `CatalogWriteFunctionGrant(…, user_context)` names its columns, the seed's inserts too); the model
+keeps `keys_user` / `categories_user` beside the allowed rows and `Judge` sets `FunctionDecision::user_context` when ANY
+of the principal's roles admits the key AS USER (never widened back by another role's plain grant). The rewriter
+(`GateFunction(…, &user_context)`, off on acl's call connection - `in_user_call`) routes a table call into
+`acl_user_call_routed` (`RouteToUserCall`: the call's text with `$n`, named arguments kept, the arguments the values; its
+bind refuses a first value that is a path on the node - `RequireRemotePath`, `FileSystem::IsRemoteFile`) and a scalar
+into `acl_user_call_scalar` (`RouteScalarToUserCall`). `FROM '<path>'` naming no virtual object reads duckdb's
+replacement scans (`ReplacementScanOf`) into the call it stands for, then the table-call path. Listings carry `context`
+(`acl_function_grants()`, `platform.function_grants`). Test `acl_user_context_grants.test`, `test_acl_user_call.cpp`.

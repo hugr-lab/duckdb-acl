@@ -3683,7 +3683,8 @@ void PolicyStore::CatalogBindResourceGroup(const string &role, const string &gro
 }
 
 void PolicyStore::CatalogWriteFunctionGrant(const string &role, const string &category,
-                                            optional_ptr<const FunctionKey> key, bool allowed, bool remove) {
+                                            optional_ptr<const FunctionKey> key, bool allowed, bool remove,
+                                            bool user_context) {
 	RequireCatalog(catalog, "acl_grant_function");
 	string where = " WHERE \"role\" = " + Lit(role) + " AND \"category\" = " + Lit(category) + " AND";
 	string values = Lit(role) + ", " + Lit(category) + ", ";
@@ -3709,8 +3710,11 @@ void PolicyStore::CatalogWriteFunctionGrant(const string &role, const string &ca
 		}
 		statements.push_back("DELETE FROM " + catalog->Tbl("function_grants") + where);
 		if (!remove) {
-			statements.push_back("INSERT INTO " + catalog->Tbl("function_grants") + " VALUES (" + values + ", " +
-			                     (allowed ? "true" : "false") + ")");
+			statements.push_back("INSERT INTO " + catalog->Tbl("function_grants") +
+			                     " (\"role\", \"category\", \"database\", \"schema\", \"name\", \"kind\", "
+			                     "\"allowed\", \"context\") VALUES (" +
+			                     values + ", " + (allowed ? "true" : "false") + ", " +
+			                     (allowed && user_context ? "'user'" : "NULL") + ")");
 		}
 	});
 }

@@ -104,8 +104,8 @@ void BindUserCall(ClientContext &context, const string &handle, const string &do
 	                                          string(), true));
 }
 
-bool IsUserCallConnection(ClientContext &context) {
-	auto binding = AclBinding::Get(context);
+bool IsUserCallConnection(const ClientContext &context) {
+	auto binding = context.registered_state->Get<AclBinding>(AclBinding::KEY);
 	return binding && binding->user_call;
 }
 

@@ -74,6 +74,10 @@ struct FunctionDecision {
 	FunctionKey key;   // the key that decided (ADMITTED / DENIED / NOT_GRANTED)
 	string category;   // the category that admitted or denied, empty for a name grant
 	string decided_by; // `name:<role>`, `category:<cat>@<role>`, `never`, `none` (the admin screen)
+	//! spec 207: one of the principal's roles admits the key in the user's context (a grant AS USER): the call is
+	//! routed to a call where the user's own secrets read it - never widened back into the node's by another role's
+	//! grant
+	bool user_context = false;
 	//! The refusal text for the principal: `label` is `function "x"` / `table function "x"` as the
 	//! caller shows it; the text adds the key where it helps, never a role
 	string Why(const string &label) const;
@@ -91,6 +95,7 @@ public:
 		string category; // set for a category grant
 		FunctionKey key; // set for a name grant
 		bool allowed = true;
+		bool user_context = false; // spec 207: granted AS USER
 		bool IsCategory() const {
 			return !category.empty();
 		}
@@ -103,8 +108,9 @@ public:
 	bool AddMember(const string &category, const FunctionKey &key);
 	bool RemoveMember(const string &category, const FunctionKey &key);
 	//! A grant row: allowed = false is a deny. Replaces a row with the same role and target.
-	void AddCategoryGrant(const string &role, const string &category, bool allowed);
-	void AddNameGrant(const string &role, const FunctionKey &key, bool allowed);
+	//! spec 207: `user_context` - an admitting grant AS USER (a deny has none)
+	void AddCategoryGrant(const string &role, const string &category, bool allowed, bool user_context = false);
+	void AddNameGrant(const string &role, const FunctionKey &key, bool allowed, bool user_context = false);
 	bool RemoveCategoryGrant(const string &role, const string &category);
 	bool RemoveNameGrant(const string &role, const FunctionKey &key);
 
@@ -137,6 +143,9 @@ private:
 		case_insensitive_set_t categories_denied;
 		std::set<string> keys_allowed; // FunctionKey::Serialize()
 		std::set<string> keys_denied;
+		//! spec 207: the admitting rows granted AS USER (a subset of the allowed ones)
+		case_insensitive_set_t categories_user;
+		std::set<string> keys_user;
 	};
 	//! The candidates of a bare name, by kind: every key of that name with the categories it sits in
 	case_insensitive_map_t<vector<Candidate>> scalars;

@@ -2136,15 +2136,22 @@ shared_ptr<const FunctionCategoryModel> CatalogBackend::FunctionModel() {
 		model->AddMember(members_rows.GetValue(0, row).ToString(), key);
 	}
 	auto grants =
-	    rows("function_grants", "\"role\", \"category\", \"database\", \"schema\", \"name\", \"kind\", \"allowed\"");
+	    rows("function_grants",
+	         "\"role\", \"category\", \"database\", \"schema\", \"name\", \"kind\", \"allowed\", \"context\"");
 	ResultRows grants_rows(*grants);
 	for (idx_t row = 0; row < grants->RowCount(); row++) {
 		auto allowed_value = grants_rows.GetValue(6, row);
 		bool allowed = !allowed_value.IsNull() && allowed_value.GetValue<bool>();
 		auto role = grants_rows.GetValue(0, row).ToString();
 		auto category = grants_rows.GetValue(1, row).ToString();
+		// spec 207: the eighth column, where the source has one (a function-driver slot keeps the seven of its contract)
+		bool user_context = false;
+		if (grants->ColumnCount() > 7) {
+			auto context_value = grants_rows.GetValue(7, row);
+			user_context = !context_value.IsNull() && context_value.ToString() == "user";
+		}
 		if (!category.empty()) {
-			model->AddCategoryGrant(role, category, allowed);
+			model->AddCategoryGrant(role, category, allowed, user_context);
 			continue;
 		}
 		FunctionKey key;
@@ -2154,7 +2161,7 @@ shared_ptr<const FunctionCategoryModel> CatalogBackend::FunctionModel() {
 		if (!ParseFunctionKind(grants_rows.GetValue(5, row).ToString(), key.kind)) {
 			continue;
 		}
-		model->AddNameGrant(role, key, allowed);
+		model->AddNameGrant(role, key, allowed, user_context);
 	}
 	lock_guard<mutex> guard(lock);
 	if (!function_model) {

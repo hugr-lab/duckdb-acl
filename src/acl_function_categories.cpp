@@ -266,11 +266,16 @@ bool FunctionCategoryModel::RemoveMember(const string &category, const FunctionK
 	return true;
 }
 
-void FunctionCategoryModel::AddCategoryGrant(const string &role, const string &category, bool allowed) {
+void FunctionCategoryModel::AddCategoryGrant(const string &role, const string &category, bool allowed,
+                                             bool user_context) {
 	auto &rule = rules[role];
 	rule.categories_allowed.erase(category);
 	rule.categories_denied.erase(category);
+	rule.categories_user.erase(category);
 	(allowed ? rule.categories_allowed : rule.categories_denied).insert(category);
+	if (allowed && user_context) {
+		rule.categories_user.insert(category);
+	}
 }
 
 bool FunctionCategoryModel::NameGranted(const FunctionKey &key) const {
@@ -301,7 +306,8 @@ void FunctionCategoryModel::PruneCandidate(const FunctionKey &key) {
 	}
 }
 
-void FunctionCategoryModel::AddNameGrant(const string &role, const FunctionKey &key_p, bool allowed) {
+void FunctionCategoryModel::AddNameGrant(const string &role, const FunctionKey &key_p, bool allowed,
+                                         bool user_context) {
 	FunctionKey key = key_p;
 	key.name = StringUtil::Lower(key.name);
 	// a grant by name admits a key in no category (an admin's macro, spec 072), so the key becomes a
@@ -315,7 +321,11 @@ void FunctionCategoryModel::AddNameGrant(const string &role, const FunctionKey &
 	auto serialized = key.Serialize();
 	rule.keys_allowed.erase(serialized);
 	rule.keys_denied.erase(serialized);
+	rule.keys_user.erase(serialized);
 	(allowed ? rule.keys_allowed : rule.keys_denied).insert(serialized);
+	if (allowed && user_context) {
+		rule.keys_user.insert(serialized);
+	}
 }
 
 bool FunctionCategoryModel::RemoveCategoryGrant(const string &role, const string &category) {
@@ -323,6 +333,7 @@ bool FunctionCategoryModel::RemoveCategoryGrant(const string &role, const string
 	if (entry == rules.end()) {
 		return false;
 	}
+	entry->second.categories_user.erase(category);
 	auto removed = entry->second.categories_allowed.erase(category) + entry->second.categories_denied.erase(category);
 	return removed > 0;
 }
@@ -335,6 +346,7 @@ bool FunctionCategoryModel::RemoveNameGrant(const string &role, const FunctionKe
 		return false;
 	}
 	auto serialized = key.Serialize();
+	entry->second.keys_user.erase(serialized);
 	auto removed = entry->second.keys_allowed.erase(serialized) + entry->second.keys_denied.erase(serialized);
 	PruneCandidate(key);
 	return removed > 0;
@@ -385,6 +397,25 @@ void FunctionCategoryModel::Judge(const vector<string> &roles, const Candidate &
 			}
 		}
 	}
+	// spec 207: a role admitting the key in the user's context makes the call the user's, whichever role admitted it
+	// first - the user's context is never widened into the node's by another role's ordinary grant
+	auto user_context = [&]() {
+		for (auto &role : everyone) {
+			auto entry = rules.find(role);
+			if (entry == rules.end()) {
+				continue;
+			}
+			if (entry->second.keys_user.count(serialized)) {
+				return true;
+			}
+			for (auto &category : candidate.categories) {
+				if (entry->second.categories_user.count(category)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	};
 	for (auto &role : everyone) {
 		auto entry = rules.find(role);
 		if (entry == rules.end()) {
@@ -393,6 +424,7 @@ void FunctionCategoryModel::Judge(const vector<string> &roles, const Candidate &
 		if (entry->second.keys_allowed.count(serialized)) {
 			out.verdict = FunctionVerdict::ADMITTED;
 			out.decided_by = "name:" + role;
+			out.user_context = user_context();
 			return;
 		}
 		for (auto &category : candidate.categories) {
@@ -400,6 +432,7 @@ void FunctionCategoryModel::Judge(const vector<string> &roles, const Candidate &
 				out.verdict = FunctionVerdict::ADMITTED;
 				out.category = category;
 				out.decided_by = "category:" + category + "@" + role;
+				out.user_context = user_context();
 				return;
 			}
 		}
@@ -587,6 +620,7 @@ vector<FunctionCategoryModel::GrantRow> FunctionCategoryModel::Grants() const {
 				row.role = entry.first;
 				row.category = category;
 				row.allowed = allowed;
+				row.user_context = allowed && entry.second.categories_user.count(category);
 				out.push_back(std::move(row));
 			}
 		};
@@ -603,6 +637,7 @@ vector<FunctionCategoryModel::GrantRow> FunctionCategoryModel::Grants() const {
 				row.key.name = parts[2];
 				ParseFunctionKind(parts[3], row.key.kind);
 				row.allowed = allowed;
+				row.user_context = allowed && entry.second.keys_user.count(serialized);
 				out.push_back(std::move(row));
 			}
 		};

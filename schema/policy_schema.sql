@@ -64,8 +64,9 @@ CREATE TABLE IF NOT EXISTS <function_categories>("category" ACL_KEY_TEXT PRIMARY
 CREATE TABLE IF NOT EXISTS <function_category_members>("category" ACL_KEY_TEXT, "database" ACL_KEY_TEXT, "schema" ACL_KEY_TEXT, "name" ACL_KEY_TEXT, "kind" ACL_KEY_TEXT, PRIMARY KEY ("category", "database", "schema", "name", "kind"));
 
 -- a grant to role '' is every role's; a row names either a category (key columns '') or a function
--- (category ''); allowed = false is a deny, and a deny anywhere among a principal's roles wins
-CREATE TABLE IF NOT EXISTS <function_grants>("role" ACL_KEY_TEXT, "category" ACL_KEY_TEXT, "database" ACL_KEY_TEXT, "schema" ACL_KEY_TEXT, "name" ACL_KEY_TEXT, "kind" ACL_KEY_TEXT, "allowed" BOOLEAN NOT NULL DEFAULT true, PRIMARY KEY ("role", "category", "database", "schema", "name", "kind"));
+-- (category ''); allowed = false is a deny, and a deny anywhere among a principal's roles wins; context 'user'
+-- (spec 207): the call is admitted in the user's context - routed to a call where the user's own secrets read it
+CREATE TABLE IF NOT EXISTS <function_grants>("role" ACL_KEY_TEXT, "category" ACL_KEY_TEXT, "database" ACL_KEY_TEXT, "schema" ACL_KEY_TEXT, "name" ACL_KEY_TEXT, "kind" ACL_KEY_TEXT, "allowed" BOOLEAN NOT NULL DEFAULT true, "context" VARCHAR, PRIMARY KEY ("role", "category", "database", "schema", "name", "kind"));
 
 -- spec 095: an issuer is the trust anchor (its URL, or an oidc_issuer secret of the secrets service
 -- carrying it); its keys come from OIDC discovery or that secret - never from here. A client is what of
@@ -145,11 +146,11 @@ CREATE TABLE IF NOT EXISTS <cluster_deps>("scope" ACL_KEY_TEXT, "name" ACL_KEY_T
 -- @seed function_categories
 
 -- @section schema
-INSERT INTO <meta> SELECT 'schema_version', '29' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'schema_version');
+INSERT INTO <meta> SELECT 'schema_version', '30' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'schema_version');
 
 
 INSERT INTO <meta> SELECT 'policy_version', '1' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'policy_version');
 INSERT INTO <meta> SELECT 'config_version', '0' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'config_version');
 -- spec 094: the oldest build that may read this catalog (it then serves, and never writes). Equal to the
 -- min_reader the latest step in schema/migrations/ declares; gen_schema checks the two agree.
-INSERT INTO <meta> SELECT 'min_reader_version', '28' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'min_reader_version');
+INSERT INTO <meta> SELECT 'min_reader_version', '30' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'min_reader_version');

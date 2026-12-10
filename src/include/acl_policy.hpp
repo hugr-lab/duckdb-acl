@@ -1159,8 +1159,9 @@ struct PolicyStore {
 	void CatalogFunctionCategoryMembers(const string &name, const vector<FunctionKey> &keys, bool add);
 	//! A grant row on a category (key == nullptr) or on a function by name; remove=true deletes the row
 	//! whatever its verdict, otherwise upserts it with `allowed`
+	//! spec 207: `user_context` - an admitting grant AS USER (stored as context 'user')
 	void CatalogWriteFunctionGrant(const string &role, const string &category, optional_ptr<const FunctionKey> key,
-	                               bool allowed, bool remove);
+	                               bool allowed, bool remove, bool user_context = false);
 	// ALTER operations (spec 009): partial change of an EXISTING object - unlike the ADD/GRANT
 	// upserts, a missing target is an error. field names the single property being set.
 	void CatalogAlterRelation(const string &vcat, const string &vname, const string &field, const string &value,

@@ -148,9 +148,11 @@ def seed_statements():
     def insert(table, columns, rows):
         for start in range(0, len(rows), SEED_CHUNK):
             values = ", ".join("(" + ", ".join(cells) + ")" for cells in rows[start : start + SEED_CHUNK])
+            named = ", ".join('"%s"' % c for c in columns)
+            # the columns named: a column a later step appends (function_grants.context, spec 207) takes its default
             out.append(
                 [("sql", "INSERT INTO "), ("table", table)]
-                + [("sql", " SELECT * FROM (VALUES %s) AS v(%s)" % (values, ", ".join('"%s"' % c for c in columns)))]
+                + [("sql", "(%s) SELECT * FROM (VALUES %s) AS v(%s)" % (named, values, named))]
                 + guard
             )
 

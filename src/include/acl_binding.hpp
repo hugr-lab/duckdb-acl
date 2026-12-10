@@ -108,7 +108,7 @@ void BindSession(ClientContext &context, const string &handle, const string &doo
 //! spec 207: binds acl's own connection for a call in the user's context to the reader's session. Throws if bound.
 void BindUserCall(ClientContext &context, const string &handle, const string &door);
 //! spec 207: `context` is acl's connection for a call in the user's context
-bool IsUserCallConnection(ClientContext &context);
+bool IsUserCallConnection(const ClientContext &context);
 //! Binds `context`'s connection to a role (acl_bind_role). Throws if the connection is bound already.
 void BindRole(ClientContext &context, const string &role, case_insensitive_map_t<string> claims);
 

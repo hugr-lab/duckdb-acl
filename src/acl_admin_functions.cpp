@@ -1203,17 +1203,37 @@ void AclFunctionCategoryRemoveFunc(DataChunk &args, ExpressionState &state, Vect
 	FunctionCategoryMembers(args, state, result, "acl_function_category_remove", false);
 }
 
-//! acl_grant_function_category(role, category[, allowed]) / acl_revoke_function_category(role, category):
-//! role '' is every role; allowed = false is a deny, which wins over any grant
+//! spec 207: a grant's context argument - '' (the node's, as before) or 'user'; a deny has none
+bool GrantContextArg(DataChunk &args, idx_t column, idx_t row, const char *fn, bool admitting) {
+	if (column >= args.ColumnCount()) {
+		return false;
+	}
+	auto context = OptionalArg(args, column, row, "");
+	if (context.empty() || StringUtil::CIEquals(context, "node")) {
+		return false;
+	}
+	if (!StringUtil::CIEquals(context, "user")) {
+		throw InvalidInputException("%s: context is 'user' or '' - not '%s'", fn, context);
+	}
+	if (!admitting) {
+		throw InvalidInputException("%s: a deny takes no context - it refuses the call in every context", fn);
+	}
+	return true;
+}
+
+//! acl_grant_function_category(role, category[, allowed[, context]]) / acl_revoke_function_category(role, category):
+//! role '' is every role; allowed = false is a deny, which wins over any grant; context 'user' (spec 207) admits in
+//! the user's context
 void FunctionCategoryGrant(DataChunk &args, ExpressionState &state, Vector &result, const char *fn, bool remove) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto role = OptionalArg(args, 0, row, "");
 		auto category = RequiredArg(args, 1, row, fn, "category");
 		auto allowed = OptionalArg(args, 2, row, "true");
 		bool verdict = !StringUtil::CIEquals(allowed, "false");
+		bool user_context = GrantContextArg(args, 3, row, fn, verdict);
 		auto &store = StoreOf(state);
 		if (store.CatalogEnabled()) {
-			store.CatalogWriteFunctionGrant(role, category, nullptr, verdict, remove);
+			store.CatalogWriteFunctionGrant(role, category, nullptr, verdict, remove, user_context);
 			continue;
 		}
 		bool known = true;
@@ -1227,7 +1247,7 @@ void FunctionCategoryGrant(DataChunk &args, ExpressionState &state, Vector &resu
 				known = false;
 				return;
 			}
-			model.AddCategoryGrant(role, category, verdict);
+			model.AddCategoryGrant(role, category, verdict, user_context);
 		});
 		if (!known) {
 			throw BinderException("acl admin: function category \"%s\" does not exist", category);
@@ -1247,14 +1267,16 @@ void AclRevokeFunctionCategoryFunc(DataChunk &args, ExpressionState &state, Vect
 	FunctionCategoryGrant(args, state, result, "acl_revoke_function_category", true);
 }
 
-//! acl_grant_function(role, spec[, allowed]) / acl_revoke_function(role, spec): a grant by name -
-//! admits the key whatever its categories, or with allowed = false denies it whatever they grant
+//! acl_grant_function(role, spec[, allowed[, context]]) / acl_revoke_function(role, spec): a grant by name -
+//! admits the key whatever its categories, or with allowed = false denies it whatever they grant; context 'user' (spec
+//! 207) admits it in the user's context
 void FunctionNameGrant(DataChunk &args, ExpressionState &state, Vector &result, const char *fn, bool remove) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto role = OptionalArg(args, 0, row, "");
 		auto spec = ParseFunctionSpec(RequiredArg(args, 1, row, fn, "function"), fn);
 		auto allowed = OptionalArg(args, 2, row, "true");
 		bool verdict = !StringUtil::CIEquals(allowed, "false");
+		bool user_context = GrantContextArg(args, 3, row, fn, verdict);
 		if (!remove && verdict) {
 			// an admitting grant names something callable; a deny or a revoke may name anything
 			RequireFunctionOnNode(state.GetContext(), spec, fn);
@@ -1262,7 +1284,7 @@ void FunctionNameGrant(DataChunk &args, ExpressionState &state, Vector &result, 
 		auto &key = spec.key;
 		auto &store = StoreOf(state);
 		if (store.CatalogEnabled()) {
-			store.CatalogWriteFunctionGrant(role, string(), &key, verdict, remove);
+			store.CatalogWriteFunctionGrant(role, string(), &key, verdict, remove, user_context);
 			continue;
 		}
 		bool removed = false;
@@ -1270,7 +1292,7 @@ void FunctionNameGrant(DataChunk &args, ExpressionState &state, Vector &result, 
 			if (remove) {
 				removed = model.RemoveNameGrant(role, key);
 			} else {
-				model.AddNameGrant(role, key, verdict);
+				model.AddNameGrant(role, key, verdict, user_context);
 			}
 		});
 		if (remove && !removed) {
@@ -2723,9 +2745,9 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	register_admin_set("acl_drop_function_category", {{v}, {v, v}}, AclDropFunctionCategoryFunc);
 	register_admin_set("acl_function_category_add", {{v, v}, {v, list_v}}, AclFunctionCategoryAddFunc);
 	register_admin_set("acl_function_category_remove", {{v, v}, {v, list_v}}, AclFunctionCategoryRemoveFunc);
-	register_admin_set("acl_grant_function_category", {{v, v}, {v, v, v}}, AclGrantFunctionCategoryFunc);
+	register_admin_set("acl_grant_function_category", {{v, v}, {v, v, v}, {v, v, v, v}}, AclGrantFunctionCategoryFunc);
 	register_admin("acl_revoke_function_category", {v, v}, AclRevokeFunctionCategoryFunc);
-	register_admin_set("acl_grant_function", {{v, v}, {v, v, v}}, AclGrantFunctionFunc);
+	register_admin_set("acl_grant_function", {{v, v}, {v, v, v}, {v, v, v, v}}, AclGrantFunctionFunc);
 	register_admin("acl_revoke_function", {v, v}, AclRevokeFunctionFunc);
 	// resource groups (spec 085): the compile targets of CREATE / DROP / GRANT / REVOKE RESOURCE GROUP
 	register_admin_set("acl_create_resource_group", {{v, v}, {v, v, v}, {v, v, v, v}}, AclCreateResourceGroupFunc);

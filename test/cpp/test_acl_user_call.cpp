@@ -265,6 +265,25 @@ int main() {
 			Check(connections() == baseline, "after a nested call refused");
 		});
 
+		Scenario("part 2: a grant AS USER routes the principal's own reads into the call", [&] {
+			Exec(setup, "ACL ADMIN GRANT FUNCTION CATEGORY readers TO ROLE analyst AS USER");
+			Exec(setup, "ACL ADMIN GRANT FUNCTION upper SCALAR TO ROLE analyst AS USER");
+			Check(under("SELECT sum(id) FROM read_parquet('" + server.Url() + "')") == sum,
+			      "read_parquet under AS USER reads with the user's token");
+			Check(under("SELECT sum(id) FROM '" + server.Url() + "'") == sum,
+			      "a file named in FROM is the reader it stands for, routed too");
+			auto local = under("SELECT count(*) FROM read_parquet('" + file + "')");
+			Check(Has(local, "remote files only"), "a path on the node is refused in the user's context: " + local);
+			Check(under(via_call) == sum, "an administrator's call reading read_parquet inside: not routed again");
+			auto scalar = under("SELECT upper('a') || upper('b')");
+			Check(scalar == "AB", "a scalar granted AS USER runs as its call: " + scalar);
+			Check(connections() == baseline, "after the routed calls");
+			Exec(setup, "ACL ADMIN GRANT FUNCTION CATEGORY readers TO ROLE analyst");
+			Exec(setup, "ACL ADMIN REVOKE FUNCTION upper SCALAR FROM ROLE analyst");
+			auto plain = under("SELECT sum(id) FROM read_parquet('" + server.Url() + "')");
+			Check(Has(plain, "401"), "granted plainly again: the node's secrets, the server's 401: " + plain);
+		});
+
 		Scenario("a session that ends interrupts its running call", [&] {
 			// a long call: three billion rows hashed inside the call, nothing matching
 			std::string text = "SELECT range AS id FROM range(300000000) WHERE md5(CAST(range AS VARCHAR)) = 'x'";

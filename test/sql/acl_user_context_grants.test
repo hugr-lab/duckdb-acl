@@ -1,0 +1,120 @@
+# name: test/sql/acl_user_context_grants.test
+# description: spec 207 part 2 - a function granted AS USER: the grant's forms, its listing, and the routing of a
+#   principal's call into a call in the user's context (the call itself needs a session: tested in
+#   test/cpp/test_acl_user_call.cpp)
+# group: [acl]
+
+require acl
+
+require parquet
+
+statement ok
+ATTACH ':memory:' AS store
+
+statement ok
+SELECT acl_use_db('store', 'acl', true)
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c
+
+statement ok
+ACL ADMIN CREATE ROLE plain
+
+statement ok
+ACL ADMIN CREATE ROLE byuser
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE plain WITH (select) MAIN
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE byuser WITH (select) MAIN
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY readers TO ROLE plain
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY readers TO ROLE byuser AS USER
+
+statement ok
+ACL ADMIN GRANT FUNCTION upper SCALAR TO ROLE byuser AS USER
+
+query TTT
+SELECT role, coalesce(category, ''), coalesce(context, 'node') FROM acl_function_grants()
+WHERE role IN ('plain', 'byuser') ORDER BY role, category
+----
+byuser	(empty)	user
+byuser	readers	user
+plain	readers	node
+
+# a deny refuses in every context: it takes no AS USER
+statement error
+ACL ADMIN DENY FUNCTION read_text TABLE TO ROLE byuser AS USER
+----
+a deny takes no AS USER
+
+statement error
+SELECT acl_grant_function('byuser', 'read_csv TABLE', 'true', 'elsewhere')
+----
+context is 'user' or ''
+
+statement error
+SELECT acl_grant_function_category('byuser', 'readers', 'false', 'user')
+----
+a deny takes no context
+
+# a grant written again without AS USER is an ordinary one again
+statement ok
+ACL ADMIN GRANT FUNCTION upper SCALAR TO ROLE byuser
+
+query T
+SELECT coalesce(context, 'node') FROM acl_function_grants() WHERE role = 'byuser' AND name = 'upper'
+----
+node
+
+statement ok
+COPY (SELECT range AS id FROM range(10)) TO '{TEST_DIR}/acl_user_context.parquet' (FORMAT parquet)
+
+# a file named in FROM is the reader it stands for (duckdb's replacement scan), judged as a written call: an ordinary
+# grant reads it with the node's secrets
+query I
+ACL ROLE "plain" SELECT sum(id) FROM '{TEST_DIR}/acl_user_context.parquet'
+----
+45
+
+# no grant of the reader: refused as the function, not as an unknown object
+statement ok
+ACL ADMIN CREATE ROLE noread
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE noread WITH (select) MAIN
+
+statement error
+ACL ROLE "noread" SELECT sum(id) FROM '{TEST_DIR}/acl_user_context.parquet'
+----
+table function "parquet_scan" is not allowed
+
+# AS USER: the call runs in the user's context - a path on the node is refused there
+statement error
+ACL ROLE "byuser" SELECT sum(id) FROM read_parquet('{TEST_DIR}/acl_user_context.parquet')
+----
+remote files only
+
+statement error
+ACL ROLE "byuser" SELECT sum(id) FROM '{TEST_DIR}/acl_user_context.parquet'
+----
+remote files only
+
+# a remote path under a gateway's prefix: no session, so no user to act for
+statement error
+ACL ROLE "byuser" SELECT count(*) FROM read_parquet('s3://bucket/x.parquet')
+----
+needs a session
+
+# the routed form is acl's own: a principal does not name it
+statement error
+ACL ROLE "byuser" SELECT * FROM acl_user_call_routed('SELECT 1')
+----
+not allowed

@@ -16,6 +16,7 @@
 #include "acl_grammar_util.hpp"
 #include "acl_policy.hpp"
 
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/open_file_info.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/partition_info.hpp"
@@ -220,6 +221,50 @@ bool CarriesFileMetadata(const Value &value) {
 		return CarriesFileMetadata(VariantValue::GetValue(value));
 	default:
 		return false;
+	}
+}
+
+//! spec 207: a call a grant AS USER routed reads only remote files - the node's disk is guarded by no user's secret.
+//! The first positional value is the path, as for every reader of files: a string, a list of them, a file struct
+void RequireRemotePath(const Value &value) {
+	if (value.IsNull()) {
+		return;
+	}
+	switch (value.type().id()) {
+	case LogicalTypeId::VARCHAR: {
+		auto path = StringValue::Get(value);
+		if (!FileSystem::IsRemoteFile(path)) {
+			throw InvalidInputException("%s: a call in the user's context reads remote files only - \"%s\" is a path "
+			                            "on the node",
+			                            CALL_NAME, path);
+		}
+		return;
+	}
+	case LogicalTypeId::LIST:
+		for (auto &child : ListValue::GetChildren(value)) {
+			RequireRemotePath(child);
+		}
+		return;
+	case LogicalTypeId::ARRAY:
+		for (auto &child : ArrayValue::GetChildren(value)) {
+			RequireRemotePath(child);
+		}
+		return;
+	case LogicalTypeId::STRUCT: {
+		auto &fields = StructType::GetChildTypes(value.type());
+		auto &children = StructValue::GetChildren(value);
+		for (idx_t i = 0; i < fields.size(); i++) {
+			if (fields[i].first.GetIdentifierName() == OpenFileInfo::PATH_FIELD) {
+				RequireRemotePath(children[i]);
+			}
+		}
+		return;
+	}
+	case LogicalTypeId::VARIANT:
+		RequireRemotePath(VariantValue::GetValue(value));
+		return;
+	default:
+		return; // no path: nothing a file system opens
 	}
 }
 
@@ -527,13 +572,17 @@ unique_ptr<SelectStatement> ParseOwn(const string &text) {
 	return unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
 }
 
-unique_ptr<FunctionData> UserCallBind(ClientContext &context, TableFunctionBindInput &input,
-                                      vector<LogicalType> &return_types, vector<Identifier> &names) {
+unique_ptr<FunctionData> UserCallBindAs(ClientContext &context, TableFunctionBindInput &input,
+                                        vector<LogicalType> &return_types, vector<Identifier> &names, bool routed) {
 	if (input.inputs.empty() || input.inputs[0].IsNull()) {
 		throw InvalidInputException("%s: the call's text is required", CALL_NAME);
 	}
 	vector<Value> values(input.inputs.begin() + 1, input.inputs.end());
 	RefuseFileMetadata(values);
+	if (routed && !values.empty()) {
+		// routed by a grant AS USER (the rewriter's): the reader's first value is its path
+		RequireRemotePath(values[0]);
+	}
 	auto data = make_uniq<UserCallData>();
 	data->text = CallStatement(input.inputs[0].ToString(), values)->ToString();
 	// the shape, bound in the user's context (a reader lists and opens its files to know it), on a connection that goes
@@ -557,6 +606,18 @@ unique_ptr<FunctionData> UserCallBind(ClientContext &context, TableFunctionBindI
 	}
 	data->types = return_types;
 	return std::move(data);
+}
+
+unique_ptr<FunctionData> UserCallBind(ClientContext &context, TableFunctionBindInput &input,
+                                      vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return UserCallBindAs(context, input, return_types, names, false);
+}
+
+//! spec 207: the call a grant AS USER routed (the rewriter's `acl_user_call_routed`): its first value is a path, and
+//! remote only
+unique_ptr<FunctionData> UserCallRoutedBind(ClientContext &context, TableFunctionBindInput &input,
+                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return UserCallBindAs(context, input, return_types, names, true);
 }
 
 void UserCallPushdown(ClientContext &context, LogicalGet &get, FunctionData *bind_data,
@@ -920,6 +981,14 @@ void RegisterAclUserCall(ExtensionLoader &loader) {
 	function.pushdown_complex_filter = UserCallPushdown;
 	function.get_partition_data = UserCallPartition;
 	loader.RegisterFunction(function);
+	// the rewriter's form for a call a grant AS USER admits (spec 207): the same call, its first value a remote path
+	TableFunction routed(Identifier("acl_user_call_routed"), {LogicalType::VARCHAR}, UserCallScan, UserCallRoutedBind,
+	                     UserCallInit, UserCallLocalInit);
+	routed.GetSignature().AddArgs("values", LogicalType::ANY);
+	routed.projection_pushdown = true;
+	routed.pushdown_complex_filter = UserCallPushdown;
+	routed.get_partition_data = UserCallPartition;
+	loader.RegisterFunction(routed);
 	ScalarFunction scalar(Identifier(SCALAR_NAME), {LogicalType::VARCHAR}, LogicalType::ANY, UserCallScalarFunction,
 	                      UserCallScalarBind, nullptr, UserCallScalarInit);
 	scalar.GetSignature().AddArgs("values", LogicalType::ANY); // the values of the expression's $1, $2, ...

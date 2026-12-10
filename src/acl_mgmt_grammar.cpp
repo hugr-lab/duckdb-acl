@@ -2402,13 +2402,29 @@ string FunctionSpecOf(ParseResult &result, string &key, bool &kind_written, bool
 	return text;
 }
 
-// AclGrantFunctionCategory <- AclFunctionGrantVerb 'FUNCTION' 'CATEGORY' AclName 'TO' AclRoleTarget - a deny wins
-// over every grant (spec 072)
+//! spec 207: `AS USER` after a function grant - the call is admitted in the user's context; a deny takes none
+bool GrantedAsUser(ListParseResult &list, idx_t index, const string &verb) {
+	auto &part = list.Child<OptionalParseResult>(index);
+	if (!part.HasResult()) {
+		return false;
+	}
+	if (verb == "deny") {
+		throw BinderException("acl admin: a deny takes no AS USER - it refuses the call in every context");
+	}
+	return true;
+}
+
+// AclGrantFunctionCategory <- AclFunctionGrantVerb 'FUNCTION' 'CATEGORY' AclName 'TO' AclRoleTarget AclAsUser? - a
+// deny wins over every grant (spec 072); AS USER admits in the user's context (spec 207)
 arena_ptr<TransformResultValue> FinalizeGrantFunctionCategory(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
+	auto verb = KeywordOf(list.GetChild(0));
 	auto data = Call("acl_grant_function_category");
 	data->args = {Value(RoleTargetOf(list.GetChild(5))), Value(NameOf(list.GetChild(3), "a category name")),
-	              Value(KeywordOf(list.GetChild(0)) == "deny" ? "false" : "true")};
+	              Value(verb == "deny" ? "false" : "true")};
+	if (GrantedAsUser(list, 6, verb)) {
+		data->args.emplace_back("user");
+	}
 	return MgmtResult(transformer, std::move(data));
 }
 
@@ -2424,13 +2440,16 @@ arena_ptr<TransformResultValue> FinalizeRevokeFunctionCategory(PEGTransformer &t
 //! A function grant by name (`acl_grant_function` / `acl_revoke_function`) or, for `platform.<f>`, platform's point
 //! grant (spec 117) - which names no kind
 arena_ptr<TransformResultValue> FunctionGrant(PEGTransformer &transformer, ParseResult &spec_part, const string &verb,
-                                              const string &role) {
+                                              const string &role, bool as_user = false) {
 	string key;
 	bool kind_written = false;
 	auto spec = FunctionSpecOf(spec_part, key, kind_written);
 	if (auto platform = PlatformGrantCall("function", key, verb, role)) {
 		if (kind_written) {
 			throw BinderException("acl admin: a function of the platform catalog is named without TABLE or SCALAR");
+		}
+		if (as_user) {
+			throw BinderException("acl admin: a function of the platform catalog takes no AS USER");
 		}
 		return MgmtResult(transformer, std::move(platform));
 	}
@@ -2439,14 +2458,19 @@ arena_ptr<TransformResultValue> FunctionGrant(PEGTransformer &transformer, Parse
 	if (verb != "revoke") {
 		data->args.emplace_back(verb == "deny" ? "false" : "true");
 	}
+	if (as_user) {
+		data->args.emplace_back("user");
+	}
 	return MgmtResult(transformer, std::move(data));
 }
 
-// AclGrantFunction <- AclFunctionGrantVerb 'FUNCTION' AclFunctionSpec 'TO' AclRoleTarget - a grant by name admits the
-// key whatever its categories
+// AclGrantFunction <- AclFunctionGrantVerb 'FUNCTION' AclFunctionSpec 'TO' AclRoleTarget AclAsUser? - a grant by name
+// admits the key whatever its categories; AS USER in the user's context (spec 207)
 arena_ptr<TransformResultValue> FinalizeGrantFunction(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
-	return FunctionGrant(transformer, list.GetChild(2), KeywordOf(list.GetChild(0)), RoleTargetOf(list.GetChild(4)));
+	auto verb = KeywordOf(list.GetChild(0));
+	return FunctionGrant(transformer, list.GetChild(2), verb, RoleTargetOf(list.GetChild(4)),
+	                     GrantedAsUser(list, 5, verb));
 }
 
 // AclRevokeFunction <- 'REVOKE' 'FUNCTION' AclFunctionSpec 'FROM' AclRoleTarget
@@ -3331,11 +3355,13 @@ public:
 		changes.push_back(GrammarChange::AddRule("AclGrantFunctionKind <- 'TABLE' / 'SCALAR'"));
 		changes.push_back(GrammarChange::AddRule("AclFunctionSpec <- AclFunctionPath AclGrantFunctionKind?"));
 		changes.push_back(GrammarChange::AddRule("AclFunctionGrantVerb <- 'GRANT' / 'DENY'"));
+		changes.push_back(GrammarChange::AddRule("AclAsUser <- 'AS' 'USER'")); // spec 207
+		changes.push_back(
+		    GrammarChange::AddRule("AclGrantFunctionCategory <- AclFunctionGrantVerb 'FUNCTION' 'CATEGORY' "
+		                           "AclName 'TO' AclRoleTarget AclAsUser?",
+		                           Start<FinalizeGrantFunctionCategory>));
 		changes.push_back(GrammarChange::AddRule(
-		    "AclGrantFunctionCategory <- AclFunctionGrantVerb 'FUNCTION' 'CATEGORY' AclName 'TO' AclRoleTarget",
-		    Start<FinalizeGrantFunctionCategory>));
-		changes.push_back(GrammarChange::AddRule(
-		    "AclGrantFunction <- AclFunctionGrantVerb 'FUNCTION' AclFunctionSpec 'TO' AclRoleTarget",
+		    "AclGrantFunction <- AclFunctionGrantVerb 'FUNCTION' AclFunctionSpec 'TO' AclRoleTarget AclAsUser?",
 		    Start<FinalizeGrantFunction>));
 		changes.push_back(GrammarChange::AddRule(
 		    "AclRevokeFunctionCategory <- 'REVOKE' 'FUNCTION' 'CATEGORY' AclName 'FROM' AclRoleTarget",

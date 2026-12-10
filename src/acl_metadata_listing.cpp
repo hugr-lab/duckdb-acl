@@ -1147,17 +1147,18 @@ IntrospectionRows FunctionListing(const string &listing, const FunctionCategoryM
 		}
 		return out;
 	}
-	out.names = {"role", "category", "database", "schema", "name", "kind", "allowed"};
+	out.names = {"role", "category", "database", "schema", "name", "kind", "allowed", "context"};
 	out.types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
-	             LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN};
+	             LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::VARCHAR};
 	for (auto &grant : model.Grants()) {
+		auto context = grant.user_context ? Value("user") : Value(); // spec 207
 		if (grant.IsCategory()) {
 			out.rows.push_back({Value(grant.role), Value(grant.category), Value(""), Value(""), Value(""), Value(""),
-			                    Value::BOOLEAN(grant.allowed)});
+			                    Value::BOOLEAN(grant.allowed), context});
 		} else {
 			out.rows.push_back({Value(grant.role), Value(""), Value(grant.key.database), Value(grant.key.schema),
 			                    Value(grant.key.name), Value(FunctionKindName(grant.key.kind)),
-			                    Value::BOOLEAN(grant.allowed)});
+			                    Value::BOOLEAN(grant.allowed), context});
 		}
 	}
 	return out;
@@ -1200,8 +1201,8 @@ IntrospectionRows PolicyStore::Introspect(const string &listing) {
 	    {"role_mappings", "SELECT \"scope_kind\", \"scope_name\", \"source\", \"external_value\", \"role\" FROM %s"},
 	    {"function_categories", "SELECT \"category\", \"comment\", \"builtin\" FROM %s"},
 	    {"function_category_members", "SELECT \"category\", \"database\", \"schema\", \"name\", \"kind\" FROM %s"},
-	    {"function_grants",
-	     "SELECT \"role\", \"category\", \"database\", \"schema\", \"name\", \"kind\", \"allowed\" FROM %s"},
+	    {"function_grants", "SELECT \"role\", \"category\", \"database\", \"schema\", \"name\", \"kind\", "
+	                        "\"allowed\", \"context\" FROM %s"},
 	    {"resource_groups",
 	     "SELECT \"group\", \"window_start\", \"window_max\", \"batch_bytes\", "
 	     "\"max_result_rows\", \"queue_priority\", \"max_sessions\", \"comment\", \"is_default\" FROM %s"},

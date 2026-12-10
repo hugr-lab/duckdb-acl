@@ -1,4 +1,7 @@
 #include "acl_rewriter.hpp"
+#include "duckdb/parser/expression/parameter_expression.hpp"
+#include "acl_binding.hpp"
+#include "duckdb/function/replacement_scan.hpp"
 #include "acl_lineage.hpp"
 #include "acl_policy_catalog.hpp"
 #include "acl_platform.hpp"
@@ -249,6 +252,10 @@ class AclRewriter {
 public:
 	AclRewriter(const Principal &principal, const ParserOptions &options, PolicyStore &store, bool metadata_only_p)
 	    : principal(principal), store(store), metadata_only(metadata_only_p) {
+		// spec 207: on acl's call connection the statement is already in the user's context - a grant AS USER admits
+		// as a plain one there, never routed into another call
+		in_user_call = options.context && IsUserCallConnection(*options.context);
+		client_context = options.context; // the client's connection: whose replacement scans read a name as a file
 		// re-parse rewrite templates with the native parser, never re-entering this override
 		template_options = options;
 		template_options.parser_override_setting = AllowParserOverride::DEFAULT_OVERRIDE;
@@ -2843,6 +2850,14 @@ private:
 					}
 					return;
 				}
+				// spec 207: a name no virtual object answers may be a file duckdb reads by its name (`FROM
+				// 's3://…/x.parquet'`): read as duckdb's binder reads it, it is the call it stands for, judged as
+				// written
+				if (auto replaced = ReplacementScanOf(base)) {
+					ref = std::move(replaced);
+					RewriteTableFunction(ref);
+					return;
+				}
 				Deny(Reason::NO_ACCESS, "no access to object " + Shown(key));
 			}
 			// the read path needs the 'select' capability, just like DML paths need theirs (spec 003):
@@ -3153,10 +3168,15 @@ private:
 		}
 		// not a virtual table function: the gate decides by its key (spec 072), and the call is emitted
 		// qualified to the key that admitted it; then the arguments and any subquery argument
-		GateFunction(function.GetQualifiedNameMutable(), FunctionKind::TABLE, "table function " + Shown(vname));
+		bool as_user = false;
+		GateFunction(function.GetQualifiedNameMutable(), FunctionKind::TABLE, "table function " + Shown(vname), false,
+		             &as_user);
 		RewriteFunctionArgs(function);
 		if (tf.subquery && tf.subquery->node) {
 			RewriteQueryNode(*tf.subquery->node);
+		}
+		if (as_user) {
+			RouteToUserCall(ref, tf, function); // spec 207: a grant AS USER
 		}
 	}
 
@@ -5378,8 +5398,9 @@ private:
 			// otherwise the gate decides by its key (spec 072). A qualified name that is no member is
 			// duckdb's method-call spelling - `x.lower()` parses as `lower` in schema `x` - and becomes
 			// the call over the column before it is judged as a bare name.
+			bool scalar_as_user = false;
 			if (!GateFunction(function.GetQualifiedNameMutable(), FunctionKind::SCALAR, "function \"" + name + "\"",
-			                  true)) {
+			                  true, &scalar_as_user)) {
 				auto &path = function.GetQualifiedName().Path();
 				vector<Identifier> column;
 				for (idx_t i = 0; i + 1 < path.size(); i++) {
@@ -5389,9 +5410,18 @@ private:
 				arguments.insert(arguments.begin(),
 				                 FunctionArgument(make_uniq<ColumnRefExpression>(std::move(column))));
 				function.SetQualifiedName(QualifiedName(function.FunctionName()));
-				GateFunction(function.GetQualifiedNameMutable(), FunctionKind::SCALAR, "function \"" + name + "\"");
+				GateFunction(function.GetQualifiedNameMutable(), FunctionKind::SCALAR, "function \"" + name + "\"",
+				             false, &scalar_as_user);
 			}
 			GateTypeTextArguments(function);
+			if (scalar_as_user) {
+				// spec 207: a grant AS USER - its arguments rewritten first, then the call routed (the routing is acl's
+				// own call, never judged again)
+				ParsedExpressionIterator::EnumerateChildren(
+				    *expr, [&](unique_ptr<ParsedExpression> &child) { RewriteExpr(child); });
+				expr = RouteScalarToUserCall(std::move(expr), name);
+				return;
+			}
 			if (client_text && function.GetArguments().empty() &&
 			    StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "current_query")) {
 				// spec 200 stage 4b: the statement as the client wrote it - never the prefix in front of it (a token,
@@ -5418,8 +5448,8 @@ private:
 	//! it - `lower(x)` goes to the binder as `system.main.lower(x)`, so a macro of that name in a
 	//! physical catalog cannot take the call. `method_call_probe`: a qualified name that is no member
 	//! is reported (false) instead of refused, for the caller to retry as a method call.
-	bool GateFunction(QualifiedName &qualified, FunctionKind kind, const string &shown,
-	                  bool method_call_probe = false) {
+	bool GateFunction(QualifiedName &qualified, FunctionKind kind, const string &shown, bool method_call_probe = false,
+	                  optional_ptr<bool> user_context = nullptr) {
 		auto decision = store.ResolveFunction(principal, qualified, kind);
 		if (decision.verdict == FunctionVerdict::UNKNOWN_QUALIFIED && method_call_probe &&
 		    qualified.Path().size() >= 2) {
@@ -5434,7 +5464,110 @@ private:
 		}
 		qualified = QualifiedName(Identifier(decision.key.database), Identifier(decision.key.schema),
 		                          Identifier(decision.key.name));
+		if (user_context) {
+			*user_context = decision.user_context && !in_user_call;
+		}
 		return true;
+	}
+
+	//! spec 207: a scalar call a grant admits AS USER runs as acl_user_call_scalar - per chunk on a connection in the
+	//! user's context, its text the call with `$n` in place of its arguments, the arguments its per-row values. A plain
+	//! call only: an aggregate's FILTER / ORDER BY / DISTINCT is no scalar's
+	unique_ptr<ParsedExpression> RouteScalarToUserCall(unique_ptr<ParsedExpression> expr, const string &name) {
+		auto &function = expr->Cast<FunctionExpression>();
+		if (function.Filter() || (function.OrderBy() && !function.OrderBy()->orders.empty()) || function.Distinct() ||
+		    function.ExportState()) {
+			Deny(Reason::FUNCTION_DENIED,
+			     "function \"" + name + "\" is called in the user's context as a plain scalar");
+		}
+		vector<FunctionArgument> placeholders;
+		vector<FunctionArgument> call_args;
+		call_args.emplace_back(ConstantExpression::FromValue(Value()));
+		idx_t position = 0;
+		for (auto &arg : function.GetArgumentsMutable()) {
+			auto parameter = make_uniq<ParameterExpression>();
+			parameter->IdentifierMutable() = Identifier(std::to_string(++position));
+			if (arg.HasName()) {
+				placeholders.emplace_back(arg.GetName(), std::move(parameter));
+			} else {
+				placeholders.emplace_back(std::move(parameter));
+			}
+			call_args.emplace_back(std::move(arg.GetExpressionMutable()));
+		}
+		FunctionExpression inner(function.GetQualifiedName(), std::move(placeholders));
+		call_args[0] = FunctionArgument(ConstantExpression::FromValue(Value("SELECT " + inner.ToString())));
+		auto alias = expr->GetAlias();
+		auto routed = make_uniq<FunctionExpression>(
+		    QualifiedName::FromPath({Identifier("system"), Identifier("main"), Identifier("acl_user_call_scalar")}),
+		    std::move(call_args));
+		routed->SetAlias(alias.GetIdentifierName().empty() ? Identifier(name) : std::move(alias));
+		return std::move(routed);
+	}
+
+	//! spec 207: the call duckdb's binder would read a name as (`Binder::BindWithReplacementScan`: the connection's
+	//! replacement scans, then the database's - a reader by the file's extension), with the alias it would set; null
+	//! when none takes it, or it stands for anything but a table function call
+	unique_ptr<TableRef> ReplacementScanOf(BaseTableRef &base) {
+		if (!client_context || !client_context->config.use_replacement_scans) {
+			return nullptr;
+		}
+		auto &context = *client_context;
+		ReplacementScanInput input(base.GetQualifiedName());
+		unique_ptr<TableRef> replaced;
+		for (auto &scan : context.config.replacement_scans) {
+			if ((replaced = scan->function(context, input, scan->data.get()))) {
+				break;
+			}
+		}
+		if (!replaced) {
+			for (auto &scan : DBConfig::GetConfig(context).replacement_scans.Snapshot()) {
+				if ((replaced = scan->function(context, input, scan->data.get()))) {
+					break;
+				}
+			}
+		}
+		if (!replaced || replaced->type != TableReferenceType::TABLE_FUNCTION) {
+			return nullptr;
+		}
+		if (!base.alias.empty()) {
+			replaced->alias = base.alias;
+		} else if (replaced->alias.empty()) {
+			replaced->alias = base.Table();
+		}
+		replaced->Cast<TableFunctionRef>().column_name_alias = std::move(base.column_name_alias);
+		return replaced;
+	}
+
+	//! spec 207: a table call a grant admits AS USER runs as acl_user_call_routed - its text the call with `$n` in
+	//! place of its arguments (named ones keep their names), the arguments the call's values, its first value a remote
+	//! path. The caller's alias and column aliases stay on the call
+	void RouteToUserCall(unique_ptr<TableRef> &ref, TableFunctionRef &tf, FunctionExpression &function) {
+		if (tf.subquery) {
+			Deny(Reason::FUNCTION_DENIED, "a table function given a query is not called in the user's context");
+		}
+		vector<FunctionArgument> placeholders;
+		vector<FunctionArgument> call_args;
+		call_args.emplace_back(ConstantExpression::FromValue(Value()));
+		idx_t position = 0;
+		for (auto &arg : function.GetArgumentsMutable()) {
+			auto parameter = make_uniq<ParameterExpression>();
+			parameter->IdentifierMutable() = Identifier(std::to_string(++position));
+			if (arg.HasName()) {
+				placeholders.emplace_back(arg.GetName(), std::move(parameter));
+			} else {
+				placeholders.emplace_back(std::move(parameter));
+			}
+			call_args.emplace_back(std::move(arg.GetExpressionMutable()));
+		}
+		FunctionExpression inner(function.GetQualifiedName(), std::move(placeholders));
+		call_args[0] = FunctionArgument(ConstantExpression::FromValue(Value("SELECT * FROM " + inner.ToString())));
+		auto routed = make_uniq<TableFunctionRef>();
+		routed->function = make_uniq<FunctionExpression>(
+		    QualifiedName::FromPath({Identifier("system"), Identifier("main"), Identifier("acl_user_call_routed")}),
+		    std::move(call_args));
+		routed->alias = tf.alias.empty() ? function.GetQualifiedName().Name() : tf.alias;
+		routed->column_name_alias = std::move(tf.column_name_alias);
+		ref = std::move(routed);
 	}
 
 	//! `current_database()` / `current_catalog()` / `current_schema()` / `current_schemas(...)`,
@@ -5675,6 +5808,9 @@ private:
 
 	//! spec 120.3: the session is viewed as a role - listings answer, any read of rows / write / DDL is refused
 	bool metadata_only = false;
+	//! spec 207: the statement runs on acl's call connection (bound to the reader, marked the user's context)
+	bool in_user_call = false;
+	optional_ptr<ClientContext> client_context;
 	//! inside a DESCRIBE: the query is bound and described, never run
 	idx_t describing = 0;
 
