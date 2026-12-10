@@ -571,8 +571,8 @@ ordinary way - is read with the node's secrets. A call's text runs as the reader
 the definition author's), on a connection that lives as long as the call; the node-wide HTTP metadata cache is off
 there, so each file it opens is asked of the server with the reader's credentials, and a value that is a file carrying
 its own metadata (`file_size`, `etag`, `last_modified`, `validate_external_file_cache`) - which would skip that
-request and be served what another reader cached - is refused. A call needs a session and a service acting for it: a
-gateway's prefix, or a node with no such service, is refused rather than served the node's secrets.
+request and be served what another reader cached - is refused. A call needs a session: under a gateway's prefix it is
+refused. Whose secrets it reads is the node's configuration - with no secrets service acting for sessions, the node's.
 
 **Handles, tickets and cookies are bearer credentials**, and they come from one minter.
 `MintRandomHex` reads `std::random_device` - the OS CSPRNG on glibc, libc++

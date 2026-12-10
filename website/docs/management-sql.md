@@ -418,8 +418,9 @@ ACL ADMIN ADD SCALAR sales.tag MACRO acl_arg(1) || '@' || acl_claim('tenant');
 per row). That text runs as the reader's own statement - the reader's grants, virtual names and functions - on a
 connection of acl's bound to the reader's session, where a secrets service acting for sessions (tresor's
 `ACT_FOR_SESSIONS`) resolves the reader's own secrets. `$1`, `$2`, … are the values after the text. The definition
-declares its result (`RETURNS`), and it needs a session: a gateway's per-statement prefix is refused, and so is a node
-where no secrets service acts for sessions.
+declares its result (`RETURNS`), and it needs a session: a gateway's per-statement prefix is refused. On a node whose
+secrets service does not act for sessions (or that has none) the call reads with the node's secrets, as everything does
+there.
 
 ```sql
 ACL ADMIN CREATE VIRTUAL TABLE FUNCTION lake.files(path VARCHAR) RETURNS TABLE (id BIGINT)

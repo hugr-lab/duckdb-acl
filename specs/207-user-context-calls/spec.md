@@ -60,13 +60,13 @@ One mechanism (`acl_user_call.{hpp,cpp}`), whichever way a call reaches it:
   its calls. A call's connection is no session of its own: not counted (`acl_max_sessions`, a group's
   `max_sessions`), not listed (`acl_sessions()`), never moved or given a cookie, no session script runs there; it reads
   the session's record (USE, view-as refused) but none of the door connection's state (temp tables, variables, SETs).
-- **A session and a service acting for it are required.** A gateway's per-statement prefix (`ACL ROLE`, `ACL TOKEN`)
-  carries no session, so no token a secrets service could act with: a call there is refused. The service resolves the
-  user's secrets only where it acts for sessions AND the connection is the user's context (tresor spec 056: both
-  conditions; without ACT_FOR_SESSIONS it serves the node's): acl refuses a call on a node where no service observes
-  the sessions (`session_notices.ObserverCount()` - the observer a service acting for sessions registers), so a call
-  never reads with the node's secrets in the user's place. A native user's session has no IdP token: the service's
-  refusal is the call's error.
+- **A session is required.** A gateway's per-statement prefix (`ACL ROLE`, `ACL TOKEN`) carries no session, so no
+  user to act for: a call there is refused. Whose secrets a call then reads is the node's configuration: the service
+  resolves the user's secrets only where it acts for sessions AND the connection is the user's context (tresor spec
+  056: both conditions); a node whose secrets service does not act for sessions - or that has none - reads a call
+  with its own secrets, as it reads everything (acl does not second-guess how the node is set up; a check of
+  "someone observes sessions" would not say which service serves a lookup). A native user's session has no IdP
+  token: the service's refusal is the call's error.
 - **One level.** On a call's connection an `AS USER` grant admits as a plain grant (the call is already in the
   user's context: a reader's `read_*` there is not routed again), and a call's connection never opens another: an
   object read inside a call's text that is itself defined with a call is refused ("calls do not nest"), so a call
@@ -209,7 +209,6 @@ connection) and an httplib server serving one file to one token:
   catalog not held is not found; an administrator's definition cannot exceed the reader;
 - one level: an object defined with a call read inside another call's text is refused; no second call connection is
   opened; (part 2) a reader's `read_*` under an AS USER grant inside a call is not routed again;
-- no service acting for sessions: a call refused, never the node's secrets;
 - COPY FROM / COPY TO: the target's lookups the user's, the source's the node's; a prefix not granted refused.
 
 sqllogictest: the grant forms (`AS USER`, `GRANT COPY TO`), the never set, a principal's view refusing the call, the

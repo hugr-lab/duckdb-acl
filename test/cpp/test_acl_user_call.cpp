@@ -1,10 +1,10 @@
 // Spec 207: a call in the user's context.
 //
 // A virtual table function an administrator defines with acl_user_call runs its text on a connection of acl's, bound
-// to the reader's session and marked the user's context. A fake secrets service stands for tresor: it observes the
-// sessions (so it acts for them) and answers a lookup with the user's token only where the connection is marked the
-// user's context. An httplib server serves one file to that token only. So the file is read through the call, and
-// refused to the same principal reading it directly on the session's own connection.
+// to the reader's session and marked the user's context. A fake secrets storage stands for tresor acting for sessions:
+// it answers a lookup with the user's token only where the connection is marked the user's context. An httplib server
+// serves one file to that token only. So the file is read through the call, and refused to the same principal reading
+// it directly on the session's own connection.
 #include "acl_test_util.hpp"
 #include "acl_connection.hpp"
 
@@ -116,15 +116,6 @@ protected:
 	}
 };
 
-//! A service acting for sessions observes them (tresor's ACT_FOR_SESSIONS registers one)
-class ActingService : public acl::SessionObserver {
-public:
-	void OnSessionOpen(const acl::SessionOpenInfo &, const string &) override {
-	}
-	void OnSessionClose(const string &, const string &) override {
-	}
-};
-
 std::string One(Connection &con, const std::string &sql) {
 	auto result = con.Query(sql);
 	if (result->HasError()) {
@@ -194,17 +185,6 @@ int main() {
 		};
 		const std::string via_call = "SELECT sum(id) FROM c.files('" + server.Url() + "')";
 
-		Scenario("with no service acting for sessions, a call is refused - never the node's secrets", [&] {
-			auto answer = under(via_call);
-			Check(Has(answer, "no secrets service acts for sessions"), "refused: " + answer);
-		});
-
-		string why;
-		auto hooks = acl::AclSessionHooks::Reach(db.instance->GetObjectCache(), why);
-		auto service = make_shared_ptr<ActingService>();
-		if (Check(hooks != nullptr, "the session hooks: " + why)) {
-			hooks->AddObserver(service);
-		}
 		auto baseline = connections();
 
 		Scenario(
@@ -312,6 +292,5 @@ int main() {
 			auto answer = One(con, "ACL ROLE \"analyst\" " + via_call);
 			Check(Has(answer, "needs a session"), "refused: " + answer);
 		});
-		hooks->RemoveObserver(service);
 	});
 }

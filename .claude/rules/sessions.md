@@ -188,8 +188,8 @@ handle found by the ops id, `PolicyStore::SessionHandleForCall`; view-as refused
 statement; `enable_http_metadata_cache` off and the node's `s3_*` credential settings empty there before anything runs;
 a scope (RAII: interrupted, off the registry, destroyed whatever ended the call - bind and execution each their own, no
 prepared statement keeps one); `PolicyStore::user_calls` (`UserCallRegistry`, gauge `acl.user_calls.open`) -
-`SessionClosed` interrupts a session's calls. Refused: no session (a gateway's prefix), no service observing sessions
-(`session_notices.ObserverCount()`), a value that is a file with its own metadata (`CarriesFileMetadata`: a STRUCT with
+`SessionClosed` interrupts a session's calls. Refused: no session (a gateway's prefix), a value that is a file with its
+own metadata (`CarriesFileMetadata`: a STRUCT with
 `filename` and `file_size` / `etag` / `last_modified` / `validate_external_file_cache`, in LIST / MAP / VARIANT too),
 and a call from a call's connection ("calls do not nest" - one level). The table form streams through one pump with
 batch indexes (order kept), pushes projection and column-constant comparisons, carries the caller's interrupt until

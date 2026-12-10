@@ -135,14 +135,6 @@ public:
 			                            "prefix carries none, so there is no user to act for",
 			                            CALL_NAME);
 		}
-		if (store->session_notices.ObserverCount() <= 0) {
-			// a secrets service resolves the user's secrets only where it acts for sessions (tresor's
-			// ACT_FOR_SESSIONS); with none, the call would read with the node's secrets - which is what it exists not
-			// to do
-			throw InvalidInputException("%s: no secrets service acts for sessions on this node, so a call in the "
-			                            "user's context would read with the node's secrets",
-			                            CALL_NAME);
-		}
 		string handle, door;
 		if (!store->SessionHandleForCall(view.session_id, handle, door, why)) {
 			throw InvalidInputException("%s: %s", CALL_NAME, why);
