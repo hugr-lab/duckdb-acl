@@ -55,9 +55,6 @@ bool NativeUsersBuilt();
 [[noreturn]] void ThrowNativeUsersNotBuilt(const char *what);
 //! A user's secret name: one per login, compared as duckdb compares a secret's name
 string NativeUserSecretName(const string &login);
-//! `acl_nodes_principal` (spec 192's addendum): the secrets service's principal every node of the cluster is -
-//! `group:<name>` or `role:<name>`, '' none. Anything else is refused where it is set
-void RequireNodesPrincipal(const string &principal);
 //! The `acl_user` secret type and its create function (PASSWORD | VERIFIER, LOGIN, ROLES, CLAIMS, COMMENT, TICKET_KEY)
 void RegisterNativeUserSecretType(ExtensionLoader &loader);
 //! The user a secret of the type holds

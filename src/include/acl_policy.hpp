@@ -1514,8 +1514,6 @@ struct PolicyStore {
 	vector<NativeUser> NativeUsers();
 	//! `acl_user_ticket_lifetime` (GLOBAL, seconds)
 	int64_t NativeTicketLifetime();
-	//! `acl_nodes_principal` (GLOBAL): the secrets service's principal of the cluster's nodes, '' none (spec 192)
-	string NodesPrincipal();
 	//! A ticket's principal (issuer `local`, the login, the ticket's roles and claims): the user's key, the mac, the
 	//! expiry unless `ignore_exp` (a session's 'connect' binding). Throws `token rejected` as a JWT's check does.
 	void VerifyTicketPrincipal(const string &ticket, Principal &out, bool ignore_exp, int64_t *expires_at = nullptr);

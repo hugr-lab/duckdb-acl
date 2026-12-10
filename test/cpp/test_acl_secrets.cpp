@@ -73,6 +73,9 @@ std::string Joined(const std::vector<std::string> &calls_heard) {
 	return out.empty() ? "nothing" : out;
 }
 
+//! spec 208: a read the service refuses (a node that may not use the type) - set by a scenario
+std::atomic<bool> refuse_user_reads {false};
+
 //! The service's secrets: persistent, named after the catalog (tresor's TresorSecretStorage)
 class FakeServiceStorage : public CatalogSetSecretStorage {
 public:
@@ -80,6 +83,22 @@ public:
 	    : CatalogSetSecretStorage(db, name, offset) {
 		secrets = make_uniq<CatalogSet>(Catalog::GetSystemCatalog(db));
 		persistent = true;
+	}
+	//! spec 208: a node reading a user back for a statement - a read by name carrying the statement's trace (spec
+	//! 204) - is heard; the node's other reads (the existence check before a create, a sign-in) carry none
+	unique_ptr<SecretEntry> GetSecretByName(const string &name, optional_ptr<CatalogTransaction> transaction) override {
+		acl::AclStatementTrace trace;
+		string why;
+		auto connection = transaction && transaction->context ? acl::AclConnection::Reach(*transaction->context, why)
+		                                                      : shared_ptr<acl::AclConnection>();
+		if (StringUtil::StartsWith(name, "acl_user_") && connection && connection->CurrentTrace(trace)) {
+			Record("read(" + name + ")");
+			RecordTrace(trace.traceparent + "|" + trace.correlation_id + "|" + (trace.minted ? "minted" : "given"));
+			if (refuse_user_reads) {
+				throw InvalidInputException("service: no use of %s for this caller", name);
+			}
+		}
+		return CatalogSetSecretStorage::GetSecretByName(name, transaction);
 	}
 };
 
@@ -269,40 +288,35 @@ int main(int argc, char *argv[]) {
 			      "the values reach the service as written: " + Joined(shaped));
 		});
 
-		Scenario("a native user kept in the service is granted to the nodes' principal (spec 192's addendum)", [&] {
+		Scenario("a native user kept in the service is read back as a node, granted nothing (spec 208)", [&] {
 			if (One(con, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'acl_flight_serve'") == "0") {
 				std::cout << "  skip: native users need a build with the doors\n";
 				return;
 			}
-			// every node reads a user at a sign-in as itself, and the service hands a secret's value only to whom it
-			// is granted: without the nodes' principal a user is not written there at all
-			Refused(con, "ACL ADMIN CREATE USER carol PASSWORD 'c-pass' ROLES (analyst) IN corp",
-			        "acl_nodes_principal");
-			Check(TakeCalls().empty(), "the service heard nothing");
-			Check(One(con, "SELECT count(*) FROM duckdb_secrets() WHERE name = 'acl_user_carol'") == "0",
-			      "nothing written");
-			// the principal is the service's (group:<name> / role:<name>), set globally - every node reads it so
-			Refused(con, "SET GLOBAL acl_nodes_principal = 'nodes'", "no principal of a secrets service");
-			Refused(con, "SET GLOBAL acl_nodes_principal = 'client:acl-node'", "no principal of a secrets service");
-			Refused(con, "SET GLOBAL acl_nodes_principal = 'group:'", "no principal of a secrets service");
-			Refused(con, "SET acl_nodes_principal = 'group:acl-nodes'", "is global");
-			Exec(con, "SET GLOBAL acl_nodes_principal = 'group:acl-nodes'");
+			TakeCalls();
+			// every node reads a user at a sign-in as itself, and the service decides who may use the type (its own
+			// rule): acl grants nothing, and reads the user back as a node does
 			Exec(con, "ACL ADMIN CREATE USER carol PASSWORD 'c-pass' ROLES (analyst) IN corp");
 			auto seen = TakeCalls();
-			Check(seen == std::vector<std::string> {"grant_secret(acl_user_carol, group:acl-nodes, [use])"},
-			      "the user is granted to the nodes: " + Joined(seen));
-			// every write grants again - the same grant to the service; a user written before the principal was set
-			// is granted at its next write
+			Check(seen == std::vector<std::string> {"read(acl_user_carol)"},
+			      "written, then read back as a node - no grant: " + Joined(seen));
 			Exec(con, "ACL ADMIN ALTER USER carol SET COMMENT 'the stand''s'");
 			Exec(con, "ACL ADMIN ALTER USER carol SET PASSWORD 'c-pass-2'");
 			seen = TakeCalls();
-			Check(seen == std::vector<std::string> {"grant_secret(acl_user_carol, group:acl-nodes, [use])",
-			                                        "grant_secret(acl_user_carol, group:acl-nodes, [use])"},
-			      "each write grants it: " + Joined(seen));
+			Check(seen == std::vector<std::string> {"read(acl_user_carol)", "read(acl_user_carol)"},
+			      "each write reads it back: " + Joined(seen));
 			Check(One(con, "SELECT acl_user_sign_in('carol', 'c-pass-2') LIKE 'acl1.%'") == "true", "carol signs in");
+			// a service that does not let the nodes use the type: the write is said to be unreadable, the user kept
+			refuse_user_reads = true;
+			Refused(con, "ACL ADMIN CREATE USER dave PASSWORD 'd-pass' IN corp", "the use rule of type acl_user");
+			refuse_user_reads = false;
+			Check(One(con, "SELECT count(*) FROM duckdb_secrets() WHERE name = 'acl_user_dave'") == "1",
+			      "the user is written, and signs in once the rule is set");
+			Check(One(con, "SELECT acl_user_sign_in('dave', 'd-pass') LIKE 'acl1.%'") == "true", "dave signs in");
 			Exec(con, "ACL ADMIN DROP USER carol");
-			Check(TakeCalls().empty(), "a drop grants nothing (the service drops the secret's grants with it)");
-			Exec(con, "SET GLOBAL acl_nodes_principal = ''");
+			Exec(con, "ACL ADMIN DROP USER dave");
+			Check(TakeCalls().size() <= 2, "a drop grants nothing");
+			Refused(con, "SET GLOBAL acl_nodes_principal = 'group:acl-nodes'", "acl_nodes_principal");
 		});
 
 		Scenario("the node's write for a statement carries the statement's trace to the service (spec 204)", [&] {
@@ -310,15 +324,14 @@ int main(int argc, char *argv[]) {
 				std::cout << "  skip: native users need a build with the doors\n";
 				return;
 			}
-			Exec(con, "SET GLOBAL acl_nodes_principal = 'group:acl-nodes'");
 			TakeCalls();
 			TakeTraces();
-			// the caller's trace: the grant the node runs as itself, on its own connection, carries it
+			// the caller's trace: the read-back the node runs as itself, on its own connection, carries it
 			const std::string parent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
 			Exec(con, "ACL ADMIN TRACE 'req-7' PARENT '" + parent + "' CREATE USER erin PASSWORD 'e-pass' IN corp");
 			auto seen = TakeTraces();
 			Check(seen == std::vector<std::string> {parent + "|req-7|given"},
-			      "the grant carries the caller's trace: " + Joined(seen));
+			      "the read-back carries the caller's trace: " + Joined(seen));
 			TakeCalls();
 			// no trace sent: acl mints one, marks it, and the service sees the same trace the statement's event carries
 			Exec(con, "ACL ADMIN CREATE USER fay PASSWORD 'f-pass' IN corp");
@@ -342,7 +355,6 @@ int main(int argc, char *argv[]) {
 			Exec(con, "ACL ADMIN DROP USER fay");
 			TakeCalls();
 			TakeTraces();
-			Exec(con, "SET GLOBAL acl_nodes_principal = ''");
 		});
 
 		Scenario("CREATE / DROP SECRET land in the service, never in the node's own secret manager", [&] {

@@ -87,11 +87,12 @@ provider signs in unchanged -, `acl_user_sign_in`) answers a ticket `acl1.<paylo
 key) that `VerifyPrincipal` / `SessionOpenBody` take as a token (issuer `local`); the key cached 60 s
 (`acl_native_user`); a new password / DROP USER replace the key and end the user's sessions here
 (`SessionKillPrincipal`); `acl_user_ticket_lifetime` (12 h); `SignInLimits` (5 failures / 5 min per login, 4 checks at
-once). `platform.users`, `acl_users()`. A user kept in a secrets service is granted, at each write (`WriteNativeUser`:
-create, `SET …`, a new password), to the nodes' principal `acl_nodes_principal` (GLOBAL, `group:<name>` / `role:<name>`,
-`RequireNodesPrincipal`) with the service's own `grant_secret` (`ServiceSecretCall`, shared with spec 082's GRANT
-SECRET): every node reads a user as itself and the service hands a value only to whom it is granted; without the setting
-no user is written to a service (spec 192's addendum; test `test_acl_secrets.cpp`).
+once). `platform.users`, `acl_users()`. **Spec 208**: a user kept in a secrets service is read by every node as itself by the
+service's own rule (tresor-server v0.10.0: the nodes an administrator of the type `acl_user`, and the standing rule
+"the nodes use every `acl_user` secret"); acl grants nothing - `WriteNativeUser` writes, then reads the user back as a
+node (`GetSecretByName` on its own connection, the caller's trace on) and refuses a user the nodes cannot read, naming
+the rule (the user stays written; it signs in once the rule is set). `acl_nodes_principal` is gone. Test
+`test_acl_secrets.cpp`.
 
 **Spec 206 - the account a password sign-in names**: the Flight Handshake reads `x-acl-sign-in: native | idp` and
 `x-acl-issuer` / `x-acl-client` beside `authorization: Basic` (`SignInAccountOf`, acl_flight_door.cpp). `native` =
