@@ -97,6 +97,9 @@ jobs:
     env:
       GEN: ninja
       ACL_INTEGRATION: 1
+      # spec 209: iceberg and avro, so an Iceberg REST catalog's tables are read under the ACL (aws-sdk-cpp comes
+      # through vcpkg; the binary cache keeps it after the first build)
+      ACL_INTEGRATION_ICEBERG: 1
       # the quack door is built here too (spec 041), so the live round trip runs on every PR rather
       # than only where someone built it by hand. quack is pre-release and the callback contract is
       # what we stand on: a change to it should arrive as a red build, not as a surprise later.
@@ -189,12 +192,20 @@ jobs:
           PGPASSWORD=aclpass psql -h localhost -p 6432 -U acl -d acltest -f docker/init/postgres.sql
           mysql -h 127.0.0.1 -P 6433 -u acl -paclpass acltest < docker/init/mysql.sql
 
+      # spec 209: the Iceberg REST catalog and its S3 store (compose: a service container cannot be given the store's
+      # command), up before the scenarios that read them
+      - name: Start the Iceberg catalog
+        run: |
+          make docker-up-iceberg
+          for _ in $(seq 60); do curl -sf http://localhost:6435/v1/config >/dev/null && break; sleep 2; done
+          curl -sf http://localhost:6435/v1/config >/dev/null
+
       - name: Integration tests
         # PostgreSQL is a service of this job: a PG- or DuckLake-gated scenario that skips here ran
-        # nothing it was set up to run (release plan 0.3)
+        # nothing it was set up to run (release plan 0.3); so is the Iceberg catalog (spec 209)
         run: |
           make test-integration 2>&1 | tee integration.log
-          scripts/ci/assert_ran.sh integration.log 8 200 'require-env ACL_(PG|DUCKLAKE)_DSN'
+          scripts/ci/assert_ran.sh integration.log 8 200 'require-env ACL_(PG_DSN|DUCKLAKE_DSN|ICEBERG_ENDPOINT)'
 
       # spec 203: every resolution made twice - from the policy's chunks and by the resolver's SQL - and compared.
       # A difference is written to stderr and fails its statement; a caller that swallows the error (a listing, a
@@ -206,7 +217,7 @@ jobs:
           build/release/test/unittest 'test/sql/*' > compare.log 2>&1 || { tail -80 compare.log; exit 1; }
           scripts/ci/assert_ran.sh compare.log 50 3000
           make test-integration > compare-integration.log 2>&1 || { tail -80 compare-integration.log; exit 1; }
-          scripts/ci/assert_ran.sh compare-integration.log 8 200 'require-env ACL_(PG|DUCKLAKE)_DSN'
+          scripts/ci/assert_ran.sh compare-integration.log 8 200 'require-env ACL_(PG_DSN|DUCKLAKE_DSN|ICEBERG_ENDPOINT)'
           if grep -A8 'ACL_RESOLVER_COMPARE mismatch' compare.log compare-integration.log; then exit 1; fi
 
       # spec 043 through the door: one served process, several client processes, real sources - the

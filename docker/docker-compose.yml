@@ -92,6 +92,53 @@ services:
     environment:
       - ACL_MSSQL_PASS=${ACL_MSSQL_PASS:-TestPassword1}
 
+  # Iceberg (spec 209): a REST catalog and its S3 store, as duckdb-iceberg's own CI runs them (scripts/docker-compose.yml
+  # at the pin) - the fixture keeps its catalog in memory, so a restart starts empty and the scenario writes its tables
+  iceberg-s3:
+    image: chrislusf/seaweedfs:4.47
+    container_name: acl-iceberg-s3
+    environment:
+      - AWS_ACCESS_KEY_ID=${ACL_ICEBERG_S3_KEY:-admin}
+      - AWS_SECRET_ACCESS_KEY=${ACL_ICEBERG_S3_SECRET:-password}
+    ports:
+      - "${ACL_ICEBERG_S3_PORT:-6436}:9000"
+    command: ["server", "-dir=/data", "-ip=iceberg-s3", "-s3", "-s3.port=9000"]
+
+  iceberg-s3-init:
+    image: amazon/aws-cli:2.36.44
+    container_name: acl-iceberg-s3-init
+    depends_on:
+      - iceberg-s3
+    environment:
+      - AWS_ACCESS_KEY_ID=${ACL_ICEBERG_S3_KEY:-admin}
+      - AWS_SECRET_ACCESS_KEY=${ACL_ICEBERG_S3_SECRET:-password}
+      - AWS_REGION=us-east-1
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        s3="aws --endpoint-url http://iceberg-s3:9000 s3"
+        until $$s3 mb s3://warehouse || $$s3 ls s3://warehouse; do
+          echo 'Waiting for the S3 store...'
+          sleep 2
+        done
+
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.1
+    container_name: acl-iceberg-rest
+    depends_on:
+      iceberg-s3-init:
+        condition: service_completed_successfully
+    environment:
+      - AWS_ACCESS_KEY_ID=${ACL_ICEBERG_S3_KEY:-admin}
+      - AWS_SECRET_ACCESS_KEY=${ACL_ICEBERG_S3_SECRET:-password}
+      - AWS_REGION=us-east-1
+      - CATALOG_WAREHOUSE=s3://warehouse/
+      - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
+      - CATALOG_S3_ENDPOINT=http://iceberg-s3:9000
+      - CATALOG_S3_PATH__STYLE__ACCESS=true
+    ports:
+      - "${ACL_ICEBERG_PORT:-6435}:8181"
+
 volumes:
   postgres-data:
   mysql-data:

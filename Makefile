@@ -23,7 +23,7 @@ EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 ifeq ($(ACL_NO_FLIGHT),)
 ACL_NEEDS_VCPKG := 1
 endif
-ifneq ($(or $(ACL_INTEGRATION),$(ACL_QUACK)),)
+ifneq ($(or $(ACL_INTEGRATION),$(ACL_QUACK),$(ACL_INTEGRATION_ICEBERG)),)
 ACL_NEEDS_VCPKG := 1
 endif
 ifneq ($(ACL_NEEDS_VCPKG),)
@@ -188,6 +188,10 @@ ACL_MYSQL_PASS ?= aclpass
 ACL_MYSQL_DB ?= acltest
 ACL_MSSQL_HOST ?= localhost
 ACL_MSSQL_PORT ?= 6434
+ACL_ICEBERG_PORT ?= 6435
+ACL_ICEBERG_S3_PORT ?= 6436
+ACL_ICEBERG_S3_KEY ?= admin
+ACL_ICEBERG_S3_SECRET ?= password
 ACL_MSSQL_USER ?= sa
 ACL_MSSQL_PASS ?= TestPassword1
 ACL_MSSQL_DB ?= acltest
@@ -196,12 +200,16 @@ ACL_MSSQL_DB ?= acltest
 # directory-derived project name and adopt an unrelated project's containers (spec 033)
 DOCKER_COMPOSE := docker compose -p duckdb-acl -f docker/docker-compose.yml
 
-.PHONY: docker-up docker-down docker-status test-integration test-e2e
+.PHONY: docker-up docker-up-iceberg docker-down docker-status test-integration test-e2e
 # --wait would treat the one-shot sqlserver-init container as a failure; wait on the servers, then
 # run the init separately (it only starts once sqlserver is healthy anyway)
 docker-up:
 	$(DOCKER_COMPOSE) up -d --wait postgres mysql sqlserver
 	$(DOCKER_COMPOSE) up -d sqlserver-init
+
+# spec 209: the Iceberg REST catalog and its S3 store, apart: only the iceberg build reads them
+docker-up-iceberg:
+	$(DOCKER_COMPOSE) up -d iceberg-s3 iceberg-rest
 
 docker-down:
 	$(DOCKER_COMPOSE) down
@@ -218,6 +226,8 @@ test-integration:
 	ACL_DUCKLAKE_DSN="ducklake:postgres:dbname=$(ACL_DUCKLAKE_CATALOG_DB) user=$(ACL_PG_USER) password=$(ACL_PG_PASS) host=$(ACL_PG_HOST) port=$(ACL_PG_PORT)" \
 	ACL_MYSQL_DSN="host=$(ACL_MYSQL_HOST) port=$(ACL_MYSQL_PORT) user=$(ACL_MYSQL_USER) passwd=$(ACL_MYSQL_PASS) db=$(ACL_MYSQL_DB)" \
 	ACL_MSSQL_DSN="Server=$(ACL_MSSQL_HOST),$(ACL_MSSQL_PORT);Database=$(ACL_MSSQL_DB);User Id=$(ACL_MSSQL_USER);Password=$(ACL_MSSQL_PASS);TrustServerCertificate=true" \
+	ACL_ICEBERG_ENDPOINT="http://localhost:$(ACL_ICEBERG_PORT)" ACL_ICEBERG_S3_ENDPOINT="localhost:$(ACL_ICEBERG_S3_PORT)" \
+	ACL_ICEBERG_S3_KEY="$(ACL_ICEBERG_S3_KEY)" ACL_ICEBERG_S3_SECRET="$(ACL_ICEBERG_S3_SECRET)" \
 	build/release/test/unittest "test/sql/integration/*"
 
 # The Flight SQL door's dependency check (specs/045): does the built extension carry everything it

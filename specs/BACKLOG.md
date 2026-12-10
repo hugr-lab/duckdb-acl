@@ -51,7 +51,6 @@ the cluster profile (093) and the schema window (094). The rest lives in new rep
 - **Versioned tables after spec 167** (a grant's `VERSIONS`, built 2026-11-15):
   - `platform.effective_rights` / `check_grant` do not show a role's versions;
   - there is no `ALTER GRANT … SET VERSIONS` (a re-grant changes them);
-  - Iceberg is not exercised (no Iceberg catalog in the test build);
   - an `AT` read through a grant's policy takes a constant, never a parameter (spec 159's guard binds it alone).
 - **Still open with the owner**:
   - 017 §7.4: rebuild others' extensions, or mirror the official binaries;

@@ -1,0 +1,189 @@
+# name: test/sql/integration/acl_iceberg.test
+# description: spec 209 - an Iceberg REST catalog's tables under the ACL: the read forms (a name, a schema alias, a
+#   grant's row filter and columns), a grant's VERSIONS over the table's snapshots, the physical catalog and the scan
+#   functions refused to a principal. Needs the iceberg build (ACL_INTEGRATION_ICEBERG=1) and `make docker-up-iceberg`.
+# group: [integration]
+
+require acl
+
+require parquet
+
+require avro
+
+require iceberg
+
+require httpfs
+
+require-env ACL_ICEBERG_ENDPOINT
+
+require-env ACL_ICEBERG_S3_ENDPOINT
+
+require-env ACL_ICEBERG_S3_KEY
+
+require-env ACL_ICEBERG_S3_SECRET
+
+statement ok
+CREATE SECRET iceberg_s3 (TYPE s3, KEY_ID '{ACL_ICEBERG_S3_KEY}', SECRET '{ACL_ICEBERG_S3_SECRET}',
+    ENDPOINT '{ACL_ICEBERG_S3_ENDPOINT}', URL_STYLE 'path', USE_SSL 0, REGION 'us-east-1');
+
+statement ok
+ATTACH OR REPLACE '' AS ice (TYPE iceberg, CLIENT_ID '{ACL_ICEBERG_S3_KEY}', CLIENT_SECRET '{ACL_ICEBERG_S3_SECRET}',
+    URI '{ACL_ICEBERG_ENDPOINT}');
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS ice.acl_test;
+
+statement ok
+DROP TABLE IF EXISTS ice.acl_test.obs;
+
+statement ok
+CREATE TABLE ice.acl_test.obs (station VARCHAR, region VARCHAR, temp DOUBLE);
+
+# two snapshots: the first holds the eu station alone
+statement ok
+INSERT INTO ice.acl_test.obs VALUES ('berlin', 'eu', 3.5);
+
+statement ok
+INSERT INTO ice.acl_test.obs VALUES ('boston', 'us', 1.0), ('paris', 'eu', 6.0);
+
+query I
+SELECT count(*) FROM iceberg_snapshots('ice.acl_test.obs');
+----
+2
+
+# --- the policy --------------------------------------------------------------------------------------------------------
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG weather;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE weather.obs AS ice.acl_test.obs;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA weather.raw AS ice.acl_test;
+
+statement ok
+ACL ADMIN CREATE ROLE plain;
+
+statement ok
+ACL ADMIN CREATE ROLE eu_only;
+
+statement ok
+ACL ADMIN CREATE ROLE every;
+
+statement ok
+ACL ADMIN CREATE ROLE pin;
+
+statement ok
+ACL ADMIN GRANT CATALOG weather TO ROLE plain MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG weather TO ROLE eu_only MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE weather.obs TO ROLE eu_only RLS (region = 'eu') COLUMNS (station, region);
+
+statement ok
+ACL ADMIN GRANT CATALOG weather TO ROLE every MAIN VERSIONS ANY;
+
+statement ok
+ACL ADMIN GRANT CATALOG weather TO ROLE pin MAIN;
+
+# the first snapshot's id is the catalog's to choose: the grant is written with it by the function form
+statement ok
+SELECT acl_grant_object('pin', 'weather', 'obs', '{"select": true}', '', '',
+    (SELECT 'AT (VERSION => ' || min_by(snapshot_id, sequence_number) || ')' FROM iceberg_snapshots('ice.acl_test.obs')));
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = false;
+
+# --- reads: the current snapshot, a row filter and a column list over it ------------------------------------------------
+
+query TTR
+ACL ROLE "plain" SELECT station, region, temp FROM obs ORDER BY station;
+----
+berlin	eu	3.5
+boston	us	1.0
+paris	eu	6.0
+
+query TT
+ACL ROLE "eu_only" SELECT * FROM obs ORDER BY station;
+----
+berlin	eu
+paris	eu
+
+statement error
+ACL ROLE "eu_only" SELECT temp FROM obs;
+----
+temp
+
+query I
+ACL ROLE "plain" SELECT count(*) FROM raw.obs;
+----
+3
+
+# --- VERSIONS over the snapshots ----------------------------------------------------------------------------------------
+
+# unstated is CURRENT: no AT
+statement error
+ACL ROLE "plain" SELECT * FROM obs AT (TIMESTAMP => TIMESTAMP '2100-01-01');
+----
+is read at its current version only
+
+# ANY: the AT reaches the catalog - Iceberg answers it itself (a time it has no snapshot for), where CURRENT was
+# refused by acl before the catalog was asked
+statement error
+ACL ROLE "every" SELECT count(*) FROM obs AT (TIMESTAMP => TIMESTAMP '2100-01-01');
+----
+lies in the future
+
+# a pinned grant reads its snapshot without an AT, and no other
+query TT
+ACL ROLE "pin" SELECT station, region FROM obs;
+----
+berlin	eu
+
+statement error
+ACL ROLE "pin" SELECT * FROM obs AT (VERSION => 1);
+----
+is read at the version its grant names only
+
+# --- the physical catalog and the scan functions are not a principal's ----------------------------------------------
+
+statement error
+ACL ROLE "plain" SELECT * FROM ice.acl_test.obs;
+----
+no access to object
+
+statement error
+ACL ROLE "plain" SELECT * FROM iceberg_snapshots(ice.acl_test.obs);
+----
+is not allowed
+
+statement error
+ACL ROLE "plain" SELECT * FROM iceberg_scan('s3://warehouse/acl_test/obs');
+----
+is not allowed
+
+# --- the listing describes the object as the role reads it -------------------------------------------------------------
+
+query T
+ACL ROLE "eu_only" SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns
+    WHERE table_name = 'obs' AND table_schema = 'main';
+----
+station,region
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+DROP TABLE ice.acl_test.obs;
