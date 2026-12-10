@@ -91,22 +91,6 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("acl_user_ticket_lifetime",
 	                          "acl: seconds a native user's ticket lives after a sign-in (spec 192)",
 	                          LogicalType::BIGINT, Value::BIGINT(43200), nullptr, SetScope::GLOBAL);
-	// spec 192's addendum: the secrets service's principal every node of the cluster is - a native user kept in the
-	// service is granted `use` to it, since every node reads users at a sign-in as itself. The platform names it
-	// (the nodes' secrets go to the same principal); a user is not written to a service without it
-	config.AddExtensionOption(
-	    "acl_nodes_principal",
-	    "acl: the secrets service's principal of the cluster's nodes, group:<name> or role:<name> - a native user "
-	    "kept in the service is granted use to it (spec 192)",
-	    LogicalType::VARCHAR, Value(""),
-	    [](ClientContext &, SetScope scope, Value &value) {
-		    if (scope != SetScope::GLOBAL) {
-			    // every node reads it through the instance: a session's value would change nothing
-			    throw InvalidInputException("acl_nodes_principal is global - use SET GLOBAL");
-		    }
-		    acl::RequireNodesPrincipal(value.IsNull() ? string() : value.ToString());
-	    },
-	    SetScope::GLOBAL);
 	// the audit (spec 069): the instance's level, the pipeline's bounds, the base file sink, the node's
 	// name on every event, the Prometheus rendering on the embedded listener - all read through the
 	// instance by the audit thread and the emitting seams, so GLOBAL

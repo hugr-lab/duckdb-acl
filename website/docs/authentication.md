@@ -462,32 +462,35 @@ its persistent secret storage): the login, an argon2id verifier, a random key, a
 carry. The policy does not change; [CREATE USER](management-sql.md#native-users) makes one.
 
 **In a secrets service.** A node reads a user at a sign-in as itself, and the service gives a secret's value only to
-whom the secret is granted. A user kept in a service is therefore granted, at each write, to the nodes' principal,
-`acl_nodes_principal`: the service's group or role every node of the cluster is (`group:<name>` / `role:<name>`), the
-one the nodes' other secrets are granted to. All the nodes share it, whatever their resource group: a user may sign in
-at any node, and what the user may do there is decided by the resource group and the roles. Without the setting, no
-user is written to a service. A standalone node without a service keeps its users in its own persistent secrets. Give
-it a directory of its own (`SET GLOBAL secret_directory = '…'` in the bootstrap) instead of the account's
+whom may use it. Who may is the service's own rule (spec 208): the nodes use every secret of the type `acl_user`. All
+the nodes share it, whatever their resource group: a user may sign in at any node, and what the user may do there is
+decided by the resource group and the roles. After each write a node reads the user back as a node does; a user the
+nodes cannot read is refused out loud ("give the nodes use of the secrets of type acl_user"), and the user stays
+written - it signs in once the rule is set. A standalone node without a service keeps its users in its own persistent
+secrets. Give it a directory of its own (`SET GLOBAL secret_directory = '…'` in the bootstrap) instead of the account's
 `~/.duckdb/stored_secrets`, which every duckdb of that account reads.
 
-**The node's right in the service.** The node writes a user's secret and its grant as itself, with its own token: no
-session runs the write, and a native user's ticket cannot be delegated. With tresor-server, give the nodes' principal
-a scoped administrator (tresor-server's spec 041), which is that right and no more:
+**The node's right in the service.** The node writes a user's secret as itself, with its own token: no session runs
+the write, and a native user's ticket cannot be delegated. It grants nothing. With tresor-server (v0.10.0 on) that is
+two settings of the service's own: the nodes' principal an administrator of the type `acl_user` - it creates,
+replaces, annotates and drops those secrets and grants nothing - and the rule that the nodes use every `acl_user`
+secret, set once by an administrator of the service:
 
 ```yaml
 policy:
-  scoped_admins:
-    - principal: group:hugr-nodes        # the principal acl_nodes_principal names
+  admins:
+    - principal: group:hugr-nodes        # the nodes' principal at the service
       issuer: https://idp.example/realms/lake
-      names: [acl_user_*]
-      grants: [group:hugr-nodes]
+      types: [acl_user]
 ```
 
-A user's secret is plain material granted to the nodes, which is all the rule allows. The principal may not also be
-in `policy.admins`: tresor-server refuses that at startup. Do not make the nodes full administrators of the service
+```
+PUT /admin/v1/types/acl_user/grants/nodes      {"principal": "group:hugr-nodes", "verbs": ["use"]}
+```
+
+(the console's Access, `type:acl_user`, sets the same rule). Do not make the nodes full administrators of the service
 for this. Whatever runs as the node would then hold an administrator's rights: the operator's own statements, and a
-lookup outside a session. A statement under a client's session never runs as the node; it goes through the session's
-delegation or gets nothing (tresor's `ACT_FOR_SESSIONS`).
+lookup outside a call in the user's context (spec 207).
 
 **Signing in.** A user signs in with the password and gets a **ticket**, the node's own token:
 `acl1.<payload>.<mac>`. The payload holds the login, the roles, the claims and the times; the mac is HMAC-SHA256
@@ -549,7 +552,6 @@ settings too (spec 095); the session settings need a policy catalog.
 | --- | --- | --- |
 | `acl_jwt_clock_skew` | 60 | seconds of skew allowed on `exp`/`nbf` |
 | `acl_user_ticket_lifetime` | 43200 | seconds a native user's ticket lives (spec 192) |
-| `acl_nodes_principal` | `''` | the secrets service's principal of the cluster's nodes (`group:<name>` / `role:<name>`): a native user kept in the service is granted `use` to it; without it no user is written to a service (spec 192) |
 | `acl_jwks_refresh_interval` | 300 | seconds a read document (discovery, JWKS) is used before it is read again |
 | `acl_jwks_max_stale` | 3600 | seconds a document that can no longer be read may still be used; `0` = a failed read is fatal |
 | `acl_jwks_locations` | `https://` | comma-separated prefixes every location the node reads keys from may start with (discovery, JWKS, a secret's `KEYS_FROM`); `''` admits none (specs 071, 095) |
