@@ -183,6 +183,17 @@ earlier, at the bind's read of the file, and the gap did not show.
 - Test: the Flight e2e reads `c.who_calls()` (an `acl_user_call` in a definition) with the cookie-less client. It
   failed without this.
 
+### A routed call keeps its named parameters (fix, 2026-12-11)
+
+hugr-platform's load test (spec 020) found it: `read_parquet('s3://…', hive_partitioning = true)` granted AS USER
+failed with `Invalid named parameter "hive_partitioning" for function acl_user_call_routed`. duckdb's parser leaves a
+table function's named parameter an unnamed argument - `name = value` a comparison with an unqualified column on the
+left, `name => value` the value's alias - and its binder reads it as a name. `RouteToUserCall` kept only the named
+arguments named, so the comparison went to `acl_user_call_routed` as a value and its binder took the name for the
+routed call's own. It now reads the three forms as duckdb's table function binder does: the name stays in the call's
+text, the value goes alone. A scalar's `name = value` is a comparison: `RouteScalarToUserCall` is unchanged. Test
+`acl_user_context_grants.test` (both forms reach "needs a session").
+
 ### The user's context in the contract (ACLC 4)
 
 acl publishes the session on a statement's connection as today (spec 078) - the secrets service still sees who runs

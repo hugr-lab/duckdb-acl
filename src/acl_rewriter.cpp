@@ -5552,12 +5552,32 @@ private:
 		for (auto &arg : function.GetArgumentsMutable()) {
 			auto parameter = make_uniq<ParameterExpression>();
 			parameter->IdentifierMutable() = Identifier(std::to_string(++position));
+			// a named parameter as duckdb's table function binder reads one (Binder::BindTableFunctionParameters): a
+			// named argument, `name = value` (an unqualified column on the left) or `name => value` (the value's
+			// alias). It stays named in the call's text and its value goes alone - else the routed call would be
+			// handed the name itself and refuse it ("Invalid named parameter")
+			Identifier name;
+			auto value = std::move(arg.GetExpressionMutable());
 			if (arg.HasName()) {
-				placeholders.emplace_back(arg.GetName(), std::move(parameter));
+				name = arg.GetName();
+			} else if (value->GetExpressionType() == ExpressionType::COMPARE_EQUAL) {
+				auto &comparison = value->Cast<ComparisonExpression>();
+				if (comparison.Left().GetExpressionType() == ExpressionType::COLUMN_REF &&
+				    !comparison.Left().Cast<ColumnRefExpression>().IsQualified()) {
+					name = comparison.Left().Cast<ColumnRefExpression>().GetColumnName();
+					value = std::move(comparison.RightMutable());
+				}
+			} else if (!value->GetAlias().empty()) {
+				name = value->GetAlias();
+			}
+			if (!name.empty()) {
+				// the value goes as a value: `=>` leaves the name on it as its alias too
+				value->ClearAlias();
+				placeholders.emplace_back(name, std::move(parameter));
 			} else {
 				placeholders.emplace_back(std::move(parameter));
 			}
-			call_args.emplace_back(std::move(arg.GetExpressionMutable()));
+			call_args.emplace_back(std::move(value));
 		}
 		FunctionExpression inner(function.GetQualifiedName(), std::move(placeholders));
 		call_args[0] = FunctionArgument(ConstantExpression::FromValue(Value("SELECT * FROM " + inner.ToString())));
