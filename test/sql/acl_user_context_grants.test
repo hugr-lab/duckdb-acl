@@ -113,6 +113,23 @@ ACL ROLE "byuser" SELECT count(*) FROM read_parquet('s3://bucket/x.parquet')
 ----
 needs a session
 
+# a named parameter goes with the call, by name - `name = value` and `name => value` as duckdb's binder reads them:
+# the routed call is never handed the name (it reached "needs a session", not "Invalid named parameter")
+statement error
+ACL ROLE "byuser" SELECT count(*) FROM read_parquet('s3://bucket/x.parquet', hive_partitioning = true)
+----
+needs a session
+
+statement error
+ACL ROLE "byuser" SELECT count(*) FROM read_parquet('s3://bucket/x.parquet', hive_partitioning = true, union_by_name = true)
+----
+needs a session
+
+statement error
+ACL ROLE "byuser" SELECT count(*) FROM read_parquet('s3://bucket/x.parquet', hive_partitioning => true)
+----
+needs a session
+
 # the routed form is acl's own: a principal does not name it
 statement error
 ACL ROLE "byuser" SELECT * FROM acl_user_call_routed('SELECT 1')
