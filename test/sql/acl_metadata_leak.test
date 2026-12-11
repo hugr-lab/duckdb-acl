@@ -96,10 +96,15 @@ ACL ROLE "analyst" SELECT * FROM pragma_table_info('phys.main.secrets');
 ----
 <REGEX>:.*table function "pragma_table_info" is not allowed.*
 
-statement error
-ACL ROLE "analyst" SELECT count(*) FROM duckdb_constraints();
+# duckdb_constraints() / duckdb_indexes() are answered (spec 113, dbt reads them): a principal's catalogs hold no
+# constraint or index, so both are empty - the physical ones never show
+statement ok
+CREATE TABLE phys.main.keyed (id INTEGER PRIMARY KEY, n INTEGER CHECK (n > 0));
+
+query II
+ACL ROLE "analyst" SELECT (SELECT count(*) FROM duckdb_constraints()), (SELECT count(*) FROM duckdb_indexes());
 ----
-<REGEX>:.*table function "duckdb_constraints" is not allowed.*
+0	0
 
 # --- the native context is unchanged: that is what it is for ---------------------------------------
 

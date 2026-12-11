@@ -1302,6 +1302,12 @@ bool PolicyStore::MetadataListing(const Principal &principal, const string &surf
 		sql = "SELECT * FROM system.main.duckdb_types() WHERE database_name = 'system'";
 		return true;
 	}
+	if (surface == "duckdb_indexes" || surface == "duckdb_constraints") {
+		// spec 113: a principal's catalogs hold no index or constraint (it creates neither, and a physical one is the
+		// source's) - the answer is empty, in duckdb's shape, every mode
+		sql = "SELECT * FROM system.main." + surface + "() WHERE false";
+		return true;
+	}
 	if (!catalog) {
 		return false; // the memory store has no catalog to list; the surface stays denied
 	}

@@ -74,7 +74,11 @@ dbt-duckdb asks for schemas and relations through duckdb's system-qualified list
 node through quack's `CONNECT`). `MetadataSurfaceOf` now reads `system.information_schema.<view>` and
 `system.main.duckdb_<view>` as the surfaces their bare forms are (`system` is reserved: no virtual catalog takes it).
 dbt's `create_schema` reads `duckdb_databases()` for a type other than `duckdb`: a virtual catalog's is NULL, so it
-runs `CREATE SCHEMA IF NOT EXISTS`, a no-op on a held schema. Test `acl_ddl_dbt.test`.
+runs `CREATE SCHEMA IF NOT EXISTS`, a no-op on a held schema. Its `table` / `incremental` materializations read the
+indexes and foreign keys of the table they replace (`drop_indexes_on_relation`: `duckdb_indexes()`,
+`drop_foreign_key_dependents`: `duckdb_constraints()`), refused as unfiltered listings: a principal's catalogs hold
+neither (it creates no index or constraint, a physical one is the source's), so both surfaces answer empty in duckdb's
+shape (`SELECT * FROM system.main.<f>() WHERE false`). Tests `acl_ddl_dbt.test`, `acl_metadata_leak.test`.
 
 ## Enforcement & security
 

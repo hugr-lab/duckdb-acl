@@ -577,3 +577,27 @@ query I
 ACL ROLE "dbt" SELECT count(*) FROM system.information_schema.tables WHERE table_catalog = 'phys';
 ----
 0
+
+# dbt's table materialization reads the indexes and foreign keys of the table it replaces (drop_indexes_on_relation,
+# drop_foreign_key_dependents): a principal's catalogs hold neither, so both answer empty, in duckdb's shape - never a
+# physical index
+statement ok
+CREATE INDEX orders_id_idx ON phys.main.orders(id);
+
+query I
+ACL ROLE "dbt" SELECT index_name FROM duckdb_indexes() WHERE database_name = 'sales' AND schema_name = 'main' AND table_name = 'orders';
+----
+
+query II
+ACL ROLE "dbt" SELECT count(*), count(DISTINCT index_name) FROM system.main.duckdb_indexes();
+----
+0	0
+
+query I
+ACL ROLE "dbt" with recursive fks as (select table_name, referenced_table from duckdb_constraints() where constraint_type = 'FOREIGN KEY' and lower(database_name) = lower('sales') and lower(schema_name) = lower('main') and lower(table_name) <> lower(referenced_table)), dependents(table_name, depth) as (select table_name, 1 from fks where lower(referenced_table) = lower('orders') union select f.table_name, d.depth + 1 from fks f join dependents d on lower(f.referenced_table) = lower(d.table_name)) select table_name from dependents;
+----
+
+query I
+ACL ROLE "dbt" SELECT count(*) FROM duckdb_constraints();
+----
+0
