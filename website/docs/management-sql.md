@@ -1288,6 +1288,24 @@ with its other administration. Functions:
 `acl_grant_source(role, source)`, `acl_revoke_source(role, source)` (`platform.grant_source` /
 `revoke_source`).
 
+### A lazy source, attached by a client
+
+```sql
+SELECT attach_lazy_sources('<catalog>');   -- '1 lazy source(s) attached'
+```
+
+On the hugr platform a node may keep a source lazy (hugr-node's `CLUSTER ATTACH … LAZY` and lazy source sets): it
+attaches the source when a statement first reads it, and a listing never wakes it (spec 177). A client that lists
+before it reads - dbt's introspection, a quack client's `ATTACH`, which binds the catalog it is listed - sees such a
+source's objects as missing. `attach_lazy_sources('<catalog>')` (spec 210) attaches now every lazy source the
+catalog's objects are over, as a statement reading them would; dbt calls it in `on-run-start`.
+
+- A principal calls it when the function is granted to it (`ACL ADMIN GRANT FUNCTION attach_lazy_sources TO ROLE
+  etl`; it is in the `node` category, nobody's until granted) and it may read the catalog (`select`). A catalog it may
+  not read attaches nothing.
+- The catalog's name is a constant. The answer is how many lazy sources the catalog has attached, never which.
+- The operator's own call attaches them too; a node without lazy sources answers 0.
+
 ## Administration scopes
 
 ```
