@@ -141,14 +141,19 @@ const char *const TOKEN =
 
 int main() {
 	return RunMain("a call in the user's context (spec 207)", [&] {
+		DuckDB db(nullptr);
+		Connection setup(db);
+		// the file is read over HTTP: a build without httpfs linked (CI's macOS job, the distribution build) has
+		// nothing to read it with - the linux job, built with httpfs, runs the scenario
+		if (setup.Query("LOAD httpfs")->HasError()) {
+			std::cout << "  note: no httpfs in this build, skipped\n";
+			return;
+		}
 		char directory[] = "/tmp/acl-user-call-XXXXXX";
 		if (!Check(mkdtemp(directory) != nullptr, "a directory of the test's own")) {
 			return;
 		}
 		const std::string file = std::string(directory) + "/x.parquet";
-		DuckDB db(nullptr);
-		Connection setup(db);
-		Exec(setup, "LOAD httpfs");
 		Exec(setup, "LOAD core_functions");
 		Exec(setup, "COPY (SELECT range AS id FROM range(100000)) TO '" + file + "' (FORMAT parquet)");
 		GuardedFileServer server;
