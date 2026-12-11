@@ -66,6 +66,16 @@ resolution does not accept the virtual catalog's own name in front.
 4. **Lineage** (spec 112): a rename is a `DATASET` event pair - the old name `DROP`, the new `CREATE`
    - so the backend follows dbt's swap; `__dbt_tmp` / `__dbt_backup` objects are ordinary datasets.
 
+### dbt-duckdb's introspection (2026-12-11)
+
+dbt-duckdb asks for schemas and relations through duckdb's system-qualified listings - `system.information_schema.schemata`
+/ `.tables` (its adapters.sql) - which a principal was refused (`no access to object
+"system.information_schema.schemata"`, seen in the audit of hugr-platform's load test, spec 020, where dbt runs on a
+node through quack's `CONNECT`). `MetadataSurfaceOf` now reads `system.information_schema.<view>` and
+`system.main.duckdb_<view>` as the surfaces their bare forms are (`system` is reserved: no virtual catalog takes it).
+dbt's `create_schema` reads `duckdb_databases()` for a type other than `duckdb`: a virtual catalog's is NULL, so it
+runs `CREATE SCHEMA IF NOT EXISTS`, a no-op on a held schema. Test `acl_ddl_dbt.test`.
+
 ## Enforcement & security
 
 - Nothing reaches beyond what `create` + `drop` on the schema already allow: a rename is expressible
