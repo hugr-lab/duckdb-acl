@@ -80,7 +80,8 @@ schema (with a capability) is a no-op (`HeldSchema`); a batch of no-ops answers 
 RENAME TO` in the same home at `create` + `drop` (`RewriteAlterStatement` → `acl_rename_relation`): not onto a record,
 not an object carrying the operator's declarations (`CatalogRelationDeclared`), not a record declared over another
 object; the record moves back at the client's ROLLBACK (`RecordUndo`, spec 154). DROP's CASCADE is taken off. Every
-other ALTER stays refused.
+other ALTER stays refused. dbt-duckdb's introspection reads `system.information_schema.<view>` /
+`system.main.duckdb_<view>`: `MetadataSurfaceOf` takes them as their bare surfaces.
 
 **Spec 139 — NEAREST and AT expressions are walked**: duckdb 2.0's `JoinRef::ranking_expression` (`NEAREST … BY DISTANCE
 <expr>`) and `BaseTableRef::at_clause` (`AT (VERSION => <expr>)`, evaluated WHILE the reference binds) were walked by

@@ -548,3 +548,32 @@ query I
 ACL ROLE "dbt" SELECT i FROM vs.keep2;
 ----
 7
+
+# --- dbt-duckdb's introspection: duckdb's system-qualified spellings of the listings (its adapters.sql) are the
+# principal's listings, as the bare forms are
+query I
+ACL ROLE "dbt" SELECT count(*) > 0 FROM system.information_schema.schemata WHERE lower(catalog_name) = 'sales';
+----
+true
+
+query I
+ACL ROLE "dbt" SELECT count(*) FROM system.information_schema.tables WHERE table_catalog = 'sales' AND table_name = 'orders';
+----
+1
+
+query I
+ACL ROLE "dbt" SELECT count(*) FROM system.main.duckdb_tables WHERE database_name = 'sales' AND table_name = 'orders';
+----
+1
+
+# dbt's create_schema: no row (a virtual catalog's type is NULL), so it runs CREATE SCHEMA IF NOT EXISTS - a no-op on a
+# held schema
+query I
+ACL ROLE "dbt" SELECT type FROM duckdb_databases() WHERE lower(database_name) = 'sales' AND type != 'duckdb';
+----
+
+# ... and the physical database stays out of them
+query I
+ACL ROLE "dbt" SELECT count(*) FROM system.information_schema.tables WHERE table_catalog = 'phys';
+----
+0

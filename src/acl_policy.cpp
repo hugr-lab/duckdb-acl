@@ -47,6 +47,18 @@ const char *MetadataSurfaceOf(const string &name) {
 	    {"duckdb_types", "duckdb_types"},         // spec 099: the system catalog's types, nothing else
 	};
 	auto entry = SURFACES.find(name);
+	if (entry != SURFACES.end()) {
+		return entry->second.c_str();
+	}
+	// duckdb's own qualified spellings of the same surfaces - the system catalog holds information_schema and the
+	// duckdb_* views (`system.information_schema.tables`, `system.main.duckdb_tables`); dbt-duckdb's introspection
+	// writes them (spec 113). `system` is reserved: no virtual catalog takes the name
+	auto lower = StringUtil::Lower(name);
+	if (StringUtil::StartsWith(lower, "system.information_schema.")) {
+		entry = SURFACES.find(name.substr(7));
+	} else if (StringUtil::StartsWith(lower, "system.main.duckdb_")) {
+		entry = SURFACES.find(name.substr(12));
+	}
 	return entry == SURFACES.end() ? nullptr : entry->second.c_str();
 }
 
