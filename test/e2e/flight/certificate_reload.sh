@@ -274,7 +274,10 @@ SELECT acl_node_load() AS r;
 SELECT acl_flight_stop('grpc+tls://localhost:$((PORT + 4))') AS stopped;
 SQL
 )"
-case "$fallback" in
+# gRPC's own log lines (absl's "I0000 00:00:… file:line] …") are not the CLI's answer: a busy [::1] port is logged there
+# as "Error in bind" while the door serves on the other address
+answer="$(printf '%s\n' "$fallback" | grep -vE '^[IWEF][0-9]{4} |^WARNING: All log messages before absl' || true)"
+case "$answer" in
 	*Error*) fail "a door without a writable TMPDIR did not serve: $fallback" ;;
 esac
 certificate "$(echo "$fallback" | grep '"certificates"' | tail -1)" flight 'not c["watched"] and c["error"] == "anchor_unavailable"' ||
