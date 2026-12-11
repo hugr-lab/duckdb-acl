@@ -819,6 +819,9 @@ ACL ADMIN REVOKE SCHEMA sales.raw.eu FROM ROLE analyst;
   columns, keys, references, a grant by name) keeps its name, an expansion's record follows the
   object, and a rename is a lineage run (old name in, new name out) with a `DROP` of the old
   name and, where a record exists, a `CREATE` of the new one. Every other `ALTER` is refused.
+- **dbt-duckdb's introspection** reads the principal's listings: `system.information_schema.*` and
+  `system.main.duckdb_*` are their bare forms, and `duckdb_indexes()` / `duckdb_constraints()` answer empty (a
+  principal's catalogs hold no index or constraint; a physical one never shows).
 - dbt through quack: the `table`, `view` and `incremental` (`append`) materializations run as they
   are. `delete+insert` / `merge` incremental strategies fail in the quack client itself (`DELETE`
   through an attached quack catalog is not planned there), before the node sees them.

@@ -45,6 +45,9 @@ const char *MetadataSurfaceOf(const string &name) {
 	    {"duckdb_databases", "databases"},
 	    {"duckdb_functions", "duckdb_functions"}, // spec 098: the functions this principal may call
 	    {"duckdb_types", "duckdb_types"},         // spec 099: the system catalog's types, nothing else
+	    // spec 113: dbt-duckdb reads the indexes and foreign keys of a table it replaces - a principal declares neither
+	    {"duckdb_indexes", "duckdb_indexes"},
+	    {"duckdb_constraints", "duckdb_constraints"},
 	};
 	auto entry = SURFACES.find(name);
 	if (entry != SURFACES.end()) {
