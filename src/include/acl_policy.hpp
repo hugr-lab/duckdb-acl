@@ -1122,6 +1122,10 @@ struct PolicyStore {
 	string PartialSourcesGroup();
 	//! spec 177: the aliases this node attaches on demand (none without the trait)
 	vector<string> LazySources();
+	//! spec 210: the databases a catalog's objects are over - its alias-form relations' and its live schema aliases'
+	//! physical names, by their first part (raw); none when the principal may not read the catalog (null: the
+	//! operator's own call)
+	vector<string> CatalogSourceDatabases(optional_ptr<const Principal> principal, const string &vcat);
 	//! spec 179: the platform part's note on a management call's answer ('' without the trait)
 	string ManagementNote(ClientContext &context, const string &function, const vector<Value> &args);
 	ClusterAnswer ClusterExtension(const string &verb, const string &scope, const string &name, const string &version,

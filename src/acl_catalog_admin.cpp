@@ -2220,6 +2220,40 @@ vector<string> PolicyStore::DeclaredRelationKey(const string &canonical) {
 	return key;
 }
 
+vector<string> PolicyStore::CatalogSourceDatabases(optional_ptr<const Principal> principal, const string &vcat) {
+	vector<string> databases;
+	if (!catalog) {
+		return databases;
+	}
+	if (principal) {
+		bool held = false;
+		// the catalogs it may read (either source of the policy - spec 114)
+		for (auto &granted : PrincipalCatalogsWithCap(*principal, "select")) {
+			held = held || KeyFold(granted) == KeyFold(vcat);
+		}
+		if (!held) {
+			return databases; // a catalog it holds no grant on is none of its business: nothing is attached for it
+		}
+	}
+	auto of_catalog = " WHERE " + KeyEqSql("\"vcat\"", Lit(vcat));
+	auto result = catalog->Query("SELECT \"phys\" FROM " + catalog->Tbl("relations") + of_catalog +
+	                             " AND \"phys\" IS NOT NULL UNION SELECT \"phys_path\" FROM " +
+	                             catalog->Tbl("schemas") + of_catalog + " AND \"phys_path\" IS NOT NULL");
+	case_insensitive_set_t seen;
+	ResultRows rows(*result);
+	for (idx_t row = 0; row < rows.Count(); row++) {
+		NamePath path;
+		string error;
+		if (!NamePath::TryFromKey(rows.GetValue(0, row).ToString(), path, error) || path.Size() < 2) {
+			continue; // a name of one part is no database's
+		}
+		if (seen.insert(path.Head()).second) {
+			databases.push_back(path.Head());
+		}
+	}
+	return databases;
+}
+
 bool PolicyStore::CatalogRelationDeclared(const string &vcat, const string &vname) {
 	if (!catalog) {
 		return false;

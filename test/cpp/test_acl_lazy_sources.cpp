@@ -195,6 +195,34 @@ int main(int argc, char *argv[]) {
 			Check(Attached(con, "lazy"), "the operator's own check had the source attached");
 		});
 
+		Scenario("spec 210: attach_lazy_sources attaches the lazy sources behind a catalog, by a grant on it", [&] {
+			detach();
+			auto refused = ErrorOf(con, principal + "SELECT attach_lazy_sources('c')");
+			Check(refused.find("not allowed") != std::string::npos, "without a grant the call is refused: " + refused);
+			Check(calls.empty() && !Attached(con, "lazy"), "a refused call attaches nothing");
+			Exec(con, "ACL ADMIN GRANT FUNCTION attach_lazy_sources SCALAR TO ROLE analyst");
+			auto answer = con.Query(principal + "SELECT attach_lazy_sources('c')");
+			if (Check(!answer->HasError(),
+			          "the granted call runs: " + (answer->HasError() ? answer->GetError() : ""))) {
+				Check(answer->Collection().GetValue(0, 0).ToString() == "1 lazy source(s) attached",
+				      "it answers how many, never which: " + answer->Collection().GetValue(0, 0).ToString());
+			}
+			Check(!calls.empty() && calls.front() == "lazy", "the trait was asked for the source");
+			Check(Attached(con, "lazy"), "the source is attached");
+			detach();
+			auto other = con.Query(principal + "SELECT attach_lazy_sources('nope')");
+			Check(!other->HasError() && other->Collection().GetValue(0, 0).ToString() == "0 lazy source(s) attached",
+			      "a catalog the principal holds no grant on attaches nothing");
+			Check(calls.empty() && !Attached(con, "lazy"), "nothing was asked for it");
+			auto computed = ErrorOf(con, principal + "SELECT attach_lazy_sources(lower('C'))");
+			Check(!computed.empty(), "the catalog's name is a constant");
+			detach();
+			auto own = con.Query("SELECT attach_lazy_sources('c')");
+			Check(!own->HasError() && own->Collection().GetValue(0, 0).ToString() == "1 lazy source(s) attached",
+			      "the operator's own call attaches them too");
+			Check(Attached(con, "lazy"), "the operator's call had the source attached");
+		});
+
 		store->node_traits.lazy_sources = nullptr;
 		store->node_traits.attach_on_demand = nullptr;
 		Scenario("no traits: nothing is attached on demand", [&] {

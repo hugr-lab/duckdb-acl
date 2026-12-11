@@ -5422,6 +5422,10 @@ private:
 				expr = RouteScalarToUserCall(std::move(expr), name);
 				return;
 			}
+			if (StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "attach_lazy_sources")) {
+				expr = AttachLazySourcesNow(function, expr->GetAlias());
+				return;
+			}
 			if (client_text && function.GetArguments().empty() &&
 			    StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "current_query")) {
 				// spec 200 stage 4b: the statement as the client wrote it - never the prefix in front of it (a token,
@@ -5928,6 +5932,32 @@ public:
 	//! spec 200 stage 4b: what `current_query()` answers under a prefix (AuditTrail::client_text)
 	optional_ptr<const string> client_text;
 	vector<string> woken;
+	//! spec 210: `attach_lazy_sources('<catalog>')`, a call the gate admitted (a grant on the function) - the lazy
+	//! sources the catalog's objects are over are attached now, as a statement reading them would attach them, when the
+	//! principal holds a grant on the catalog; the call answers how many lazy sources the catalog has attached, never
+	//! their names (a principal reads virtual names)
+	unique_ptr<ParsedExpression> AttachLazySourcesNow(FunctionExpression &function, Identifier alias) {
+		auto &arguments = function.GetArguments();
+		if (arguments.size() != 1 || arguments[0].HasName() ||
+		    arguments[0].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+			Deny(Reason::FUNCTION_DENIED, "attach_lazy_sources takes one catalog's name, written as a constant");
+		}
+		auto value = arguments[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+		if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
+			Deny(Reason::FUNCTION_DENIED, "attach_lazy_sources takes one catalog's name, written as a constant");
+		}
+		idx_t attached = 0;
+		for (auto &database : store.CatalogSourceDatabases(&principal, NamePath::ChildKey("", value.ToString()))) {
+			if (lazy.count(database)) {
+				NoteDatabase(database);
+				attached++;
+			}
+		}
+		auto answer = ConstantExpression::FromValue(Value(to_string(attached) + " lazy source(s) attached"));
+		answer->SetAlias(alias.GetIdentifierName().empty() ? Identifier("attach_lazy_sources") : std::move(alias));
+		return std::move(answer);
+	}
+
 	//! spec 177: a database the statement reads - attached now when it is one the node keeps lazy. The policy named it
 	//! (a principal's own names are virtual), so a statement never wakes a source its policy does not reach
 	void NoteDatabase(const string &database) {

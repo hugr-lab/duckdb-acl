@@ -228,6 +228,15 @@ that probes the sources wakes every lazy source before its bodies are probed (`W
 `acl_check_catalog` / `acl_check_grant` wake them themselves; a listing never wakes one. Test
 `test_acl_lazy_sources.cpp`.
 
+**Spec 210 — a client attaches the lazy sources behind a catalog**: `attach_lazy_sources('<catalog>')` (a scalar of
+acl's, no `acl_` name - those are never a principal's; in the `node` category, granted by name). Under a principal the
+rewrite answers it (`AclRewriter::AttachLazySourcesNow`, after the gate): a constant catalog name, the databases the
+catalog's alias-form relations and live schema aliases are over (`PolicyStore::CatalogSourceDatabases`: `relations.phys`
+/ `schemas.phys_path`, by their first part; none unless the principal holds `select` on the catalog -
+`PrincipalCatalogsWithCap`), each kept lazy attached through `NoteDatabase`; the call becomes the constant `'<n> lazy
+source(s) attached'` (never a name). The operator's own call (`AttachLazySourcesFunc`) attaches every lazy source of
+the catalog. Test `test_acl_lazy_sources.cpp` (spec 210 scenario).
+
 **Spec 179 — what a management statement answers**: every compiled management statement and top-level `platform.<op>(…)`
 call answers `(ok BOOLEAN, message VARCHAR)` - wrapped after every authorizer (`AnswerManagement`, acl_mgmt_answer.cpp)
 into `SELECT __acl_answer.* FROM (SELECT acl_answer('<fn>', acl_<fn>(…), <args>…) AS __acl_answer)` (never `unnest(…)`:

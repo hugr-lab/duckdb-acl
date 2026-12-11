@@ -1705,6 +1705,29 @@ void AclRefreshSchemaFunc(DataChunk &args, ExpressionState &state, Vector &resul
 	}
 }
 
+//! spec 210: the operator's own `attach_lazy_sources('<catalog>')` - every lazy source the catalog's objects are over,
+//! attached now; a principal's call is answered by the rewrite, which reaches only a catalog the principal holds
+void AttachLazySourcesFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &store = StoreOf(state);
+	vector<Value> answers;
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto vcat = store.SpellCatalog(CatalogArg(args, 0, row, "attach_lazy_sources", "catalog"));
+		auto lazy = store.LazySources();
+		case_insensitive_set_t keeps_lazy(lazy.begin(), lazy.end());
+		idx_t attached = 0;
+		for (auto &database : store.CatalogSourceDatabases(nullptr, vcat)) {
+			if (keeps_lazy.count(database)) {
+				store.node_traits.attach_on_demand(database);
+				attached++;
+			}
+		}
+		answers.push_back(Value(std::to_string(attached) + " lazy source(s) attached"));
+	}
+	for (idx_t row = 0; row < args.size(); row++) {
+		result.SetValue(row, answers[row]);
+	}
+}
+
 //===--------------------------------------------------------------------===//
 // DROP of virtual-catalog elements (spec 010): cleanup, not access control - REVOKE takes access
 // away, ADD overwrites definitions; these remove what was created so nothing dangles.
@@ -2730,6 +2753,13 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	};
 	register_refresh_objects({v, v});
 	register_refresh_objects({v, v, b});
+	{
+		// spec 210: a client wakes the lazy sources behind a catalog - a function granted by name, no acl_* name (those
+		// are never a principal's); a principal's call is answered by the rewrite
+		ScalarFunction function(Identifier("attach_lazy_sources"), {v}, LogicalType::VARCHAR, AttachLazySourcesFunc);
+		MarkAclScalar(function, store);
+		loader.RegisterFunction(function);
+	}
 	// original stubs / compatibility wrappers
 	register_admin("acl_grant_table", {v, v, v, v, v, v}, AclGrantTableFunc);
 	register_admin("acl_grant_view", {v, v, v}, AclGrantViewFunc);

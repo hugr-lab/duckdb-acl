@@ -1407,6 +1407,7 @@ static const FunctionSeedMember ACL_FUNCTION_SEED_MEMBERS[] = {
     {"environment", "system", "main", "duckdb_variables", "table"},
     {"environment", "system", "main", "which_secret", "table"},
     {"environment", "system", "pg_catalog", "current_query", "scalar"},
+    {"node", "system", "main", "attach_lazy_sources", "scalar"},
     {"node", "system", "main", "currval", "scalar"},
     {"node", "system", "main", "nextval", "scalar"},
     {"node", "system", "main", "setval", "scalar"},
