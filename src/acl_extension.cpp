@@ -80,8 +80,22 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	// all three are read through DatabaseInstance (the parser override has no client context), so they
 	// are registered GLOBAL: a session-scoped SET would report success and change nothing
 	config.AddExtensionOption("acl_version_check_interval",
-	                          "acl: milliseconds between policy_version checks of the policy catalog",
+	                          "acl: milliseconds between policy_version checks of the policy catalog (with "
+	                          "acl_policy_notices: the least time between two applies of what the platform told)",
 	                          LogicalType::BIGINT, Value::BIGINT(1000), nullptr, SetScope::GLOBAL);
+	// spec 213 D: the platform tells this node of every policy write (PolicyStore::PolicyNotice) - no poll: the store
+	// is read only for a notice past the adopted version (or this node's own write), at most once per interval, so the
+	// versions told meanwhile apply together
+	// spec 213: how many versions behind its own a policy writer keeps in policy_changes (0 = the writer never prunes:
+	// the platform calls acl_prune_policy_changes - when it is ready, or on a schedule)
+	config.AddExtensionOption("acl_policy_changes_kept",
+	                          "acl: versions of policy_changes a policy write keeps behind its own (0 = pruned only by "
+	                          "acl_prune_policy_changes) (spec 213)",
+	                          LogicalType::BIGINT, Value::BIGINT(1024), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("acl_policy_notices",
+	                          "acl: the platform tells this node of policy writes - read the policy catalog only "
+	                          "when told, at most once per acl_version_check_interval (spec 213)",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("acl_allow_anonymous_admin",
 	                          "acl: allow a bare `ACL ADMIN` (no principal) once a policy source is "
 	                          "enabled - the gateway's own escape hatch (spec 009)",

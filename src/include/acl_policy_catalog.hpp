@@ -442,6 +442,16 @@ struct CatalogBackend {
 	std::recursive_mutex write_lock;
 	// version state
 	int64_t version = -1;
+	//! spec 213 D: the newest version the platform told of (PolicyNotice), under `lock`; with acl_policy_notices the
+	//! store is read only while it is past the adopted version
+	int64_t notified = -1;
+	//! spec 213 C: see NameGeneration (under `lock`; a full flush - a new epoch - clears them)
+	std::unordered_map<string, uint64_t> name_generations;
+	uint64_t objects_generation = 0;
+	//! spec 213 D: called after a policy write committed, with the version it made - NodeTraits::policy_written, the
+	//! platform's ear (hugr-node tells the other nodes). On the writer's thread, under the write lock: it must not
+	//! block and must not write the policy
+	std::function<void(int64_t version)> on_written;
 	std::chrono::steady_clock::time_point last_check;
 	bool checked_once = false;
 	//! spec 096: writes this node committed - a cache of what the catalog says is stale past one
@@ -651,12 +661,23 @@ struct CatalogBackend {
 	//! rewrite silently discards the first - which can drop an RLS predicate or a column mask.
 	void WriteWithReads(const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &,
 	                                             vector<string> &)> &body);
+	//! spec 213 C: what a policy write changed - an object of one catalog, by its virtual name. A writer that declares
+	//! changes writes them to `policy_changes` in its own transaction, beside the version it bumps; a version with no
+	//! row changed anything else (every node that adopts it drops every cache). Declared only by a writer whose every
+	//! statement is an object's own (relations, relation_columns, relation_write_values, relation_types,
+	//! object_columns, column_comments, keys, schema_dropped) - never a grant's, a role's, a schema's
+	struct PolicyChange {
+		string vcat;
+		string vname;
+	};
 	//! spec 154: the same, `after_writes` reading the transaction once the writes ran (what they did, for an undo);
-	//! answers the policy version it committed
+	//! answers the policy version it committed. `changes` (spec 213 C): what the version changed, read once the body
+	//! ran (a body may fill it) - none or empty: anything
 	int64_t WriteWithReads(
 	    const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &, vector<string> &)>
 	        &body,
-	    const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &)> &after_writes);
+	    const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &)> &after_writes,
+	    const vector<PolicyChange> *changes = nullptr);
 	//! spec 093: the same transaction, bumping `version_key` of meta instead of policy_version, running
 	//! `before_commit` after the writes and before COMMIT (a throw there rolls the write back), and
 	//! answering the counter's new value
@@ -665,7 +686,24 @@ struct CatalogBackend {
 	        &body,
 	    const char *version_key, const std::function<void(int64_t)> &before_commit,
 	    const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &)> &after_writes =
-	        nullptr);
+	        nullptr,
+	    const vector<PolicyChange> *changes = nullptr);
+	//! spec 213 C: a name's generation (by its folded leaf, across catalogs) and the objects' - counted up when the log
+	//! proves a version changed only objects. A key a written name shapes (`acl_objects`, `acl_object_chunk`,
+	//! `acl_description`) carries its name's; the names index and the listings carry the objects'
+	uint64_t NameGeneration(const string &vname);
+	uint64_t ObjectsGeneration();
+	//! a name's folded leaf - what its generation is counted by
+	static string NameLeaf(const string &vname);
+	//! spec 213 D: the platform told this node a policy write made `version` - noted, applied by the next freshness
+	//! check that is due (acl_policy_notices: at most once per interval, every version told meanwhile at once)
+	void Notice(int64_t version);
+	//! spec 213 C: the log's rows of the versions in (from, to] - true when every one of them has rows and all are
+	//! objects' (into `out`); false for anything else, which a node answers with a full flush
+	bool ReadChanges(int64_t from, int64_t to, vector<PolicyChange> &out);
+	//! spec 213: delete the log's rows older than the current version less `keep` (acl_prune_policy_changes); answers
+	//! how many went. No bump: the policy is untouched
+	int64_t PruneChanges(int64_t keep);
 
 	//! Run admin write statements + the policy_version bump in one transaction
 	void Write(const vector<string> &statements);
@@ -834,8 +872,9 @@ struct CatalogBackend {
 	//! spec 205 step 4: the relations (or the functions) a listing shows (`acl_principal_objects`) - per visible object
 	//! in `scope`, the distinct (catalog list, object column test) pairs of the rows that read (else of every visible
 	//! row), with whether some row reads / inserts and a function's bare reading: (vcat, vname, kind, bare, reads,
-	//! inserts, cat_columns, obj_columns). At `version` - the one the listing was built at - or refused. Kept per
-	//! version, role set, scope and kind (`acl_listing_objects`): a tool lists again, a listing reads several surfaces
+	//! inserts, cat_columns, obj_columns). At the version adopted now (spec 213 B: whatever `version` the listing's SQL
+	//! names - a moved version refuses nothing). Kept per version, role set, scope and kind (`acl_listing_objects`): a
+	//! tool lists again, a listing reads several surfaces
 	shared_ptr<const vector<vector<Value>>> ListingObjectRows(const vector<string> &roles, const ListingScope &scope,
 	                                                          int64_t version, bool functions);
 	//! ListingObjectRows' build (kept under `key` when consistent)
@@ -845,8 +884,17 @@ struct CatalogBackend {
 	//! spec 205 step 4: the live schema aliases a listing shows and the chains of the tables under them
 	//! (`acl_principal_aliases`) - rows (kind 'alias' | 'object', vcat, path, phys_path, fvname - an object's folded
 	//! name, role, cat_columns, obj_columns, shown, reads, inserts): an alias row per (alias, role row), an
-	//! object row per object grant on a name directly under an alias that no relation names. At `version` or refused
+	//! object row per object grant on a name directly under an alias that no relation names. At the version adopted now
+	//! (spec 213 B, as ListingObjectRows)
 	vector<vector<Value>> ListingAliasRows(const vector<string> &roles, const ListingScope &scope, int64_t version);
+	//! ListingAliasRows' build over `scope`'s chunks (its `consistent` says whether they were one version's)
+	vector<vector<Value>> ListingAliasRowsAt(const vector<string> &roles, const ListingScope &listing,
+	                                         ChunkScope &scope);
+	//! spec 213 B: a listing's rows read again in one snapshot of the store (never kept), as ChunkRows reads a
+	//! resolution's when a chunk was read past the adopted version - refused only by a store whose transaction showed
+	//! writes in between three times
+	template <class T>
+	T ListingInSnapshot(const std::function<T(ChunkScope &)> &build);
 	//! the role set's chunks, one version's (ChunkRows' rule); `version` the one they were read at
 	void RoleSetChunks(const Principal &principal, vector<shared_ptr<const RoleChunk>> &out, int64_t &version);
 	//! ACL_RESOLVER_COMPARE for a catalog-level read: its answer by SQL and from the chunks, as text
@@ -1050,6 +1098,9 @@ struct CatalogBackend {
 	PolicyRows ChunkRows(const std::function<PolicyRows(ChunkScope &scope)> &build);
 	//! the next resolution reads the version first
 	void Recheck();
+	//! spec 213: a read found the store past the adopted version - adopt it at the next due check (under
+	//! acl_policy_notices as a notice: no poll, but evidence is applied)
+	void StoreMoved();
 	//! `queries` read in ONE transaction with the policy version - the version they were read at
 	int64_t ReadSnapshot(const vector<string> &queries, vector<PolicyRows> &out);
 	//! `body` with every Query of this thread on ONE transaction of the store, given the policy version it reads first

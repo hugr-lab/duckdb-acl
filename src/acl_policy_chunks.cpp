@@ -249,7 +249,20 @@ ChunkScope CatalogBackend::AdoptedScope() {
 }
 
 void CatalogBackend::Recheck() {
+	// a listing's "read the store's version now" - with acl_policy_notices there is no poll: a listing lists at the
+	// adopted version (spec 213 B made that safe), and only a notice or this node's own write reads the store
+	if (SettingBool("acl_policy_notices", false)) {
+		return;
+	}
 	lock_guard<mutex> guard(lock);
+	checked_once = false;
+}
+
+void CatalogBackend::StoreMoved() {
+	// a read found the store past the adopted version: adopt it soon - under notices as if the platform told of it
+	// (applied at the next due check), else at the next check
+	lock_guard<mutex> guard(lock);
+	notified = std::max(notified, version + 1);
 	checked_once = false;
 }
 
@@ -260,7 +273,7 @@ PolicyRows CatalogBackend::ChunkRows(const std::function<PolicyRows(ChunkScope &
 		return rows;
 	}
 	// a chunk it needed was read past the adopted version: the store moved - adopt it soon, answer from one snapshot
-	Recheck();
+	StoreMoved();
 	static constexpr idx_t ATTEMPTS = 3;
 	for (idx_t attempt = 0; attempt < ATTEMPTS; attempt++) {
 		bool read = false;
@@ -439,7 +452,8 @@ shared_ptr<const NameIndex> CatalogBackend::Names(ChunkScope &scope) {
 	if (scope.driver) {
 		return scope.driver->names;
 	}
-	auto cache_key = std::to_string(scope.epoch) + "\x1f" + "names";
+	// spec 213 C: the names carry the objects' generation - a change the log proves is objects' rebuilds them alone
+	auto cache_key = std::to_string(scope.epoch) + "\x1f" + std::to_string(ObjectsGeneration()) + "\x1f" + "names";
 	if (scope.cached) {
 		// spec 205 step 4e: one load of a version's names at a time; a waiter takes what it kept
 		bool consistent = true;
@@ -508,14 +522,16 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 		}
 		return out;
 	}
-	auto key_of = [&](const string &object) {
-		return std::to_string(scope.epoch) + "\x1f" + "object\x1f" + object;
+	// spec 213 C: an object's chunk carries its name's generation - a change the log proves is this name's drops it
+	auto key_of = [&](const string &vcat, const string &vname) {
+		return std::to_string(scope.epoch) + "\x1f" + std::to_string(NameGeneration(vname)) + "\x1f" + "object\x1f" +
+		       ChunkKey(vcat, vname);
 	};
 	std::set<string> missing;
 	vector<std::pair<string, string>> wanted;
 	for (auto &key : keys) {
 		auto object = ChunkKey(key.first, key.second);
-		auto kept = scope.cached ? Kept<ObjectChunk>("acl_object_chunk", key_of(object)) : nullptr;
+		auto kept = scope.cached ? Kept<ObjectChunk>("acl_object_chunk", key_of(key.first, key.second)) : nullptr;
 		if (kept) {
 			out[object] = kept;
 		} else if (missing.insert(object).second) {
@@ -558,7 +574,9 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 			scope.consistent = false;
 		}
 		for (auto &row : read[0].rows) {
-			auto object = ChunkKey(Text(row[ObjectChunk::VCAT]), Text(row[ObjectChunk::VNAME]));
+			auto row_vcat = Text(row[ObjectChunk::VCAT]);
+			auto row_vname = Text(row[ObjectChunk::VNAME]);
+			auto object = ChunkKey(row_vcat, row_vname);
 			if (!loading.count(object)) {
 				continue;
 			}
@@ -569,7 +587,7 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 			}
 			chunk->row = std::move(row);
 			if (scope.cached && scope.consistent) {
-				Keep<ObjectChunk>("acl_object_chunk", key_of(object), scope.epoch, chunk, chunk->bytes);
+				Keep<ObjectChunk>("acl_object_chunk", key_of(row_vcat, row_vname), scope.epoch, chunk, chunk->bytes);
 			}
 			out[object] = chunk;
 		}
@@ -581,11 +599,11 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 		LoadOnce<std::pair<string, string>>(
 		    wanted,
 		    [&](const std::pair<string, string> &key) {
-			    return "acl_object_chunk\x1e" + key_of(ChunkKey(key.first, key.second));
+			    return "acl_object_chunk\x1e" + key_of(key.first, key.second);
 		    },
 		    [&](const std::pair<string, string> &key) {
 			    auto object = ChunkKey(key.first, key.second);
-			    auto kept = Kept<ObjectChunk>("acl_object_chunk", key_of(object));
+			    auto kept = Kept<ObjectChunk>("acl_object_chunk", key_of(key.first, key.second));
 			    if (kept) {
 				    out[object] = kept;
 			    }
@@ -1258,24 +1276,43 @@ PolicyRows CatalogBackend::GrantVersionRowsFromChunks(const PolicyRows &resolved
 	return out;
 }
 
+template <class T>
+T CatalogBackend::ListingInSnapshot(const std::function<T(ChunkScope &)> &build) {
+	StoreMoved(); // the store moved past the adopted version: adopt it soon
+	static constexpr idx_t ATTEMPTS = 3;
+	for (idx_t attempt = 0; attempt < ATTEMPTS; attempt++) {
+		T rows;
+		bool read = false;
+		InSnapshot([&](int64_t at) {
+			ChunkScope snapshot;
+			snapshot.version = at;
+			snapshot.cached = false;
+			rows = build(snapshot);
+			read = at >= 0 && snapshot.consistent;
+		});
+		if (read) {
+			return rows;
+		}
+	}
+	// a store whose transaction is no snapshot kept showing writes in between: refused rather than mixed
+	NoteDenyReason(Reason::SOURCE_ERROR);
+	throw BinderException("acl: the policy changed while the listing was read - run it again");
+}
+
 shared_ptr<const vector<vector<Value>>> CatalogBackend::ListingObjectRows(const vector<string> &principal_roles,
-                                                                          const ListingScope &listing, int64_t version,
+                                                                          const ListingScope &listing, int64_t,
                                                                           bool functions) {
 	// spec 205 step 4: what a listing shows of the relations (or the functions) - which the principal's roles see,
 	// whether one reads or writes, a function's bare reading, and the column lists that narrow its columns - by the
-	// resolver's rule over the chunks of the version the listing was built at: only the objects in the query's scope,
-	// only the principal's roles (never the policy's)
+	// resolver's rule over the chunks: only the objects in the query's scope, only the principal's roles (never the
+	// policy's). Spec 213 B: at the version adopted now, whatever version the listing's SQL names - a version that
+	// moved since it was built refuses nothing
 	auto scope = AdoptedScope();
-	auto stale = [&]() {
-		NoteDenyReason(Reason::SOURCE_ERROR);
-		return BinderException("acl: the policy changed while the listing was built - run it again");
-	};
-	if (scope.version != version) {
-		throw stale();
-	}
 	auto roles = SortedRoles(principal_roles);
-	// kept per version (the epoch), role set, scope and kind; each part length-prefixed, as RoleSig writes roles
-	auto key = std::to_string(scope.epoch) + "\x1f" + (functions ? "f" : "r");
+	// kept per version (the epoch and the objects' generation - spec 213 C), role set, scope and kind; each part
+	// length-prefixed, as RoleSig writes roles
+	auto key =
+	    std::to_string(scope.epoch) + "\x1f" + std::to_string(ObjectsGeneration()) + "\x1f" + (functions ? "f" : "r");
 	const vector<string> &sorted_roles = roles;
 	for (auto list : {&sorted_roles, &listing.catalogs, &listing.schemas, &listing.tables}) {
 		key += "\x1f";
@@ -1294,10 +1331,6 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::BuildListingObjectRows(c
                                                                                ChunkScope &scope, const string &key,
                                                                                bool functions) {
 	CountLoad("listing");
-	auto stale = [&]() {
-		NoteDenyReason(Reason::SOURCE_ERROR);
-		return BinderException("acl: the policy changed while the listing was built - run it again");
-	};
 	auto chunks = RoleChunks(roles, scope);
 	std::set<string> held;
 	for (auto &chunk : chunks) {
@@ -1312,7 +1345,12 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::BuildListingObjectRows(c
 	}
 	auto names = Names(scope);
 	if (!scope.consistent) {
-		throw stale();
+		// spec 213 B: a chunk was read past the adopted version - read again in one snapshot, never kept
+		if (!scope.cached) {
+			return built; // inside ListingInSnapshot: it reads again
+		}
+		return ListingInSnapshot<shared_ptr<const vector<vector<Value>>>>(
+		    [&](ChunkScope &snapshot) { return BuildListingObjectRows(roles, listing, snapshot, key, functions); });
 	}
 	// the scope as the listing's SQL reads it: a catalog and a table as one part (quoted when it must be), a schema as
 	// shown - here with its descendants too, so a schema that exists only above a nested one stays listed
@@ -1467,30 +1505,41 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::BuildListingObjectRows(c
 			bytes += ValueBytes(value);
 		}
 	}
-	Keep<vector<vector<Value>>>("acl_listing_objects", key, scope.epoch, built, bytes);
+	if (!scope.consistent && scope.cached) {
+		// an object's chunk was read past the adopted version after the names were: read again in one snapshot
+		return ListingInSnapshot<shared_ptr<const vector<vector<Value>>>>(
+		    [&](ChunkScope &snapshot) { return BuildListingObjectRows(roles, listing, snapshot, key, functions); });
+	}
+	if (scope.cached) {
+		Keep<vector<vector<Value>>>("acl_listing_objects", key, scope.epoch, built, bytes);
+	}
 	return built;
 }
 
 vector<vector<Value>> CatalogBackend::ListingAliasRows(const vector<string> &principal_roles,
-                                                       const ListingScope &listing, int64_t version) {
+                                                       const ListingScope &listing, int64_t) {
+	// spec 213 B: at the version adopted now; chunks read past it are read again in one snapshot
+	auto roles = SortedRoles(principal_roles);
+	auto scope = AdoptedScope();
+	auto rows = ListingAliasRowsAt(roles, listing, scope);
+	if (scope.consistent) {
+		return rows;
+	}
+	return ListingInSnapshot<vector<vector<Value>>>(
+	    [&](ChunkScope &snapshot) { return ListingAliasRowsAt(roles, listing, snapshot); });
+}
+
+vector<vector<Value>> CatalogBackend::ListingAliasRowsAt(const vector<string> &roles, const ListingScope &listing,
+                                                         ChunkScope &scope) {
 	// spec 205 step 4: what a listing shows of the live schema aliases and the tables under them - per (alias, role
 	// row) the chain a name directly under the alias reads (the longest schema grant, else the catalog's), and per
 	// object grant on a name directly under an alias that no relation names its own chain - by the resolver's rule over
-	// the chunks of the version the listing was built at; only the principal's roles
-	auto scope = AdoptedScope();
-	auto stale = [&]() {
-		NoteDenyReason(Reason::SOURCE_ERROR);
-		return BinderException("acl: the policy changed while the listing was built - run it again");
-	};
-	if (scope.version != version) {
-		throw stale();
-	}
-	auto roles = SortedRoles(principal_roles);
+	// the chunks of `scope`; only the principal's roles
 	auto chunks = RoleChunks(roles, scope);
 	vector<vector<Value>> out;
 	auto names = Names(scope);
 	if (!scope.consistent) {
-		throw stale();
+		return out; // the caller reads again in one snapshot
 	}
 	std::set<string> catalogs, schemas;
 	for (auto &value : listing.catalogs) {

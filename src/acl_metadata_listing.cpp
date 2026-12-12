@@ -34,11 +34,9 @@ vector<CatalogBackend::VisibleFunction> CatalogBackend::VisibleFunctions(const P
 		return out;
 	}
 	unique_ptr<QueryResult> facts, columns;
-	InSnapshot([&](int64_t at) {
-		if (at != version) {
-			NoteDenyReason(Reason::SOURCE_ERROR);
-			throw BinderException("acl: the policy changed while the listing was built - run it again");
-		}
+	InSnapshot([&](int64_t) {
+		// spec 213 B: the functions' facts as they stand now - which ones are seen is the version's above; a fact is
+		// the function's own, never a grant's, so a newer one shows nothing a role may not see
 		facts =
 		    Query("SELECT f.\"vcat\", f.\"vname\", f.\"kind\", f.\"params\", f.\"comment\", (SELECT c.\"type\" FROM " +
 		          Tbl("object_columns") +
@@ -150,10 +148,10 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		                      surface);
 	}
 	// spec 205 step 4: the relations' and the functions' visibility, writability and column lists come from the
-	// policy's chunks of the version adopted now (acl_principal_objects, the resolver's rule, only the objects in the
-	// scope and the principal's own roles); the facts this SQL reads of the policy tables must be that version too
-	// (vcheck) - so the version is read now, never the interval's adopted one: another node's write would refuse
-	// every listing here until the next check
+	// policy's chunks (acl_principal_objects, the resolver's rule, only the objects in the scope and the principal's
+	// own roles); the facts this SQL reads of the policy tables are as they stand when it runs. Spec 213 B: a version
+	// that moves meanwhile refuses nothing - a fact is the object's own, never a grant's, and visibility is the
+	// chunks'; the version is still read now, so a listing starts from the newest a node knows
 	Recheck();
 	EnsureFresh();
 	auto listing_version = AdoptedScope().version;
@@ -172,12 +170,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	string principal_relations =
 	    "prel AS MATERIALIZED " + principal_objects(false) + ", pfun AS MATERIALIZED " + principal_objects(true) +
 	    ", palias AS MATERIALIZED (SELECT * FROM acl_principal_aliases(" + lit_list(principal.roles) + ", " +
-	    lit_list(scope.catalogs) + ", " + lit_list(scope.schemas) + ", " + std::to_string(listing_version) +
-	    ")), vcheck AS (SELECT CASE WHEN \"value\" = " + Lit(std::to_string(listing_version)) +
-	    " THEN true ELSE error('acl: the policy changed while the listing was built - run it again (a prepared "
-	    "listing: prepare it again)') END AS current"
-	    " FROM " +
-	    Tbl("meta") + " WHERE \"key\" = 'policy_version')";
+	    lit_list(scope.catalogs) + ", " + lit_list(scope.schemas) + ", " + std::to_string(listing_version) + "))";
 	// spec 039: a declared-list object whose source lost a column is MARKED, not narrowed. The
 	// declared entries that read a bare source column (a name, or a quoted one - an expression is
 	// not judged, and neither is a constant or one of SQL's bare-word functions) with no column of
@@ -416,20 +409,19 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    " " +
 	    KeyPartsSql("r.\"phys\"") + " AS parts FROM " + relations_marked +
 	    // spec 205: relations_marked holds the objects some role sees (prel); its facts read at that version
-	    " r WHERE (SELECT current FROM vcheck))";
+	    " r)";
 	// an alias schema shows the physical schema live, so its visibility is the role's capabilities
 	// on that schema (its own grant if it has one, otherwise the catalog's) - without this filter a
 	// role granted an explicit nothing would still read the names out of the source
 	// spec 205: the live aliases some row of the principal's sees - acl_principal_aliases' rows (the resolver's chain:
 	// the longest schema grant over a name under the alias, else the catalog's), or an object grant under one shows
 	string aliases = "aliases AS (SELECT DISTINCT p.vcat AS vcat, p.path AS path, " + KeyPartsSql("p.phys_path") +
-	                 " AS parts FROM palias p WHERE p.shown AND (SELECT current FROM vcheck))";
+	                 " AS parts FROM palias p WHERE p.shown)";
 	// a schema exists for the principal when something inside it does - a relation, an alias, or a
 	// function it can see (spec 115) - and so does every schema above a nested one, so a tool can build
 	// the tree from the parents
 	string function_schemas = "fschemas AS (SELECT DISTINCT f.vcat AS vcat, CASE WHEN " + KeyNestedSql("f.vname") +
-	                          " THEN " + KeyParentSql("f.vname") +
-	                          " ELSE 'main' END AS path FROM pfun f WHERE (SELECT current FROM vcheck))";
+	                          " THEN " + KeyParentSql("f.vname") + " ELSE 'main' END AS path FROM pfun f)";
 	string schemas = function_schemas +
 	                 ", leafschemas AS (SELECT vcat, path FROM aliases UNION SELECT vcat, vschema FROM objects"
 	                 " UNION SELECT vcat, path FROM fschemas" +
@@ -469,11 +461,8 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 			// spec 205: from the role chunks of the listing's version (a text no row of it holds keeps nothing)
 			vector<shared_ptr<const RoleChunk>> chunks;
 			int64_t read_at;
-			RoleSetChunks(principal, chunks, read_at);
-			if (read_at != listing_version) {
-				NoteDenyReason(Reason::SOURCE_ERROR);
-				throw BinderException("acl: the policy changed while the listing was built - run it again");
-			}
+			RoleSetChunks(principal, chunks,
+			              read_at); // spec 213 B: a newer version's texts are as good as the listing's
 			std::set<string> texts;
 			for (auto &chunk : chunks) {
 				for (auto &object : chunk->objects) {
@@ -1369,8 +1358,10 @@ shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(con
 		return nullptr; // the memory store lists nothing
 	}
 	uint64_t read_at; // spec 189: the key carries the policy version's epoch
+	// spec 213 C: the table's name generation - a change the log proves is this name's describes it again
 	auto key = catalog->CacheKey(RoleSetKey(principal) + "\x1e" + StringUtil::Lower(catalog_name) + "\x1e" +
-	                                 StringUtil::Lower(schema) + "\x1e" + StringUtil::Lower(table),
+	                                 StringUtil::Lower(schema) + "\x1e" + StringUtil::Lower(table) + "\x1e" +
+	                                 std::to_string(catalog->NameGeneration(NamePath::QuotePart(table))),
 	                             read_at);
 	// spec 203: the source's comments and tags - built again past acl_policy_cache_ttl (it was a fixed ten minutes)
 	auto kept = catalog->Kept<CachedDescription>("acl_description", key, catalog->CacheTtlMs());
