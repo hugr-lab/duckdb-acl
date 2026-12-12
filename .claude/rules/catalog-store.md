@@ -205,5 +205,5 @@ write rows for every node, its own too. `EnsureFresh` collects the `source` rows
 own, targeted or not; a node behind `meta.changes_pruned` - kept by every prune - resets every attached source) and
 runs them after its lock (`RunSourceResets`: only catalogs attached now - `duckdb_databases()`, never the store's own;
 32 tables of a schema → the schema, 8 schemas → the source; one text runs once; names as `Lit`s); a source row bumps
-the table leaf's generation. `acl.source.cache_resets{database, level, outcome}`, `source_reset_failed` (class only).
+the table leaf's generation, and a source-only version leaves the objects' generation (names index, listings). `acl.source.cache_resets{database, level, outcome}`, `source_reset_failed` (class only).
 Tests `acl_source_cache_reset.test`, integration `acl_catalog_sqlserver.test` (two attachments: mssql's default reset).

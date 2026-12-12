@@ -423,13 +423,19 @@ void CatalogBackend::EnsureFresh() {
 		reset_every = lost && version != -1; // a first load has no source cache to keep
 		own_source_versions.erase(own_source_versions.begin(), own_source_versions.upper_bound(current));
 		if (targeted && version == adopted) {
+			bool objects = false;
 			for (auto &change : changes) {
 				if (!change.vname.empty()) {
 					// an object's name, or a source's table: acl's own entries for the name go ("not found" too)
 					name_generations[NameLeaf(change.vname)]++;
 				}
+				objects = objects || change.kind == "object";
 			}
-			objects_generation++;
+			if (objects) {
+				// the names index and the listings hold a virtual catalog's objects; a source's table under a live
+				// alias is in neither (its catalog lists it) - a source-only version leaves them
+				objects_generation++;
+			}
 			version = current;
 			if (on_policy) {
 				on_policy("reloaded", "objects"); // only what the named objects shaped was dropped
