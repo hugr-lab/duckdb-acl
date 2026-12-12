@@ -47,6 +47,13 @@ shared_ptr<DatabaseInstance> CatalogBackend::Db() {
 
 namespace {
 
+//! spec 211: the store did not answer - the backend's text (its host, its tables, the SQL acl sent) is the operator's,
+//! read in the audit's reason; the class is what a principal is told in its place (PolicyStoreRefusal)
+[[noreturn]] void StoreFailed(const string &what, const ErrorData &error) {
+	throw Exception({{POLICY_STORE_CLASS, Exception::ExceptionTypeToString(error.Type())}}, ExceptionType::BINDER,
+	                "acl catalog: " + what + error.Message());
+}
+
 //! spec 203: the backend whose reads this thread makes in one snapshot (InSnapshot), and that snapshot's connection -
 //! pointers, as a thread_local must be (spec 088)
 thread_local const CatalogBackend *snapshot_owner = nullptr;
@@ -58,7 +65,7 @@ unique_ptr<QueryResult> CatalogBackend::Query(const string &sql) {
 	if (snapshot_owner == this) {
 		auto result = snapshot_connection->Query(sql);
 		if (result->HasError()) {
-			throw BinderException("acl catalog: query failed: %s", result->GetError());
+			StoreFailed("query failed: ", result->GetErrorObject());
 		}
 		return result;
 	}
@@ -66,7 +73,7 @@ unique_ptr<QueryResult> CatalogBackend::Query(const string &sql) {
 	Connection con(*instance);
 	auto result = con.Query(sql);
 	if (result->HasError()) {
-		throw BinderException("acl catalog: query failed: %s", result->GetError());
+		StoreFailed("query failed: ", result->GetErrorObject());
 	}
 	return result;
 }
@@ -89,7 +96,7 @@ void CatalogBackend::InSnapshot(const std::function<void(int64_t version)> &body
 	Connection con(*instance);
 	auto begin = con.Query("BEGIN TRANSACTION");
 	if (begin->HasError()) {
-		throw BinderException("acl catalog: %s", begin->GetError());
+		StoreFailed("", begin->GetErrorObject());
 	}
 	snapshot_owner = this;
 	snapshot_connection = &con;
@@ -130,7 +137,7 @@ int64_t CatalogBackend::WriteWithReads(
 	Connection con(*instance);
 	auto begin = con.Query("BEGIN");
 	if (begin->HasError()) {
-		throw BinderException("acl catalog: %s", begin->GetError());
+		StoreFailed("", begin->GetErrorObject());
 	}
 	auto rollback = [&]() {
 		con.Query("ROLLBACK");
@@ -139,7 +146,7 @@ int64_t CatalogBackend::WriteWithReads(
 	auto read = [&](const string &sql) {
 		auto result = con.Query(sql);
 		if (result->HasError()) {
-			throw BinderException("acl catalog: query failed: %s", result->GetError());
+			StoreFailed("query failed: ", result->GetErrorObject());
 		}
 		return result;
 	};
@@ -154,7 +161,7 @@ int64_t CatalogBackend::WriteWithReads(
 		auto result = con.Query(sql);
 		if (result->HasError()) {
 			rollback();
-			throw BinderException("acl catalog: write failed: %s", result->GetError());
+			StoreFailed("write failed: ", result->GetErrorObject());
 		}
 	}
 	if (after_writes) {
@@ -171,7 +178,7 @@ int64_t CatalogBackend::WriteWithReads(
 	                      Lit(version_key));
 	if (bump->HasError()) {
 		rollback();
-		throw BinderException("acl catalog: version bump failed: %s", bump->GetError());
+		StoreFailed("version bump failed: ", bump->GetErrorObject());
 	}
 	int64_t version = 0;
 	auto read_back =
@@ -191,7 +198,7 @@ int64_t CatalogBackend::WriteWithReads(
 	}
 	auto commit = con.Query("COMMIT");
 	if (commit->HasError()) {
-		throw BinderException("acl catalog: %s", commit->GetError());
+		StoreFailed("", commit->GetErrorObject());
 	}
 	// a policy write is audited whichever writer committed it (it was Write's alone - spec 120 found the gap)
 	if (on_policy && string(version_key) == "policy_version") {
@@ -212,7 +219,7 @@ void CatalogBackend::Write(const vector<string> &statements) {
 	Connection con(*instance);
 	auto begin = con.Query("BEGIN");
 	if (begin->HasError()) {
-		throw BinderException("acl catalog: %s", begin->GetError());
+		StoreFailed("", begin->GetErrorObject());
 	}
 	try {
 		RequireWritableSchema(con);
@@ -224,7 +231,7 @@ void CatalogBackend::Write(const vector<string> &statements) {
 		auto result = con.Query(sql);
 		if (result->HasError()) {
 			con.Query("ROLLBACK");
-			throw BinderException("acl catalog: write failed: %s", result->GetError());
+			StoreFailed("write failed: ", result->GetErrorObject());
 		}
 	}
 	auto bump = con.Query("UPDATE " + Tbl("meta") +
@@ -232,11 +239,11 @@ void CatalogBackend::Write(const vector<string> &statements) {
 	                      " WHERE \"key\" = 'policy_version'");
 	if (bump->HasError()) {
 		con.Query("ROLLBACK");
-		throw BinderException("acl catalog: version bump failed: %s", bump->GetError());
+		StoreFailed("version bump failed: ", bump->GetErrorObject());
 	}
 	auto commit = con.Query("COMMIT");
 	if (commit->HasError()) {
-		throw BinderException("acl catalog: %s", commit->GetError());
+		StoreFailed("", commit->GetErrorObject());
 	}
 	if (on_policy) {
 		on_policy("written", string());

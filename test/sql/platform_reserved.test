@@ -187,12 +187,22 @@ CREATE MACRO pol_functions(cats, names) AS TABLE SELECT * FROM (VALUES ('platfor
 statement ok
 SELECT acl_use_functions('{"policy_version": "pol_version", "role_catalogs": "pol_role_catalogs", "relations": "pol_relations", "relation_columns": "pol_columns", "schema_aliases": "pol_aliases", "functions": "pol_functions"}');
 
+# the principal is told the store failed (spec 211); the store's words - which catalog it answers - are the audit's
 statement error
 ACL ROLE "fd" SELECT * FROM platform.roles;
 ----
-<REGEX>:.*answers a catalog named "platform" - the reserved system catalog of administration.*
+<REGEX>:.*acl: the policy store failed.*
+
+statement ok
+SELECT acl_audit_flush();
+
+query I
+SELECT (reason LIKE '%answers a catalog named "platform" - the reserved system catalog of administration%')::INTEGER
+FROM acl_audit_events() WHERE kind = 'statement' AND verdict = 'denied' ORDER BY seq DESC LIMIT 1;
+----
+1
 
 statement error
 ACL ROLE "fd" SELECT * FROM roles;
 ----
-<REGEX>:.*answers a catalog named "platform" - the reserved system catalog of administration.*
+<REGEX>:.*acl: the policy store failed.*

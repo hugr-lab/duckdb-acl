@@ -429,6 +429,15 @@ struct UnionWidening {
 //! a gateway parses on one connection and runs on another, a prepared statement runs long after its note is gone.
 //! With each, what its error may say: the virtual leaf for each physical leaf its rewrite put in, and the parts of
 //! the virtual objects it names. Bounded, the least recently used forgotten first.
+//! spec 211: the extra-info key a failure of the policy store carries its class in (StoreFailed,
+//! acl_policy_catalog.cpp)
+constexpr const char *POLICY_STORE_CLASS = "acl_store_class";
+
+//! spec 211: the text a principal is told in place of `error` when it is the policy store's ("acl catalog: …" - the
+//! store's host, its tables, the SQL acl sent, the backend's own words: the operator's, in the audit's reason) - its
+//! class alone; "" when it is not
+string PolicyStoreRefusal(const ErrorData &error);
+
 struct PrincipalText {
 	vector<std::pair<string, string>> renamed;
 	vector<string> lazy_sources;  // spec 177: the lazy sources it reads - attached again before it runs

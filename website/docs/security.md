@@ -158,7 +158,10 @@ on the view (RLS, COLUMNS, MASK) apply over that read as over any view's output.
   (the closest names in every attached database, the policy store's own tables among them; a rewritten read's
   physical columns) are cut, a record's physical source reads as the record, a constraint error says only its
   kind, and a missing object or column keeps its name only when the statement wrote it. `ACL NATIVE` and the
-  operator's own SQL keep duckdb's text. A constraint stays an oracle: whether a write breaks a CHECK over a
+  operator's own SQL keep duckdb's text. A refusal because the policy store failed (its PostgreSQL out of
+  connections, a store gone) says only its class - `acl: the policy store failed (IO) - the statement is refused`
+  (spec 211): the store's text names its database, its tables, the SQL acl sent and the backend's host and address,
+  and is the operator's, in the audit's reason; the anonymous operator reads it as it is. A constraint stays an oracle: whether a write breaks a CHECK over a
   hidden column, or a key the RLS hides, tells the writer something about rows it cannot read - weigh it when
   granting writes.
 - A name in management SQL is read exactly as duckdb reads an identifier (spec 150): bare in any script
@@ -809,7 +812,7 @@ Prefixes in use, and what each marks:
 | --- | --- | --- |
 | `acl_rewrite:` | the prefix's reader (`ParserException`), principal resolution (`… token rejected: …`, `… role verification failed`, `… session unknown|expired|idle`), every refusal of the rewriter (`BinderException`), the per-row write check (`InvalidInputException` via `error()`: `the row does not satisfy the grant on "<name>", so it cannot be written`), template errors | **a principal's statement was refused** - the class a client sees most |
 | `acl admin:` | the management grammar and the one authorizer, the admin functions, the catalog writers | a management statement or admin function was malformed or not authorized (`a bare ACL ADMIN is disabled - …`) |
-| `acl catalog:` | the policy-catalog backend | malformed caps/claim JSON, a failed catalog read/write/transaction, the read-only function driver |
+| `acl catalog:` | the policy-catalog backend | malformed caps/claim JSON, a failed catalog read/write/transaction, the read-only function driver - the operator's text: a principal is told `acl: the policy store failed (<class>) - the statement is refused` in its place (spec 211) |
 | `acl:` | the drain fence (`a streamed insert carries no principal, so it would be written outside the policy (…)`), door runtime refusals returned as `arrow::Status` (`node is draining - not accepting new sessions`, transaction and ticket errors, the password handshake), the multi-relation predicate check, join-expression checks, internal errors (`this build's std::random_device is deterministic, …`) | the door or the store refused something that is not one statement's rewrite; **also** the start of the description text of every `acl_*` setting |
 | `acl_flight_serve:`, `acl_quack_serve:`, `acl_flight_stop:`, `acl_quack_stop:` | the serve/stop functions (the precondition check substitutes the function name) | a door could not be opened or closed: preconditions, TLS arguments, an occupied uri, `belongs to another database instance` |
 | `acl_define_issuer:`, `acl_use_functions:` | that function | its own argument validation |

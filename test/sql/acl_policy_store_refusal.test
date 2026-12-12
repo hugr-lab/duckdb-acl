@@ -1,0 +1,95 @@
+# name: test/sql/acl_policy_store_refusal.test
+# description: spec 211 - a principal refused because the policy store failed is told the failure's class only: the
+# store's own words (its database, its tables, the SQL acl sent it, a backend's host and address) are the operator's,
+# read in the audit's reason; the anonymous operator reads them as before
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.t AS SELECT 1 AS i;
+
+statement ok
+CREATE TABLE phys.main.u AS SELECT 2 AS j;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.t AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.u AS phys.main.u;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r WITH (select) MAIN;
+
+query I
+ACL ROLE "r" SELECT i FROM t;
+----
+1
+
+# --- the store stops answering ---------------------------------------------------------------------------------------
+
+statement ok
+DETACH store;
+
+# a listing reads the store: the principal is told its class, never the store's tables, the SQL acl sent, or its words
+statement error
+ACL ROLE "r" SELECT count(*) FROM information_schema.tables;
+----
+<REGEX>:Binder Error: acl: the policy store failed \(Catalog\) - the statement is refused\s*
+
+# an object not resolved before reads the store too
+statement error
+ACL ROLE "r" SELECT j FROM u;
+----
+<REGEX>:Binder Error: acl: the policy store failed \(Catalog\) - the statement is refused\s*
+
+# the same holds where the error is a JSON object
+statement ok
+SET errors_as_json = true;
+
+statement error
+ACL ROLE "r" SELECT count(*) FROM information_schema.tables;
+----
+<REGEX>:.*"exception_message":"acl: the policy store failed \(Catalog\) - the statement is refused".*
+
+statement ok
+SET errors_as_json = false;
+
+# the audit's reason carries the store's own words - the operator's
+statement ok
+SELECT acl_audit_flush();
+
+query I
+SELECT (reason LIKE 'acl catalog: query failed: Catalog Error:%store.acl.%')::INTEGER FROM acl_audit_events()
+WHERE kind = 'statement' AND verdict = 'denied' ORDER BY seq DESC LIMIT 1;
+----
+1
+
+# the anonymous operator reads them as they are
+statement error
+ACL ADMIN CREATE ROLE r2;
+----
+<REGEX>:.*acl catalog: .*store.*
+
+# --- the store answers again -----------------------------------------------------------------------------------------
+
+statement ok
+ATTACH ':memory:' AS store;

@@ -737,7 +737,7 @@ DROP TABLE store.acl.meta;
 statement error
 ACL ROLE "analyst" SELECT count(*) FROM c.orders;
 ----
-<REGEX>:.*acl catalog.*
+<REGEX>:.*acl: the policy store failed \(Catalog\).*
 
 statement ok
 SELECT acl_audit_flush();
