@@ -223,7 +223,11 @@ acl gives the contract and keeps no transport.
   extensions' sources:
   - mssql: `mssql_catalog_cache_ttl`, default 0 = manual refresh only; `mssql_invalidate_cache(db[, schema[, table]])`,
     `mssql_refresh_cache(db)`; `mssql_statistics_cache_ttl_seconds` for row counts.
-  - postgres_scanner: no TTL; `postgres_clear_cache()`, which clears every PostgreSQL attachment.
+  - postgres_scanner: no TTL. Its staleness check `pg_staleness_query_enabled` (registered `false` in the pin, although
+    its description says on for PostgreSQL) checks `pg_class` and reloads what changed. Measured on PostgreSQL, a
+    second attachment standing in for another node: without the check a table made elsewhere is found when named, but
+    is missing from listings, and an altered one keeps its old columns; with the check both are seen.
+    `postgres_clear_cache()` clears every PostgreSQL attachment.
   - mysql_scanner: no TTL; `mysql_clear_cache()`.
   - sqlite: per transaction.
   - ducklake: per snapshot.

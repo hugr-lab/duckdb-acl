@@ -400,11 +400,11 @@ there and a dropped one still listed.
 
 | source extension | its cache | what to set |
 | --- | --- | --- |
-| mssql (SQL Server) | `mssql_catalog_cache_ttl` (GLOBAL, seconds) - default `0` means **never expires** (manual refresh only) | set a TTL on every node, e.g. `60`; or clear: `mssql_invalidate_cache('db'[, 'schema'[, 'table']])` marks one table, one schema or all stale, `mssql_refresh_cache('db')` reloads all now. `mssql_statistics_cache_ttl_seconds` bounds the row-count statistics |
-| postgres_scanner (PostgreSQL) | no TTL: kept until cleared | `CALL postgres_clear_cache()` clears every attached PostgreSQL database's cache (no finer clear); a node that must see another node's DDL needs it called - by the platform after a DDL, or on a schedule |
+| mssql (SQL Server) | `mssql_catalog_cache_ttl` (GLOBAL, seconds) - default `0` means **never expires** (manual refresh only) | set a TTL on every node, e.g. `60`; or clear: `mssql_invalidate_cache('db'[, 'schema'[, 'table']])` marks one table, one schema or all stale, `mssql_refresh_cache('db')` reloads all now. `mssql_statistics_cache_ttl_seconds` bounds the row-count statistics; `mssql_exec_invalidate_cache` (default `false`) is the node's own `mssql_exec()` DDL only |
+| postgres_scanner (PostgreSQL) | kept until cleared, unless the staleness check is on | `SET GLOBAL pg_staleness_query_enabled = true` on every node: before it serves a schema's cached tables the scanner asks `pg_class` (oid, `xmin`) and reloads what changed - one small query per schema read. Its description says it is on for PostgreSQL by default, but in this pin it is registered `false`: set it. Without it a table made elsewhere is found when named (a miss loads that one table) but is missing from listings, and a table altered elsewhere keeps its old columns (`SELECT *` reads the old shape). `pg_staleness_query` replaces the check for a PostgreSQL-protocol database; `CALL postgres_clear_cache()` clears every PostgreSQL attachment's cache at once |
 | mysql_scanner (MySQL) | no TTL: kept until cleared | `CALL mysql_clear_cache()`, as PostgreSQL's |
 | sqlite (SQLite) | per transaction | nothing: the next transaction sees another process's tables |
 | ducklake (DuckLake) | per snapshot | nothing: each transaction reads the latest snapshot |
 
-A node of the hugr platform takes these settings from the cluster profile (`CLUSTER SET mssql_catalog_cache_ttl = 60`),
-so every node of a group has the same.
+A node of the hugr platform takes these settings from the cluster profile (`CLUSTER SET mssql_catalog_cache_ttl = 60`,
+`CLUSTER SET pg_staleness_query_enabled = true`), so every node of a group has the same.
