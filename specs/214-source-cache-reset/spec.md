@@ -1,6 +1,7 @@
 # Spec 214: a source's metadata cache, reset on every node - scripts bound to the attached physical catalog
 
-- **Status**: draft (design only - the owner, 2026-12-12: "think it through, no code yet")
+- **Status**: accepted (design only - the owner, 2026-12-12: "think it through, no code yet"; its questions decided the
+  same day). Built after spec 213's delivery (hugr-node 057 / hugr-platform 023, the ACL session's)
 - **Date**: 2026-12-12
 - **Author**: the owner's direction after spec 213, Claude
 
@@ -102,13 +103,23 @@ for a DDL acl saw. Without an orchestrator (several acl nodes on one store), the
 - **The row**: `policy_changes(version, 'source', database, '<schema>\x1f<table>')`, with an empty part for a coarser
   level. It is written in a policy transaction that bumps the version, so it travels by spec 213's notices or poll.
   Hugr-node 057 / hugr-platform 023 carry the version only and need nothing new.
+- **Only an attached catalog has a cache** (the owner, 2026-12-12). A node runs a script only for a physical catalog it
+  has attached now. These have nothing to reset, and their rows are skipped:
+  - a lazy source not yet woken (spec 177, `NodeTraits::lazy_sources`), or one detached when idle (`LAZY IDLE`): when it
+    attaches, it reads the source's metadata fresh;
+  - a source outside the node's group's source set (spec 176, partial sources);
+  - a catalog the node does not attach at all.
+
+  A row that arrives while a lazy source is attaching needs nothing either: the attach reads after the DDL committed.
+  The check is the database manager's (`DatabaseManager::GetDatabase`) at apply time, never a remembered list.
 - **Applying it.** A node applying a version with `source` rows:
-  - runs the bound script for each, except for the rows its own DDL wrote (its extension already reset);
+  - runs the bound script for each one whose catalog is attached, except for the rows its own DDL wrote (its extension
+    already reset);
   - bumps the name generation of the table's leaf, so acl's own "not found" for the name goes too;
   - counts the version among the targeted ones: a `source` row is not "anything".
 - **Folding within one batch** (everything applied together):
-  - more than N tables of one schema become one `SCHEMA` reset;
-  - more than M schemas of one source become one `SOURCE` reset;
+  - more than 32 tables of one schema become one `SCHEMA` reset;
+  - more than 8 schemas of one source become one `SOURCE` reset;
   - a level whose script is the same text runs once (PostgreSQL's single `postgres_clear_cache()`).
 - **Failures.** A script that fails is logged, counted (`acl.source.cache_resets{database, level, outcome}`) and
   audited (no statement text). It never blocks a statement, and nothing retries it except the next row or the TTL.
@@ -122,7 +133,7 @@ for a DDL acl saw. Without an orchestrator (several acl nodes on one store), the
   reload, nothing more.
 - **No secret** appears in the row, the metric or the audit: names of objects only.
 
-## Open questions
+## Decisions (the owner, 2026-12-12)
 
 1. ~~PostgreSQL's table and schema levels~~ - decided (the owner, 2026-12-12): none by default. A resource group's script
    turns `pg_staleness_query_enabled` on, as it sets any of the node's settings, and acl only documents it.
@@ -130,7 +141,8 @@ for a DDL acl saw. Without an orchestrator (several acl nodes on one store), the
 2. ~~A principal's DDL resets the other nodes~~ - decided (the owner, 2026-12-12): yes - only the other nodes; the
    node the DDL ran on is reset by its extension as the DDL passes. The delivery goes through the orchestrator, by the
    policy notices or by a command it runs - one path below.
-3. **The thresholds** N and M, as settings or as constants.
+3. ~~The thresholds~~ - decided (2026-12-12): constants. Folding is an inner optimization: 32 tables of one schema in a
+   batch become a `SCHEMA` reset, 8 schemas of one source become a `SOURCE` reset.
 
 ## Alternatives considered
 
