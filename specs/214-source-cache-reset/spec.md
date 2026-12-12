@@ -84,7 +84,20 @@ the platform (an ETL tool, a migration) reach no node at all.
 
   The command writes the same row; every node runs the script, its own included.
 
-### Delivery: spec 213's log, kind `source`
+### Delivery: through the orchestrator, one path
+
+The owner named two ways: the policy-change notices, or a command the orchestrator runs on the nodes. They are one
+path here:
+
+- **A DDL acl sees** writes the `source` row. The version travels by spec 213's notices (hugr-node 057 / hugr-platform
+  023: node → orchestrator → every node), and each other node runs the script when it applies the version.
+- **The orchestrator's command** is `platform.refresh_source(…)` run on any one node. It writes the same row, and the
+  same notices take it to every node, the one it ran on included.
+
+So the orchestrator never needs to know a script or reach every node itself. It runs one command, or nothing at all
+for a DDL acl saw. Without an orchestrator (several acl nodes on one store), the row travels by the poll.
+
+### Spec 213's log, kind `source`
 
 - **The row**: `policy_changes(version, 'source', database, '<schema>\x1f<table>')`, with an empty part for a coarser
   level. It is written in a policy transaction that bumps the version, so it travels by spec 213's notices or poll.
@@ -114,7 +127,9 @@ the platform (an ETL tool, a migration) reach no node at all.
 1. ~~PostgreSQL's table and schema levels~~ - decided (the owner, 2026-12-12): none by default. A resource group's script
    turns `pg_staleness_query_enabled` on, as it sets any of the node's settings, and acl only documents it.
    `postgres_clear_cache()` remains the `SOURCE` level, for the explicit command.
-2. **A principal's DDL resets the other nodes automatically.** Proposed: yes.
+2. ~~A principal's DDL resets the other nodes~~ - decided (the owner, 2026-12-12): yes - only the other nodes; the
+   node the DDL ran on is reset by its extension as the DDL passes. The delivery goes through the orchestrator, by the
+   policy notices or by a command it runs - one path below.
 3. **The thresholds** N and M, as settings or as constants.
 
 ## Alternatives considered
