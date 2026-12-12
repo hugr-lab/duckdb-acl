@@ -163,3 +163,10 @@ reconciled at the end (`NoteDefinitionLineageIfChanged`: what a drop / rename an
 **Spec 198**: a node's writes to the policy catalog (`CatalogBackend::Write` / `WriteWithReads` / the migration) hold
 `write_lock` (recursive) for the whole transaction - an `acl_*` writer a statement runs on several threads conflicted on
 the version row after some calls committed. Test `acl_parallel_writes.test`.
+
+**Spec 213 — a policy version and what it changed** (stage 1 built: A and B; C - the change log in the write's
+transaction, per-name generations, the targeted apply on every node - and D - `NodeTraits::policy_written` /
+`PolicyStore::CheckPolicyNow`, the platform's delivery - to come): a `WriteWithReads` on `policy_version` whose body
+added no statement rolls back and answers the version as it stands - no bump, no `written` event, no node drops a cache
+(a principal's RENAME of an object no record names, dbt's swap under a live alias, wrote nothing and flushed every
+node). A listing never refuses on a moved version (listings.md). Test `acl_policy_version_writes.test`.

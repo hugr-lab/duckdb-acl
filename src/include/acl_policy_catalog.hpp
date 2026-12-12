@@ -834,8 +834,9 @@ struct CatalogBackend {
 	//! spec 205 step 4: the relations (or the functions) a listing shows (`acl_principal_objects`) - per visible object
 	//! in `scope`, the distinct (catalog list, object column test) pairs of the rows that read (else of every visible
 	//! row), with whether some row reads / inserts and a function's bare reading: (vcat, vname, kind, bare, reads,
-	//! inserts, cat_columns, obj_columns). At `version` - the one the listing was built at - or refused. Kept per
-	//! version, role set, scope and kind (`acl_listing_objects`): a tool lists again, a listing reads several surfaces
+	//! inserts, cat_columns, obj_columns). At the version adopted now (spec 213 B: whatever `version` the listing's SQL
+	//! names - a moved version refuses nothing). Kept per version, role set, scope and kind (`acl_listing_objects`): a
+	//! tool lists again, a listing reads several surfaces
 	shared_ptr<const vector<vector<Value>>> ListingObjectRows(const vector<string> &roles, const ListingScope &scope,
 	                                                          int64_t version, bool functions);
 	//! ListingObjectRows' build (kept under `key` when consistent)
@@ -845,8 +846,17 @@ struct CatalogBackend {
 	//! spec 205 step 4: the live schema aliases a listing shows and the chains of the tables under them
 	//! (`acl_principal_aliases`) - rows (kind 'alias' | 'object', vcat, path, phys_path, fvname - an object's folded
 	//! name, role, cat_columns, obj_columns, shown, reads, inserts): an alias row per (alias, role row), an
-	//! object row per object grant on a name directly under an alias that no relation names. At `version` or refused
+	//! object row per object grant on a name directly under an alias that no relation names. At the version adopted now
+	//! (spec 213 B, as ListingObjectRows)
 	vector<vector<Value>> ListingAliasRows(const vector<string> &roles, const ListingScope &scope, int64_t version);
+	//! ListingAliasRows' build over `scope`'s chunks (its `consistent` says whether they were one version's)
+	vector<vector<Value>> ListingAliasRowsAt(const vector<string> &roles, const ListingScope &listing,
+	                                         ChunkScope &scope);
+	//! spec 213 B: a listing's rows read again in one snapshot of the store (never kept), as ChunkRows reads a
+	//! resolution's when a chunk was read past the adopted version - refused only by a store whose transaction showed
+	//! writes in between three times
+	template <class T>
+	T ListingInSnapshot(const std::function<T(ChunkScope &)> &build);
 	//! the role set's chunks, one version's (ChunkRows' rule); `version` the one they were read at
 	void RoleSetChunks(const Principal &principal, vector<shared_ptr<const RoleChunk>> &out, int64_t &version);
 	//! ACL_RESOLVER_COMPARE for a catalog-level read: its answer by SQL and from the chunks, as text

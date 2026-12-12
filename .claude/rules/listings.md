@@ -100,10 +100,13 @@ objects in the listing's scope (`ListingScope`: catalogs folded, a schema as a p
 - the cost follows those, not the policy's roles. `ListingObjectRows` is kept per version, role set, scope and kind
 (`acl_listing_objects`, the pool's). Shown unless the caps text is `'{}'` (`SqlTrim`, a
 `{"select": false}` grant is listed and refused on read - the owner's rule); reads / inserts / holds by `EffectiveCaps`
-(`CapsJudge`, memoized per caps text; `GrantsByCatalog` a role's catalog grants by a map). `vcheck` compares the stored
-`policy_version` with the build's (`error()`: `the policy changed while …`), so a listing is one version; the build
-reads the store's version first (`Recheck` + `EnsureFresh` in `MetadataListingSql` / `CallableFunctions` - a node behind
-another's write would refuse until its next check), and a prepared listing past a write is refused (prepare it again). `SHOW
+(`CapsJudge`, memoized per caps text; `GrantsByCatalog` a role's catalog grants by a map). Spec 213 B: a version that
+moves under a listing refuses nothing - the producers read the chunks of the version adopted when they run (whatever
+version the SQL names), chunks read past it are read again in one snapshot (`ListingInSnapshot`, never kept; refused
+only by a store showing writes inside its transaction three times), and the objects' facts the SQL reads are as they
+stand (a fact is the object's, never a grant's); the build still reads the store's version first (`Recheck` +
+`EnsureFresh` in `MetadataListingSql` / `CallableFunctions`). Test `acl_policy_version_writes.test`,
+`test_acl_policy_version_writes.cpp` (a prepared listing past a write). `SHOW
 SCHEMAS` / `SHOW TABLES` take `MainCatalog` (two MAIN catalogs: none current, no bare name). `stated_lists`,
 `catalog_lists` / `alias_object_lists` from the same chunks. The renumbering window is the columns surfaces' only;
 duckdb_tables / _views count and describe columns by one aggregation (`tcols`). Test `acl_listing_one_rule.test`; bench

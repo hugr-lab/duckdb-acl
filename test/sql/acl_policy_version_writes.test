@@ -1,0 +1,122 @@
+# name: test/sql/acl_policy_version_writes.test
+# description: spec 213 stage 1 - a policy write that wrote nothing is no new version (A), and a listing whose version
+# moved since it was built answers instead of refusing (B)
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE SCHEMA phys.marts;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT 1 AS id;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.marts AS phys.marts;
+
+statement ok
+ACL ADMIN CREATE ROLE etl;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE etl WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.marts TO ROLE etl WITH (select, insert, create, drop);
+
+statement ok
+CREATE TABLE v0 AS SELECT CAST("value" AS BIGINT) AS v FROM store.acl.meta WHERE "key" = 'policy_version';
+
+# --- A: dbt's table materialization under a live alias writes nothing to the policy: no new version ----------------
+
+statement ok
+ACL ROLE "etl" CREATE TABLE c.marts.m__dbt_tmp AS SELECT 1 AS i;
+
+statement ok
+ACL ROLE "etl" ALTER TABLE c.marts.m__dbt_tmp RENAME TO m;
+
+statement ok
+ACL ROLE "etl" CREATE TABLE c.marts.m__dbt_tmp AS SELECT 2 AS i;
+
+statement ok
+ACL ROLE "etl" ALTER TABLE c.marts.m RENAME TO m__dbt_backup;
+
+statement ok
+ACL ROLE "etl" ALTER TABLE c.marts.m__dbt_tmp RENAME TO m;
+
+statement ok
+ACL ROLE "etl" DROP TABLE c.marts.m__dbt_backup;
+
+query I
+ACL ROLE "etl" SELECT i FROM c.marts.m;
+----
+2
+
+query I
+SELECT CAST("value" AS BIGINT) - (SELECT v FROM v0) FROM store.acl.meta WHERE "key" = 'policy_version';
+----
+0
+
+# ... a view's record is written: each of its writes is a new version
+statement ok
+ACL ROLE "etl" CREATE VIEW c.marts.w AS SELECT 1 AS i;
+
+statement ok
+ACL ROLE "etl" ALTER VIEW c.marts.w RENAME TO w2;
+
+statement ok
+ACL ROLE "etl" DROP VIEW c.marts.w2;
+
+query I
+SELECT CAST("value" AS BIGINT) - (SELECT v FROM v0) >= 3 FROM store.acl.meta WHERE "key" = 'policy_version';
+----
+true
+
+# --- B: a listing after the policy moved answers (a prepared one: test_acl_policy_version_writes.cpp) ----------------
+
+statement ok
+CREATE TABLE phys.main.more AS SELECT 1 AS id;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.more AS phys.main.more;
+
+query I
+ACL ROLE "etl" SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'c' AND table_name = 'more';
+----
+1
+
+# the listing's readers asked at a version the node has moved past (what a listing built before a write asks when it
+# runs after it) answer at the version the node holds - they refused with "the policy changed while the listing was
+# built" before
+statement ok
+SET VARIABLE built_at = (SELECT CAST("value" AS BIGINT) FROM store.acl.meta WHERE "key" = 'policy_version');
+
+statement ok
+ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE c.more AS phys.main.more COMMENT 'moved on';
+
+query I
+SELECT count(*) > 0 FROM acl_principal_objects(['etl']::VARCHAR[], []::VARCHAR[], []::VARCHAR[], []::VARCHAR[], getvariable('built_at'), false);
+----
+true
+
+query I
+SELECT count(*) > 0 FROM acl_principal_aliases(['etl']::VARCHAR[], []::VARCHAR[], []::VARCHAR[], getvariable('built_at'));
+----
+true

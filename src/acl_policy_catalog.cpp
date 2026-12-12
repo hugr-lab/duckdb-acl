@@ -157,6 +157,15 @@ int64_t CatalogBackend::WriteWithReads(
 		rollback();
 		throw;
 	}
+	if (statements.empty() && string(version_key) == "policy_version") {
+		// spec 213 A: a policy write that wrote nothing (a rename of an object no record names) is no new version -
+		// nothing for any node to adopt, no cache to drop; it answers the version as it stands
+		auto now =
+		    read("SELECT CAST(\"value\" AS BIGINT) FROM " + Tbl("meta") + " WHERE \"key\" = " + Lit(version_key));
+		int64_t current = now->RowCount() == 1 ? now->Collection().GetValue(0, 0).GetValue<int64_t>() : -1;
+		rollback();
+		return current;
+	}
 	for (auto &sql : statements) {
 		auto result = con.Query(sql);
 		if (result->HasError()) {

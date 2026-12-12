@@ -1,6 +1,7 @@
 # Spec 213: a policy version and what it changed - a node drops only what a change touched
 
-- **Status**: accepted (design only - the owner, 2026-12-12: "with versions and what changed, right"; not built yet)
+- **Status**: accepted - stage 1 (A, B) implemented; stages 2-3 to come (the owner, 2026-12-12: "with versions and what
+  changed, right")
 - **Date**: 2026-12-12
 - **Author**: the owner's direction after hugr-platform's load test (spec 020), Claude
 
