@@ -205,12 +205,14 @@ not clear everything:
   names shaped: the objects' resolutions (a "not found" for the name included), their chunks and descriptions, the
   names index and the listings. A role's grants, rights, claims and session scripts stay.
 - **Anything else clears everything, as before.** A version with no row is anything else: a grant, a role, a catalog,
-  an operator's edit, a gap, more than 64 versions at once.
+  an operator's edit, a gap, more than 1000 versions at once.
 - **A listing never fails because the version moved while it was built.** It lists at the version the node holds when
   it runs.
-- **A platform can tell its nodes.** acl gives the platform a hook (`NodeTraits::policy_written`, the version only) and
-  a call (`PolicyStore::CheckPolicyNow`). hugr-node and the orchestrator use them to tell every node of a new version
-  at once, so the interval is only a safety net. Without them a node still checks every interval.
+- **A platform can tell its nodes instead of polling.** acl gives the platform a hook (`NodeTraits::policy_written`, the
+  version only) and a call (`PolicyStore::PolicyNotice`). With `acl_policy_notices` (GLOBAL, default `false`) a node
+  never polls. It reads the store only when told of a newer version, after its own write, or when a read found the
+  store ahead. It reads at most once per `acl_version_check_interval`, so the writes many clients make at once apply
+  together, up to 1000 versions targeted. Without notices a node checks every interval, as before.
 
 Every cache acl keeps - resolved objects and functions, a role set's rights, callable functions and session scripts,
 whether a role is known, a role's default claims, an object's description, the parsed templates - is an entry of

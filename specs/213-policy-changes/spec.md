@@ -139,7 +139,7 @@ version without a new epoch. The session's next statement sees its new object at
 - **Targeted.** It applies the rows as the writer did and adopts `b` without a new epoch, only when all of these hold:
   - there is a row for every version in `(a, b]`;
   - every row is `'object'`;
-  - `b - a <= 64`.
+  - `b - a <= 1000`.
 - **Full flush.** Otherwise it takes a new epoch, as today:
   - an `'all'` row;
   - a gap: a version without a row, or rows pruned past `a`;
@@ -163,14 +163,30 @@ acl gives the contract and keeps no transport.
   - What it carries: the version only, never what changed.
   - Where it runs: after the commit, on the writer's thread, still under acl's write lock. It must not block and must
     not write the policy; hugr-node queues the notice. `Write` reads its version back in its transaction to tell it.
-- **In: `PolicyStore::CheckPolicyNow()`**, which hugr-node calls when the orchestrator tells it of a newer version. It
-  runs the freshness check at once:
-  - the version and the rows past the node's own, in one snapshot;
-  - targeted, or a full flush.
+- **In: `PolicyStore::PolicyNotice(int64_t version)`**, which hugr-node calls for each notice the orchestrator relays.
+  It only notes the newest version told (`-1`: "something changed"). The next statement whose freshness check is due
+  reads the store and applies everything from the adopted version to the newest:
+  - the version and the log rows past the node's own, read in one snapshot;
+  - then the targeted apply, or a full flush.
   A notice never says what changed, so a node reads what changed from the store's log, where only a policy writer can
-  write. A lost, late, repeated or forged notice costs one extra check, never a stale entry.
-- **The poll stays as the safety net.** With notices, hugr-node raises `acl_version_check_interval` (seconds or
-  minutes). A node that missed a notice still catches up. Without hugr-node, nothing changes.
+  write. A lost, late, repeated or forged notice costs one extra check at most, never a stale entry.
+- **No poll: `acl_policy_notices`** (GLOBAL, default false; the owner, 2026-12-12: "a poll is not needed"). hugr-node
+  sets it when it delivers notices. The node then reads the policy store only in three cases:
+  - a notice is past the adopted version;
+  - this node wrote (its own write, at once);
+  - a read found the store past the adopted version (`StoreMoved`: a chunk read at a newer version).
+
+  A listing's "read the version now" (`Recheck`) does nothing under notices: it lists at the adopted version, which B
+  made safe.
+- **Many writers at once: one apply per interval.** Under notices, `acl_version_check_interval` is the least time
+  between two applies, a second by default. Everything told within it is applied together, from the adopted version to
+  the newest. Up to 1000 versions apply targeted (the writer keeps 1024 rows behind its own); past that, a full flush.
+  Many clients changing the policy in different places at once therefore cost one apply per second per node, not one
+  per write.
+- **Without hugr-node, nothing changes.** `acl_policy_notices` is off, and the poll stays every interval. A version
+  nobody announces is not seen under notices until the next notice, which reads everything up to the current version.
+  That includes an operator's raw SQL into the store, which is already discouraged (it must bump the version) and which
+  no node announces.
 - **The audit reports, never drives.** The `written` policy event carries the change's kind (`object` / `all`) and
   its names. acl_otel then shows who changed what and why the nodes flushed (no statement text, no secret: spec 069).
   An event is never a source for invalidation:
@@ -184,8 +200,8 @@ acl gives the contract and keeps no transport.
 - **duckdb-acl, this spec:** the versions, the log in the write's transaction, the targeted invalidation, and the hook
   contract (both directions).
 - **hugr-node and hugr-platform, specs of their own:** the delivery. A node reports `policy_written` to the
-  orchestrator; the orchestrator tells the platform's nodes; each node calls `CheckPolicyNow`. They also choose the
-  safety poll's interval.
+  orchestrator; the orchestrator tells the platform's nodes; each node calls `PolicyNotice`. hugr-node sets
+  `acl_policy_notices` (no poll) and the batching interval.
 
 ## Stages
 
@@ -226,7 +242,7 @@ acl gives the contract and keeps no transport.
   - a version with no row: the full flush;
   - a gap (two versions, one row): the full flush;
   - an `'all'` row: the full flush;
-  - more than 64 versions: the full flush.
+  - more than 1000 versions: the full flush.
 - **The writers.** For each writer that declares `'object'`, the tables it touched are the object-level list.
 - **Atomicity.**
   - A write whose log insert fails rolls back: the policy, the version and the rows all stay as they were.

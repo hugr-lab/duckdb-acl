@@ -1126,14 +1126,16 @@ struct PolicyStore {
 		std::function<string(ClientContext &context, const string &function, const vector<Value> &args)>
 		    management_note;
 		//! spec 213 D: a policy write this node committed made `version` - the platform tells the other nodes, which
-		//! call CheckPolicyNow. The version only, never what changed: a node reads that from the store's log. On the
+		//! call PolicyNotice. The version only, never what changed: a node reads that from the store's log. On the
 		//! writer's thread, under acl's write lock: it queues and returns, it never blocks or writes the policy
 		std::function<void(int64_t version)> policy_written;
 	};
 	NodeTraits node_traits;
-	//! spec 213 D: the freshness check now (the platform was told of a newer version): the version and the log past the
-	//! node's own, then the targeted apply or a full flush. A late, repeated or forged call costs one check
-	void CheckPolicyNow();
+	//! spec 213 D: the platform tells this node a policy write made `version` (hugr-node calls it per notice). Noted,
+	//! not read: the next statement whose freshness check is due reads the version and the log past the node's own and
+	//! applies all of it at once - with acl_policy_notices at most once per acl_version_check_interval, the poll off.
+	//! A late, repeated or forged notice costs one check at most; -1 = "something changed", whatever the version
+	void PolicyNotice(int64_t version);
 	//! spec 176: the group whose source set this node attaches only ('' = every source)
 	string PartialSourcesGroup();
 	//! spec 177: the aliases this node attaches on demand (none without the trait)

@@ -173,11 +173,15 @@ behind; declared only by `CatalogRegisterView` / `CatalogRegisterCreated` / `Cat
 `CatalogDropRelation` (unless a grant or reference row goes with it) - every other writer, `Write` and hugr-node's
 cluster writes declare nothing, and a version with no row is "anything". `EnsureFresh` reads the rows of (adopted,
 current] (`ReadChanges`, after the version: visible whatever the isolation); every version covered, all `object`,
-≤ 64 → `name_generations[NameLeaf(vname)]++` (folded leaf, across catalogs) + `objects_generation++`, the version
+≤ 1000 → `name_generations[NameLeaf(vname)]++` (folded leaf, across catalogs) + `objects_generation++`, the version
 adopted without a new epoch (`reloaded`, reason `objects`); else the full flush (new epoch, generations cleared). Keys:
 `acl_objects` (a "not found" too), `acl_object_chunk`, `acl_description` carry the name's generation; `acl_name_index`,
 `acl_listing_objects` the objects'; role chunks, rights, claims, known roles, session scripts, the function model stay.
 **D** `NodeTraits::policy_written(version)` after a commit (`on_written`; `Write` reads its version back), and
-`PolicyStore::CheckPolicyNow()` (Recheck + EnsureFresh). Tests `acl_policy_version_writes.test`, `acl_policy_changes.test`
-(the writer, the reading side by raw SQL as another node writes: targeted, no row, a gap, `all`, > 64; atomic),
-`test_acl_policy_version_writes.cpp` (the hook, CheckPolicyNow).
+`PolicyStore::PolicyNotice(version)` (notes `notified`; -1 = something changed). `acl_policy_notices` (GLOBAL, false):
+no poll - `EnsureFresh` reads the store only while `notified` is past the adopted version, after this node's own write,
+or after `StoreMoved` (a chunk read past it), and at most once per `acl_version_check_interval` (the batch: every
+version told meanwhile applies at once); `Recheck` (a listing's "read now") does nothing under it. Tests `acl_policy_version_writes.test`, `acl_policy_changes.test`
+(the writer, the reading side by raw SQL as another node writes: targeted, no row, a gap, `all`, > 1000; atomic),
+`test_acl_policy_version_writes.cpp` (the hook; notices: no poll, a notice applies, a batch per interval);
+integration `acl_catalog_postgres.test` / `acl_catalog_sqlserver.test` (the log on those stores).

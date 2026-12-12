@@ -213,15 +213,15 @@ SELECT role_loads() > getvariable('loads');
 ----
 true
 
-# more than 64 versions at once, every one an object's: the full flush
+# more than 1000 versions at once, every one an object's: the full flush (a writer keeps 1024 behind its own)
 statement ok
 SET VARIABLE loads = role_loads();
 
 statement ok
-INSERT INTO store.acl.policy_changes SELECT stored_version() + range, 'object', 'c', 'marts.n' || range FROM range(1, 66);
+INSERT INTO store.acl.policy_changes SELECT stored_version() + range, 'object', 'c', 'marts.n' || range FROM range(1, 1002);
 
 statement ok
-UPDATE store.acl.meta SET "value" = CAST(stored_version() + 65 AS VARCHAR) WHERE "key" = 'policy_version';
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1001 AS VARCHAR) WHERE "key" = 'policy_version';
 
 query I
 ACL ROLE "etl" SELECT id FROM c.orders;

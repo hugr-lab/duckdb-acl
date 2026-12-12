@@ -8,7 +8,9 @@
 
 #include "acl_policy.hpp"
 
+#include <chrono>
 #include <mutex>
+#include <thread>
 
 using namespace duckdb;
 using namespace acl_test;
@@ -87,16 +89,46 @@ int main(int argc, char *argv[]) {
 			    store->node_traits.policy_written = nullptr;
 		    });
 
-		Scenario("CheckPolicyNow: a version another node wrote is adopted at once, whatever the interval", [&]() {
+		Scenario("acl_policy_notices: no poll - a notice applies, the versions told within an interval at once", [&]() {
 			auto store = acl::PolicyStore::Of(*db.instance);
-			Exec(con, "SET GLOBAL acl_version_check_interval = 3600000"); // an hour: only a check asked for sees it
-			Exec(bound, "SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'c'");
+			auto bump = [&]() {
+				Exec(con, "UPDATE store.acl.meta SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR) WHERE "
+				          "\"key\" = 'policy_version'");
+			};
+			auto statement = [&]() {
+				Exec(bound, "SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'c'");
+			};
+			Exec(con, "SET GLOBAL acl_policy_notices = true");
+			Exec(con, "SET GLOBAL acl_version_check_interval = 0");
+			statement();
 			auto before = store->PolicyVersion();
-			Exec(con, "UPDATE store.acl.meta SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR) WHERE "
-			          "\"key\" = 'policy_version'");
-			Check(store->PolicyVersion() == before, "the raw write is not adopted by itself within the interval");
-			store->CheckPolicyNow();
-			Check(store->PolicyVersion() == before + 1, "CheckPolicyNow adopted it");
+			bump(); // another node's write, not told
+			statement();
+			Check(store->PolicyVersion() == before,
+			      "untold, a write is not read - there is no poll, even at interval 0");
+			store->PolicyNotice(before + 1);
+			statement();
+			Check(store->PolicyVersion() == before + 1, "told, the next statement applies it");
+
+			Exec(con, "SET GLOBAL acl_version_check_interval = 400");
+			statement();
+			auto at = store->PolicyVersion();
+			bump();
+			store->PolicyNotice(at + 1);
+			bump();
+			store->PolicyNotice(at + 2);
+			statement();
+			auto within = store->PolicyVersion();
+			std::this_thread::sleep_for(std::chrono::milliseconds(450));
+			statement();
+			Check(store->PolicyVersion() == at + 2, "past the interval one apply takes every version told (" +
+			                                            std::to_string(within) + " then " +
+			                                            std::to_string(store->PolicyVersion()) + ")");
+			store->PolicyNotice(-1); // "something changed": read at the next due check, nothing to apply
+			std::this_thread::sleep_for(std::chrono::milliseconds(450));
+			statement();
+			Check(store->PolicyVersion() == at + 2, "a notice with nothing new changes nothing");
+			Exec(con, "SET GLOBAL acl_policy_notices = false");
 			Exec(con, "SET GLOBAL acl_version_check_interval = 1000");
 		});
 

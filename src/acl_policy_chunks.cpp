@@ -249,7 +249,20 @@ ChunkScope CatalogBackend::AdoptedScope() {
 }
 
 void CatalogBackend::Recheck() {
+	// a listing's "read the store's version now" - with acl_policy_notices there is no poll: a listing lists at the
+	// adopted version (spec 213 B made that safe), and only a notice or this node's own write reads the store
+	if (SettingBool("acl_policy_notices", false)) {
+		return;
+	}
 	lock_guard<mutex> guard(lock);
+	checked_once = false;
+}
+
+void CatalogBackend::StoreMoved() {
+	// a read found the store past the adopted version: adopt it soon - under notices as if the platform told of it
+	// (applied at the next due check), else at the next check
+	lock_guard<mutex> guard(lock);
+	notified = std::max(notified, version + 1);
 	checked_once = false;
 }
 
@@ -260,7 +273,7 @@ PolicyRows CatalogBackend::ChunkRows(const std::function<PolicyRows(ChunkScope &
 		return rows;
 	}
 	// a chunk it needed was read past the adopted version: the store moved - adopt it soon, answer from one snapshot
-	Recheck();
+	StoreMoved();
 	static constexpr idx_t ATTEMPTS = 3;
 	for (idx_t attempt = 0; attempt < ATTEMPTS; attempt++) {
 		bool read = false;
@@ -1265,7 +1278,7 @@ PolicyRows CatalogBackend::GrantVersionRowsFromChunks(const PolicyRows &resolved
 
 template <class T>
 T CatalogBackend::ListingInSnapshot(const std::function<T(ChunkScope &)> &build) {
-	Recheck(); // the store moved past the adopted version: adopt it soon
+	StoreMoved(); // the store moved past the adopted version: adopt it soon
 	static constexpr idx_t ATTEMPTS = 3;
 	for (idx_t attempt = 0; attempt < ATTEMPTS; attempt++) {
 		T rows;

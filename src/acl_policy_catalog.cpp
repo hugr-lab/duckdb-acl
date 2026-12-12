@@ -320,12 +320,22 @@ void CatalogBackend::SweepCaches() {
 
 void CatalogBackend::EnsureFresh() {
 	SweepCaches(); // spec 203: at most once a minute - a resolution is what every node does
+	auto notices = SettingBool("acl_policy_notices", false);
 	{
 		lock_guard<mutex> guard(lock);
 		auto now = std::chrono::steady_clock::now();
 		auto interval = std::chrono::milliseconds(CheckIntervalMs());
-		if (checked_once && now - last_check < interval) {
-			return;
+		if (checked_once) {
+			if (notices) {
+				// spec 213 D: told, not polled - the store is read only for a notice past the adopted version, and at
+				// most once per interval: the versions told meanwhile apply together (this node's own write reads at
+				// once)
+				if (notified <= version || now - last_check < interval) {
+					return;
+				}
+			} else if (now - last_check < interval) {
+				return;
+			}
 		}
 		last_check = now;
 		checked_once = true;
@@ -365,7 +375,9 @@ void CatalogBackend::EnsureFresh() {
 	// spec 213 C: a version the log proves changed only objects - every version past the adopted one has rows, all
 	// objects' - drops only what those names shaped; anything else (a version with no row, too many, an unreadable log,
 	// a function driver) is the full flush
-	static constexpr int64_t TARGETED_MAX = 64;
+	// many writers at once (one batch per interval under notices): up to 1000 versions apply targeted - the writer
+	// keeps 1024 behind its own
+	static constexpr int64_t TARGETED_MAX = 1000;
 	int64_t adopted;
 	{
 		lock_guard<mutex> guard(lock);
@@ -422,6 +434,15 @@ uint64_t CatalogBackend::NameGeneration(const string &vname) {
 	lock_guard<mutex> guard(lock);
 	auto found = name_generations.find(leaf);
 	return found == name_generations.end() ? 0 : found->second;
+}
+
+void CatalogBackend::Notice(int64_t version_told) {
+	lock_guard<mutex> guard(lock);
+	if (version_told < 0) {
+		notified = std::max(notified, version + 1); // "something changed": past the adopted version, whatever it is
+	} else if (version_told > notified) {
+		notified = version_told;
+	}
 }
 
 uint64_t CatalogBackend::ObjectsGeneration() {
@@ -3333,14 +3354,13 @@ int64_t PolicyStore::MaxSessions() {
 	return 1000;
 }
 
-void PolicyStore::CheckPolicyNow() {
-	// spec 213 D: the platform says a newer version exists - the check now, whatever the interval says. As a statement
-	// reaches the backend (not under the store's lock: the check's audit event takes it)
+void PolicyStore::PolicyNotice(int64_t version) {
+	// spec 213 D: the platform says a write made `version` - noted; the next due freshness check applies it, with every
+	// version told meanwhile (not under the store's lock: a statement reaches the backend the same way)
 	if (!catalog) {
 		return;
 	}
-	catalog->Recheck();
-	catalog->EnsureFresh();
+	catalog->Notice(version);
 }
 
 int64_t PolicyStore::PolicyVersion() {

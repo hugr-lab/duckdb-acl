@@ -442,6 +442,9 @@ struct CatalogBackend {
 	std::recursive_mutex write_lock;
 	// version state
 	int64_t version = -1;
+	//! spec 213 D: the newest version the platform told of (PolicyNotice), under `lock`; with acl_policy_notices the
+	//! store is read only while it is past the adopted version
+	int64_t notified = -1;
 	//! spec 213 C: see NameGeneration (under `lock`; a full flush - a new epoch - clears them)
 	std::unordered_map<string, uint64_t> name_generations;
 	uint64_t objects_generation = 0;
@@ -692,6 +695,9 @@ struct CatalogBackend {
 	uint64_t ObjectsGeneration();
 	//! a name's folded leaf - what its generation is counted by
 	static string NameLeaf(const string &vname);
+	//! spec 213 D: the platform told this node a policy write made `version` - noted, applied by the next freshness
+	//! check that is due (acl_policy_notices: at most once per interval, every version told meanwhile at once)
+	void Notice(int64_t version);
 	//! spec 213 C: the log's rows of the versions in (from, to] - true when every one of them has rows and all are
 	//! objects' (into `out`); false for anything else, which a node answers with a full flush
 	bool ReadChanges(int64_t from, int64_t to, vector<PolicyChange> &out);
@@ -1089,6 +1095,9 @@ struct CatalogBackend {
 	PolicyRows ChunkRows(const std::function<PolicyRows(ChunkScope &scope)> &build);
 	//! the next resolution reads the version first
 	void Recheck();
+	//! spec 213: a read found the store past the adopted version - adopt it at the next due check (under
+	//! acl_policy_notices as a notice: no poll, but evidence is applied)
+	void StoreMoved();
 	//! `queries` read in ONE transaction with the policy version - the version they were read at
 	int64_t ReadSnapshot(const vector<string> &queries, vector<PolicyRows> &out);
 	//! `body` with every Query of this thread on ONE transaction of the store, given the policy version it reads first
