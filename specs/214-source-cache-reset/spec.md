@@ -1,0 +1,135 @@
+# Spec 214: a source's metadata cache, reset on every node - scripts bound to the attached physical catalog
+
+- **Status**: draft (design only - the owner, 2026-12-12: "think it through, no code yet")
+- **Date**: 2026-12-12
+- **Author**: the owner's direction after spec 213, Claude
+
+## Summary
+
+Each source extension keeps its own cache of an attached database's schemas, tables and columns: mssql,
+postgres_scanner, mysql_scanner. A DDL through one node updates that node's cache only. This spec binds, to each
+attached physical catalog, the SQL that resets its cache at three levels: a table, a schema, the whole source. A DDL
+acl sees, or an explicit command, writes a `source` row to spec 213's log, and every other node runs the bound script
+when it applies that version. Each extension type has built-in defaults, so the usual case needs no script.
+
+## Problem
+
+Measured and documented in spec 213, policy-catalog.md "The attached sources' own metadata caches":
+
+| extension | other nodes see another node's DDL |
+| --- | --- |
+| mssql | never by default: `mssql_catalog_cache_ttl` is 0 (manual refresh only); after the TTL once one is set |
+| postgres_scanner | with `pg_staleness_query_enabled` (registered false): checked on each schema read. Without it, a new table is found when named but is missing from listings, and an altered one keeps its old columns, until `postgres_clear_cache()` |
+| mysql_scanner | not until `mysql_clear_cache()` |
+| sqlite, ducklake | at the next transaction / snapshot |
+
+dbt on the platform creates and replaces its models through one node, the one its quack session is placed on. Every
+other node then serves the old shape until a TTL expires or someone clears the cache by hand. Changes made outside
+the platform (an ETL tool, a migration) reach no node at all.
+
+## Design
+
+### The binding: on the attached physical catalog
+
+- **The key is the physical catalog**, the attached database's name as the nodes attach it (`ms`, `etl_pg`): the
+  `phys` head acl already uses (spec 116). A virtual catalog over several sources resets each one with its own
+  binding.
+- **The scripts.** Three levels, each one SQL text run as the node (unprefixed, on an internal connection, as spec
+  181's session scripts are):
+
+  | level | runs when |
+  | --- | --- |
+  | `TABLE` | a DDL of one table (create, drop, alter, rename - both names) |
+  | `SCHEMA` | a schema's DDL, or more tables of one schema in one batch than a threshold |
+  | `SOURCE` | the whole source: the explicit command, or a level the extension cannot do |
+
+- **Placeholders.** `${database}`, `${schema}` and `${table}` are substituted only as SQL string literals, quoted and
+  escaped by acl. The names come from a principal's DDL, so they are never spliced as raw text.
+- **Defaults by the extension type**: the attached catalog's type (`Catalog::GetCatalogType()`), when the catalog has
+  no binding of its own.
+
+  | type | `TABLE` | `SCHEMA` | `SOURCE` |
+  | --- | --- | --- | --- |
+  | `mssql` | `SELECT mssql_invalidate_cache(${database}, ${schema}, ${table})` | `SELECT mssql_invalidate_cache(${database}, ${schema})` | `SELECT mssql_invalidate_cache(${database})` |
+  | `postgres` | none (proposed; open question 1) | none | `CALL postgres_clear_cache()` |
+  | `mysql` | `CALL mysql_clear_cache()` | the same | the same |
+  | `sqlite`, `ducklake`, `duckdb` | none | none | none |
+
+- **A binding of its own** overrides the defaults per level: for a fork of an extension, an ADBC source
+  (`adbc_clear_cache()`), or a level written `NONE`. It is stored in the policy, so every node uses the same:
+  - table `source_cache_reset(database, level, sql)` (schema v32);
+  - `ALTER PHYSICAL CATALOG <database> SET CACHE RESET (TABLE '<sql>', SCHEMA '<sql>', SOURCE '<sql>')` /
+    `… DROP CACHE RESET [TABLE | SCHEMA | SOURCE]`;
+  - the `policy` bundle's alone, as session scripts are (a script is the node's power);
+  - `platform.source_cache_resets` lists them.
+
+  On the platform, `CLUSTER ATTACH … CACHE RESET (…)` may write the same binding beside the source's definition
+  (hugr-node's).
+
+### What triggers a reset
+
+- **A DDL acl sees** (open question 2): a principal's `CREATE` / `DROP` / `ALTER` / `RENAME` whose target is physical.
+  This covers objects under a live schema alias and record writers, which is dbt's case. acl knows the target
+  `(database, schema, table)` where it rewrites the statement.
+  - The `source` row is written after the source committed the DDL.
+  - Inside a client's transaction (dbt's `BEGIN … COMMIT`), it is written at that `COMMIT`, through the same hook that
+    refreshes a record's facts (`RefreshAtCommit`). If it were written earlier, the other nodes would reload before
+    the change is visible.
+  - An operator's `ACL ADMIN CREATE VIRTUAL …` changes no source and resets nothing.
+- **The explicit command**, for a change outside acl (an ETL tool, a migration, an `ACL NATIVE` DDL):
+  - `refresh_source('<database>'[, '<schema>'[, '<table>']])` for the operator and the orchestrator;
+  - `platform.refresh_source(…)` for the `cluster` bundle;
+  - for a principal, by virtual name - `refresh_source('<catalog>.<schema>.<table>')` - a function granted by name
+    (like spec 210's `attach_lazy_sources`), so a dbt `on-run-end` can call it.
+
+  The command writes the same row; every node runs the script, its own included.
+
+### Delivery: spec 213's log, kind `source`
+
+- **The row**: `policy_changes(version, 'source', database, '<schema>\x1f<table>')`, with an empty part for a coarser
+  level. It is written in a policy transaction that bumps the version, so it travels by spec 213's notices or poll.
+  Hugr-node 057 / hugr-platform 023 carry the version only and need nothing new.
+- **Applying it.** A node applying a version with `source` rows:
+  - runs the bound script for each, except for the rows its own DDL wrote (its extension already reset);
+  - bumps the name generation of the table's leaf, so acl's own "not found" for the name goes too;
+  - counts the version among the targeted ones: a `source` row is not "anything".
+- **Folding within one batch** (everything applied together):
+  - more than N tables of one schema become one `SCHEMA` reset;
+  - more than M schemas of one source become one `SOURCE` reset;
+  - a level whose script is the same text runs once (PostgreSQL's single `postgres_clear_cache()`).
+- **Failures.** A script that fails is logged, counted (`acl.source.cache_resets{database, level, outcome}`) and
+  audited (no statement text). It never blocks a statement, and nothing retries it except the next row or the TTL.
+
+## Enforcement & security
+
+- **The scripts are the operator's.** They are written by the `policy` bundle and run as the node. A principal
+  triggers a reset only through its own DDL, which is already gated, or through a function granted to it by name. It
+  never writes or chooses SQL, and the names it supplies become literals.
+- **A reset changes only the cache.** It changes no data and no policy. A forged or repeated `source` row costs a
+  reload, nothing more.
+- **No secret** appears in the row, the metric or the audit: names of objects only.
+
+## Open questions
+
+1. **PostgreSQL's table and schema levels.** None by default, relying on `pg_staleness_query_enabled = true` in the
+   profile (the proposal, since `postgres_clear_cache()` clears every PostgreSQL attachment on every node at every
+   batch of DDL)? Or `postgres_clear_cache()` when the staleness check is off?
+2. **A principal's DDL resets the other nodes automatically.** Proposed: yes.
+3. **The thresholds** N and M, as settings or as constants.
+
+## Alternatives considered
+
+- **Only TTLs** (documented in spec 213): no PostgreSQL / MySQL TTL exists, and a TTL is a delay for every reader.
+- **A binding per virtual catalog:** one source serves many virtual catalogs, and the cache is the attachment's, so the
+  owner chose the physical catalog.
+- **Resetting on every node at every version:** this throws away the caches it exists to keep.
+
+## Testing (planned)
+
+- **mssql, integration.** Two attachments of one SQL Server database stand in for two nodes: a principal's `CREATE
+  TABLE` through one, then a `source` row; the other sees the table and its columns after the apply, and not before
+  (with the TTL 0).
+- **PostgreSQL**, the same with the staleness check off and a `SOURCE` script.
+- **Placeholders.** A table name with a quote reaches the script as one literal.
+- **Folding.** 100 tables in one schema in one batch run one `SCHEMA` reset.
+- **The explicit command and its grant**, and the `policy` bundle's writers.
