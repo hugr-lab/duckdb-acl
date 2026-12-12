@@ -65,6 +65,19 @@ const char *MetadataSurfaceOf(const string &name) {
 	return entry == SURFACES.end() ? nullptr : entry->second.c_str();
 }
 
+string PolicyStoreRefusal(const ErrorData &error) {
+	auto &extra = error.ExtraInfo();
+	auto store_class = extra.find(POLICY_STORE_CLASS);
+	if (store_class == extra.end() && !StringUtil::StartsWith(error.RawMessage(), "acl catalog: ")) {
+		return string();
+	}
+	string text = "acl: the policy store failed";
+	if (store_class != extra.end() && !store_class->second.empty()) {
+		text += " (" + store_class->second + ")";
+	}
+	return text + " - the statement is refused";
+}
+
 namespace {
 
 //! Whether an expression is just a column reference: then `virtual = physical` renames rather than

@@ -79,10 +79,21 @@ SELECT count(*) FROM store.acl.roles WHERE "role" = 'other';
 statement ok
 UPDATE store.acl.meta SET "value" = '31' WHERE "key" = 'min_reader_version';
 
+# the principal is told the store failed (spec 211); what to do - upgrade the node - is the operator's: the audit's
+# reason and the operator's own statements say it
 statement error
 ACL ROLE "r" SELECT count(*) FROM orders;
 ----
-<REGEX>:.*schema version 31, readable from build 31 on, and this build is 30 - upgrade the node.*
+<REGEX>:.*acl: the policy store failed.*
+
+statement ok
+SELECT acl_audit_flush();
+
+query I
+SELECT (reason LIKE '%schema version 31, readable from build 31 on, and this build is 30 - upgrade the node%')::INTEGER
+FROM acl_audit_events() WHERE kind = 'statement' AND verdict = 'denied' ORDER BY seq DESC LIMIT 1;
+----
+1
 
 statement error
 SELECT acl_use_db('store', 'acl', false);

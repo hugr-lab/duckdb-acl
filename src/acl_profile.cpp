@@ -443,6 +443,16 @@ void CutLocationOnLines(ErrorData &error, idx_t lines) {
 bool ScrubPrincipalError(ErrorData &error, const string &query, const PrincipalText &info, bool as_json) {
 	auto working =
 	    as_json && !error.RawMessage().empty() && error.RawMessage()[0] == '{' ? ErrorData(error.RawMessage()) : error;
+	auto store_refusal = PolicyStoreRefusal(working); // spec 211: the store's own words are the operator's
+	if (!store_refusal.empty()) {
+		ErrorData rebuilt(ExceptionType::BINDER, store_refusal);
+		rebuilt.FinalizeError();
+		if (as_json) {
+			rebuilt.ConvertErrorToJSON();
+		}
+		error = std::move(rebuilt);
+		return true;
+	}
 	auto type = working.Type();
 	auto extra = working.ExtraInfo();
 	auto text = working.RawMessage();

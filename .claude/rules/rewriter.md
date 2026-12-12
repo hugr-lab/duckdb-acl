@@ -128,6 +128,14 @@ DROP target's leaf only as a table's - `target_leaves`), a COLUMN_NOT_FOUND only
 fails closed. The text is copied at QueryBegin (QueryEnd may run with no active query). Tests
 `acl_principal_errors.test`, `test_acl_principal_errors.cpp`.
 
+**Spec 211 — a refusal by the policy store says its class**: every throw of the store's backend failure carries the
+inner error's class (`StoreFailed` in acl_policy_catalog.cpp: extra info `POLICY_STORE_CLASS`, text `acl catalog: …`);
+`PolicyStoreRefusal(ErrorData)` (acl_policy.cpp) gives a principal `acl: the policy store failed (<class>) - the
+statement is refused` for any `acl catalog:` error (no class when an intermediate rethrow lost it). Applied where a
+principal's refusal leaves the decision (`ThrowPrincipalStoreRefusal` at the override's catch sites, after `Denied`
+recorded the store's text as the audit's reason; not the anonymous operator) and in `ScrubPrincipalError` (an error at
+bind / execution). Test `acl_policy_store_refusal.test`.
+
 **Spec 156 — a grant that leaves no column reads no column**: `TablePolicy::exposes_nothing` (set by `ApplyGrantPolicy`
 when the grants narrow an object's declared list to none) - `BuildTableSubquery` refuses on it, `ResolveDmlTarget` every
 verb, `VerbReadScope` reads no column of such a role; an empty projection beside an RLS read `SELECT *` over the source

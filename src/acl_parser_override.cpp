@@ -352,6 +352,18 @@ struct StatementAudit {
 	}
 };
 
+//! spec 211: a principal refused by the policy store is told the failure's class only (PolicyStoreRefusal) - the
+//! store's text is the operator's, in the audit's reason Denied recorded; the anonymous operator reads it as it is
+void ThrowPrincipalStoreRefusal(const std::exception &ex, const StatementAudit &audit) {
+	if (audit.proto.detail == "anonymous") {
+		return;
+	}
+	auto refusal = PolicyStoreRefusal(ErrorData(ex));
+	if (!refusal.empty()) {
+		throw BinderException(refusal);
+	}
+}
+
 //! The admin function a compiled management statement calls (`SELECT acl_<fn>(...)`), or ""
 string MgmtCallName(SQLStatement &stmt) {
 	if (stmt.type != StatementType::SELECT_STATEMENT) {
@@ -1084,6 +1096,7 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 		}
 	} catch (std::exception &ex) {
 		audit.Denied(ex);
+		ThrowPrincipalStoreRefusal(ex, audit);
 		throw BinderException(ErrorData(ex).RawMessage());
 	}
 	// what duckdb will give the statement once it is decided: its decision's note is found by it
@@ -1109,6 +1122,7 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 		throw BinderException(ErrorData(ex).RawMessage());
 	} catch (std::exception &ex) {
 		audit.Denied(ex);
+		ThrowPrincipalStoreRefusal(ex, audit);
 		throw;
 	}
 }
@@ -1317,6 +1331,7 @@ unique_ptr<SQLStatement> DecidePrefixedStatement(ParserOptions &options, Prefixe
 		return decided;
 	} catch (std::exception &ex) {
 		audit.Denied(ex);
+		ThrowPrincipalStoreRefusal(ex, audit);
 		RethrowDecisionRefusal(ex, json);
 	}
 }
@@ -1356,6 +1371,7 @@ unique_ptr<SQLStatement> DecideTopStatement(ParserOptions &options, unique_ptr<S
 		return std::move(result.statements[0]);
 	} catch (std::exception &ex) {
 		audit.Denied(ex);
+		ThrowPrincipalStoreRefusal(ex, audit);
 		throw BinderException(ErrorData(ex).RawMessage());
 	}
 }
