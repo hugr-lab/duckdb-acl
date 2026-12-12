@@ -406,5 +406,6 @@ there and a dropped one still listed.
 | sqlite (SQLite) | per transaction | nothing: the next transaction sees another process's tables |
 | ducklake (DuckLake) | per snapshot | nothing: each transaction reads the latest snapshot |
 
-A node of the hugr platform takes these settings from the cluster profile (`CLUSTER SET mssql_catalog_cache_ttl = 60`,
-`CLUSTER SET pg_staleness_query_enabled = true`), so every node of a group has the same.
+Set them where the nodes' settings are set: on the hugr platform, by the resource group's script or profile, so every
+node of a group has the same. For example, the group's session script `SET GLOBAL pg_staleness_query_enabled = true`,
+or `CLUSTER SET mssql_catalog_cache_ttl = 60 IN GROUP g`.
