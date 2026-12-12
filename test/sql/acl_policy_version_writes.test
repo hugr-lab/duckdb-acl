@@ -44,7 +44,7 @@ ACL ADMIN GRANT SCHEMA c.marts TO ROLE etl WITH (select, insert, create, drop);
 statement ok
 CREATE TABLE v0 AS SELECT CAST("value" AS BIGINT) AS v FROM store.acl.meta WHERE "key" = 'policy_version';
 
-# --- A: dbt's table materialization under a live alias writes nothing to the policy: no new version ----------------
+# --- A: dbt's table materialization under a live alias writes no record: its versions are the sources' rows ---------
 
 statement ok
 ACL ROLE "etl" CREATE TABLE c.marts.m__dbt_tmp AS SELECT 1 AS i;
@@ -69,10 +69,12 @@ ACL ROLE "etl" SELECT i FROM c.marts.m;
 ----
 2
 
-query I
-SELECT CAST("value" AS BIGINT) - (SELECT v FROM v0) FROM store.acl.meta WHERE "key" = 'policy_version';
+# the records write nothing (A: no version for that); what the source's DDL did is a 'source' row per statement (spec
+# 214: the other nodes reset that table's cache) - six versions, each only a source's, so a node applies them targeted
+query II
+SELECT CAST("value" AS BIGINT) - (SELECT v FROM v0), (SELECT count(*) FILTER (WHERE kind <> 'source') FROM store.acl.policy_changes WHERE version > (SELECT v FROM v0)) FROM store.acl.meta WHERE "key" = 'policy_version';
 ----
-0
+6	0
 
 # ... a view's record is written: each of its writes is a new version
 statement ok

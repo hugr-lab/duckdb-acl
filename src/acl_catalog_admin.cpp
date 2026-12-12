@@ -2224,6 +2224,119 @@ vector<string> PolicyStore::DeclaredRelationKey(const string &canonical) {
 	return key;
 }
 
+void PolicyStore::NoteSourceChanged(const string &database, const string &schema, const string &table, bool own) {
+	NoteSourceTargets({{database, schema, table}}, own);
+}
+
+void PolicyStore::NoteSourceTargets(const vector<SourceTarget> &targets, bool own) {
+	if (!catalog || catalog->FunctionMode() || targets.empty()) {
+		return; // one node on a function driver or in memory: no other node to tell
+	}
+	vector<acl_detail::CatalogBackend::PolicyChange> rows;
+	for (auto &target : targets) {
+		acl_detail::CatalogBackend::PolicyChange row;
+		row.kind = "source";
+		row.vcat = target.database;
+		if (!target.schema.empty()) {
+			row.vname = target.table.empty() ? NamePath::QuotePart(target.schema)
+			                                 : NamePath::ChildKey(NamePath::QuotePart(target.schema), target.table);
+		}
+		rows.push_back(std::move(row));
+	}
+	catalog->WriteSourceChanges(rows, own);
+}
+
+vector<PolicyStore::SourceTarget> PolicyStore::SourceTargets(optional_ptr<const Principal> principal,
+                                                             const string &name) {
+	vector<SourceTarget> targets;
+	if (!catalog) {
+		return targets;
+	}
+	NamePath path;
+	string error;
+	if (!NamePath::TryFromKey(name, path, error) || path.Size() == 0) {
+		return targets;
+	}
+	auto split = [](const string &phys) {
+		NamePath physical;
+		string why;
+		vector<string> parts;
+		if (NamePath::TryFromKey(phys, physical, why)) {
+			parts = physical.Parts();
+		}
+		return parts;
+	};
+	if (path.Size() == 1) { // a virtual catalog: every source it stands on, whole
+		for (auto &database : CatalogSourceDatabases(principal, path.Head())) {
+			targets.push_back({database, string(), string()});
+		}
+		return targets;
+	}
+	if (principal) {
+		bool held = false;
+		for (auto &granted : PrincipalCatalogsWithCap(*principal, "select")) {
+			held = held || KeyFold(granted) == KeyFold(path.Head());
+		}
+		if (!held) {
+			return targets;
+		}
+	}
+	// an object: its physical table
+	TablePolicy policy;
+	if (principal ? ResolveTable(*principal, name, policy, "select") : false) {
+		auto parts = split(policy.phys);
+		if (parts.size() == 3) {
+			targets.push_back({parts[0], parts[1], parts[2]});
+		} else if (parts.size() == 2) {
+			targets.push_back({parts[0], "main", parts[1]});
+		}
+		if (!targets.empty()) {
+			return targets;
+		}
+	}
+	// a live schema alias: its physical schema
+	auto rest = path.Rest().ToKey();
+	auto alias = catalog->Query("SELECT \"phys_path\" FROM " + catalog->Tbl("schemas") + " WHERE " +
+	                            KeyEqSql("\"vcat\"", Lit(NamePath::QuotePart(path.Head()))) + " AND " +
+	                            KeyEqSql("\"path\"", Lit(rest)) + " AND \"phys_path\" IS NOT NULL");
+	ResultRows rows(*alias);
+	for (idx_t row = 0; row < rows.Count(); row++) {
+		auto parts = split(rows.GetValue(0, row).ToString());
+		if (parts.size() == 2) {
+			targets.push_back({parts[0], parts[1], string()});
+		}
+	}
+	return targets;
+}
+
+void PolicyStore::CatalogSetSourceCacheReset(const string &database, const string &level, const string &sql) {
+	RequireCatalog(catalog, "acl_set_source_cache_reset");
+	auto upper = StringUtil::Upper(level);
+	if (upper != "TABLE" && upper != "SCHEMA" && upper != "SOURCE") {
+		throw BinderException("acl admin: a cache reset's level is TABLE, SCHEMA or SOURCE, not \"%s\"", level);
+	}
+	auto text = sql;
+	StringUtil::Trim(text);
+	catalog->WriteWithReads([&](const ReadFn &, vector<string> &statements) {
+		auto where = " WHERE " + KeyEqSql("\"database\"", Lit(database)) + " AND \"level\" = " + Lit(upper);
+		statements.push_back("DELETE FROM " + catalog->Tbl("source_cache_reset") + where);
+		statements.push_back("INSERT INTO " + catalog->Tbl("source_cache_reset") +
+		                     " (\"database\", \"level\", \"sql\") VALUES (" + Lit(database) + ", " + Lit(upper) + ", " +
+		                     Lit(text.empty() ? string("NONE") : text) + ")");
+	});
+}
+
+void PolicyStore::CatalogDropSourceCacheReset(const string &database, const string &level) {
+	RequireCatalog(catalog, "acl_drop_source_cache_reset");
+	catalog->WriteWithReads([&](const ReadFn &, vector<string> &statements) {
+		auto where = " WHERE " + KeyEqSql("\"database\"", Lit(database));
+		if (!level.empty()) {
+			where += " AND \"level\" = " + Lit(StringUtil::Upper(level));
+		}
+		statements.push_back("DELETE FROM " + catalog->Tbl("source_cache_reset") + where);
+	});
+}
+
 vector<string> PolicyStore::CatalogSourceDatabases(optional_ptr<const Principal> principal, const string &vcat) {
 	vector<string> databases;
 	if (!catalog) {

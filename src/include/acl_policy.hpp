@@ -1139,6 +1139,19 @@ struct PolicyStore {
 	//! spec 213: delete policy_changes rows more than `keep` versions behind the current one (the platform's call with
 	//! acl_policy_changes_kept = 0, or any time); answers how many went
 	int64_t PrunePolicyChanges(int64_t keep);
+	//! spec 214: an attached physical catalog's metadata changed - a 'source' row for every other node (`own`: this
+	//! node's DDL, which its extension reset already). `schema` '' = the whole source, `table` '' = the schema
+	void NoteSourceChanged(const string &database, const string &schema, const string &table, bool own);
+	//! spec 214: what `name` (a virtual catalog, a schema of one, an object) stands on physically - the rows a
+	//! refresh_source writes; a principal's only what it may read (`select`)
+	struct SourceTarget {
+		string database, schema, table;
+	};
+	vector<SourceTarget> SourceTargets(optional_ptr<const Principal> principal, const string &name);
+	void NoteSourceTargets(const vector<SourceTarget> &targets, bool own);
+	//! spec 214: a physical catalog's own reset script at a level ('TABLE' | 'SCHEMA' | 'SOURCE'; '' sql = 'NONE')
+	void CatalogSetSourceCacheReset(const string &database, const string &level, const string &sql);
+	void CatalogDropSourceCacheReset(const string &database, const string &level);
 	//! spec 176: the group whose source set this node attaches only ('' = every source)
 	string PartialSourcesGroup();
 	//! spec 177: the aliases this node attaches on demand (none without the trait)
@@ -1333,6 +1346,8 @@ struct PolicyStore {
 	//! predicate), counted `acl.policy.role_union_widens{capability}` at every resolution that computes it
 	void AuditRoleUnionWidens(const string &object, const string &capability, const vector<UnionWidening> &pairs);
 	//! spec 205 step 4e: `count` keys of `kind` loaded from the policy store into the caches (`acl.policy.cache_loads`)
+	//! spec 214: a source cache reset ran (acl.source.cache_resets)
+	void CountSourceReset(const string &database, const string &level, const string &outcome);
 	void CountCacheLoad(const char *kind, int64_t count);
 	int64_t PolicyStalenessSeconds();
 	vector<std::pair<string, int64_t>> JwksAges();

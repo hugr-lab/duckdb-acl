@@ -162,3 +162,59 @@ true
 
 statement ok
 SET GLOBAL acl_version_check_interval = 1000;
+
+# --- spec 214: another node's DDL in a source, as this node applies its 'source' row: mssql's default reset ---------
+# (two more attachments of the same database: src2 stands for the node that ran the DDL, src for this one - its
+# metadata cache never expires on its own, mssql_catalog_cache_ttl being 0)
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
+statement ok
+ATTACH '${ACL_MSSQL_DSN}' AS src (TYPE mssql);
+
+statement ok
+ATTACH '${ACL_MSSQL_DSN}' AS src2 (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('src2', 'IF OBJECT_ID(''dbo.t214'') IS NOT NULL DROP TABLE dbo.t214');
+
+query I
+SELECT count(*) > 0 FROM duckdb_tables() WHERE database_name = 'src';
+----
+true
+
+statement ok
+SELECT mssql_exec('src2', 'CREATE TABLE dbo.t214 (i INT)');
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'src' AND table_name = 't214';
+----
+0
+
+statement ok
+INSERT INTO ms.acl.policy_changes SELECT CAST("value" AS BIGINT) + 1, 'source', 'src', 'dbo.t214' FROM ms.acl.meta WHERE "key" = 'policy_version';
+
+statement ok
+UPDATE ms.acl.meta SET "value" = CAST(CAST("value" AS BIGINT) + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "r213" SELECT id FROM c213.t;
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'src' AND table_name = 't214';
+----
+1
+
+query I
+SELECT count(*) FROM src.dbo.t214;
+----
+0
+
+statement ok
+SELECT mssql_exec('src2', 'DROP TABLE dbo.t214');
+
+statement ok
+SET GLOBAL acl_version_check_interval = 1000;

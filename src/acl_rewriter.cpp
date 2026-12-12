@@ -442,6 +442,15 @@ public:
 			}
 			auto &explain = stmt.Cast<ExplainStatement>();
 			RewriteStatement(*explain.stmt);
+			// spec 214: an EXPLAIN runs no DDL, so no source changed - its 'source' row goes
+			follow_ups.erase(
+			    std::remove_if(follow_ups.begin(), follow_ups.end(),
+			                   [](const unique_ptr<SQLStatement> &follow_up) {
+				                   return follow_up->type == StatementType::PRAGMA_STATEMENT &&
+				                          follow_up->Cast<PragmaStatement>().info->name.GetIdentifierName() ==
+				                              "acl_source_changed";
+			                   }),
+			    follow_ups.end());
 			if (!follow_ups.empty()) {
 				// spec 151: a statement with a record writes the virtual catalog - the record would run in the
 				// EXPLAIN's place, or beside a plan that made nothing
@@ -1108,6 +1117,23 @@ private:
 			    AclRecord("acl_register_created", {Value(target.vcat), Value(target.vname), Value(phys),
 			                                       Value(target.origin), Value(AuthorOf(principal))}));
 		}
+		NoteSourceDdl(target.phys_schema, name.GetIdentifierName()); // spec 214
+	}
+
+	//! spec 214: a physical DDL's 'source' row, after the statement - every other node resets the attached catalog's
+	//! cache for the table (this node's extension reset as the DDL passed). `phys_schema` is the home's physical key
+	void NoteSourceDdl(const string &phys_schema, const string &table, const string &other_table = string()) {
+		NamePath path;
+		string error;
+		if (!NamePath::TryFromKey(phys_schema, path, error) || path.Size() == 0 || path.Size() > 2) {
+			return;
+		}
+		auto parts = path.Parts();
+		vector<Value> arguments {Value(parts[0]), Value(parts.size() == 2 ? parts[1] : string("main")), Value(table)};
+		if (!other_table.empty()) {
+			arguments.emplace_back(other_table); // a rename: both names, one version
+		}
+		follow_ups.push_back(AclRecord("acl_source_changed", arguments));
 	}
 
 	//! spec 114: a name as the session reads it. With no USE in force, as written. Otherwise a short name
@@ -1669,6 +1695,7 @@ private:
 			follow_ups.push_back(
 			    AclRecord("acl_drop_relation", {Value(target.vcat), Value(target.vname), Value("skip")}));
 		}
+		NoteSourceDdl(target.phys_schema, name.GetIdentifierName()); // spec 214
 	}
 
 	//! spec 113: `ALTER TABLE|VIEW <name> RENAME TO <new>` inside a granted schema - how dbt swaps a
@@ -1752,6 +1779,7 @@ private:
 		info.SetQualifiedName(ParsePhysName(NamePath::ChildKey(from.phys_schema, name.GetIdentifierName())));
 		follow_ups.push_back(
 		    AclRecord("acl_rename_relation", {Value(from.vcat), Value(from.vname), Value(to.vname), Value(new_phys)}));
+		NoteSourceDdl(from.phys_schema, name.GetIdentifierName(), new_name.GetIdentifierName()); // spec 214: both names
 	}
 
 	//===------------------------------------------------------------------===//
@@ -5426,6 +5454,10 @@ private:
 				expr = AttachLazySourcesNow(function, expr->GetAlias());
 				return;
 			}
+			if (StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "refresh_source")) {
+				expr = RefreshSourceNow(function, expr->GetAlias());
+				return;
+			}
 			if (client_text && function.GetArguments().empty() &&
 			    StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "current_query")) {
 				// spec 200 stage 4b: the statement as the client wrote it - never the prefix in front of it (a token,
@@ -5975,6 +6007,26 @@ public:
 		}
 		auto answer = ConstantExpression::FromValue(Value(to_string(attached) + " lazy source(s) attached"));
 		answer->SetAlias(alias.GetIdentifierName().empty() ? Identifier("attach_lazy_sources") : std::move(alias));
+		return std::move(answer);
+	}
+
+	//! spec 214: refresh_source('<catalog>[.<schema>[.<table>]]') under a principal - what the name stands on
+	//! physically, only what it may read, gets a 'source' row: every node resets that cache, this one too. The answer
+	//! counts them, never names one
+	unique_ptr<ParsedExpression> RefreshSourceNow(FunctionExpression &function, Identifier alias) {
+		auto &arguments = function.GetArguments();
+		if (arguments.size() != 1 || arguments[0].HasName() ||
+		    arguments[0].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+			Deny(Reason::FUNCTION_DENIED, "refresh_source takes one name, written as a constant");
+		}
+		auto value = arguments[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+		if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
+			Deny(Reason::FUNCTION_DENIED, "refresh_source takes one name, written as a constant");
+		}
+		auto targets = store.SourceTargets(&principal, value.ToString());
+		store.NoteSourceTargets(targets, false);
+		auto answer = ConstantExpression::FromValue(Value(to_string(targets.size()) + " source(s) refreshed"));
+		answer->SetAlias(alias.GetIdentifierName().empty() ? Identifier("refresh_source") : std::move(alias));
 		return std::move(answer);
 	}
 

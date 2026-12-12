@@ -1,7 +1,8 @@
 # Spec 214: a source's metadata cache, reset on every node - scripts bound to the attached physical catalog
 
-- **Status**: accepted (design only - the owner, 2026-12-12: "think it through, no code yet"; its questions decided the
-  same day). Built after spec 213's delivery (hugr-node 057 / hugr-platform 023, the ACL session's)
+- **Status**: implemented (the owner, 2026-12-13: "build 214 first"). The delivery is spec 213's: notices with hugr-node
+  057 / hugr-platform 023, the poll without. Not built: the `ALTER PHYSICAL CATALOG … CACHE RESET` grammar and the
+  `platform.source_cache_resets` view - the functions and platform functions write and the table shows the bindings
 - **Date**: 2026-12-12
 - **Author**: the owner's direction after spec 213, Claude
 
@@ -151,12 +152,33 @@ for a DDL acl saw. Without an orchestrator (several acl nodes on one store), the
   owner chose the physical catalog.
 - **Resetting on every node at every version:** this throws away the caches it exists to keep.
 
-## Testing (planned)
+## As built
 
-- **mssql, integration.** Two attachments of one SQL Server database stand in for two nodes: a principal's `CREATE
-  TABLE` through one, then a `source` row; the other sees the table and its columns after the apply, and not before
-  (with the TTL 0).
-- **PostgreSQL**, the same with the staleness check off and a `SOURCE` script.
-- **Placeholders.** A table name with a quote reaches the script as one literal.
-- **Folding.** 100 tables in one schema in one batch run one `SCHEMA` reset.
-- **The explicit command and its grant**, and the `policy` bundle's writers.
+- **The rows.** `policy_changes(version, 'source', database, '<schema>[.<table>]')`, with the key built by NamePath.
+  - A rename writes both names in one record (`acl_source_changed(database, schema, table, table)`), so one version.
+  - Under EXPLAIN the record is dropped: an EXPLAIN runs no DDL.
+- **The node's own.** The writer notes its version in `own_source_versions` before the commit. No apply of it, on any
+  thread of this node, runs a script for what the DDL's passage reset already.
+- **Lost rows.** Every prune - a writer's, and `acl_prune_policy_changes` - moves `meta.changes_pruned` in its own
+  commit. A node whose adopted version is behind it resets every attached source and flushes.
+- **When it runs.** The rows run even when the batch is not targeted (a grant in the same batch). They run after the
+  backend's lock, through `RunSourceResets`.
+- **The catalogs attached now** are read from `duckdb_databases()`, never the store's own database.
+
+## Testing
+
+- **`acl_source_cache_reset.test`**, with scripts that write a row so a run is seen:
+  - a principal's `CREATE` / `RENAME` (one version, both names) / `DROP` under a live alias writes the rows, and its
+    own node runs nothing;
+  - another node's row runs the `TABLE` script with the names as literals (`it's`);
+  - a catalog not attached runs nothing;
+  - 40 tables in one batch run one `SCHEMA` reset;
+  - `acl_refresh_source` runs on its own node too;
+  - the principal's `refresh_source` is refused until granted by name; then a schema alias gives `SCHEMA`, an object
+    gives `TABLE`, and an ungranted catalog gives 0;
+  - a node behind the prune watermark resets every source;
+  - the binding writers.
+- **Integration `acl_catalog_sqlserver.test`.** Two more attachments of the SQL Server database: a table made through
+  one is missing from the other (TTL 0) until a `source` row for it applies - then it is listed and read (the mssql
+  default, `mssql_invalidate_cache`).
+- Spec 213's tests now see the source rows: dbt's swap makes six source-only versions, and the hook is told for each.

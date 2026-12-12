@@ -445,6 +445,11 @@ struct CatalogBackend {
 	//! spec 213 D: the newest version the platform told of (PolicyNotice), under `lock`; with acl_policy_notices the
 	//! store is read only while it is past the adopted version
 	int64_t notified = -1;
+	//! spec 214: versions whose 'source' rows this node's own DDL wrote - its extension reset as the DDL passed, so the
+	//! apply runs no script for them (under `lock`; pruned as versions are adopted)
+	std::set<int64_t> own_source_versions;
+	//! spec 214: a source reset ran (database, level, outcome 'ok' | 'failed' | 'skipped') - the store counts it
+	std::function<void(const string &database, const string &level, const string &outcome)> on_source_reset;
 	//! spec 213 C: see NameGeneration (under `lock`; a full flush - a new epoch - clears them)
 	std::unordered_map<string, uint64_t> name_generations;
 	uint64_t objects_generation = 0;
@@ -669,6 +674,10 @@ struct CatalogBackend {
 	struct PolicyChange {
 		string vcat;
 		string vname;
+		//! 'object' - an object of a virtual catalog, `vcat` / `vname`; spec 214's 'source' - an attached physical
+		//! catalog's metadata changed: `vcat` the database, `vname` the key of `schema[.table]` ('' = the whole source)
+		string kind = "object";
+		int64_t version = -1; //! the version that wrote it (ReadChanges)
 	};
 	//! spec 154: the same, `after_writes` reading the transaction once the writes ran (what they did, for an undo);
 	//! answers the policy version it committed. `changes` (spec 213 C): what the version changed, read once the body
@@ -704,6 +713,15 @@ struct CatalogBackend {
 	//! spec 213: delete the log's rows older than the current version less `keep` (acl_prune_policy_changes); answers
 	//! how many went. No bump: the policy is untouched
 	int64_t PruneChanges(int64_t keep);
+	//! spec 214: the highest version whose log rows may have been pruned (meta `changes_pruned`; -1 unreadable)
+	int64_t PrunedThrough();
+	//! spec 214: write 'source' rows in a policy write of their own (a version the other nodes apply); `own` - this
+	//! node's own DDL wrote them, so its extension reset already and it runs no script for them. Answers the version
+	int64_t WriteSourceChanges(const vector<PolicyChange> &changes, bool own);
+	//! spec 214: run the bound reset scripts for 'source' rows (folded: 32 tables of a schema -> the schema, 8 schemas
+	//! of a source -> the source), only for catalogs attached now; `every_source` resets every attached catalog's
+	//! whole source (rows were lost to pruning). Never throws: a failure is counted and audited
+	void RunSourceResets(const vector<PolicyChange> &rows, bool every_source);
 
 	//! Run admin write statements + the policy_version bump in one transaction
 	void Write(const vector<string> &statements);

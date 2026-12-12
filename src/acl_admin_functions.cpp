@@ -1745,6 +1745,108 @@ void AttachLazySourcesFunc(DataChunk &args, ExpressionState &state, Vector &resu
 	}
 }
 
+//! spec 214: the source rows a client's transaction made, written at its COMMIT - a row written before the DDL
+//! committed in the source would send the other nodes to reload what they cannot see yet; a ROLLBACK drops them
+struct SourceChangesAtCommit : ClientContextState {
+	weak_ptr<PolicyStore> store;
+	vector<PolicyStore::SourceTarget> targets;
+
+	explicit SourceChangesAtCommit(weak_ptr<PolicyStore> store_p) : store(std::move(store_p)) {
+	}
+	void TransactionCommit(MetaTransaction &, ClientContext &) override {
+		auto locked = store.lock();
+		auto pending = std::move(targets);
+		targets.clear();
+		if (!locked || pending.empty()) {
+			return;
+		}
+		try {
+			locked->NoteSourceTargets(pending, true);
+		} catch (...) {
+			// the DDL stands; the other nodes see it at their source's TTL, or by refresh_source
+		}
+	}
+	void TransactionRollback(MetaTransaction &, ClientContext &, optional_ptr<ErrorData>) override {
+		targets.clear();
+	}
+};
+
+//! spec 214: acl_source_changed(database, schema, table) - the record a principal's physical DDL writes after it: a
+//! 'source' row, so every other node resets that attached catalog's cache for the table (this node's extension did as
+//! the DDL passed). In a client's transaction at its COMMIT; after an autocommit, now
+void AclSourceChangedFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	for (idx_t row = 0; row < args.size(); row++) {
+		// database, schema, then the tables (a rename names two) - one version for all of them
+		vector<PolicyStore::SourceTarget> targets;
+		auto database = RequiredArg(args, 0, row, "acl_source_changed", "database");
+		auto schema = args.ColumnCount() > 1 ? OptionalArg(args, 1, row, "") : string();
+		for (idx_t column = 2; column < args.ColumnCount(); column++) {
+			targets.push_back({database, schema, OptionalArg(args, column, row, "")});
+		}
+		if (targets.empty()) {
+			targets.push_back({database, schema, string()});
+		}
+		if (context.transaction.HasActiveTransaction() && !context.transaction.IsAutoCommit()) {
+			auto later = context.registered_state->GetOrCreate<SourceChangesAtCommit>(
+			    "acl_source_changes_at_commit", weak_ptr<PolicyStore>(SharedStoreOf(state)));
+			later->targets.insert(later->targets.end(), targets.begin(), targets.end());
+			continue;
+		}
+		StoreOf(state).NoteSourceTargets(targets, true);
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+
+//! spec 214: acl_refresh_source(database[, schema[, table]]) - a change outside acl (an ETL tool, a migration, an ACL
+//! NATIVE DDL): every node resets the attached catalog's cache, this one too. The orchestrator's and the operator's
+void AclRefreshSourceFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto database = RequiredArg(args, 0, row, "acl_refresh_source", "database");
+		auto schema = args.ColumnCount() > 1 ? OptionalArg(args, 1, row, "") : string();
+		auto table = args.ColumnCount() > 2 ? OptionalArg(args, 2, row, "") : string();
+		if (schema.empty() && !table.empty()) {
+			throw BinderException("acl_refresh_source: a table is named with its schema");
+		}
+		StoreOf(state).NoteSourceChanged(database, schema, table, false);
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+
+//! spec 214: refresh_source('<catalog>[.<schema>[.<table>]]') - the same by a virtual name: what it stands on
+//! physically. A function granted by name (the node category); a principal's call is answered by the rewrite
+void RefreshSourceFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &store = StoreOf(state);
+	vector<Value> answers;
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto targets = store.SourceTargets(nullptr, RequiredArg(args, 0, row, "refresh_source", "name"));
+		store.NoteSourceTargets(targets, false);
+		answers.push_back(Value(std::to_string(targets.size()) + " source(s) refreshed"));
+	}
+	for (idx_t row = 0; row < args.size(); row++) {
+		result.SetValue(row, answers[row]);
+	}
+}
+
+//! spec 214: acl_set_source_cache_reset(database, level, sql) / acl_drop_source_cache_reset(database[, level]) - a
+//! physical catalog's own reset script, in place of its extension type's default ('' = NONE: nothing at that level)
+void AclSetSourceCacheResetFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		StoreOf(state).CatalogSetSourceCacheReset(RequiredArg(args, 0, row, "acl_set_source_cache_reset", "database"),
+		                                          RequiredArg(args, 1, row, "acl_set_source_cache_reset", "level"),
+		                                          OptionalArg(args, 2, row, ""));
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+
+void AclDropSourceCacheResetFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		StoreOf(state).CatalogDropSourceCacheReset(RequiredArg(args, 0, row, "acl_drop_source_cache_reset", "database"),
+		                                           args.ColumnCount() > 1 ? OptionalArg(args, 1, row, "") : string());
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+
 //===--------------------------------------------------------------------===//
 // DROP of virtual-catalog elements (spec 010): cleanup, not access control - REVOKE takes access
 // away, ADD overwrites definitions; these remove what was created so nothing dangles.
@@ -2485,6 +2587,9 @@ void RenameRelationRecord(ClientContext &context, const FunctionParameters &para
 void DropRelationRecord(ClientContext &context, const FunctionParameters &parameters) {
 	RunRecord(context, parameters, "acl_drop_relation", nullptr);
 }
+void SourceChangedRecord(ClientContext &context, const FunctionParameters &parameters) {
+	RunRecord(context, parameters, "acl_source_changed", nullptr);
+}
 void SessionUseRecord(ClientContext &context, const FunctionParameters &parameters) {
 	RunRecord(context, parameters, "acl_session_use", "USE: the session is no longer open - nothing was recorded");
 }
@@ -2493,6 +2598,7 @@ const std::pair<const char *, pragma_function_t> RECORD_PRAGMAS[] = {
     {"acl_register_created", RegisterCreatedRecord}, {"acl_register_existing", RegisterExistingRecord},
     {"acl_register_view", RegisterViewRecord},       {"acl_rename_relation", RenameRelationRecord},
     {"acl_drop_relation", DropRelationRecord},       {"acl_session_use", SessionUseRecord},
+    {"acl_source_changed", SourceChangedRecord}, // spec 214
 };
 
 //! acl_session_view_as(role) (spec 120.3): the session the statement runs under (its AclConnection - the caller's
@@ -2776,6 +2882,41 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 		ScalarFunction function(Identifier("attach_lazy_sources"), {v}, LogicalType::VARCHAR, AttachLazySourcesFunc);
 		MarkAclScalar(function, store);
 		loader.RegisterFunction(function);
+	}
+	{
+		// spec 214: a source's metadata cache reset on every node - the DDL's record, the commands, the bindings
+		ScalarFunctionSet changed((Identifier("acl_source_changed")));
+		for (auto &arguments : {vector<LogicalType> {v}, vector<LogicalType> {v, v}, vector<LogicalType> {v, v, v},
+		                        vector<LogicalType> {v, v, v, v}}) {
+			ScalarFunction function(Identifier("acl_source_changed"), arguments, LogicalType::BOOLEAN,
+			                        AclSourceChangedFunc);
+			MarkAclScalar(function, store);
+			changed.AddFunction(function);
+		}
+		loader.RegisterFunction(changed);
+		ScalarFunctionSet refresh((Identifier("acl_refresh_source")));
+		for (auto &arguments : {vector<LogicalType> {v}, vector<LogicalType> {v, v}, vector<LogicalType> {v, v, v}}) {
+			ScalarFunction function(Identifier("acl_refresh_source"), arguments, LogicalType::BOOLEAN,
+			                        AclRefreshSourceFunc);
+			MarkAclScalar(function, store);
+			refresh.AddFunction(function);
+		}
+		loader.RegisterFunction(refresh);
+		ScalarFunction by_name(Identifier("refresh_source"), {v}, LogicalType::VARCHAR, RefreshSourceFunc);
+		MarkAclScalar(by_name, store);
+		loader.RegisterFunction(by_name);
+		ScalarFunction set_reset(Identifier("acl_set_source_cache_reset"), {v, v, v}, LogicalType::BOOLEAN,
+		                         AclSetSourceCacheResetFunc);
+		MarkAclScalar(set_reset, store);
+		loader.RegisterFunction(set_reset);
+		ScalarFunctionSet drop_reset((Identifier("acl_drop_source_cache_reset")));
+		for (auto &arguments : {vector<LogicalType> {v}, vector<LogicalType> {v, v}}) {
+			ScalarFunction function(Identifier("acl_drop_source_cache_reset"), arguments, LogicalType::BOOLEAN,
+			                        AclDropSourceCacheResetFunc);
+			MarkAclScalar(function, store);
+			drop_reset.AddFunction(function);
+		}
+		loader.RegisterFunction(drop_reset);
 	}
 	// original stubs / compatibility wrappers
 	register_admin("acl_grant_table", {v, v, v, v, v, v}, AclGrantTableFunc);

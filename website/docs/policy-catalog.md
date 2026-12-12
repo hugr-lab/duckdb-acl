@@ -409,3 +409,35 @@ there and a dropped one still listed.
 Set them where the nodes' settings are set: on the hugr platform, by the resource group's script or profile, so every
 node of a group has the same. For example, the group's session script `SET GLOBAL pg_staleness_query_enabled = true`,
 or `CLUSTER SET mssql_catalog_cache_ttl = 60 IN GROUP g`.
+
+**acl resets them on the other nodes** (spec 214), so a TTL is only the safety net:
+
+- **After a principal's DDL.** A principal's `CREATE TABLE`, `DROP TABLE` or `ALTER TABLE … RENAME` in a source (dbt's
+  models under a live alias) writes a `source` row to the policy's change log, at the client's `COMMIT` when inside a
+  transaction. Every other node that applies that version resets the attached catalog's cache for the table. The node
+  the DDL ran on skips it: its extension reset as the DDL passed.
+- **After a change outside acl** (an ETL tool, a migration, an `ACL NATIVE` DDL), refresh the source yourself. Every
+  node resets it, this one too:
+  - `SELECT acl_refresh_source('<database>'[, '<schema>'[, '<table>']])` on a node;
+  - `platform.refresh_source(…)` for the `cluster` bundle (the orchestrator);
+  - for a principal, `SELECT refresh_source('<catalog>[.<schema>[.<table>]]')` by its virtual name, once it is
+    granted the function by name (`ACL ADMIN GRANT FUNCTION refresh_source TO ROLE etl`). It refreshes what the name
+    stands on and what the principal may read, and answers how many sources, never which.
+- **What runs.** Each level (`TABLE`, `SCHEMA`, `SOURCE`) has an SQL script per attached physical catalog. The
+  defaults come from the catalog's extension:
+  - mssql: `mssql_invalidate_cache(…)` at each level;
+  - PostgreSQL: the source level only, `postgres_clear_cache()`; its tables and schemas are the staleness check's;
+  - MySQL: `mysql_clear_cache()`;
+  - the others: nothing.
+
+  A catalog's own script replaces a default: `SELECT acl_set_source_cache_reset('<database>', 'TABLE' | 'SCHEMA' |
+  'SOURCE', '<sql>')` (`''` = nothing at that level), `acl_drop_source_cache_reset('<database>'[, '<level>'])`. The
+  `policy` bundle's own: a script runs as the node. `${database}`, `${schema}` and `${table}` in it are replaced by
+  SQL string literals.
+- **Only an attached catalog is reset.** A lazy source not yet woken, one outside the node's group's source set, or
+  one the node does not attach has no cache to reset. Many tables of one schema in one batch become one reset of the
+  schema, many schemas one reset of the source.
+- **A node too far behind** - past the change log's pruning (`acl_policy_changes_kept`) - cannot know what changed, so
+  it resets every attached source.
+- **A failed script** counts in `acl.source.cache_resets{database, level, outcome}` and is audited by its class, and
+  never fails a statement.
