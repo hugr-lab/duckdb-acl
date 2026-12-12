@@ -215,7 +215,10 @@ int64_t CatalogBackend::WriteWithReads(
 			log("INSERT INTO " + Tbl("policy_changes") + " (\"version\", \"kind\", \"vcat\", \"name\") VALUES (" +
 			    std::to_string(version) + ", 'object', " + Lit(change.vcat) + ", " + Lit(change.vname) + ")");
 		}
-		log("DELETE FROM " + Tbl("policy_changes") + " WHERE \"version\" <= " + std::to_string(version - 1024));
+		auto kept = SettingInt64("acl_policy_changes_kept", 1024);
+		if (kept > 0) { // 0: the platform prunes (acl_prune_policy_changes)
+			log("DELETE FROM " + Tbl("policy_changes") + " WHERE \"version\" <= " + std::to_string(version - kept));
+		}
 	}
 	if (before_commit) {
 		try {
@@ -448,6 +451,30 @@ void CatalogBackend::Notice(int64_t version_told) {
 uint64_t CatalogBackend::ObjectsGeneration() {
 	lock_guard<mutex> guard(lock);
 	return objects_generation;
+}
+
+int64_t CatalogBackend::PruneChanges(int64_t keep) {
+	// spec 213: the log's rows older than the current version less `keep` - never the policy, never the version (no
+	// node drops a cache for it). A row more than 1000 versions behind is read by nobody: a node that far behind takes
+	// the full flush
+	if (function_mode) {
+		throw BinderException("acl catalog: the function-driver policy source keeps no change log");
+	}
+	if (keep < 0) {
+		throw BinderException("acl_prune_policy_changes: keep is a number of versions, 0 or more");
+	}
+	std::lock_guard<std::recursive_mutex> serial(write_lock); // spec 198: one write at a time on this node
+	auto instance = Db();
+	Connection con(*instance);
+	RequireWritableSchema(con); // a node inside the window serves and never writes (spec 094)
+	auto result = con.Query("DELETE FROM " + Tbl("policy_changes") +
+	                        " WHERE \"version\" <= (SELECT CAST(\"value\" AS BIGINT) FROM " + Tbl("meta") +
+	                        " WHERE \"key\" = 'policy_version') - " + std::to_string(keep));
+	if (result->HasError()) {
+		StoreFailed("write failed: ", result->GetErrorObject());
+	}
+	ResultRows rows(*result);
+	return rows.Count() == 1 && !rows.GetValue(0, 0).IsNull() ? rows.GetValue(0, 0).GetValue<int64_t>() : 0;
 }
 
 bool CatalogBackend::ReadChanges(int64_t from, int64_t to, vector<PolicyChange> &out) {
@@ -3352,6 +3379,13 @@ int64_t PolicyStore::MaxSessions() {
 		return catalog->SettingInt64("acl_max_sessions", 1000); // the registered default (spec 044)
 	}
 	return 1000;
+}
+
+int64_t PolicyStore::PrunePolicyChanges(int64_t keep) {
+	if (!catalog) {
+		throw BinderException("acl_prune_policy_changes requires a policy catalog - run acl_use_db() first");
+	}
+	return catalog->PruneChanges(keep);
 }
 
 void PolicyStore::PolicyNotice(int64_t version) {

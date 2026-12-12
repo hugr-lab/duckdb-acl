@@ -16,8 +16,17 @@ without a policy source ([authentication.md](authentication.md)).
 
 ## Choosing the catalog database
 
-Any database duckdb can ATTACH will do - a duckdb file, PostgreSQL through `postgres_scanner`, SQL
-Server through the mssql scanner (spec 033), DuckLake. The extension speaks **standard duckdb dialect
+The supported catalog databases are:
+
+| database | how | notes |
+| --- | --- | --- |
+| PostgreSQL | `postgres_scanner`, `ATTACH '…' AS store (TYPE postgres)` | several nodes; tested in CI (integration) |
+| SQL Server | the mssql scanner (spec 033), `ATTACH '…' AS store (TYPE mssql)` | several nodes; tested by the integration scenarios |
+| SQLite | the sqlite extension, `ATTACH 'policy.db' AS store (TYPE sqlite)` | its one schema: `acl_use_db('store', 'main', true)` - SQLite creates no schema |
+| a duckdb file | `ATTACH 'policy.duckdb' AS store` | one node: a duckdb file has one writer process |
+
+DuckLake cannot hold the policy: it has no `PRIMARY KEY`, so `acl_use_db(…, true)` stops at the first table. MySQL
+is not a supported catalog database. The extension speaks **standard duckdb dialect
 only** and never depends on the source: reads run on short-lived connections on the same instance,
 with literal predicates the scanners push down; writes run as `BEGIN; ...; UPDATE meta; COMMIT` on a
 short-lived connection, with portable `DELETE`+`INSERT` upserts.
@@ -367,3 +376,35 @@ Nodes are identical and share nothing but the catalog:
   to a node attached to the primary.
 - Two nodes writing at once are ordered by nothing beyond the database's own isolation: each write is one
   transaction ending in the version bump.
+
+### The change log's size
+
+`policy_changes` (spec 213) holds what each version changed. A node reads it only for the versions it has not
+adopted, at most 1000 behind: a node further behind clears everything instead. So rows older than that are never
+read.
+
+- `acl_policy_changes_kept` (GLOBAL, default `1024`): a policy write deletes the rows more than that many versions
+  behind its own, in its own transaction.
+- `0`: the writer never deletes. Pruning is the platform's call, when it is ready or on a schedule:
+  `SELECT acl_prune_policy_changes([keep])` on a node, or `platform.prune_policy_changes([keep])` for a principal with
+  the `cluster` bundle (the orchestrator) or `passthrough`. It deletes the rows more than `keep` versions behind (default
+  `1000`) and answers how many went. It changes no version, so no node clears anything.
+
+### The attached sources' own metadata caches
+
+acl's caches follow the policy. The objects a policy names also live in the sources a node attaches, and each source
+extension keeps its own cache of that database's schemas, tables and columns. A DDL a node runs through the extension
+(a principal's `CREATE TABLE` under a live schema alias, dbt's models) updates that node's cache only. Every other node
+keeps its own cache of that source until it expires or is cleared, and until then a table made elsewhere is "not found"
+there and a dropped one still listed.
+
+| source extension | its cache | what to set |
+| --- | --- | --- |
+| mssql (SQL Server) | `mssql_catalog_cache_ttl` (GLOBAL, seconds) - default `0` means **never expires** (manual refresh only) | set a TTL on every node, e.g. `60`; or clear: `mssql_invalidate_cache('db'[, 'schema'[, 'table']])` marks one table, one schema or all stale, `mssql_refresh_cache('db')` reloads all now. `mssql_statistics_cache_ttl_seconds` bounds the row-count statistics |
+| postgres_scanner (PostgreSQL) | no TTL: kept until cleared | `CALL postgres_clear_cache()` clears every attached PostgreSQL database's cache (no finer clear); a node that must see another node's DDL needs it called - by the platform after a DDL, or on a schedule |
+| mysql_scanner (MySQL) | no TTL: kept until cleared | `CALL mysql_clear_cache()`, as PostgreSQL's |
+| sqlite (SQLite) | per transaction | nothing: the next transaction sees another process's tables |
+| ducklake (DuckLake) | per snapshot | nothing: each transaction reads the latest snapshot |
+
+A node of the hugr platform takes these settings from the cluster profile (`CLUSTER SET mssql_catalog_cache_ttl = 60`),
+so every node of a group has the same.

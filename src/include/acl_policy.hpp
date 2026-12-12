@@ -1136,6 +1136,9 @@ struct PolicyStore {
 	//! applies all of it at once - with acl_policy_notices at most once per acl_version_check_interval, the poll off.
 	//! A late, repeated or forged notice costs one check at most; -1 = "something changed", whatever the version
 	void PolicyNotice(int64_t version);
+	//! spec 213: delete policy_changes rows more than `keep` versions behind the current one (the platform's call with
+	//! acl_policy_changes_kept = 0, or any time); answers how many went
+	int64_t PrunePolicyChanges(int64_t keep);
 	//! spec 176: the group whose source set this node attaches only ('' = every source)
 	string PartialSourcesGroup();
 	//! spec 177: the aliases this node attaches on demand (none without the trait)

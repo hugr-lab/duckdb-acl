@@ -701,6 +701,9 @@ struct CatalogBackend {
 	//! spec 213 C: the log's rows of the versions in (from, to] - true when every one of them has rows and all are
 	//! objects' (into `out`); false for anything else, which a node answers with a full flush
 	bool ReadChanges(int64_t from, int64_t to, vector<PolicyChange> &out);
+	//! spec 213: delete the log's rows older than the current version less `keep` (acl_prune_policy_changes); answers
+	//! how many went. No bump: the policy is untouched
+	int64_t PruneChanges(int64_t keep);
 
 	//! Run admin write statements + the policy_version bump in one transaction
 	void Write(const vector<string> &statements);

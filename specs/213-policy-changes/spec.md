@@ -111,7 +111,12 @@ The rows:
   `schema_dropped` mark. A drop that also removes an object grant (`role_object_caps`) or a reference declares nothing
   (the full flush). Spec 154's undo declares nothing. The writer
   knows its own statements and declares; a statement's text is never read to find out.
-- **Pruning.** The writer deletes rows older than its version minus 1024 in the same transaction (step 6).
+- **Pruning** (the owner, 2026-12-12: a setting, 0 = manual, and a function the orchestrator calls).
+  `acl_policy_changes_kept` (GLOBAL, default 1024): the writer deletes the rows more than that many versions behind
+  its own, in the same transaction (step 6). `0`: the writer never deletes. `acl_prune_policy_changes([keep])` deletes
+  the rows more than `keep` versions behind the current one (default 1000: a node further behind takes the full flush
+  and reads none of them), answers the count, and bumps nothing. The platform calls it, when ready or on a schedule;
+  `platform.prune_policy_changes([keep])` is the `cluster` bundle's (`INFRASTRUCTURE`) or passthrough.
 
 **Generations instead of one epoch.** The epoch stays, as the full flush. Beside it:
 
@@ -202,6 +207,28 @@ acl gives the contract and keeps no transport.
 - **hugr-node and hugr-platform, specs of their own:** the delivery. A node reports `policy_written` to the
   orchestrator; the orchestrator tells the platform's nodes; each node calls `PolicyNotice`. hugr-node sets
   `acl_policy_notices` (no poll) and the batching interval.
+
+## The stores and the sources (documentation)
+
+- **The catalog databases** where the log runs (the owner, 2026-12-12: PostgreSQL, SQL Server, SQLite; MySQL not
+  needed):
+  - PostgreSQL and SQL Server have integration scenarios (`acl_catalog_postgres.test`, `acl_catalog_sqlserver.test`,
+    the log section included). PostgreSQL runs in CI; SQL Server was run locally, migrated from v29 to v31.
+  - SQLite was run by hand with duckdb's own v2.0.1 sqlite extension, in its one schema
+    (`acl_use_db('store', 'main', true)`).
+  - DuckLake cannot hold the policy: no PRIMARY KEY. policy-catalog.md said it could; it now lists the four databases
+    that work.
+- **The sources' own metadata caches.** A DDL through one node updates that node's source cache only; the others keep
+  theirs. policy-catalog.md documents, per extension, what bounds the cache and what clears it, read from the
+  extensions' sources:
+  - mssql: `mssql_catalog_cache_ttl`, default 0 = manual refresh only; `mssql_invalidate_cache(db[, schema[, table]])`,
+    `mssql_refresh_cache(db)`; `mssql_statistics_cache_ttl_seconds` for row counts.
+  - postgres_scanner: no TTL; `postgres_clear_cache()`, which clears every PostgreSQL attachment.
+  - mysql_scanner: no TTL; `mysql_clear_cache()`.
+  - sqlite: per transaction.
+  - ducklake: per snapshot.
+  Clearing them from the log (a source's object named in `policy_changes`) is a possible follow-up; the owner chose
+  TTLs and documentation for now.
 
 ## Stages
 

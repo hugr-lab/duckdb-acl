@@ -1424,6 +1424,23 @@ void AclMigrateCatalogFunc(DataChunk &args, ExpressionState &state, Vector &resu
 	}
 }
 
+//! spec 213: acl_prune_policy_changes([keep]) - the change log's rows more than `keep` versions behind the current one
+//! go (default 1000: a node further behind than that takes the full flush and reads none of them). Nothing else
+//! changes: no version, no node drops a cache. The platform calls it when acl_policy_changes_kept is 0
+void AclPrunePolicyChangesFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		int64_t keep = 1000;
+		if (args.ColumnCount() > 0) {
+			auto value = args.data[0].GetValue(row);
+			if (value.IsNull()) {
+				throw BinderException("acl_prune_policy_changes: keep is a number of versions, not NULL");
+			}
+			keep = value.GetValue<int64_t>();
+		}
+		result.SetValue(row, Value::BIGINT(StoreOf(state).PrunePolicyChanges(keep)));
+	}
+}
+
 //! spec 094: acl_catalog_schema() - this build's schema version and window, the catalog's, and the mode
 void AclCatalogSchemaFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.Reference(StoreOf(state).CatalogSchemaState(), count_t(args.size()));
@@ -2796,6 +2813,14 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	// the quack door's own four (serve/stop and quack's two callbacks) are registered by
 	// src/quack_embed/acl_quack_door.cpp, beside the server they drive
 	{
+		ScalarFunctionSet prune((Identifier("acl_prune_policy_changes")));
+		for (auto &arguments : {vector<LogicalType> {}, vector<LogicalType> {LogicalType::BIGINT}}) {
+			ScalarFunction function(Identifier("acl_prune_policy_changes"), arguments, LogicalType::BIGINT,
+			                        AclPrunePolicyChangesFunc);
+			MarkAclScalar(function, store);
+			prune.AddFunction(function);
+		}
+		loader.RegisterFunction(prune);
 		ScalarFunctionSet migrate((Identifier("acl_migrate_catalog")));
 		for (auto &arguments : {vector<LogicalType> {v}, vector<LogicalType> {v, v}}) {
 			ScalarFunction function(Identifier("acl_migrate_catalog"), arguments, LogicalType::VARCHAR,

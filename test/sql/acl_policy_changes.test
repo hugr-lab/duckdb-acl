@@ -252,3 +252,103 @@ query II
 SELECT stored_version() = getvariable('before'), count(*) FROM store.acl.relations WHERE vname = 'marts.never';
 ----
 true	0
+
+# --- the log's size: acl_policy_changes_kept, and acl_prune_policy_changes - the platform's when it is 0 -------------
+
+statement ok
+DELETE FROM store.acl.policy_changes;
+
+statement ok
+SET GLOBAL acl_policy_changes_kept = 2;
+
+statement ok
+ACL ROLE "etl" CREATE VIEW c.marts.k1 AS SELECT 1 AS i;
+
+statement ok
+ACL ROLE "etl" CREATE VIEW c.marts.k2 AS SELECT 1 AS i;
+
+statement ok
+ACL ROLE "etl" CREATE VIEW c.marts.k3 AS SELECT 1 AS i;
+
+statement ok
+ACL ROLE "etl" CREATE VIEW c.marts.k4 AS SELECT 1 AS i;
+
+# a write keeps the rows of the last two versions behind its own: its own and the one before
+query I
+SELECT list(name ORDER BY version) FROM store.acl.policy_changes;
+----
+[marts.k3, marts.k4]
+
+# 0: the writer never prunes
+statement ok
+SET GLOBAL acl_policy_changes_kept = 0;
+
+statement ok
+ACL ROLE "etl" CREATE VIEW c.marts.k5 AS SELECT 1 AS i;
+
+statement ok
+ACL ROLE "etl" CREATE VIEW c.marts.k6 AS SELECT 1 AS i;
+
+query I
+SELECT count(*) FROM store.acl.policy_changes;
+----
+4
+
+# ... the platform prunes: the rows more than `keep` versions behind go, and nothing else - no version, no flush
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+SET VARIABLE loads = role_loads();
+
+query I
+SELECT acl_prune_policy_changes(1);
+----
+3
+
+query II
+SELECT list(name ORDER BY version), stored_version() = getvariable('before') FROM store.acl.policy_changes;
+----
+[marts.k6]	true
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query I
+SELECT role_loads() = getvariable('loads');
+----
+true
+
+# the default keeps 1000 versions: nothing more to prune here
+query I
+SELECT acl_prune_policy_changes();
+----
+0
+
+statement error
+SELECT acl_prune_policy_changes(-1);
+----
+keep is a number of versions
+
+# platform.prune_policy_changes: the cluster bundle's (the orchestrator's, on the platform - hugr-node's) or
+# passthrough, nobody else's
+statement ok
+ACL ADMIN CREATE ROLE ops;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE ops;
+
+# a management call answers (ok, message): the message is the count
+query TT
+ACL ROLE "ops" SELECT platform.prune_policy_changes(0);
+----
+true	1
+
+statement error
+ACL ROLE "etl" SELECT platform.prune_policy_changes(0);
+----
+
+statement ok
+SET GLOBAL acl_policy_changes_kept = 1024;

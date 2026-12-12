@@ -178,7 +178,10 @@ adopted without a new epoch (`reloaded`, reason `objects`); else the full flush 
 `acl_objects` (a "not found" too), `acl_object_chunk`, `acl_description` carry the name's generation; `acl_name_index`,
 `acl_listing_objects` the objects'; role chunks, rights, claims, known roles, session scripts, the function model stay.
 **D** `NodeTraits::policy_written(version)` after a commit (`on_written`; `Write` reads its version back), and
-`PolicyStore::PolicyNotice(version)` (notes `notified`; -1 = something changed). `acl_policy_notices` (GLOBAL, false):
+`PolicyStore::PolicyNotice(version)` (notes `notified`; -1 = something changed). The log's size:
+`acl_policy_changes_kept` (GLOBAL, 1024; 0 = the writer never prunes) and `acl_prune_policy_changes([keep])` →
+`CatalogBackend::PruneChanges` (rows more than `keep`, default 1000, behind the current version; no bump; under
+`write_lock`, `RequireWritableSchema`), `platform.prune_policy_changes` (`INFRASTRUCTURE`). `acl_policy_notices` (GLOBAL, false):
 no poll - `EnsureFresh` reads the store only while `notified` is past the adopted version, after this node's own write,
 or after `StoreMoved` (a chunk read past it), and at most once per `acl_version_check_interval` (the batch: every
 version told meanwhile applies at once); `Recheck` (a listing's "read now") does nothing under it. Tests `acl_policy_version_writes.test`, `acl_policy_changes.test`
