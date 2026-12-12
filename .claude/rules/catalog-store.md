@@ -164,9 +164,20 @@ reconciled at the end (`NoteDefinitionLineageIfChanged`: what a drop / rename an
 `write_lock` (recursive) for the whole transaction - an `acl_*` writer a statement runs on several threads conflicted on
 the version row after some calls committed. Test `acl_parallel_writes.test`.
 
-**Spec 213 — a policy version and what it changed** (stage 1 built: A and B; C - the change log in the write's
-transaction, per-name generations, the targeted apply on every node - and D - `NodeTraits::policy_written` /
-`PolicyStore::CheckPolicyNow`, the platform's delivery - to come): a `WriteWithReads` on `policy_version` whose body
-added no statement rolls back and answers the version as it stands - no bump, no `written` event, no node drops a cache
-(a principal's RENAME of an object no record names, dbt's swap under a live alias, wrote nothing and flushed every
-node). A listing never refuses on a moved version (listings.md). Test `acl_policy_version_writes.test`.
+**Spec 213 — a policy version and what it changed** (stages 1-2 built; stage 3 - hugr-node and the orchestrator
+deliver the notices - theirs): **A** a `WriteWithReads` on `policy_version` whose body added no statement rolls back and
+answers the version as it stands (no bump, no `written` event). **C** a writer that declares `CatalogBackend::PolicyChange`
+(`{vcat, vname}`; `WriteWithReads(…, after_writes, &changes)`, a body may fill it) writes them to `policy_changes`
+(schema v31, min_reader 30) in its own transaction after the bump, with the version it bumped to, pruning rows 1024
+behind; declared only by `CatalogRegisterView` / `CatalogRegisterCreated` / `CatalogRenameRelation` (old + new name) /
+`CatalogDropRelation` (unless a grant or reference row goes with it) - every other writer, `Write` and hugr-node's
+cluster writes declare nothing, and a version with no row is "anything". `EnsureFresh` reads the rows of (adopted,
+current] (`ReadChanges`, after the version: visible whatever the isolation); every version covered, all `object`,
+≤ 64 → `name_generations[NameLeaf(vname)]++` (folded leaf, across catalogs) + `objects_generation++`, the version
+adopted without a new epoch (`reloaded`, reason `objects`); else the full flush (new epoch, generations cleared). Keys:
+`acl_objects` (a "not found" too), `acl_object_chunk`, `acl_description` carry the name's generation; `acl_name_index`,
+`acl_listing_objects` the objects'; role chunks, rights, claims, known roles, session scripts, the function model stay.
+**D** `NodeTraits::policy_written(version)` after a commit (`on_written`; `Write` reads its version back), and
+`PolicyStore::CheckPolicyNow()` (Recheck + EnsureFresh). Tests `acl_policy_version_writes.test`, `acl_policy_changes.test`
+(the writer, the reading side by raw SQL as another node writes: targeted, no row, a gap, `all`, > 64; atomic),
+`test_acl_policy_version_writes.cpp` (the hook, CheckPolicyNow).

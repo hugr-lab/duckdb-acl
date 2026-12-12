@@ -193,6 +193,25 @@ changed version clears every cache at once; the node that wrote forces a re-read
 resolve. So a policy change is visible on the writing node immediately and on every other node within
 the interval - nothing needs restarting.
 
+**What a version changed** (spec 213). A principal's own DDL - dbt creating, renaming and dropping its models - does
+not clear everything:
+
+- **A write that wrote nothing is no version.** A principal's `RENAME` of a table under a live schema alias has no
+  record to move, so the version stays and no node clears anything.
+- **A record writes what it changed.** The record of a principal's view, a created object in an expanded schema, its
+  rename, its drop (one that takes no grant with it) writes a row to `policy_changes` naming the object, in the same
+  transaction as its version.
+- **A node clears only that object.** A node that adopts versions whose rows all name objects clears only what those
+  names shaped: the objects' resolutions (a "not found" for the name included), their chunks and descriptions, the
+  names index and the listings. A role's grants, rights, claims and session scripts stay.
+- **Anything else clears everything, as before.** A version with no row is anything else: a grant, a role, a catalog,
+  an operator's edit, a gap, more than 64 versions at once.
+- **A listing never fails because the version moved while it was built.** It lists at the version the node holds when
+  it runs.
+- **A platform can tell its nodes.** acl gives the platform a hook (`NodeTraits::policy_written`, the version only) and
+  a call (`PolicyStore::CheckPolicyNow`). hugr-node and the orchestrator use them to tell every node of a new version
+  at once, so the interval is only a safety net. Without them a node still checks every interval.
+
 Every cache acl keeps - resolved objects and functions, a role set's rights, callable functions and session scripts,
 whether a role is known, a role's default claims, an object's description, the parsed templates - is an entry of
 duckdb's object cache (specs 189, 203). Each weighs its estimated bytes into the buffer pool (`duckdb_memory()`'s

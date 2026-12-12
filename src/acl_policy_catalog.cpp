@@ -121,14 +121,16 @@ void CatalogBackend::WriteWithReads(
 
 int64_t CatalogBackend::WriteWithReads(
     const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &, vector<string> &)> &body,
-    const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &)> &after_writes) {
-	return WriteWithReads(body, "policy_version", nullptr, after_writes);
+    const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &)> &after_writes,
+    const vector<PolicyChange> *changes) {
+	return WriteWithReads(body, "policy_version", nullptr, after_writes, changes);
 }
 
 int64_t CatalogBackend::WriteWithReads(
     const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &, vector<string> &)> &body,
     const char *version_key, const std::function<void(int64_t)> &before_commit,
-    const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &)> &after_writes) {
+    const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &)> &after_writes,
+    const vector<PolicyChange> *changes) {
 	if (function_mode) {
 		throw BinderException("acl catalog: the function-driver policy source is read-only");
 	}
@@ -197,6 +199,24 @@ int64_t CatalogBackend::WriteWithReads(
 		throw BinderException("acl catalog: the catalog has no %s - migrate it (schema/migrations)", version_key);
 	}
 	version = read_back->Collection().GetValue(0, 0).GetValue<int64_t>();
+	bool policy = string(version_key) == "policy_version";
+	if (policy && changes && !changes->empty()) {
+		// spec 213 C: what this version changed, in its own transaction - no reader sees the version without its rows,
+		// nor rows without their version; the rows carry the version this transaction bumped to, so no two writers
+		// claim one. Rows 1024 versions behind go in the same commit
+		auto log = [&](const string &sql) {
+			auto result = con.Query(sql);
+			if (result->HasError()) {
+				rollback();
+				StoreFailed("write failed: ", result->GetErrorObject());
+			}
+		};
+		for (auto &change : *changes) {
+			log("INSERT INTO " + Tbl("policy_changes") + " (\"version\", \"kind\", \"vcat\", \"name\") VALUES (" +
+			    std::to_string(version) + ", 'object', " + Lit(change.vcat) + ", " + Lit(change.vname) + ")");
+		}
+		log("DELETE FROM " + Tbl("policy_changes") + " WHERE \"version\" <= " + std::to_string(version - 1024));
+	}
 	if (before_commit) {
 		try {
 			before_commit(version);
@@ -210,8 +230,11 @@ int64_t CatalogBackend::WriteWithReads(
 		StoreFailed("", commit->GetErrorObject());
 	}
 	// a policy write is audited whichever writer committed it (it was Write's alone - spec 120 found the gap)
-	if (on_policy && string(version_key) == "policy_version") {
+	if (on_policy && policy) {
 		on_policy("written", string());
+	}
+	if (on_written && policy) {
+		on_written(version); // spec 213 D: the platform tells the other nodes - the version only
 	}
 	lock_guard<mutex> guard(lock);
 	checked_once = false;
@@ -250,12 +273,20 @@ void CatalogBackend::Write(const vector<string> &statements) {
 		con.Query("ROLLBACK");
 		StoreFailed("version bump failed: ", bump->GetErrorObject());
 	}
+	auto written =
+	    con.Query("SELECT CAST(\"value\" AS BIGINT) FROM " + Tbl("meta") + " WHERE \"key\" = 'policy_version'");
+	int64_t written_version = !written->HasError() && written->RowCount() == 1
+	                              ? written->Collection().GetValue(0, 0).GetValue<int64_t>()
+	                              : -1;
 	auto commit = con.Query("COMMIT");
 	if (commit->HasError()) {
 		StoreFailed("", commit->GetErrorObject());
 	}
 	if (on_policy) {
 		on_policy("written", string());
+	}
+	if (on_written && written_version >= 0) {
+		on_written(written_version); // spec 213 D (a version with no log row: every node flushes)
 	}
 	lock_guard<mutex> guard(lock);
 	checked_once = false; // force a version re-read on the next resolve
@@ -331,18 +362,91 @@ void CatalogBackend::EnsureFresh() {
 		}
 		throw;
 	}
+	// spec 213 C: a version the log proves changed only objects - every version past the adopted one has rows, all
+	// objects' - drops only what those names shaped; anything else (a version with no row, too many, an unreadable log,
+	// a function driver) is the full flush
+	static constexpr int64_t TARGETED_MAX = 64;
+	int64_t adopted;
+	{
+		lock_guard<mutex> guard(lock);
+		adopted = version;
+	}
+	vector<PolicyChange> changes;
+	bool targeted = false;
+	if (!function_mode && adopted >= 0 && current > adopted && current - adopted <= TARGETED_MAX) {
+		try {
+			targeted = ReadChanges(adopted, current, changes);
+		} catch (...) {
+			targeted = false;
+		}
+	}
 	lock_guard<mutex> guard(lock);
 	if (current != version) {
+		if (targeted && version == adopted) {
+			for (auto &change : changes) {
+				name_generations[NameLeaf(change.vname)]++;
+			}
+			objects_generation++;
+			version = current;
+			if (on_policy) {
+				on_policy("reloaded", "objects"); // only what the named objects shaped was dropped
+			}
+			return;
+		}
 		if (version != -1 && on_policy) {
 			on_policy("reloaded", string()); // a version this node had already adopted was replaced
 		}
 		version = current;
 		cache_epoch = NewCacheEpoch(); // spec 189: the object cache's entries of the old version are never read again
+		name_generations.clear();      // spec 213: the new epoch's keys start over
 		function_model.reset();
 		identity_model.reset();
 		fn_grants.clear();
 		fn_grants_loaded.clear();
 	}
+}
+
+string CatalogBackend::NameLeaf(const string &vname) {
+	// spec 213 C: a name's generation is its folded leaf's - a written name in any catalog, schema or USE ends in it
+	try {
+		string parent, leaf;
+		NamePath::SplitLeaf(vname, parent, leaf);
+		return KeyFold(leaf.empty() ? vname : leaf);
+	} catch (...) {
+		return KeyFold(vname);
+	}
+}
+
+uint64_t CatalogBackend::NameGeneration(const string &vname) {
+	auto leaf = NameLeaf(vname);
+	lock_guard<mutex> guard(lock);
+	auto found = name_generations.find(leaf);
+	return found == name_generations.end() ? 0 : found->second;
+}
+
+uint64_t CatalogBackend::ObjectsGeneration() {
+	lock_guard<mutex> guard(lock);
+	return objects_generation;
+}
+
+bool CatalogBackend::ReadChanges(int64_t from, int64_t to, vector<PolicyChange> &out) {
+	// read after the version: a row of a version up to `to` committed with it, so it is visible now whatever the
+	// store's isolation; a row pruned past `from` is a gap - the full flush
+	auto result = Query("SELECT \"version\", \"kind\", \"vcat\", \"name\" FROM " + Tbl("policy_changes") +
+	                    " WHERE \"version\" > " + std::to_string(from) + " AND \"version\" <= " + std::to_string(to));
+	ResultRows rows(*result);
+	std::set<int64_t> versions;
+	for (idx_t row = 0; row < rows.Count(); row++) {
+		auto kind = rows.GetValue(1, row);
+		auto vcat = rows.GetValue(2, row);
+		auto name = rows.GetValue(3, row);
+		if (kind.IsNull() || kind.ToString() != "object" || vcat.IsNull() || name.IsNull()) {
+			return false;
+		}
+		versions.insert(rows.GetValue(0, row).GetValue<int64_t>());
+		out.push_back({vcat.ToString(), name.ToString()});
+	}
+	return NumericCast<int64_t>(versions.size()) == to - from;
 }
 
 string CatalogBackend::CacheKey(const string &key, uint64_t &epoch) {
@@ -753,7 +857,7 @@ bool CatalogBackend::ResolveTable(const Principal &principal, const string &vnam
 	auto instance = Db();
 	auto key = RoleSig(principal) + "\x1f" + StringUtil::Lower(vname) + "\x1f" +
 	           (NodeStripsAliases(*instance) ? "b" : "k") + (NodeEnumsToVarchar(*instance) ? "v" : "k") + "\x1f" +
-	           capability;
+	           capability + "\x1f" + std::to_string(NameGeneration(vname)); // spec 213: a "not found" too
 	uint64_t read_at; // spec 147 review: what is computed across a version change is answered, not kept
 	auto cache_key = CacheKey(key, read_at);
 	if (auto kept = Kept<CachedPolicy>("acl_objects", cache_key)) {
@@ -2809,6 +2913,11 @@ void PolicyStore::EnableCatalog(DatabaseInstance &db, const string &db_name, con
 	backend->on_policy = [this](const string &detail, const string &reason) {
 		AuditPolicy(detail, reason);
 	};
+	backend->on_written = [this](int64_t version) {
+		if (node_traits.policy_written) {
+			node_traits.policy_written(version); // spec 213 D
+		}
+	};
 	backend->on_union_widens = [this](const string &object, const string &capability,
 	                                  const vector<UnionWidening> &pairs) {
 		AuditRoleUnionWidens(object, capability, pairs);
@@ -3222,6 +3331,16 @@ int64_t PolicyStore::MaxSessions() {
 		return catalog->SettingInt64("acl_max_sessions", 1000); // the registered default (spec 044)
 	}
 	return 1000;
+}
+
+void PolicyStore::CheckPolicyNow() {
+	// spec 213 D: the platform says a newer version exists - the check now, whatever the interval says. As a statement
+	// reaches the backend (not under the store's lock: the check's audit event takes it)
+	if (!catalog) {
+		return;
+	}
+	catalog->Recheck();
+	catalog->EnsureFresh();
 }
 
 int64_t PolicyStore::PolicyVersion() {

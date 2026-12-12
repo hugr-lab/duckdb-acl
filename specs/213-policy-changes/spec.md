@@ -1,7 +1,7 @@
 # Spec 213: a policy version and what it changed - a node drops only what a change touched
 
-- **Status**: accepted - stage 1 (A, B) implemented; stages 2-3 to come (the owner, 2026-12-12: "with versions and what
-  changed, right")
+- **Status**: implemented - stages 1 (A, B) and 2 (C, D) in duckdb-acl; stage 3 (the delivery) is hugr-node's and the
+  orchestrator's (the owner, 2026-12-12: "with versions and what changed, right")
 - **Date**: 2026-12-12
 - **Author**: the owner's direction after hugr-platform's load test (spec 020), Claude
 
@@ -98,16 +98,18 @@ The rows:
 
 - `kind = 'object'`: a named object of one catalog, a relation or a view, by `(vcat, vname)`. A rename writes two rows,
   old name and new.
-- `kind = 'all'`: anything else. This is the default: every writer that declares nothing writes one `'all'` row, so a
-  writer is precise only where it was made so.
+- **Anything else** has no row. A version with no row, as built, means "anything": every writer that declares nothing
+  (and `Write`, and hugr-node's cluster writes on `config_version`) writes no row, so a writer is precise only where it
+  was made so. A row of any kind other than `'object'` (`'all'`) is read the same way.
 - **Who declares `'object'`**: only the writers of a principal's DDL records:
   - `acl_register_created` / `_existing` / `_view`;
   - `acl_rename_relation`;
   - the record's drop;
   - spec 154's undo at the client's ROLLBACK.
   They declare it only when every table they touched is object-level: `relations`, `relation_columns`,
-  `relation_types`, `relation_write_values`, `object_columns`, and `functions` for a function's own row. A write that
-  also touched a grant table, a role table, `schemas`, `schema_dropped` or anything else declares `'all'`. The writer
+  `relation_types`, `relation_write_values`, `object_columns`, `column_comments`, `keys`, and the name's own
+  `schema_dropped` mark. A drop that also removes an object grant (`role_object_caps`) or a reference declares nothing
+  (the full flush). Spec 154's undo declares nothing. The writer
   knows its own statements and declares; a statement's text is never read to find out.
 - **Pruning.** The writer deletes rows older than its version minus 1024 in the same transaction (step 6).
 
@@ -115,9 +117,11 @@ The rows:
 
 - **A name's generation.** A counter per folded leaf name, the last part of `vname`, shared across catalogs. Keys that
   are resolved by a written name carry the generation of the name's leaf:
-  - `acl_objects` and `acl_functions`, negative entries included: dbt's existence check before a CREATE leaves a
-    "not found";
-  - `acl_object_chunk` and `acl_function_chunk`.
+  - `acl_objects`, negative entries included: dbt's existence check before a CREATE leaves a "not found";
+  - `acl_object_chunk`;
+  - `acl_description`.
+
+  Functions are written by the operator only, which declares nothing, so their caches keep the epoch alone.
   A change to `(c, s.t)` bumps `t`'s generation. Every resolution of any written name ending in `t` is then read
   again, in any catalog or schema, under any `USE`, whether bare or qualified. Over-dropping a namesake is accepted;
   under-dropping is not possible.
@@ -157,8 +161,8 @@ acl gives the contract and keeps no transport.
 - **Out: `NodeTraits::policy_written(int64_t version)`**, the trait hugr-node already fills.
   - When it is called: after a write committed and after the writer applied its own rows.
   - What it carries: the version only, never what changed.
-  - Where it runs: outside the transaction and outside acl's write lock. It runs on the writer's thread and must not
-    block; hugr-node queues the notice.
+  - Where it runs: after the commit, on the writer's thread, still under acl's write lock. It must not block and must
+    not write the policy; hugr-node queues the notice. `Write` reads its version back in its transaction to tell it.
 - **In: `PolicyStore::CheckPolicyNow()`**, which hugr-node calls when the orchestrator tells it of a newer version. It
   runs the freshness check at once:
   - the version and the rows past the node's own, in one snapshot;
@@ -215,10 +219,14 @@ acl gives the contract and keeps no transport.
   - the role chunk is still the same entry (no build counted, `CountLoad`);
   - the object resolves at once, including after an earlier "not found" for its name;
   - a grant write still takes a new epoch.
-- **C, on two instances over one store** (C++ test):
-  - B applies A's `'object'` change without a new epoch, and its role chunks survive;
-  - an `'all'` change, or a gap made by pruning, makes B flush;
-  - more than 64 changes make B flush.
+- **C, another node's writes, as built** (`acl_policy_changes.test`). Two duckdb instances cannot open one store
+  file, so the other node is its writes: the version and its rows put in the store by raw SQL in one commit, read with
+  `acl_version_check_interval = 0`. Checked:
+  - an object's row: targeted, and the role chunks stay;
+  - a version with no row: the full flush;
+  - a gap (two versions, one row): the full flush;
+  - an `'all'` row: the full flush;
+  - more than 64 versions: the full flush.
 - **The writers.** For each writer that declares `'object'`, the tables it touched are the object-level list.
 - **Atomicity.**
   - A write whose log insert fails rolls back: the policy, the version and the rows all stay as they were.

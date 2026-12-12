@@ -1,0 +1,254 @@
+# name: test/sql/acl_policy_changes.test
+# description: spec 213 stage 2 - a policy version records what it changed (policy_changes, in the write's own
+# transaction), and a node drops only what the named objects shaped: a principal's DDL record keeps the role chunks, a
+# "not found" for the name is dropped with it; a version with no row (a grant), a gap, too many changes or a row of
+# another kind is the full flush, as before
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+# every statement checks the version: what another node wrote is seen at once
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE SCHEMA phys.marts;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT 1 AS id;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.marts AS phys.marts;
+
+statement ok
+ACL ADMIN CREATE ROLE etl;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE etl WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.marts TO ROLE etl WITH (select, insert, create, drop);
+
+statement ok
+CREATE MACRO role_loads() AS (SELECT coalesce(sum(value), 0) FROM acl_metrics() WHERE name = 'acl.policy.cache_loads' AND attributes LIKE '%"role"%');
+
+statement ok
+CREATE MACRO stored_version() AS (SELECT CAST("value" AS BIGINT) FROM store.acl.meta WHERE "key" = 'policy_version');
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+statement ok
+SET VARIABLE loads = role_loads();
+
+# --- this node's own write: a principal's view - the record and its row commit together ------------------------------
+
+statement ok
+ACL ROLE "etl" CREATE VIEW c.marts.w AS SELECT 7 AS i;
+
+query TTT
+SELECT kind, vcat, name FROM store.acl.policy_changes WHERE version = stored_version();
+----
+object	c	marts.w
+
+query I
+ACL ROLE "etl" SELECT i FROM c.marts.w;
+----
+7
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+# the role chunk was kept: no role was loaded again
+query I
+SELECT role_loads() = getvariable('loads');
+----
+true
+
+# a "not found" for a name is dropped with that name: w2 is refused, then made by a rename, then read
+statement error
+ACL ROLE "etl" SELECT i FROM c.marts.w2;
+----
+does not exist
+
+statement ok
+ACL ROLE "etl" ALTER VIEW c.marts.w RENAME TO w2;
+
+query TT
+SELECT list(name ORDER BY name), count(DISTINCT version) FROM store.acl.policy_changes WHERE version = stored_version();
+----
+[marts.w, marts.w2]	1
+
+query I
+ACL ROLE "etl" SELECT i FROM c.marts.w2;
+----
+7
+
+query I
+SELECT role_loads() = getvariable('loads');
+----
+true
+
+# --- a grant: no row - every cache goes, as before ------------------------------------------------------------------
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE etl WITH (select, insert) MAIN;
+
+query I
+SELECT count(*) FROM store.acl.policy_changes WHERE version = stored_version();
+----
+0
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query I
+SELECT role_loads() > getvariable('loads');
+----
+true
+
+# --- another node's writes, as this node reads them (raw SQL into the store: the version and its rows in one commit) ----
+
+statement ok
+SET VARIABLE loads = role_loads();
+
+# an object's change: targeted - the role chunk stays
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO store.acl.policy_changes VALUES (stored_version() + 1, 'object', 'c', 'marts.elsewhere');
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+statement ok
+COMMIT;
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query I
+SELECT role_loads() = getvariable('loads');
+----
+true
+
+# a version with no row: the full flush
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query I
+SELECT role_loads() > getvariable('loads');
+----
+true
+
+# a gap - two versions, one of them without a row: the full flush
+statement ok
+SET VARIABLE loads = role_loads();
+
+statement ok
+INSERT INTO store.acl.policy_changes VALUES (stored_version() + 2, 'object', 'c', 'marts.gap');
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 2 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query I
+SELECT role_loads() > getvariable('loads');
+----
+true
+
+# a row of another kind: the full flush
+statement ok
+SET VARIABLE loads = role_loads();
+
+statement ok
+INSERT INTO store.acl.policy_changes VALUES (stored_version() + 1, 'all', NULL, NULL);
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query I
+SELECT role_loads() > getvariable('loads');
+----
+true
+
+# more than 64 versions at once, every one an object's: the full flush
+statement ok
+SET VARIABLE loads = role_loads();
+
+statement ok
+INSERT INTO store.acl.policy_changes SELECT stored_version() + range, 'object', 'c', 'marts.n' || range FROM range(1, 66);
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 65 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query I
+SELECT role_loads() > getvariable('loads');
+----
+true
+
+# --- atomic: a record write whose log insert fails writes nothing - neither the record nor the version ---------------
+
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+ALTER TABLE store.acl.policy_changes RENAME TO policy_changes_gone;
+
+statement error
+ACL ROLE "etl" CREATE VIEW c.marts.never AS SELECT 1 AS i;
+----
+
+statement ok
+ALTER TABLE store.acl.policy_changes_gone RENAME TO policy_changes;
+
+query II
+SELECT stored_version() = getvariable('before'), count(*) FROM store.acl.relations WHERE vname = 'marts.never';
+----
+true	0

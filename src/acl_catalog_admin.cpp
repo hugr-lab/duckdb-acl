@@ -2145,7 +2145,9 @@ void PolicyStore::CatalogRegisterView(const string &vcat, const string &vname, c
                                       optional_ptr<RecordWrite> write) {
 	RequireCatalog(catalog, "acl_register_view");
 	RequireNotReserved(vname);
-	// fixed shape, like the record of a created table: a body and nothing else to choose
+	// fixed shape, like the record of a created table: a body and nothing else to choose. Spec 213 C: an object's
+	// own rows - the version changed this name alone
+	vector<CatalogBackend::PolicyChange> changes {{vcat, vname}};
 	auto version = catalog->WriteWithReads(
 	    [&](const ReadFn &read, vector<string> &statements) {
 		    // spec 170: a principal's view never shadows an object its live alias's source holds - its record would
@@ -2162,7 +2164,7 @@ void PolicyStore::CatalogRegisterView(const string &vcat, const string &vname, c
 		    statements = RelationStatements(*catalog, vcat, vname, "view", "", body, "", {}, "", "", string(), string(),
 		                                    {}, false, string(), string(), &query);
 	    },
-	    CaptureAfter(*catalog, write, vcat));
+	    CaptureAfter(*catalog, write, vcat), &changes);
 	if (write) {
 		write->version = version;
 	}
@@ -2172,7 +2174,9 @@ void PolicyStore::CatalogRegisterCreated(const string &vcat, const string &vname
                                          const string &origin, optional_ptr<RecordWrite> write) {
 	RequireCatalog(catalog, "acl_register_created");
 	// fixed shape: an alias-form record of the object just created, stamped with the schema's origin
-	// so REFRESH and PRUNE own it like the rest of the expansion
+	// so REFRESH and PRUNE own it like the rest of the expansion. Spec 213 C: an object's own rows and its name's
+	// dropped mark - the version changed this name alone
+	vector<CatalogBackend::PolicyChange> changes {{vcat, vname}};
 	auto version = catalog->WriteWithReads(
 	    [&](const ReadFn &read, vector<string> &statements) {
 		    CaptureBefore(read, *catalog, write, vcat, {vname});
@@ -2185,7 +2189,7 @@ void PolicyStore::CatalogRegisterCreated(const string &vcat, const string &vname
 			                         Lit(vcat) + " AND \"path\" = " + Lit(parent) + " AND \"name\" = " + Lit(leaf));
 		    }
 	    },
-	    CaptureAfter(*catalog, write, vcat));
+	    CaptureAfter(*catalog, write, vcat), &changes);
 	if (write) {
 		write->version = version;
 	}
@@ -2276,6 +2280,7 @@ bool PolicyStore::CatalogRenameRelation(const string &vcat, const string &vname,
 	RequireCatalog(catalog, "acl_rename_relation");
 	RequireNotReserved(new_vname);
 	bool had_record = false;
+	vector<CatalogBackend::PolicyChange> changes; // spec 213 C: the record's own rows - the old name and the new
 	auto body = [&](const ReadFn &read, vector<string> &statements) {
 		CaptureBefore(read, *catalog, write, vcat, {vname, new_vname});
 		auto where = [&](const string &name) {
@@ -2285,6 +2290,7 @@ bool PolicyStore::CatalogRenameRelation(const string &vcat, const string &vname,
 		if (!had_record) {
 			return; // a live alias's object: nothing recorded, the physical rename is the whole of it
 		}
+		changes = {{vcat, vname}, {vcat, new_vname}};
 		statements.push_back("UPDATE " + catalog->Tbl("relations") + " SET \"vname\" = " + Lit(new_vname) +
 		                     (new_phys.empty() ? string() : ", \"phys\" = " + Lit(new_phys)) + where(vname));
 		for (auto table : {"relation_types", "object_columns", "column_comments", "relation_write_values"}) {
@@ -2299,7 +2305,7 @@ bool PolicyStore::CatalogRenameRelation(const string &vcat, const string &vname,
 			                     " AND \"path\" = " + Lit(parent) + " AND \"name\" = " + Lit(leaf));
 		}
 	};
-	auto version = catalog->WriteWithReads(body, CaptureAfter(*catalog, write, vcat));
+	auto version = catalog->WriteWithReads(body, CaptureAfter(*catalog, write, vcat), &changes);
 	if (write) {
 		write->version = version;
 	}
@@ -2844,6 +2850,7 @@ void PolicyStore::CatalogDropRelation(const string &vcat, const string &vname, o
 	// One transaction for the reads that decide and every row that goes (the 2026-09-03 review): a
 	// drop that read outside and wrote twice could leave the object's grants live after its record
 	// was gone - access the admin believed revoked. The other writers already use this shape.
+	vector<CatalogBackend::PolicyChange> changes;
 	auto version = catalog->WriteWithReads(
 	    [&](const ReadFn &read, vector<string> &statements) {
 		    CaptureBefore(read, *catalog, write, vcat, {vname});
@@ -2862,7 +2869,21 @@ void PolicyStore::CatalogDropRelation(const string &vcat, const string &vname, o
 			    }
 		    }
 		    // spec 154: the same tables a record's undo reads, so neither can miss one the other has
-		    for (auto &source : RelationRowSources(*catalog, vcat, vname)) {
+		    auto sources = RelationRowSources(*catalog, vcat, vname);
+		    // spec 213 C: an object's own rows only - unless a grant or a reference goes with it (a grant's change
+		    // is every role chunk's: the version is anything, the full flush)
+		    bool grants_go = false;
+		    for (auto &source : sources) {
+			    bool shared = source.grants || StringUtil::StartsWith(source.table, "reference");
+			    if (shared && !(source.grants && same_named_function) &&
+			        read("SELECT 1 FROM " + catalog->Tbl(source.table) + source.where + " LIMIT 1")->RowCount() > 0) {
+				    grants_go = true;
+			    }
+		    }
+		    if (!grants_go) {
+			    changes = {{vcat, vname}};
+		    }
+		    for (auto &source : sources) {
 			    if (!source.mark && !(source.grants && same_named_function)) {
 				    statements.push_back("DELETE FROM " + catalog->Tbl(source.table) + source.where);
 			    }
@@ -2882,7 +2903,7 @@ void PolicyStore::CatalogDropRelation(const string &vcat, const string &vname, o
 			    }
 		    }
 	    },
-	    CaptureAfter(*catalog, write, vcat));
+	    CaptureAfter(*catalog, write, vcat), &changes);
 	if (write) {
 		write->version = version;
 	}

@@ -442,6 +442,13 @@ struct CatalogBackend {
 	std::recursive_mutex write_lock;
 	// version state
 	int64_t version = -1;
+	//! spec 213 C: see NameGeneration (under `lock`; a full flush - a new epoch - clears them)
+	std::unordered_map<string, uint64_t> name_generations;
+	uint64_t objects_generation = 0;
+	//! spec 213 D: called after a policy write committed, with the version it made - NodeTraits::policy_written, the
+	//! platform's ear (hugr-node tells the other nodes). On the writer's thread, under the write lock: it must not
+	//! block and must not write the policy
+	std::function<void(int64_t version)> on_written;
 	std::chrono::steady_clock::time_point last_check;
 	bool checked_once = false;
 	//! spec 096: writes this node committed - a cache of what the catalog says is stale past one
@@ -651,12 +658,23 @@ struct CatalogBackend {
 	//! rewrite silently discards the first - which can drop an RLS predicate or a column mask.
 	void WriteWithReads(const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &,
 	                                             vector<string> &)> &body);
+	//! spec 213 C: what a policy write changed - an object of one catalog, by its virtual name. A writer that declares
+	//! changes writes them to `policy_changes` in its own transaction, beside the version it bumps; a version with no
+	//! row changed anything else (every node that adopts it drops every cache). Declared only by a writer whose every
+	//! statement is an object's own (relations, relation_columns, relation_write_values, relation_types,
+	//! object_columns, column_comments, keys, schema_dropped) - never a grant's, a role's, a schema's
+	struct PolicyChange {
+		string vcat;
+		string vname;
+	};
 	//! spec 154: the same, `after_writes` reading the transaction once the writes ran (what they did, for an undo);
-	//! answers the policy version it committed
+	//! answers the policy version it committed. `changes` (spec 213 C): what the version changed, read once the body
+	//! ran (a body may fill it) - none or empty: anything
 	int64_t WriteWithReads(
 	    const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &, vector<string> &)>
 	        &body,
-	    const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &)> &after_writes);
+	    const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &)> &after_writes,
+	    const vector<PolicyChange> *changes = nullptr);
 	//! spec 093: the same transaction, bumping `version_key` of meta instead of policy_version, running
 	//! `before_commit` after the writes and before COMMIT (a throw there rolls the write back), and
 	//! answering the counter's new value
@@ -665,7 +683,18 @@ struct CatalogBackend {
 	        &body,
 	    const char *version_key, const std::function<void(int64_t)> &before_commit,
 	    const std::function<void(const std::function<unique_ptr<QueryResult>(const string &)> &)> &after_writes =
-	        nullptr);
+	        nullptr,
+	    const vector<PolicyChange> *changes = nullptr);
+	//! spec 213 C: a name's generation (by its folded leaf, across catalogs) and the objects' - counted up when the log
+	//! proves a version changed only objects. A key a written name shapes (`acl_objects`, `acl_object_chunk`,
+	//! `acl_description`) carries its name's; the names index and the listings carry the objects'
+	uint64_t NameGeneration(const string &vname);
+	uint64_t ObjectsGeneration();
+	//! a name's folded leaf - what its generation is counted by
+	static string NameLeaf(const string &vname);
+	//! spec 213 C: the log's rows of the versions in (from, to] - true when every one of them has rows and all are
+	//! objects' (into `out`); false for anything else, which a node answers with a full flush
+	bool ReadChanges(int64_t from, int64_t to, vector<PolicyChange> &out);
 
 	//! Run admin write statements + the policy_version bump in one transaction
 	void Write(const vector<string> &statements);

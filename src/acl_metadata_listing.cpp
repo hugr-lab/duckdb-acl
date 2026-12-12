@@ -1358,8 +1358,10 @@ shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(con
 		return nullptr; // the memory store lists nothing
 	}
 	uint64_t read_at; // spec 189: the key carries the policy version's epoch
+	// spec 213 C: the table's name generation - a change the log proves is this name's describes it again
 	auto key = catalog->CacheKey(RoleSetKey(principal) + "\x1e" + StringUtil::Lower(catalog_name) + "\x1e" +
-	                                 StringUtil::Lower(schema) + "\x1e" + StringUtil::Lower(table),
+	                                 StringUtil::Lower(schema) + "\x1e" + StringUtil::Lower(table) + "\x1e" +
+	                                 std::to_string(catalog->NameGeneration(NamePath::QuotePart(table))),
 	                             read_at);
 	// spec 203: the source's comments and tags - built again past acl_policy_cache_ttl (it was a fixed ten minutes)
 	auto kept = catalog->Kept<CachedDescription>("acl_description", key, catalog->CacheTtlMs());

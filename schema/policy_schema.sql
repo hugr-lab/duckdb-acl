@@ -44,6 +44,12 @@ CREATE TABLE IF NOT EXISTS <relation_types>("vcat" ACL_KEY_TEXT, "vname" ACL_KEY
 
 CREATE TABLE IF NOT EXISTS <functions>("vcat" ACL_KEY_TEXT, "vname" ACL_KEY_TEXT, "kind" ACL_KEY_TEXT, "form" VARCHAR, "target" VARCHAR, "template" VARCHAR, "comment" VARCHAR, "params" VARCHAR, "created_by" VARCHAR, "created_roles" VARCHAR, PRIMARY KEY ("vcat", "vname", "kind"));
 
+-- spec 213 (schema v31): what a policy version changed, written in the write's own transaction beside its bump - kind
+-- 'object': an object of one catalog by its virtual name (a rename writes the old name and the new). A version with no
+-- row changed anything else, and a node that adopts it drops every cache; one whose rows are all objects' drops only
+-- what those names shaped. The writer prunes rows 1024 versions behind its own.
+CREATE TABLE IF NOT EXISTS <policy_changes>("version" BIGINT, "kind" VARCHAR, "vcat" VARCHAR, "name" VARCHAR);
+
 -- spec 181 (schema v29): a session script - SQL the node runs on a session's own connection when it opens, as
 -- written; `session_on_error` is 'fail' (the default, NULL) or 'continue'. Here: a role's; on resource_groups: the
 -- group's; on role_resource_groups: a role's grant of the group.
@@ -146,7 +152,7 @@ CREATE TABLE IF NOT EXISTS <cluster_deps>("scope" ACL_KEY_TEXT, "name" ACL_KEY_T
 -- @seed function_categories
 
 -- @section schema
-INSERT INTO <meta> SELECT 'schema_version', '30' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'schema_version');
+INSERT INTO <meta> SELECT 'schema_version', '31' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'schema_version');
 
 
 INSERT INTO <meta> SELECT 'policy_version', '1' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'policy_version');

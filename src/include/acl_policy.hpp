@@ -1125,8 +1125,15 @@ struct PolicyStore {
 		//! deadlocks), and writes nothing; a throw drops the note, never the answer
 		std::function<string(ClientContext &context, const string &function, const vector<Value> &args)>
 		    management_note;
+		//! spec 213 D: a policy write this node committed made `version` - the platform tells the other nodes, which
+		//! call CheckPolicyNow. The version only, never what changed: a node reads that from the store's log. On the
+		//! writer's thread, under acl's write lock: it queues and returns, it never blocks or writes the policy
+		std::function<void(int64_t version)> policy_written;
 	};
 	NodeTraits node_traits;
+	//! spec 213 D: the freshness check now (the platform was told of a newer version): the version and the log past the
+	//! node's own, then the targeted apply or a full flush. A late, repeated or forged call costs one check
+	void CheckPolicyNow();
 	//! spec 176: the group whose source set this node attaches only ('' = every source)
 	string PartialSourcesGroup();
 	//! spec 177: the aliases this node attaches on demand (none without the trait)

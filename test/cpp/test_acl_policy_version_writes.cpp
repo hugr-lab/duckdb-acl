@@ -6,12 +6,16 @@
 
 #include "acl_test_util.hpp"
 
+#include "acl_policy.hpp"
+
+#include <mutex>
+
 using namespace duckdb;
 using namespace acl_test;
 
 int main(int argc, char *argv[]) {
 	std::string extension = argc > 1 ? argv[1] : "build/release/extension/acl/acl.duckdb_extension";
-	return RunMain("a policy version that moves under a listing (spec 213 stage 1)", [&]() {
+	return RunMain("a policy version that moves under a listing, and the platform's hook (spec 213)", [&]() {
 		DBConfig config;
 		config.SetOptionByName("allow_unsigned_extensions", Value::BOOLEAN(true));
 		DuckDB db(nullptr, &config);
@@ -50,6 +54,51 @@ int main(int argc, char *argv[]) {
 				      "after the policy moved it answers: " + (again->HasError() ? again->GetError() : std::string()));
 			});
 		}
+
+		// spec 213 D: the hook the platform fills - the version a write committed, never one that wrote nothing - and
+		// the check a told node runs at once
+		Scenario(
+		    "NodeTraits::policy_written: the version of each write, nothing for a write that wrote nothing", [&]() {
+			    auto store = acl::PolicyStore::Of(*db.instance);
+			    std::mutex seen_lock;
+			    std::vector<int64_t> seen;
+			    store->node_traits.policy_written = [&](int64_t version) {
+				    std::lock_guard<std::mutex> guard(seen_lock);
+				    seen.push_back(version);
+			    };
+			    Exec(con, "CREATE SCHEMA IF NOT EXISTS phys.marts");
+			    Exec(con, "ACL ADMIN CREATE VIRTUAL SCHEMA IF NOT EXISTS c.marts AS phys.marts");
+			    Exec(con, "ACL ADMIN GRANT SCHEMA c.marts TO ROLE analyst WITH (select, create, drop)");
+			    auto stored = [&]() {
+				    return con
+				        .Query("SELECT CAST(\"value\" AS BIGINT) FROM store.acl.meta WHERE \"key\" = 'policy_version'")
+				        ->Collection()
+				        .GetValue(0, 0)
+				        .GetValue<int64_t>();
+			    };
+			    Check(!seen.empty() && seen.back() == stored(), "an operator's write told its version");
+			    auto told = seen.size();
+			    Exec(con, "ACL ROLE \"analyst\" CREATE TABLE c.marts.t AS SELECT 1 AS i");
+			    Exec(con, "ACL ROLE \"analyst\" ALTER TABLE c.marts.t RENAME TO t2");
+			    Check(seen.size() == told,
+			          "a principal's table and rename under a live alias wrote nothing, told nothing");
+			    Exec(con, "ACL ROLE \"analyst\" CREATE VIEW c.marts.v AS SELECT 1 AS i");
+			    Check(seen.size() == told + 1 && seen.back() == stored(), "a view's record told its version");
+			    store->node_traits.policy_written = nullptr;
+		    });
+
+		Scenario("CheckPolicyNow: a version another node wrote is adopted at once, whatever the interval", [&]() {
+			auto store = acl::PolicyStore::Of(*db.instance);
+			Exec(con, "SET GLOBAL acl_version_check_interval = 3600000"); // an hour: only a check asked for sees it
+			Exec(bound, "SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'c'");
+			auto before = store->PolicyVersion();
+			Exec(con, "UPDATE store.acl.meta SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR) WHERE "
+			          "\"key\" = 'policy_version'");
+			Check(store->PolicyVersion() == before, "the raw write is not adopted by itself within the interval");
+			store->CheckPolicyNow();
+			Check(store->PolicyVersion() == before + 1, "CheckPolicyNow adopted it");
+			Exec(con, "SET GLOBAL acl_version_check_interval = 1000");
+		});
 
 		Scenario("a listing on the bound connection after the write sees the new object", [&]() {
 			auto result = bound.Query("SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'c' AND "

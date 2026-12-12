@@ -439,7 +439,8 @@ shared_ptr<const NameIndex> CatalogBackend::Names(ChunkScope &scope) {
 	if (scope.driver) {
 		return scope.driver->names;
 	}
-	auto cache_key = std::to_string(scope.epoch) + "\x1f" + "names";
+	// spec 213 C: the names carry the objects' generation - a change the log proves is objects' rebuilds them alone
+	auto cache_key = std::to_string(scope.epoch) + "\x1f" + std::to_string(ObjectsGeneration()) + "\x1f" + "names";
 	if (scope.cached) {
 		// spec 205 step 4e: one load of a version's names at a time; a waiter takes what it kept
 		bool consistent = true;
@@ -508,14 +509,16 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 		}
 		return out;
 	}
-	auto key_of = [&](const string &object) {
-		return std::to_string(scope.epoch) + "\x1f" + "object\x1f" + object;
+	// spec 213 C: an object's chunk carries its name's generation - a change the log proves is this name's drops it
+	auto key_of = [&](const string &vcat, const string &vname) {
+		return std::to_string(scope.epoch) + "\x1f" + std::to_string(NameGeneration(vname)) + "\x1f" + "object\x1f" +
+		       ChunkKey(vcat, vname);
 	};
 	std::set<string> missing;
 	vector<std::pair<string, string>> wanted;
 	for (auto &key : keys) {
 		auto object = ChunkKey(key.first, key.second);
-		auto kept = scope.cached ? Kept<ObjectChunk>("acl_object_chunk", key_of(object)) : nullptr;
+		auto kept = scope.cached ? Kept<ObjectChunk>("acl_object_chunk", key_of(key.first, key.second)) : nullptr;
 		if (kept) {
 			out[object] = kept;
 		} else if (missing.insert(object).second) {
@@ -558,7 +561,9 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 			scope.consistent = false;
 		}
 		for (auto &row : read[0].rows) {
-			auto object = ChunkKey(Text(row[ObjectChunk::VCAT]), Text(row[ObjectChunk::VNAME]));
+			auto row_vcat = Text(row[ObjectChunk::VCAT]);
+			auto row_vname = Text(row[ObjectChunk::VNAME]);
+			auto object = ChunkKey(row_vcat, row_vname);
 			if (!loading.count(object)) {
 				continue;
 			}
@@ -569,7 +574,7 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 			}
 			chunk->row = std::move(row);
 			if (scope.cached && scope.consistent) {
-				Keep<ObjectChunk>("acl_object_chunk", key_of(object), scope.epoch, chunk, chunk->bytes);
+				Keep<ObjectChunk>("acl_object_chunk", key_of(row_vcat, row_vname), scope.epoch, chunk, chunk->bytes);
 			}
 			out[object] = chunk;
 		}
@@ -581,11 +586,11 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 		LoadOnce<std::pair<string, string>>(
 		    wanted,
 		    [&](const std::pair<string, string> &key) {
-			    return "acl_object_chunk\x1e" + key_of(ChunkKey(key.first, key.second));
+			    return "acl_object_chunk\x1e" + key_of(key.first, key.second);
 		    },
 		    [&](const std::pair<string, string> &key) {
 			    auto object = ChunkKey(key.first, key.second);
-			    auto kept = Kept<ObjectChunk>("acl_object_chunk", key_of(object));
+			    auto kept = Kept<ObjectChunk>("acl_object_chunk", key_of(key.first, key.second));
 			    if (kept) {
 				    out[object] = kept;
 			    }
@@ -1291,8 +1296,10 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::ListingObjectRows(const 
 	// moved since it was built refuses nothing
 	auto scope = AdoptedScope();
 	auto roles = SortedRoles(principal_roles);
-	// kept per version (the epoch), role set, scope and kind; each part length-prefixed, as RoleSig writes roles
-	auto key = std::to_string(scope.epoch) + "\x1f" + (functions ? "f" : "r");
+	// kept per version (the epoch and the objects' generation - spec 213 C), role set, scope and kind; each part
+	// length-prefixed, as RoleSig writes roles
+	auto key =
+	    std::to_string(scope.epoch) + "\x1f" + std::to_string(ObjectsGeneration()) + "\x1f" + (functions ? "f" : "r");
 	const vector<string> &sorted_roles = roles;
 	for (auto list : {&sorted_roles, &listing.catalogs, &listing.schemas, &listing.tables}) {
 		key += "\x1f";
