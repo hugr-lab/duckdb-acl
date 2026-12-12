@@ -97,7 +97,8 @@ SELECT count(*) > 0 FROM pg.acl.relations WHERE vcat = 'live';
 true
 
 # --- spec 213: the change log on this store - a principal's view writes its row in the version's own transaction, and
-# the node drops only that object (the role chunk stays); a version with no row is the full flush ----------------------
+# the node drops only that object (the role chunk stays); a version with no row is the full flush (rerunnable: the
+# store outlives a run) ----------------------
 
 statement ok
 SET GLOBAL acl_version_check_interval = 0;
@@ -112,16 +113,16 @@ statement ok
 CREATE TABLE phys213.main.t AS SELECT 1 AS id;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL CATALOG c213;
+ACL ADMIN CREATE VIRTUAL CATALOG IF NOT EXISTS c213;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL TABLE c213.t AS phys213.main.t;
+ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE c213.t AS phys213.main.t;
 
 statement ok
-ACL ADMIN CREATE VIRTUAL SCHEMA c213.marts AS phys213.marts;
+ACL ADMIN CREATE VIRTUAL SCHEMA IF NOT EXISTS c213.marts AS phys213.marts;
 
 statement ok
-ACL ADMIN CREATE ROLE r213;
+ACL ADMIN CREATE ROLE IF NOT EXISTS r213;
 
 statement ok
 ACL ADMIN GRANT CATALOG c213 TO ROLE r213 WITH (select) MAIN;
@@ -141,7 +142,7 @@ statement ok
 SET VARIABLE loads213 = role_loads213();
 
 statement ok
-ACL ROLE "r213" CREATE VIEW c213.marts.v AS SELECT 2 AS i;
+ACL ROLE "r213" CREATE OR REPLACE VIEW c213.marts.v AS SELECT 2 AS i;
 
 query TTT
 SELECT kind, vcat, name FROM pg.acl.policy_changes WHERE version = (SELECT CAST("value" AS BIGINT) FROM pg.acl.meta WHERE "key" = 'policy_version');
