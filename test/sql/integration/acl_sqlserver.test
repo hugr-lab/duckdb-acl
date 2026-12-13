@@ -74,3 +74,11 @@ statement error
 ACL ROLE "analyst" SELECT * FROM mssql_query('ms', 'SELECT 1 AS x');
 ----
 <REGEX>:.*not allowed.*
+
+# spec 215: the extension's cache reset defaults, as platform.source_cache_resets lists them (spec 214)
+query TTTT
+SELECT "type", level, sql, origin FROM acl_source_cache_resets() WHERE "database" = 'ms' ORDER BY list_position(['TABLE', 'SCHEMA', 'SOURCE'], level);
+----
+mssql	TABLE	SELECT mssql_invalidate_cache(${database}, ${schema}, ${table})	default
+mssql	SCHEMA	SELECT mssql_invalidate_cache(${database}, ${schema})	default
+mssql	SOURCE	SELECT mssql_invalidate_cache(${database})	default

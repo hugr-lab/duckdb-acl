@@ -429,6 +429,11 @@ vector<PlatformView> BuildViews() {
 	     PV::POLICY,
 	     {{"login", V}, {"roles", LV}, {"claims", MAPV}, {"comment", V}, {"storage", V}},
 	     "the native users (spec 192) - never a verifier or a key"},
+	    {"source_cache_resets",
+	     PV::CATALOG,
+	     {{"database", V}, {"type", V}, {"attached", B}, {"level", V}, {"sql", V}, {"origin", V}},
+	     "the script each attached physical catalog's metadata cache is reset by, per level - its own or its "
+	     "extension's default; the answering node's catalogs (spec 214, 215)"},
 	    {"catalog_schema",
 	     PV::POLICY,
 	     {{"build", I}, {"build_min_reader", I}, {"catalog", I}, {"min_reader", I}, {"mode", V}},
@@ -2894,6 +2899,27 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 }
 
 //! The body of a view read through a function (any mode of the store); empty when it is not one
+//! spec 215: platform.source_cache_resets over acl_source_cache_resets() - the script only to the policy bundle (a
+//! script is the node's power, as a session script: a reader by a point grant or a catalog admin sees NULL), a catalog
+//! admin only the databases its catalogs are over (relations' and live aliases' physical heads)
+string SourceCacheResetsBody(PolicyStore &store, bool scoped, const PolicyStore::AdminRights &rights) {
+	string body = string("SELECT \"database\", \"type\", \"attached\", \"level\", ") +
+	              (rights.Policy() ? "\"sql\"" : "NULL::VARCHAR AS \"sql\"") +
+	              ", \"origin\" FROM acl_source_cache_resets()";
+	if (scoped) {
+		std::set<string> folded;
+		for (auto &vcat : rights.catalogs) {
+			for (auto &database : store.CatalogSourceDatabases(nullptr, vcat)) {
+				folded.insert(Lit(KeyFold(database)));
+			}
+		}
+		body += folded.empty() ? " WHERE false"
+		                       : " WHERE " + KeyFoldSql("\"database\"") + " IN (" +
+		                             StringUtil::Join(vector<string>(folded.begin(), folded.end()), ", ") + ")";
+	}
+	return body;
+}
+
 string FunctionBody(const string &view) {
 	if (view == "jwks_cache") {
 		return "SELECT * FROM acl_jwks_cache()";
@@ -2945,6 +2971,9 @@ bool PlatformViewSql(PolicyStore &store, const PolicyStore::AdminRights &rights,
 		return false;
 	}
 	auto body = view->body ? string(view->body) : FunctionBody(view->name);
+	if (StringUtil::CIEquals(view->name, "source_cache_resets")) {
+		body = SourceCacheResetsBody(store, scoped, rights);
+	}
 	if (body.empty()) {
 		if (!store.catalog || store.catalog->FunctionMode()) {
 			NoteDenyReason(Reason::UNAVAILABLE);

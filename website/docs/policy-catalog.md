@@ -435,7 +435,8 @@ or `CLUSTER SET mssql_catalog_cache_ttl = 60 IN GROUP g`.
   A catalog's own script replaces a default: `SELECT acl_set_source_cache_reset('<database>', 'TABLE' | 'SCHEMA' |
   'SOURCE', '<sql>')` (`''` = nothing at that level), `acl_drop_source_cache_reset('<database>'[, '<level>'])`. The
   `policy` bundle's own: a script runs as the node. `${database}`, `${schema}` and `${table}` in it are replaced by
-  SQL string literals.
+  SQL string literals. `platform.source_cache_resets` lists what runs, per catalog and level: the catalog's own
+  script or the extension's default, for the answering node's attached catalogs (platform-catalog.md).
 - **Only an attached catalog is reset.** A lazy source not yet woken, one outside the node's group's source set, or
   one the node does not attach has no cache to reset. Many tables of one schema in one batch become one reset of the
   schema, many schemas one reset of the source.

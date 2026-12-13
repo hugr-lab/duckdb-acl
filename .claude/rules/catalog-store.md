@@ -191,26 +191,27 @@ integration `acl_catalog_postgres.test` / `acl_catalog_sqlserver.test` (the log 
 
 **Spec 214 — a source's metadata cache, reset on every other node**: reset scripts per level (`TABLE` / `SCHEMA` /
 `SOURCE`) bound to the attached physical catalog (`source_cache_reset(database, level, sql)`, schema v32; writers
-`acl_set_source_cache_reset` / `acl_drop_source_cache_reset`, `platform.set_ / drop_source_cache_reset` - POLICY;
-'' = `NONE`), else the extension type's defaults (`DefaultSourceReset`: mssql `mssql_invalidate_cache` per level;
-postgres only `SOURCE` = `postgres_clear_cache()` - tables and schemas are `pg_staleness_query_enabled`'s, a resource
-group's script; mysql `mysql_clear_cache()`; others nothing). A principal's physical CREATE / DROP / RENAME (both
-names, one version) gets the record `acl_source_changed(database, schema, table[, table])` (`NoteSourceDdl`; dropped
-under EXPLAIN), which writes a `source` row (`PolicyStore::NoteSourceTargets` → `CatalogBackend::WriteSourceChanges`;
-in a client's transaction at its COMMIT - `SourceChangesAtCommit`; the version noted in `own_source_versions` before
-the commit). `acl_refresh_source(database[, schema[, table]])` / `platform.refresh_source` (INFRASTRUCTURE) and the
-principal's `refresh_source('<virtual name>')` (node category, granted by name; answered in the rewrite -
-`RefreshSourceNow` resolves - `SourceTargets`: a catalog's sources, an object's table read with `select`, a live alias's
-schema its grants reach; the operator's object by its record - and answers a constant, its targets a record
-`acl_refresh_source_rows(db, schema, table, …)` on the decision's note: written once per execution, after the
-statement; refused in a view's body and a column's definition; the operator's own function writes once per name a
-chunk) write rows for every node, its own too. A source row is no
-catalog record (`HasCatalogRecord`: EXPLAIN drops it, EXPLAIN ANALYZE keeps it, an implicit PIVOT admits it); an
-autocommit row that cannot be written is counted, never the DDL's error; a node inside the schema window writes none. `EnsureFresh` collects the `source` rows past what the node holds (not its
-own, targeted or not; the watermark `meta.changes_pruned` - kept by every prune - read after the rows: a node behind it,
-or more than 1000 versions behind, resets every attached source; a schema- or source-level row makes the version a full
-flush) and
-runs them after its lock (`RunSourceResets`: only catalogs attached now - `duckdb_databases()`, never the store's own;
-32 tables of a schema → the schema, 8 schemas → the source; one text runs once; names as `Lit`s); a source row bumps
-the table leaf's generation, and a source-only version leaves the objects' generation (names index, listings). `acl.source.cache_resets{database, level, outcome}`, `source_reset_failed` (class only).
-Tests `acl_source_cache_reset.test`, integration `acl_catalog_sqlserver.test` (two attachments: mssql's default reset).
+`acl_set_source_cache_reset` / `acl_drop_source_cache_reset`, `platform.set_ / drop_source_cache_reset` - POLICY; '' =
+`NONE`; listed by `platform.source_cache_resets`, spec 215 in platform.md), else the extension type's defaults
+(`DefaultSourceReset`: mssql `mssql_invalidate_cache` per level; postgres only `SOURCE` = `postgres_clear_cache()` -
+tables and schemas are `pg_staleness_query_enabled`'s, a resource group's script; mysql `mysql_clear_cache()`; others
+nothing). A principal's physical CREATE / DROP / RENAME (both names, one version) gets the record
+`acl_source_changed(database, schema, table[, table])` (`NoteSourceDdl`; dropped under EXPLAIN), which writes a `source`
+row (`PolicyStore::NoteSourceTargets` → `CatalogBackend::WriteSourceChanges`; in a client's transaction at its COMMIT -
+`SourceChangesAtCommit`; the version noted in `own_source_versions` before the commit). `acl_refresh_source(database[,
+schema[, table]])` / `platform.refresh_source` (INFRASTRUCTURE) and the principal's `refresh_source('<virtual name>')`
+(node category, granted by name; answered in the rewrite - `RefreshSourceNow` resolves - `SourceTargets`: a catalog's
+sources, an object's table read with `select`, a live alias's schema its grants reach; the operator's object by its
+record - and answers a constant, its targets a record `acl_refresh_source_rows(db, schema, table, …)` on the decision's
+note: written once per execution, after the statement; refused in a view's body and a column's definition; the
+operator's own function writes once per name a chunk) write rows for every node, its own too. A source row is no catalog
+record (`HasCatalogRecord`: EXPLAIN drops it, EXPLAIN ANALYZE keeps it, an implicit PIVOT admits it); an autocommit row
+that cannot be written is counted, never the DDL's error; a node inside the schema window writes none. `EnsureFresh`
+collects the `source` rows past what the node holds (not its own, targeted or not; the watermark `meta.changes_pruned` -
+kept by every prune - read after the rows: a node behind it, or more than 1000 versions behind, resets every attached
+source; a schema- or source-level row makes the version a full flush) and runs them after its lock (`RunSourceResets`:
+only catalogs attached now - `duckdb_databases()`, never the store's own; 32 tables of a schema → the schema, 8 schemas
+→ the source; one text runs once; names as `Lit`s); a source row bumps the table leaf's generation, and a source-only
+version leaves the objects' generation (names index, listings). `acl.source.cache_resets{database, level, outcome}`,
+`source_reset_failed` (class only). Tests `acl_source_cache_reset.test`, integration `acl_catalog_sqlserver.test` (two
+attachments: mssql's default reset).

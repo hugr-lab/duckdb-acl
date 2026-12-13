@@ -1,0 +1,194 @@
+# name: test/sql/platform_source_cache_resets.test
+# description: spec 215 - platform.source_cache_resets lists, per (database, level), the script a reset runs on the
+#   answering node: every source it has attached (not the policy store) and every database with a binding of its own;
+#   the binding (origin 'set', '' for a level set to nothing) or the extension's default (origin 'default'). The script
+#   only to the policy bundle; a point grant or a catalog admin reads the rows with sql NULL, a catalog admin only the
+#   databases its catalogs are over.
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS other;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT 1 AS id;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE ROLE pol;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE pol;
+
+# --- the attached sources, each at three levels: a duckdb catalog has nothing to reset ----------------------------
+
+query TTTTTT
+ACL ROLE "pol" SELECT "database", "type", attached, level, sql, origin FROM platform.source_cache_resets WHERE "database" IN ('phys', 'other') ORDER BY "database", list_position(['TABLE', 'SCHEMA', 'SOURCE'], level);
+----
+other	duckdb	true	TABLE	(empty)	default
+other	duckdb	true	SCHEMA	(empty)	default
+other	duckdb	true	SOURCE	(empty)	default
+phys	duckdb	true	TABLE	(empty)	default
+phys	duckdb	true	SCHEMA	(empty)	default
+phys	duckdb	true	SOURCE	(empty)	default
+
+# the policy store is no source; duckdb's system and temp catalogs are none either
+query I
+ACL ROLE "pol" SELECT count(*) FROM platform.source_cache_resets WHERE "database" IN ('store', 'system', 'temp');
+----
+0
+
+# --- a binding of its own: per level, the rest stays the default ---------------------------------------------------
+
+statement ok
+SELECT acl_set_source_cache_reset('phys', 'table', 'CALL my_reset(${database}, ${schema}, ${table})');
+
+statement ok
+SELECT acl_set_source_cache_reset('phys', 'SOURCE', '');
+
+query TTT
+ACL ROLE "pol" SELECT level, sql, origin FROM platform.source_cache_resets WHERE "database" = 'phys' ORDER BY list_position(['TABLE', 'SCHEMA', 'SOURCE'], level);
+----
+TABLE	CALL my_reset(${database}, ${schema}, ${table})	set
+SCHEMA	(empty)	default
+SOURCE	(empty)	set
+
+# the platform function writes the same binding
+statement ok
+ACL ROLE "pol" SELECT platform.set_source_cache_reset('other', 'SCHEMA', 'CALL other_reset()');
+
+query TT
+ACL ROLE "pol" SELECT sql, origin FROM platform.source_cache_resets WHERE "database" = 'other' AND level = 'SCHEMA';
+----
+CALL other_reset()	set
+
+# --- a database bound but not attached here: no type, the levels it binds nothing at show '' -----------------------
+
+statement ok
+SELECT acl_set_source_cache_reset('Elsewhere', 'SOURCE', 'CALL elsewhere_reset()');
+
+query TTTTTT
+ACL ROLE "pol" SELECT "database", "type", attached, level, sql, origin FROM platform.source_cache_resets WHERE "database" = 'Elsewhere' ORDER BY list_position(['TABLE', 'SCHEMA', 'SOURCE'], level);
+----
+Elsewhere	NULL	false	TABLE	(empty)	default
+Elsewhere	NULL	false	SCHEMA	(empty)	default
+Elsewhere	NULL	false	SOURCE	CALL elsewhere_reset()	set
+
+# a binding written in another case is the attached catalog's: one database, its attached spelling
+statement ok
+SELECT acl_set_source_cache_reset('OTHER', 'TABLE', 'CALL other_table_reset()');
+
+query TTT
+ACL ROLE "pol" SELECT "database", level, origin FROM platform.source_cache_resets WHERE lower("database") = 'other' ORDER BY list_position(['TABLE', 'SCHEMA', 'SOURCE'], level);
+----
+other	TABLE	set
+other	SCHEMA	set
+other	SOURCE	default
+
+# --- dropped: back to the default ----------------------------------------------------------------------------------
+
+statement ok
+SELECT acl_drop_source_cache_reset('phys', 'TABLE');
+
+query TT
+ACL ROLE "pol" SELECT sql, origin FROM platform.source_cache_resets WHERE "database" = 'phys' AND level = 'TABLE';
+----
+(empty)	default
+
+statement ok
+SELECT acl_drop_source_cache_reset('Elsewhere');
+
+query I
+ACL ROLE "pol" SELECT count(*) FROM platform.source_cache_resets WHERE "database" = 'Elsewhere';
+----
+0
+
+# --- the readers ---------------------------------------------------------------------------------------------------
+
+# a catalog admin: the databases its catalogs are over, the script never
+statement ok
+ACL ADMIN CREATE ROLE cadmin;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE cadmin CAPS '{"select": true, "manage": true}';
+
+query TTT
+ACL ROLE "cadmin" SELECT "database", level, sql FROM platform.source_cache_resets ORDER BY "database", list_position(['TABLE', 'SCHEMA', 'SOURCE'], level);
+----
+phys	TABLE	NULL
+phys	SCHEMA	NULL
+phys	SOURCE	NULL
+
+# a catalog admin of a catalog over no source sees nothing
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG empty;
+
+statement ok
+ACL ADMIN CREATE ROLE eadmin;
+
+statement ok
+ACL ADMIN GRANT CATALOG empty TO ROLE eadmin CAPS '{"manage": true}';
+
+query I
+ACL ROLE "eadmin" SELECT count(*) FROM platform.source_cache_resets;
+----
+0
+
+# a point grant on the view: every row, the script never
+statement ok
+ACL ADMIN CREATE ROLE viewer;
+
+statement ok
+ACL ADMIN GRANT VIEW platform.source_cache_resets TO ROLE viewer;
+
+query I
+ACL ROLE "viewer" SELECT count(*) FILTER (WHERE "database" IN ('phys', 'other')) FROM platform.source_cache_resets WHERE sql IS NULL;
+----
+6
+
+query I
+ACL ROLE "viewer" SELECT count(*) FROM platform.source_cache_resets WHERE sql IS NOT NULL;
+----
+0
+
+# the policy bundle reads the script; a role with none of these reads nothing
+statement ok
+ACL ADMIN CREATE ROLE nobody;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE nobody;
+
+statement error
+ACL ROLE "nobody" SELECT * FROM platform.source_cache_resets;
+----
+platform.source_cache_resets
+
+# the table function behind it is the operator's: never a principal's
+statement error
+ACL ROLE "pol" SELECT * FROM acl_source_cache_resets();
+----
+acl_source_cache_resets
+
+# the operator reads it as written
+query TT
+SELECT sql, origin FROM acl_source_cache_resets() WHERE "database" = 'phys' AND level = 'SOURCE';
+----
+(empty)	set
