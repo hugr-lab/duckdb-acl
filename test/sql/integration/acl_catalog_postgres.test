@@ -174,3 +174,63 @@ true
 
 statement ok
 SET GLOBAL acl_version_check_interval = 1000;
+
+# --- spec 216: another node's DDL in a PostgreSQL source, as this node applies its 'source' row - the default clears
+# that one attachment (no pg_staleness_query_enabled: off, as registered). src2 stands for the node that ran the DDL,
+# src for this one; src3 is another attachment of the same database, which the reset of src leaves as it was
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
+statement ok
+ATTACH '${ACL_PG_DSN}' AS src (TYPE postgres);
+
+statement ok
+ATTACH '${ACL_PG_DSN}' AS src2 (TYPE postgres);
+
+statement ok
+ATTACH '${ACL_PG_DSN}' AS src3 (TYPE postgres);
+
+statement ok
+CALL postgres_execute('src2', 'DROP TABLE IF EXISTS public.t216');
+
+query II
+SELECT count(*) FILTER (WHERE database_name = 'src') > 0, count(*) FILTER (WHERE database_name = 'src3') > 0 FROM duckdb_tables() WHERE database_name IN ('src', 'src3');
+----
+true	true
+
+statement ok
+CALL postgres_execute('src2', 'CREATE TABLE public.t216 (i INT)');
+
+query II
+SELECT count(*) FILTER (WHERE database_name = 'src'), count(*) FILTER (WHERE database_name = 'src3') FROM duckdb_tables() WHERE table_name = 't216';
+----
+0	0
+
+statement ok
+INSERT INTO pg.acl.policy_changes SELECT CAST("value" AS BIGINT) + 1, 'source', 'src', 'public.t216' FROM pg.acl.meta WHERE "key" = 'policy_version';
+
+statement ok
+UPDATE pg.acl.meta SET "value" = CAST(CAST("value" AS BIGINT) + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "r213" SELECT id FROM c213.t;
+----
+1
+
+# src's cache was cleared: the table is listed and read; src3's was not - only the attachment the row named
+query II
+SELECT count(*) FILTER (WHERE database_name = 'src'), count(*) FILTER (WHERE database_name = 'src3') FROM duckdb_tables() WHERE table_name = 't216';
+----
+1	0
+
+query I
+SELECT count(*) FROM src.public.t216;
+----
+0
+
+statement ok
+CALL postgres_execute('src2', 'DROP TABLE public.t216');
+
+statement ok
+SET GLOBAL acl_version_check_interval = 1000;

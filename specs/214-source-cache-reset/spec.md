@@ -53,7 +53,7 @@ the platform (an ETL tool, a migration) reach no node at all.
   | type | `TABLE` | `SCHEMA` | `SOURCE` |
   | --- | --- | --- | --- |
   | `mssql` | `SELECT mssql_invalidate_cache(${database}, ${schema}, ${table})` | `SELECT mssql_invalidate_cache(${database}, ${schema})` | `SELECT mssql_invalidate_cache(${database})` |
-  | `postgres` | none (decided) | none | `CALL postgres_clear_cache()` |
+  | `postgres` | none (decided; spec 216: the attachment cleared) | none (spec 216: the same) | `CALL postgres_clear_cache()` (spec 216: that attachment only) |
   | `mysql` | `CALL mysql_clear_cache()` | the same | the same |
   | `sqlite`, `ducklake`, `duckdb` | none | none | none |
 
@@ -136,7 +136,8 @@ for a DDL acl saw. Without an orchestrator (several acl nodes on one store), the
 
 ## Decisions (the owner, 2026-12-12)
 
-1. ~~PostgreSQL's table and schema levels~~ - decided (the owner, 2026-12-12): none by default. A resource group's script
+1. ~~PostgreSQL's table and schema levels~~ - decided (the owner, 2026-12-12): none by default. **Superseded by spec 216**
+   (the owner, 2026-12-13, after the v0.6.0 load): no staleness check; every level clears that one attachment. A resource group's script
    turns `pg_staleness_query_enabled` on, as it sets any of the node's settings, and acl only documents it.
    `postgres_clear_cache()` remains the `SOURCE` level, for the explicit command.
 2. ~~A principal's DDL resets the other nodes~~ - decided (the owner, 2026-12-12): yes - only the other nodes; the

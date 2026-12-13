@@ -180,7 +180,7 @@ dropped when another writer redefines the object.
 214) - one row per (database, level), for every source the answering node has attached (never the policy store, a
 secrets service or a hidden database) and every database that has a binding of its own. `sql` is the catalog's own
 script (`origin` = `set`; `''` for a level set to nothing) or its extension's default (`origin` = `default`; `''` where
-the extension has none - every type but mssql, PostgreSQL's source level and MySQL). A database bound but not attached
+the extension has none - every type but mssql, PostgreSQL and MySQL). A database bound but not attached
 on this node has no `type`, and the levels it binds nothing at show `''`. The attached catalogs are the node's own, so a
 console reads the view from a node of the group whose catalogs it shows. `sql` is the `policy` bundle's alone (a script
 runs as the node): a reader by a point grant sees the rows with `sql` NULL, and a catalog admin the databases its

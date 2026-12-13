@@ -82,10 +82,11 @@ ACL ROLE "analyst" SELECT * FROM postgres_scan('${ACL_PG_DSN}', 'public', 'order
 ----
 <REGEX>:.*not allowed.*
 
-# spec 215: the extension's cache reset defaults, as platform.source_cache_resets lists them (spec 214)
+# spec 215: the extension's cache reset defaults, as platform.source_cache_resets lists them (spec 214; spec 216: the
+# attachment cleared at every level)
 query TTTT
 SELECT "type", level, sql, origin FROM acl_source_cache_resets() WHERE "database" = 'pg' ORDER BY list_position(['TABLE', 'SCHEMA', 'SOURCE'], level);
 ----
-postgres	TABLE	(empty)	default
-postgres	SCHEMA	(empty)	default
-postgres	SOURCE	CALL postgres_clear_cache()	default
+postgres	TABLE	SELECT count(*) FROM postgres_query(${database}, 'SELECT 1', clear_catalog_cache := true)	default
+postgres	SCHEMA	SELECT count(*) FROM postgres_query(${database}, 'SELECT 1', clear_catalog_cache := true)	default
+postgres	SOURCE	SELECT count(*) FROM postgres_query(${database}, 'SELECT 1', clear_catalog_cache := true)	default

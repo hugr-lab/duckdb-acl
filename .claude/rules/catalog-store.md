@@ -193,11 +193,12 @@ integration `acl_catalog_postgres.test` / `acl_catalog_sqlserver.test` (the log 
 `SOURCE`) bound to the attached physical catalog (`source_cache_reset(database, level, sql)`, schema v32; writers
 `acl_set_source_cache_reset` / `acl_drop_source_cache_reset`, `platform.set_ / drop_source_cache_reset` - POLICY; '' =
 `NONE`; listed by `platform.source_cache_resets`, spec 215 in platform.md), else the extension type's defaults
-(`DefaultSourceReset`: mssql `mssql_invalidate_cache` per level; postgres only `SOURCE` = `postgres_clear_cache()` -
-tables and schemas are `pg_staleness_query_enabled`'s, a resource group's script; mysql `mysql_clear_cache()`; others
-nothing). A principal's physical CREATE / DROP / RENAME (both names, one version) gets the record
-`acl_source_changed(database, schema, table[, table])` (`NoteSourceDdl`; dropped under EXPLAIN), which writes a `source`
-row (`PolicyStore::NoteSourceTargets` → `CatalogBackend::WriteSourceChanges`; in a client's transaction at its COMMIT -
+(`DefaultSourceReset`: mssql `mssql_invalidate_cache` per level; postgres every level = that attachment cleared,
+`postgres_query(${database}, 'SELECT 1', clear_catalog_cache := true)` - spec 216, never `postgres_clear_cache()` (every
+PG attachment, the store's too) nor `pg_staleness_query_enabled`; mysql `mysql_clear_cache()`; others nothing). A
+principal's physical CREATE / DROP / RENAME (both names, one version) gets the record `acl_source_changed(database,
+schema, table[, table])` (`NoteSourceDdl`; dropped under EXPLAIN), which writes a `source` row
+(`PolicyStore::NoteSourceTargets` → `CatalogBackend::WriteSourceChanges`; in a client's transaction at its COMMIT -
 `SourceChangesAtCommit`; the version noted in `own_source_versions` before the commit). `acl_refresh_source(database[,
 schema[, table]])` / `platform.refresh_source` (INFRASTRUCTURE) and the principal's `refresh_source('<virtual name>')`
 (node category, granted by name; answered in the rewrite - `RefreshSourceNow` resolves - `SourceTargets`: a catalog's
@@ -216,3 +217,14 @@ names as `Lit`s); a source row bumps the table leaf's generation, and a source-o
 generation (names index, listings). `acl.source.cache_resets{database, level, outcome}`, `source_reset_failed` (class
 only). Tests `acl_source_cache_reset.test`, integration `acl_catalog_sqlserver.test` (two attachments: mssql's default
 reset).
+
+**Spec 216 — PostgreSQL's reset without the staleness check**: the owner's choice after the v0.6.0 load
+(`pg_staleness_query_enabled` took a read's p95 to 63 s under a PostgreSQL policy catalog - a `pg_class` round trip per
+lookup of a loaded schema, a whole schema reloaded when (oid, relname, xmin) moves, which autovacuum / ANALYZE do too):
+no check; spec 214's reset covers a PostgreSQL source at every level. postgres_scanner (8b9d0bb) caches per attachment
+and has nothing finer, so `DefaultSourceReset("postgres", any level)` = `SELECT count(*) FROM
+postgres_query(${database}, 'SELECT 1', clear_catalog_cache := true)` (cleared at its scan's init, that attachment
+only - `postgres_clear_cache()` would clear every PG attachment, the policy store's own included); the three levels
+substitute to one text, so `RunSourceResets`' `ran` clears an attachment once a batch. policy-catalog.md says not to
+turn the check on. Tests: integration `acl_catalog_postgres.test` (src / src2 / src3 attachments: a source row for src
+clears src only), `acl_postgres.test` (the defaults as `acl_source_cache_resets()` lists them).

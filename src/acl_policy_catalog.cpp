@@ -616,9 +616,12 @@ string DefaultSourceReset(const string &type, const string &level) {
 		return "SELECT mssql_invalidate_cache(${database})";
 	}
 	if (type == "postgres") {
-		// a table's or a schema's change: pg_staleness_query_enabled (a resource group's script) checks them; the
-		// whole source - the explicit command, or rows lost to pruning - clears every PostgreSQL attachment's cache
-		return level == "SOURCE" ? "CALL postgres_clear_cache()" : string();
+		// spec 216: postgres_scanner caches per attachment (every schema at once) and has nothing finer, so every level
+		// clears that one attachment - postgres_query's clear_catalog_cache, at its scan's init. Not
+		// postgres_clear_cache(): it clears every PostgreSQL attachment, the policy store's own included. The three
+		// levels are one text, so a batch clears an attachment once. No pg_staleness_query_enabled: a pg_class round
+		// trip per lookup, and a schema reloaded whole whenever autovacuum moves a row's xmin
+		return "SELECT count(*) FROM postgres_query(${database}, 'SELECT 1', clear_catalog_cache := true)";
 	}
 	if (type == "mysql") {
 		return "CALL mysql_clear_cache()";
