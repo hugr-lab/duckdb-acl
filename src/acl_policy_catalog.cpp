@@ -664,6 +664,11 @@ void CatalogBackend::RunSourceResets(const vector<PolicyChange> &rows, bool ever
 				if (StringUtil::CIEquals(name, db_name)) {
 					continue; // the policy store is no source
 				}
+				if (!listed.GetValue(1, row).IsNull() &&
+				    StringUtil::CIEquals(listed.GetValue(1, row).ToString(), "tresor")) {
+					continue; // a secrets service is no source either - what runs is what platform.source_cache_resets
+					          // lists
+				}
 				attached[KeyFold(name)] = {name, listed.GetValue(1, row).IsNull() ? string()
 				                                                                  : listed.GetValue(1, row).ToString()};
 			}

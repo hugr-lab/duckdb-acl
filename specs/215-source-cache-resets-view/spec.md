@@ -30,7 +30,9 @@ function `acl_source_cache_resets()` (acl_platform_sources.cpp, the node's reade
 - **One row per (database, level)**, levels `TABLE`, `SCHEMA`, `SOURCE`.
 - **The databases**: every source the answering node has attached (`SourceDatabases`, as `platform.attached`: not
   duckdb's system or temp catalog, not a hidden one - another catalog's internals -, not the policy store, not a
-  secrets service), and every database with a binding of its own, attached or not.
+  secrets service), and every database with a binding of its own that is not attached here. A binding that names an
+  attached catalog that is no source is never listed, and `RunSourceResets` skips a secrets service too, so what runs is
+  what the view lists (the review's finding).
 - `type`: the attached catalog's type (`Catalog::GetCatalogType()`); NULL when it is not attached on this node.
 - `sql`: the binding where one is set (`origin` = `set`; a level set to nothing - stored `NONE` - shows `''`), else
   the extension's default (`origin` = `default`; `''` where the extension has none). A database not attached here has
@@ -48,7 +50,8 @@ function `acl_source_cache_resets()` (acl_platform_sources.cpp, the node's reade
   runs as the node.
 - **Node-local**: the attached catalogs are the answering node's, so a console reads the view from a node of the group
   whose catalogs it shows. In memory mode and behind a function driver the view answers with the defaults only (no
-  binding table).
+  binding table); a catalog admin behind a driver sees none (a driver states no physical names:
+  `CatalogSourceDatabases` answers nothing in function mode).
 
 ## Enforcement & security
 
@@ -70,7 +73,7 @@ function `acl_source_cache_resets()` (acl_platform_sources.cpp, the node's reade
   operator.
 
 The extensions' defaults (mssql at three levels, PostgreSQL's `SOURCE`, MySQL's) are checked where those catalogs are
-attached: the integration scenarios `acl_catalog_sqlserver.test`, `acl_postgres.test`, `acl_mysql.test`.
+attached: the integration scenarios `acl_sqlserver.test`, `acl_postgres.test`, `acl_mysql.test`.
 
 ## Alternatives considered
 

@@ -2363,8 +2363,8 @@ void PolicyStore::CatalogDropSourceCacheReset(const string &database, const stri
 
 vector<string> PolicyStore::CatalogSourceDatabases(optional_ptr<const Principal> principal, const string &vcat) {
 	vector<string> databases;
-	if (!catalog) {
-		return databases;
+	if (!catalog || catalog->FunctionMode()) {
+		return databases; // a driver states no physical names (spec 008): no source behind a catalog
 	}
 	if (principal) {
 		bool held = false;

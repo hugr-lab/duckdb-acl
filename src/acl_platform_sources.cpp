@@ -938,9 +938,22 @@ unique_ptr<GlobalTableFunctionState> SourceResetsInit(ClientContext &context, Ta
 	if (store.catalog && !store.catalog->FunctionMode()) {
 		bound = store.catalog->SourceResetBindings();
 	}
+	// a database attached here that is no source (the policy store, a secrets service, system / temp / hidden) is never
+	// listed, whatever a binding names
+	case_insensitive_set_t not_sources;
+	for (auto &db : DatabaseManager::Get(context).GetDatabases(context)) {
+		auto name = db->GetName().GetIdentifierName();
+		if (!databases.count(KeyFold(name))) {
+			not_sources.insert(name);
+		}
+	}
+	if (store.catalog) {
+		not_sources.insert(store.catalog->db_name);
+	}
 	for (auto &entry : bound) {
-		if (!databases.count(entry.first) && !entry.second.empty()) {
-			databases[entry.first] = {entry.second.begin()->second.first, Value(LogicalType::VARCHAR), false};
+		auto &name = entry.second.begin()->second.first;
+		if (!databases.count(entry.first) && !entry.second.empty() && !not_sources.count(name)) {
+			databases[entry.first] = {name, Value(LogicalType::VARCHAR), false};
 		}
 	}
 	for (auto &entry : databases) {

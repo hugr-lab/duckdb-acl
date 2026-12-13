@@ -2898,7 +2898,6 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 	return string();
 }
 
-//! The body of a view read through a function (any mode of the store); empty when it is not one
 //! spec 215: platform.source_cache_resets over acl_source_cache_resets() - the script only to the policy bundle (a
 //! script is the node's power, as a session script: a reader by a point grant or a catalog admin sees NULL), a catalog
 //! admin only the databases its catalogs are over (relations' and live aliases' physical heads)
@@ -2920,6 +2919,7 @@ string SourceCacheResetsBody(PolicyStore &store, bool scoped, const PolicyStore:
 	return body;
 }
 
+//! The body of a view read through a function (any mode of the store); empty when it is not one
 string FunctionBody(const string &view) {
 	if (view == "jwks_cache") {
 		return "SELECT * FROM acl_jwks_cache()";

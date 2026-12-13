@@ -103,6 +103,24 @@ other	TABLE	set
 other	SCHEMA	set
 other	SOURCE	default
 
+# a binding that names the policy store's own database (or any attached catalog that is no source) is never listed
+statement ok
+SELECT acl_set_source_cache_reset('store', 'SOURCE', 'CALL store_reset()');
+
+statement ok
+SELECT acl_set_source_cache_reset('SYSTEM', 'SOURCE', 'CALL system_reset()');
+
+query I
+ACL ROLE "pol" SELECT count(*) FROM platform.source_cache_resets WHERE lower("database") IN ('store', 'system');
+----
+0
+
+statement ok
+SELECT acl_drop_source_cache_reset('store');
+
+statement ok
+SELECT acl_drop_source_cache_reset('SYSTEM');
+
 # --- dropped: back to the default ----------------------------------------------------------------------------------
 
 statement ok
@@ -192,3 +210,42 @@ query TT
 SELECT sql, origin FROM acl_source_cache_resets() WHERE "database" = 'phys' AND level = 'SOURCE';
 ----
 (empty)	set
+
+# --- behind a function driver: no binding table, the defaults; a catalog admin sees no source (a driver states no
+# physical names), never a policy store failure
+
+statement ok
+DETACH store;
+
+statement ok
+CREATE MACRO pol_version() AS TABLE SELECT 3::BIGINT AS version;
+
+statement ok
+CREATE MACRO pol_role_catalogs(rs) AS TABLE SELECT * FROM (VALUES ('cad', 'sales', true, '{"select": true, "manage": true}')) t(role, vcat, is_main, caps) WHERE list_contains(rs, role);
+
+statement ok
+CREATE MACRO pol_relations(cats, names) AS TABLE SELECT * FROM (VALUES ('sales', 'orders', 'alias', 'phys.main.orders', NULL, NULL)) t(vcat, vname, form, phys, view_sql, rls) WHERE list_contains(cats, vcat) AND list_contains(names, vname);
+
+statement ok
+CREATE MACRO pol_columns(cats, names) AS TABLE SELECT * FROM (VALUES ('sales', 'orders', 0, 'id', NULL)) t(vcat, vname, pos, name, expr) WHERE list_contains(cats, vcat) AND list_contains(names, vname);
+
+statement ok
+CREATE MACRO pol_aliases(cats) AS TABLE SELECT * FROM (VALUES ('sales', 'raw', 'phys.main')) t(vcat, alias_path, phys_path) WHERE list_contains(cats, vcat);
+
+statement ok
+CREATE MACRO pol_functions(cats, names) AS TABLE SELECT NULL::VARCHAR vcat, NULL::VARCHAR vname, NULL::VARCHAR kind, NULL::VARCHAR form, NULL::VARCHAR target, NULL::VARCHAR template WHERE false;
+
+statement ok
+SELECT acl_use_functions('{"policy_version": "pol_version", "role_catalogs": "pol_role_catalogs", "relations": "pol_relations", "relation_columns": "pol_columns", "schema_aliases": "pol_aliases", "functions": "pol_functions"}');
+
+query I
+ACL ROLE "cad" SELECT count(*) FROM platform.source_cache_resets;
+----
+0
+
+query TT
+SELECT level, origin FROM acl_source_cache_resets() WHERE "database" = 'phys' ORDER BY list_position(['TABLE', 'SCHEMA', 'SOURCE'], level);
+----
+TABLE	default
+SCHEMA	default
+SOURCE	default

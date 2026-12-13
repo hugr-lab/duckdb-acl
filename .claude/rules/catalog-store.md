@@ -210,8 +210,9 @@ that cannot be written is counted, never the DDL's error; a node inside the sche
 collects the `source` rows past what the node holds (not its own, targeted or not; the watermark `meta.changes_pruned` -
 kept by every prune - read after the rows: a node behind it, or more than 1000 versions behind, resets every attached
 source; a schema- or source-level row makes the version a full flush) and runs them after its lock (`RunSourceResets`:
-only catalogs attached now - `duckdb_databases()`, never the store's own; 32 tables of a schema → the schema, 8 schemas
-→ the source; one text runs once; names as `Lit`s); a source row bumps the table leaf's generation, and a source-only
-version leaves the objects' generation (names index, listings). `acl.source.cache_resets{database, level, outcome}`,
-`source_reset_failed` (class only). Tests `acl_source_cache_reset.test`, integration `acl_catalog_sqlserver.test` (two
-attachments: mssql's default reset).
+only catalogs attached now - `duckdb_databases()`, never the store's own nor a tresor - what
+platform.source_cache_resets lists; 32 tables of a schema → the schema, 8 schemas → the source; one text runs once;
+names as `Lit`s); a source row bumps the table leaf's generation, and a source-only version leaves the objects'
+generation (names index, listings). `acl.source.cache_resets{database, level, outcome}`, `source_reset_failed` (class
+only). Tests `acl_source_cache_reset.test`, integration `acl_catalog_sqlserver.test` (two attachments: mssql's default
+reset).
