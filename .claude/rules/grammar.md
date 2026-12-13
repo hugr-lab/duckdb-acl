@@ -181,3 +181,12 @@ decide - a nested `ACL …` prefix stays unparseable, and a management statement
 (`JudgeBody`) is not decided as the principal's. Without the guard, a parse with the client's `ParserOptions` on a bound
 connection is decided as the principal's statement. A parse while a query runs (`QueryActive`) is duckdb's own and left
 alone.
+
+**Spec 218 — a source's cache reset scripts and its refresh, as statements**: `ALTER SOURCE <database> SET CACHE RESET
+TABLE | SCHEMA | SOURCE '<sql>'` / `… DROP CACHE RESET [level]` (`AclAlterSource`, `AclSourceChange`,
+`AclSetCacheReset`, `AclDropCacheReset`, `AclCacheResetLevel`; `FinalizeAlterSource` → `acl_set_source_cache_reset` /
+`acl_drop_source_cache_reset`, one level a statement) and `REFRESH SOURCE <database>[.<schema>[.<table>]]`
+(`AclRefreshSource`, `FinalizeRefreshSource` → `acl_refresh_source`, the `AclPath`'s parts by `NamePath`, at most
+three). Routing: `'SOURCE'` in `AclRouteAlter`, `'REFRESH' 'SOURCE'` in `AclRouteWords`, `refresh` a reserved module
+keyword; forms `AclFormAlterSource` / `AclFormRefreshSource` with `FormUsage` texts. Rights are the functions' (POLICY;
+INFRASTRUCTURE). Test `acl_source_cache_reset.test` (spec 218's section).

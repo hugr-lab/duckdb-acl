@@ -1357,6 +1357,9 @@ ACL ADMIN ALTER ROLE analyst DROP USER CONTEXT SCRIPT;
 ```
 GRANT SOURCE <database>[.<schema>] TO ROLE <role>
 REVOKE SOURCE <database>[.<schema>] FROM ROLE <role>
+ALTER SOURCE <database> SET CACHE RESET TABLE | SCHEMA | SOURCE '<sql>'
+ALTER SOURCE <database> DROP CACHE RESET [TABLE | SCHEMA | SOURCE]
+REFRESH SOURCE <database>[.<schema>[.<table>]]
 ```
 
 A source granted to a role (spec 118.3) - by `policy` or `passthrough` - is what a catalog admin sees of the node's
@@ -1371,6 +1374,14 @@ metadata). A revoke takes back nothing already built; `REVOKE ADMIN FROM ROLE r`
 with its other administration. Functions:
 `acl_grant_source(role, source)`, `acl_revoke_source(role, source)` (`platform.grant_source` /
 `revoke_source`).
+
+`ALTER SOURCE … SET | DROP CACHE RESET` (spec 218) sets or drops an attached physical catalog's own script at one level
+- the SQL that resets the source extension's metadata cache on every other node after a DDL (spec 214; `''` = nothing at
+that level, a drop goes back to the extension's default); one level a statement, the `policy` bundle's (the script runs
+as the node). `REFRESH SOURCE <database>[.<schema>[.<table>]]` resets it on every node, this one too, for a change made
+outside acl - the `cluster` bundle's or passthrough. `platform.source_cache_resets` lists what runs (policy-catalog.md,
+"The attached sources' own metadata caches"). Functions: `acl_set_source_cache_reset(database, level, sql)`,
+`acl_drop_source_cache_reset(database[, level])`, `acl_refresh_source(database[, schema[, table]])`.
 
 ### A lazy source, attached by a client
 

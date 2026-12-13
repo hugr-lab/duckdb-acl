@@ -2560,6 +2560,47 @@ arena_ptr<TransformResultValue> FinalizeSourceGrant(PEGTransformer &transformer,
 	return MgmtResult(transformer, std::move(data));
 }
 
+// AclAlterSource <- 'ALTER' 'SOURCE' AclName AclSourceChange (spec 218): an attached physical catalog's own cache reset
+// script at one level (spec 214) - AclSetCacheReset <- 'SET' 'CACHE' 'RESET' AclCacheResetLevel AclQuotedValue ('' =
+// nothing at that level), AclDropCacheReset <- 'DROP' 'CACHE' 'RESET' AclCacheResetLevel? (every level, or one: back
+// to the extension's default); AclCacheResetLevel <- 'TABLE' / 'SCHEMA' / 'SOURCE'
+arena_ptr<TransformResultValue> FinalizeAlterSource(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto database = NameOf(list.GetChild(2), "a database name");
+	auto &change = Strip(list.GetChild(3)).Cast<ListParseResult>();
+	if (change.Name() == "AclSetCacheReset") {
+		auto data = Call("acl_set_source_cache_reset");
+		auto level = StringUtil::Upper(KeywordOf(change.GetChild(3)));
+		data->args = {Value(database), Value(level), Value(Quoted(transformer, change, 4, "a reset script", *data))};
+		return MgmtResult(transformer, std::move(data));
+	}
+	auto data = Call("acl_drop_source_cache_reset");
+	data->args = {Value(database)};
+	auto &level = change.Child<OptionalParseResult>(3);
+	if (level.HasResult()) {
+		data->args.emplace_back(StringUtil::Upper(KeywordOf(level.GetResult())));
+	}
+	return MgmtResult(transformer, std::move(data));
+}
+
+// AclRefreshSource <- 'REFRESH' 'SOURCE' AclPath (spec 218): reset an attached physical catalog's metadata cache on
+// every node (spec 214) - `<database>`, `<database>.<schema>` or `<database>.<schema>.<table>`, each part as written
+arena_ptr<TransformResultValue> FinalizeRefreshSource(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto key = PathOf(list.GetChild(2));
+	NamePath path;
+	string error;
+	if (!NamePath::TryFromKey(key, path, error) || path.Size() == 0 || path.Size() > 3) {
+		throw BinderException("acl admin: REFRESH SOURCE names a database, a schema of it, or a table of that - "
+		                      "<database>[.<schema>[.<table>]]");
+	}
+	auto data = Call("acl_refresh_source");
+	for (auto &part : path.Parts()) {
+		data->args.emplace_back(part);
+	}
+	return MgmtResult(transformer, std::move(data));
+}
+
 // AclCreateResourceGroup <- 'CREATE' AclOrReplace? 'RESOURCE' 'GROUP' AclName 'WITH'? AclLimits? AclGroupClause*
 // (spec 085) - a re-create replaces the limits, the roles bound to it stay; DEFAULT (spec 096: the principals bound to
 // no group are its members) and COMMENT in any order, each once
@@ -3400,6 +3441,16 @@ public:
 		                                         Start<FinalizeSourceGrant>));
 		changes.push_back(GrammarChange::AddRule("AclRevokeSource <- 'REVOKE' 'SOURCE' AclPath 'FROM' 'ROLE' AclName",
 		                                         Start<FinalizeSourceGrant>));
+		// spec 218: a source's cache reset scripts (spec 214) and its refresh
+		changes.push_back(GrammarChange::AddRule("AclCacheResetLevel <- 'TABLE' / 'SCHEMA' / 'SOURCE'"));
+		changes.push_back(
+		    GrammarChange::AddRule("AclSetCacheReset <- 'SET' 'CACHE' 'RESET' AclCacheResetLevel AclQuotedValue"));
+		changes.push_back(GrammarChange::AddRule("AclDropCacheReset <- 'DROP' 'CACHE' 'RESET' AclCacheResetLevel?"));
+		changes.push_back(GrammarChange::AddRule("AclSourceChange <- AclSetCacheReset / AclDropCacheReset"));
+		changes.push_back(GrammarChange::AddRule("AclAlterSource <- 'ALTER' 'SOURCE' AclName AclSourceChange",
+		                                         Start<FinalizeAlterSource>));
+		changes.push_back(
+		    GrammarChange::AddRule("AclRefreshSource <- 'REFRESH' 'SOURCE' AclPath", Start<FinalizeRefreshSource>));
 		// spec 150 4b: a group's limits as a rule - a word, `=` or not, a value (a quoted one, a word, a signed number)
 		changes.push_back(GrammarChange::AddRule("AclLimitRunToken <- Identifier"));
 		changes.push_back(GrammarChange::AddTerminalRuleOverride(
@@ -3527,7 +3578,8 @@ public:
 		    "AclRevokeSchema / AclRevokeObject / AclAlterGrant / AclCreateIssuer / AclCreateClient / AclAlterIssuer / "
 		    "AclAlterClient / AclDropIdentity / AclGrantFunctionCategory / AclGrantFunction / "
 		    "AclRevokeFunctionCategory / AclRevokeFunction / AclDenyView / AclCreateFunctionCategory / "
-		    "AclAlterFunctionCategory / AclDropFunctionCategory / AclGrantSource / AclRevokeSource / "
+		    "AclAlterFunctionCategory / AclDropFunctionCategory / AclGrantSource / AclRevokeSource / AclAlterSource / "
+		    "AclRefreshSource / "
 		    "AclCreateResourceGroup / AclAlterResourceGroup / AclAlterGroupScript / AclDropResourceGroup / "
 		    "AclGrantResourceGroup / "
 		    "AclRevokeResourceGroup / AclGrantSecret / AclRevokeSecret / AclCreateUser / AclAlterUser / AclDropUser" +
@@ -3841,7 +3893,7 @@ bool ReservedMgmtKeyword(const string &word) {
 	    // acl's management heads (IsMgmtHead) and its prefix's words
 	    "add", "grant", "revoke", "map", "deny", "check", "repair", "profile", "kill", "drain", "resume", "migrate",
 	    "set", "reset", "analyze", "comment", "create", "drop", "alter", "use", "acl", "admin", "native", "role",
-	    "token", "session", "ingest", "trace", "parent", "lineage",
+	    "token", "session", "ingest", "trace", "parent", "lineage", "refresh",
 	    // duckdb's statements
 	    "select", "with", "from", "values", "table", "insert", "update", "delete", "merge", "upsert", "copy", "attach",
 	    "detach", "pragma", "call", "describe", "desc", "show", "summarize", "explain", "begin", "start", "commit",
@@ -4566,7 +4618,7 @@ public:
 		changes.push_back(
 		    GrammarChange::AddRule("AclRouteCreate <- 'CREATE' AclRouteOrReplace? (AclRouteNoun / AclRouteCategory)"));
 		changes.push_back(
-		    GrammarChange::AddRule("AclRouteAlter <- 'ALTER' (AclRouteNoun / 'GRANT' / AclRouteCategory)"));
+		    GrammarChange::AddRule("AclRouteAlter <- 'ALTER' (AclRouteNoun / 'GRANT' / 'SOURCE' / AclRouteCategory)"));
 		changes.push_back(GrammarChange::AddRule(
 		    "AclRouteDrop <- 'DROP' (AclRouteNoun / 'RELATION' / 'MAP' / 'REFERENCE' / AclRouteDropCategory)"));
 		// SET SESSION '<id>' AUDIT LEVEL (spec 118: duckdb's SET SESSION names a setting, never a string), SET / RESET
@@ -4576,7 +4628,7 @@ public:
 		    "AclRouteWords <- 'ADD' / 'GRANT' / 'REVOKE' / 'MAP' / 'DENY' ('FUNCTION' / 'VIEW') / ('CHECK' / "
 		    "'REPAIR') 'VIRTUAL' / ('PROFILE' / 'KILL') 'SESSION' / ('DRAIN' / 'RESUME') 'NODE' / 'MIGRATE' 'POLICY' "
 		    "/ 'SET' 'SESSION' (StringLiteral / 'VIEW' 'AS') / 'RESET' 'SESSION' 'VIEW' 'AS' / 'ANALYZE' 'VIRTUAL' "
-		    "AclRouteNamed / 'COMMENT' 'ON'? 'VIRTUAL'"));
+		    "AclRouteNamed / 'COMMENT' 'ON'? 'VIRTUAL' / 'REFRESH' 'SOURCE'"));
 		// a linked module's statements are headed by its keyword (hugr-node's CLUSTER - duckdb has no such statement)
 		string modules;
 		for (auto &keyword : MgmtRulesKeywords()) {
@@ -4675,6 +4727,8 @@ public:
 		changes.push_back(GrammarChange::AddRule("AclFormAlterIssuer <- 'ALTER' 'ISSUER'"));
 		changes.push_back(GrammarChange::AddRule("AclFormAlterClient <- 'ALTER' 'CLIENT'"));
 		changes.push_back(GrammarChange::AddRule("AclFormAlterGrant <- 'ALTER' 'GRANT'"));
+		changes.push_back(GrammarChange::AddRule("AclFormAlterSource <- 'ALTER' 'SOURCE'"));
+		changes.push_back(GrammarChange::AddRule("AclFormRefreshSource <- 'REFRESH' 'SOURCE'"));
 		changes.push_back(GrammarChange::AddRule("AclFormAlterVirtualReference <- 'ALTER' 'VIRTUAL' 'REFERENCE'"));
 		changes.push_back(GrammarChange::AddRule("AclFormAlterVirtualCatalog <- 'ALTER' 'VIRTUAL' 'CATALOG'"));
 		changes.push_back(GrammarChange::AddRule("AclFormAlterVirtualView <- 'ALTER' 'VIRTUAL' 'VIEW'"));
@@ -4716,7 +4770,8 @@ public:
 		    "AclFormRevokeSource / AclFormRevokeAdmin / AclFormRevokeResource / AclFormRevokeFunction / "
 		    "AclFormRevokeCatalog / AclFormRevokeSchema / AclFormRevokeObject / AclFormRevoke / AclFormMap / "
 		    "AclFormAlterCategory / AclFormAlterResource / AclFormAlterRole / AclFormAlterUser / AclFormAlterIssuer / "
-		    "AclFormAlterClient / AclFormAlterGrant / AclFormAlterVirtualReference / AclFormAlterVirtualCatalog / "
+		    "AclFormAlterClient / AclFormAlterGrant / AclFormAlterSource / AclFormRefreshSource / "
+		    "AclFormAlterVirtualReference / AclFormAlterVirtualCatalog / "
 		    "AclFormAlterVirtualView / AclFormAlterVirtualSchema / AclFormAlterVirtualFunction / "
 		    "AclFormAlterVirtualTable / AclFormAlterVirtual / AclFormAlterOther / AclFormComment / AclFormCheck / "
 		    "AclFormRepair / AclFormAnalyze / AclFormDropRelation / AclFormDropResource / AclFormDropCategory / "

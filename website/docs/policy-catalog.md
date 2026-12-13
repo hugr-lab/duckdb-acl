@@ -417,7 +417,8 @@ node of a group has the same. For example, `CLUSTER SET mssql_catalog_cache_ttl 
   the DDL ran on skips it: its extension reset as the DDL passed.
 - **After a change outside acl** (an ETL tool, a migration, an `ACL NATIVE` DDL), refresh the source yourself. Every
   node resets it, this one too:
-  - `SELECT acl_refresh_source('<database>'[, '<schema>'[, '<table>']])` on a node;
+  - `REFRESH SOURCE <database>[.<schema>[.<table>]]` (spec 218), or `SELECT acl_refresh_source('<database>'[,
+    '<schema>'[, '<table>']])`, on a node;
   - `platform.refresh_source(…)` for the `cluster` bundle (the orchestrator);
   - for a principal, `SELECT refresh_source('<catalog>[.<schema>[.<table>]]')` by its virtual name, once it is
     granted the function by name (`ACL ADMIN GRANT FUNCTION refresh_source TO ROLE etl`). It refreshes what the name
@@ -433,8 +434,10 @@ node of a group has the same. For example, `CLUSTER SET mssql_catalog_cache_ttl 
   - MySQL: `mysql_clear_cache()`;
   - the others: nothing.
 
-  A catalog's own script replaces a default: `SELECT acl_set_source_cache_reset('<database>', 'TABLE' | 'SCHEMA' |
-  'SOURCE', '<sql>')` (`''` = nothing at that level), `acl_drop_source_cache_reset('<database>'[, '<level>'])`. The
+  A catalog's own script replaces a default: `ALTER SOURCE <database> SET CACHE RESET TABLE | SCHEMA | SOURCE
+  '<sql>'` (`''` = nothing at that level), `ALTER SOURCE <database> DROP CACHE RESET [<level>]` (spec 218; functions
+  `acl_set_source_cache_reset('<database>', '<level>', '<sql>')`, `acl_drop_source_cache_reset('<database>'[,
+  '<level>'])`). The
   `policy` bundle's own: a script runs as the node. `${database}`, `${schema}` and `${table}` in it are replaced by
   SQL string literals. `platform.source_cache_resets` lists what runs, per catalog and level: the catalog's own
   script or the extension's default, for the answering node's attached catalogs (platform-catalog.md).
