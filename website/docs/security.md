@@ -577,6 +577,15 @@ its own metadata (`file_size`, `etag`, `last_modified`, `validate_external_file_
 request and be served what another reader cached - is refused. A call needs a session: under a gateway's prefix it is
 refused. Whose secrets it reads is the node's configuration - with no secrets service acting for sessions, the node's.
 
+**What a call's connection starts with** (spec 212). It carries a fixed list from the session's connection: the memory
+budget (`operator_memory_limit`), the portable settings set there (`TimeZone`, `Calendar`, the trace and lineage
+ids) and the variables. It carries no other setting: a session script runs as the node and may have put a credential on the
+session's connection, and that credential stays there. The metadata cache and the node's `s3_*` credentials are held
+off after everything else has run. A user context script (`ALTER ROLE … SET USER CONTEXT SCRIPT`) then runs there as
+the node, in the user's context: it acts with the user's credentials inside that user's calls. That is the `policy`
+bundle's power, and the reason that bundle is given as `passthrough` is. A principal can neither write one nor change
+what is carried: `SET` stays refused under a principal.
+
 **Handles, tickets and cookies are bearer credentials**, and they come from one minter.
 `MintRandomHex` reads `std::random_device` - the OS CSPRNG on glibc, libc++
 and MSVC - and checks the device is not deterministic (MinGW before GCC 9.2 "returned a fixed

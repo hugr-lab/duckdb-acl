@@ -386,3 +386,136 @@ query ITT
 SELECT pos, level, sql FROM acl_session_scripts('analyst', 'north');
 ----
 1	role	SET VARIABLE layer = 'role analyst, again'
+
+# --- spec 212: a user context script, beside the session's ---------------------------------------------------------
+
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP west;
+
+statement ok
+ACL ADMIN GRANT RESOURCE GROUP west TO ROLE analyst;
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SET operator_memory_limit = ''64MB''';
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP west SET USER CONTEXT SCRIPT 'SET VARIABLE call_layer = ''group''' ON ERROR CONTINUE;
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP west FOR ROLE analyst SET USER CONTEXT SCRIPT 'SELECT 1' ON ERROR FAIL CALL;
+
+query TTTTT
+ACL ROLE "pol" SELECT role, session_script, session_on_error, call_script, call_on_error FROM platform.roles WHERE role = 'analyst';
+----
+analyst	SET VARIABLE layer = 'role analyst, again'	fail	SET operator_memory_limit = '64MB'	fail
+
+query TTT
+ACL ROLE "pol" SELECT "group", call_script, call_on_error FROM platform.resource_groups WHERE "group" = 'west';
+----
+west	SET VARIABLE call_layer = 'group'	continue
+
+query TTTT
+ACL ROLE "pol" SELECT role, "group", call_script, call_on_error FROM platform.role_resource_groups WHERE "group" = 'west';
+----
+analyst	west	SELECT 1	fail
+
+# a catalog admin sees the roles' names, never a script
+query TT
+ACL ROLE "cat" SELECT role, call_script FROM platform.roles WHERE role = 'analyst';
+----
+analyst	NULL
+
+# the session's scripts are not the call's: the session listing is unchanged
+query ITT
+SELECT pos, level, sql FROM acl_session_scripts('analyst', 'west');
+----
+1	role	SET VARIABLE layer = 'role analyst, again'
+
+# a re-define keeps it, as it keeps the session script; a re-created group keeps its own
+statement ok
+ACL ADMIN ALTER ROLE analyst SET CLAIMS (tier = 'gold');
+
+statement ok
+ACL ADMIN CREATE OR REPLACE RESOURCE GROUP west WITH (window_max 4);
+
+query TT
+SELECT call_script, call_on_error FROM store.acl.roles WHERE role = 'analyst';
+----
+SET operator_memory_limit = '64MB'	NULL
+
+query T
+SELECT call_script FROM store.acl.resource_groups WHERE "group" = 'west';
+----
+SET VARIABLE call_layer = 'group'
+
+# dropped by its own form, the session's left alone
+statement ok
+ACL ADMIN ALTER ROLE analyst DROP USER CONTEXT SCRIPT;
+
+query TT
+SELECT session_script IS NOT NULL, call_script FROM store.acl.roles WHERE role = 'analyst';
+----
+true	NULL
+
+statement error
+ACL ADMIN ALTER ROLE analyst DROP USER CONTEXT SCRIPT;
+----
+<REGEX>:.*the role "analyst" has no user context script.*
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP west FOR ROLE analyst DROP USER CONTEXT SCRIPT;
+
+# ON ERROR for a call is FAIL CALL or CONTINUE - never FAIL SESSION
+statement error
+ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SELECT 1' ON ERROR FAIL SESSION;
+----
+<REGEX>:.*SET USER CONTEXT SCRIPT '<sql>' \[ON ERROR FAIL CALL \| CONTINUE\].*
+
+statement error
+ACL ADMIN ALTER ROLE analyst SET SESSION SCRIPT 'SELECT 1' ON ERROR FAIL CALL;
+----
+<REGEX>:.*SET SESSION SCRIPT '<sql>' \[ON ERROR FAIL SESSION \| CONTINUE\].*
+
+# the functions: the kind last, session or call
+statement ok
+SELECT acl_set_session_script('', 'auditor', 'SET VARIABLE x = 1', 'continue', 'call');
+
+query TT
+SELECT call_script, call_on_error FROM store.acl.roles WHERE role = 'auditor';
+----
+SET VARIABLE x = 1	continue
+
+statement ok
+SELECT acl_drop_session_script('', 'auditor', 'call');
+
+statement error
+SELECT acl_set_session_script('', 'auditor', 'SELECT 1', 'fail', 'statement');
+----
+<REGEX>:.*kind is session or call, got "statement".*
+
+statement ok
+ACL ROLE "pol" SELECT platform.set_session_script('west', '', 'SET VARIABLE w = 1', kind := 'call');
+
+query T
+SELECT call_script FROM store.acl.resource_groups WHERE "group" = 'west';
+----
+SET VARIABLE w = 1
+
+statement ok
+ACL ROLE "pol" SELECT platform.drop_session_script('west', '', kind := 'call');
+
+query T
+SELECT call_script FROM store.acl.resource_groups WHERE "group" = 'west';
+----
+NULL
+
+# the policy bundle writes one - a catalog's manage does not
+statement error
+ACL ROLE "cat" ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SELECT 1';
+----
+<REGEX>:.*platform.set_session_script needs the policy bundle \(an unrestricted manage scope\).*
+
+statement error
+ACL ROLE "analyst" ALTER RESOURCE GROUP west DROP USER CONTEXT SCRIPT;
+----
+<REGEX>:.*the principal has no ACL administration scope.*

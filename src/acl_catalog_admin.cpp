@@ -2268,13 +2268,13 @@ vector<PolicyStore::SourceTarget> PolicyStore::SourceTargets(optional_ptr<const 
 		}
 		return parts;
 	};
-	if (path.Size() == 1) { // a virtual catalog: every source it stands on, whole
-		for (auto &database : CatalogSourceDatabases(principal, path.Head())) {
+	auto catalog_key = NamePath::QuotePart(path.Head()); // compared with keys, a key
+	if (path.Size() == 1) {                              // a virtual catalog: every source it stands on, whole
+		for (auto &database : CatalogSourceDatabases(principal, catalog_key)) {
 			targets.push_back({database, string(), string()});
 		}
 		return targets;
 	}
-	auto catalog_key = NamePath::QuotePart(path.Head());
 	if (principal) {
 		bool held = false;
 		for (auto &granted : PrincipalCatalogsWithCap(*principal, "select")) {
@@ -3641,28 +3641,28 @@ void PolicyStore::CatalogDefineRole(const string &role, const case_insensitive_m
 	RequireCatalog(catalog, "acl_define_role");
 	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
 		// spec 120: a re-define (ALTER ROLE … SET CLAIMS) keeps the role's comment
-		// spec 181: and its session script
-		auto was = read("SELECT \"comment\", \"session_script\", \"session_on_error\" FROM " + catalog->Tbl("roles") +
-		                " WHERE \"role\" = " + Lit(role));
+		// spec 181 / 212: and its session and user context scripts
+		auto was = read("SELECT \"comment\", \"session_script\", \"session_on_error\", \"call_script\", "
+		                "\"call_on_error\" FROM " +
+		                catalog->Tbl("roles") + " WHERE \"role\" = " + Lit(role));
 		ResultRows was_rows(*was);
 		string comment;
-		string script = "NULL";
-		string on_error = "NULL";
+		vector<string> kept = {"NULL", "NULL", "NULL", "NULL"};
 		if (was_rows.Count() > 0) {
 			if (!was_rows.GetValue(0, 0).IsNull()) {
 				comment = was_rows.GetValue(0, 0).ToString();
 			}
-			if (!was_rows.GetValue(1, 0).IsNull()) {
-				script = Lit(was_rows.GetValue(1, 0).ToString());
-			}
-			if (!was_rows.GetValue(2, 0).IsNull()) {
-				on_error = Lit(was_rows.GetValue(2, 0).ToString());
+			for (idx_t column = 1; column <= kept.size(); column++) {
+				if (!was_rows.GetValue(column, 0).IsNull()) {
+					kept[column - 1] = Lit(was_rows.GetValue(column, 0).ToString());
+				}
 			}
 		}
 		statements.push_back("DELETE FROM " + catalog->Tbl("roles") + " WHERE \"role\" = " + Lit(role));
 		statements.push_back("INSERT INTO " + catalog->Tbl("roles") +
-		                     " (\"role\", \"comment\", \"session_script\", \"session_on_error\") VALUES (" + Lit(role) +
-		                     ", " + Lit(comment) + ", " + script + ", " + on_error + ")");
+		                     " (\"role\", \"comment\", \"session_script\", \"session_on_error\", \"call_script\", "
+		                     "\"call_on_error\") VALUES (" +
+		                     Lit(role) + ", " + Lit(comment) + ", " + StringUtil::Join(kept, ", ") + ")");
 		statements.push_back("DELETE FROM " + catalog->Tbl("role_claims") + " WHERE \"role\" = " + Lit(role));
 		for (auto &claim : claims) {
 			statements.push_back("INSERT INTO " + catalog->Tbl("role_claims") + " VALUES (" + Lit(role) + ", " +
@@ -3779,11 +3779,11 @@ void PolicyStore::CatalogCreateResourceGroup(const string &name, const case_inse
 			RequireNoOtherDefault(*catalog, read, name);
 		}
 		values.push_back(marked == "true" ? "true" : "NULL");
-		// spec 181: a re-create keeps the group's session script - it is set and dropped by ALTER alone
-		auto kept = read("SELECT \"session_script\", \"session_on_error\" FROM " + catalog->Tbl("resource_groups") +
-		                 " WHERE \"group\" = " + Lit(name));
+		// spec 181 / 212: a re-create keeps the group's scripts - they are set and dropped by ALTER alone
+		auto kept = read("SELECT \"session_script\", \"session_on_error\", \"call_script\", \"call_on_error\" FROM " +
+		                 catalog->Tbl("resource_groups") + " WHERE \"group\" = " + Lit(name));
 		ResultRows kept_rows(*kept);
-		for (idx_t column = 0; column < 2; column++) {
+		for (idx_t column = 0; column < 4; column++) {
 			auto value = kept_rows.Count() > 0 ? kept_rows.GetValue(column, 0) : Value();
 			values.push_back(value.IsNull() ? string("NULL") : Lit(value.ToString()));
 		}
@@ -3791,7 +3791,7 @@ void PolicyStore::CatalogCreateResourceGroup(const string &name, const case_inse
 		statements.push_back("INSERT INTO " + catalog->Tbl("resource_groups") +
 		                     " (\"group\", \"window_start\", \"window_max\", \"batch_bytes\", \"max_result_rows\", "
 		                     "\"queue_priority\", \"max_sessions\", \"comment\", \"is_default\", \"session_script\", "
-		                     "\"session_on_error\") VALUES (" +
+		                     "\"session_on_error\", \"call_script\", \"call_on_error\") VALUES (" +
 		                     StringUtil::Join(values, ", ") + ")");
 	});
 }
@@ -4242,8 +4242,12 @@ ScriptOwner RequireScriptOwner(CatalogBackend &catalog, const ReadFn &read, cons
 } // namespace
 
 void PolicyStore::CatalogSessionScript(const string &group, const string &role, const string &sql,
-                                       const string &on_error, bool remove) {
+                                       const string &on_error, bool remove, bool call) {
 	auto fn = remove ? "acl_drop_session_script" : "acl_set_session_script";
+	// spec 212: a user context script sits beside the session's, in the same three places
+	string script = call ? "\"call_script\"" : "\"session_script\"";
+	string on_error_column = call ? "\"call_on_error\"" : "\"session_on_error\"";
+	string what = call ? "user context script" : "session script";
 	RequireCatalog(catalog, fn);
 	if (group.empty() && role.empty()) {
 		throw InvalidInputException("%s: name a resource group, a role, or both (a role's grant of the group)", fn);
@@ -4254,17 +4258,16 @@ void PolicyStore::CatalogSessionScript(const string &group, const string &role, 
 	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
 		auto at = RequireScriptOwner(*catalog, read, group, role, fn);
 		if (remove) {
-			auto set =
-			    read("SELECT 1 FROM " + catalog->Tbl(at.table) + at.where + " AND \"session_script\" IS NOT NULL");
+			auto set = read("SELECT 1 FROM " + catalog->Tbl(at.table) + at.where + " AND " + script + " IS NOT NULL");
 			if (set->RowCount() == 0) {
-				throw BinderException("acl admin: the %s has no session script", at.owner);
+				throw BinderException("acl admin: the %s has no %s", at.owner, what);
 			}
-			statements.push_back("UPDATE " + catalog->Tbl(at.table) +
-			                     " SET \"session_script\" = NULL, \"session_on_error\" = NULL" + at.where);
+			statements.push_back("UPDATE " + catalog->Tbl(at.table) + " SET " + script + " = NULL, " + on_error_column +
+			                     " = NULL" + at.where);
 			return;
 		}
-		statements.push_back("UPDATE " + catalog->Tbl(at.table) + " SET \"session_script\" = " + Lit(sql) +
-		                     ", \"session_on_error\" = " + (on_error == "continue" ? string("'continue'") : "NULL") +
+		statements.push_back("UPDATE " + catalog->Tbl(at.table) + " SET " + script + " = " + Lit(sql) + ", " +
+		                     on_error_column + " = " + (on_error == "continue" ? string("'continue'") : "NULL") +
 		                     at.where);
 	});
 }

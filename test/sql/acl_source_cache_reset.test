@@ -409,7 +409,7 @@ statement ok
 SET VARIABLE before = stored_version();
 
 statement ok
-UPDATE store.acl.meta SET "value" = '33' WHERE "key" = 'schema_version';
+UPDATE store.acl.meta SET "value" = '34' WHERE "key" = 'schema_version';
 
 statement ok
 ACL ROLE "etl" CREATE TABLE c.marts.w AS SELECT 1 AS i;
@@ -420,10 +420,44 @@ SELECT stored_version() = getvariable('before');
 true
 
 statement ok
-UPDATE store.acl.meta SET "value" = '32' WHERE "key" = 'schema_version';
+UPDATE store.acl.meta SET "value" = '33' WHERE "key" = 'schema_version';
 
 statement ok
 SELECT acl_use_db('store', 'acl', false);
+
+# --- the second pass: a principal's refresh_source writes once per execution, never per row; never in a column -------
+
+statement ok
+SET VARIABLE before = stored_version();
+
+query I
+ACL ROLE "etl" SELECT count(DISTINCT r) FROM (SELECT refresh_source('c.orders') AS r FROM range(5000));
+----
+1
+
+query I
+SELECT stored_version() - getvariable('before');
+----
+1
+
+statement error
+ACL ROLE "etl" CREATE TABLE c.marts.dflt (id INTEGER, r VARCHAR DEFAULT refresh_source('c.marts'));
+----
+<REGEX>:.*refresh_source is no part of a view or a column's definition.*
+
+# the operator's: once per name a chunk - 5000 rows are three chunks at most
+statement ok
+SET VARIABLE before = stored_version();
+
+query I
+SELECT count(DISTINCT r) FROM (SELECT refresh_source('c.orders') AS r FROM range(5000));
+----
+1
+
+query I
+SELECT stored_version() - getvariable('before') BETWEEN 1 AND 3;
+----
+true
 
 # --- the bindings: back to the extension type's defaults (duckdb: nothing) -----------------------------------------
 

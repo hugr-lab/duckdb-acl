@@ -422,7 +422,9 @@ or `CLUSTER SET mssql_catalog_cache_ttl = 60 IN GROUP g`.
   - `platform.refresh_source(…)` for the `cluster` bundle (the orchestrator);
   - for a principal, `SELECT refresh_source('<catalog>[.<schema>[.<table>]]')` by its virtual name, once it is
     granted the function by name (`ACL ADMIN GRANT FUNCTION refresh_source TO ROLE etl`). It refreshes what the name
-    stands on and what the principal may read, and answers how many sources, never which.
+    stands on and what the principal may read, and answers how many sources, never which. It is written once per
+    execution, after the statement - however many rows call it, never by a plain `EXPLAIN` - and it is no part of a
+    view or a column's definition.
 - **What runs.** Each level (`TABLE`, `SCHEMA`, `SOURCE`) has an SQL script per attached physical catalog. The
   defaults come from the catalog's extension:
   - mssql: `mssql_invalidate_cache(…)` at each level;

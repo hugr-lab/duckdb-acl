@@ -592,6 +592,45 @@ public:
 	//! expansion), never a statement of the client's
 	std::atomic<bool> query_active {false};
 
+	//! spec 212: a user context script runs on a call's connection as the node - undecided, so no note publishes its
+	//! session. It is there to prepare what the call does as the user, so its statements see the session as the user's:
+	//! the binding's own, with `user_context` (a secrets service acting for sessions answers with the user's secrets)
+	void PublishCallScriptSession(ClientContext &context) {
+		auto binding = AclBinding::Get(context);
+		if (!binding || !binding->user_call || !binding->Internal()) {
+			return;
+		}
+		auto store = store_ref.lock();
+		if (!store) {
+			store = PolicyStore::Of(DatabaseInstance::GetDatabase(context));
+			store_ref = store;
+		}
+		PolicyStore::SessionRef ref;
+		if (!store || !store->SessionRefOf(binding->value, ref)) {
+			return;
+		}
+		// the client statement's trace, carried onto the call's connection (spec 212 A), links the script's statements
+		// to it - the session's own where the client set none
+		string correlation_id, traceparent;
+		TraceFromContext(context, correlation_id, traceparent);
+		AclSessionView view;
+		view.session_id = ref.id;
+		view.principal = ref.principal;
+		view.door = ref.door;
+		view.opened_at = ref.opened_at;
+		view.expires_at = ref.expires_at;
+		view.correlation_id = correlation_id.empty() ? ref.correlation_id : correlation_id;
+		view.traceparent = traceparent.empty() ? ref.traceparent : traceparent;
+		view.user_context = true;
+		if (!view.correlation_id.empty() || WellFormedTraceparent(view.traceparent)) {
+			AclStatementTrace trace;
+			trace.traceparent = WellFormedTraceparent(view.traceparent) ? view.traceparent : string();
+			trace.correlation_id = view.correlation_id;
+			published_trace = PublishStatementTrace(context, std::move(trace));
+		}
+		published_session = PublishStatementSession(context, std::move(view));
+	}
+
 	void QueryBegin(ClientContext &context) override {
 		query_active = true;
 		aborted = false;
@@ -684,6 +723,7 @@ public:
 			published_session = PublishStatementSession(context, std::move(view));
 		}
 		if (!has_note) {
+			PublishCallScriptSession(context);
 			return; // nobody's statement: the profiler stays as the last decided one left it
 		}
 		auto locked = pipeline.lock();

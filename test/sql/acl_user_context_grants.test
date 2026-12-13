@@ -135,3 +135,39 @@ statement error
 ACL ROLE "byuser" SELECT * FROM acl_user_call_routed('SELECT 1')
 ----
 not allowed
+
+# a column's definition is stored and runs for whoever writes the table later: a function granted AS USER is no part of
+# a DEFAULT, a generated column or a CHECK (it would run in the session and the user's context of that writer)
+statement ok
+ATTACH ':memory:' AS phys
+
+statement ok
+CREATE SCHEMA phys.w
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.w AS phys.w
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.w TO ROLE byuser WITH (select, insert, create)
+
+statement ok
+ACL ADMIN GRANT FUNCTION upper SCALAR TO ROLE byuser AS USER
+
+statement error
+ACL ROLE "byuser" CREATE TABLE c.w.d (id INTEGER, s VARCHAR DEFAULT upper('x'))
+----
+<REGEX>:.*function "upper" is granted AS USER - a call in the user's context is no part of a column's definition.*
+
+statement error
+ACL ROLE "byuser" CREATE TABLE c.w.g (id INTEGER, s VARCHAR GENERATED ALWAYS AS (upper(CAST(id AS VARCHAR))))
+----
+<REGEX>:.*no part of a column's definition.*
+
+statement error
+ACL ROLE "byuser" CREATE TABLE c.w.k (id INTEGER, s VARCHAR, CHECK (upper(s) = s))
+----
+<REGEX>:.*no part of a column's definition.*
+
+# the same table without it is created
+statement ok
+ACL ROLE "byuser" CREATE TABLE c.w.d (id INTEGER, s VARCHAR DEFAULT 'x')

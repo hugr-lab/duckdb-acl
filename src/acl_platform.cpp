@@ -281,7 +281,12 @@ vector<PlatformView> BuildViews() {
 	     "the declared keys (spec 048)"},
 	    {"roles",
 	     PV::ROLES,
-	     {{"role", V}, {"comment", V}, {"session_script", V}, {"session_on_error", V}},
+	     {{"role", V},
+	      {"comment", V},
+	      {"session_script", V},
+	      {"session_on_error", V},
+	      {"call_script", V},
+	      {"call_on_error", V}},
 	     "the roles"},
 	    {"role_claims", PV::POLICY, {{"role", V}, {"claim", V}, {"value", V}}, "the default claims of each role"},
 	    {"grants",
@@ -407,11 +412,18 @@ vector<PlatformView> BuildViews() {
 	      {"comment", V},
 	      {"is_default", B},
 	      {"session_script", V},
-	      {"session_on_error", V}},
+	      {"session_on_error", V},
+	      {"call_script", V},
+	      {"call_on_error", V}},
 	     "the resource groups (spec 085)"},
 	    {"role_resource_groups",
 	     PV::POLICY,
-	     {{"role", V}, {"group", V}, {"session_script", V}, {"session_on_error", V}},
+	     {{"role", V},
+	      {"group", V},
+	      {"session_script", V},
+	      {"session_on_error", V},
+	      {"call_script", V},
+	      {"call_on_error", V}},
 	     "which role is in which resource group"},
 	    {"users",
 	     PV::POLICY,
@@ -1111,14 +1123,15 @@ vector<PlatformFunction> BuildFunctions() {
 	     "take a role out of a resource group"},
 	    {"set_session_script",
 	     "acl_set_session_script",
-	     {A("group_name"), role, P("sql"), P("on_error", V, "fail")},
-	     {3, 4},
+	     {A("group_name"), role, P("sql"), P("on_error", V, "fail"), P("kind", V, "session")},
+	     {3, 4, 5},
 	     -1,
 	     PR::POLICY,
 	     false,
 	     B,
 	     "set the SQL a session runs as the node when it opens - a resource group's (role ''), a role's (group_name "
-	     "''), or a role's grant of the group (both) (spec 181)"},
+	     "''), or a role's grant of the group (both) (spec 181); kind 'call': a user context script, run on each "
+	     "call in the user's context (spec 212)"},
 	    // spec 192: native users - the policy bundle's alone (a password set is a sign-in handed out)
 	    {"create_user",
 	     "acl_create_user",
@@ -1158,13 +1171,13 @@ vector<PlatformFunction> BuildFunctions() {
 	     "drop a native user (spec 192)"},
 	    {"drop_session_script",
 	     "acl_drop_session_script",
-	     {A("group_name"), role},
-	     {2},
+	     {A("group_name"), role, P("kind", V, "session")},
+	     {2, 3},
 	     -1,
 	     PR::POLICY,
 	     false,
 	     B,
-	     "drop a session script (spec 181)"},
+	     "drop a session script (spec 181), or with kind 'call' a user context script (spec 212)"},
 	    {"session_scripts",
 	     "acl_session_scripts",
 	     {role, A("group_name")},
@@ -2743,10 +2756,13 @@ string Typed(const PlatformView &view, const string &body) {
 //! is the node's power, and may name what the node reaches)
 string ScriptColumnsSql(bool shown) {
 	if (!shown) {
-		return "NULL::VARCHAR AS \"session_script\", NULL::VARCHAR AS \"session_on_error\"";
+		return "NULL::VARCHAR AS \"session_script\", NULL::VARCHAR AS \"session_on_error\", NULL::VARCHAR AS "
+		       "\"call_script\", NULL::VARCHAR AS \"call_on_error\"";
 	}
+	// spec 212: a user context script beside the session's - ON ERROR FAIL CALL is the default, stored NULL
 	return "\"session_script\", CASE WHEN \"session_script\" IS NULL THEN NULL ELSE coalesce(\"session_on_error\", "
-	       "'fail') END AS \"session_on_error\"";
+	       "'fail') END AS \"session_on_error\", \"call_script\", CASE WHEN \"call_script\" IS NULL THEN NULL ELSE "
+	       "coalesce(\"call_on_error\", 'fail') END AS \"call_on_error\"";
 }
 
 //! spec 195: a catalog grant's stored COLUMNS (spec 158: no writer stores one; a read under it refuses) shown whole, as
@@ -2817,7 +2833,7 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 		if (scoped) {
 			// a catalog admin sees the NAMES of the roles holding its catalogs, nothing about them
 			return "SELECT DISTINCT \"role\", NULL AS \"comment\", NULL AS \"session_script\", NULL AS "
-			       "\"session_on_error\" FROM " +
+			       "\"session_on_error\", NULL AS \"call_script\", NULL AS \"call_on_error\" FROM " +
 			       table("role_catalogs") + where("\"vcat\"");
 		}
 		// spec 181: ON ERROR as written - FAIL SESSION is the default, stored as NULL

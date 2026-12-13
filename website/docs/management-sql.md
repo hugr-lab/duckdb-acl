@@ -420,7 +420,11 @@ connection of acl's bound to the reader's session, where a secrets service actin
 `ACT_FOR_SESSIONS`) resolves the reader's own secrets. `$1`, `$2`, … are the values after the text. The definition
 declares its result (`RETURNS`), and it needs a session: a gateway's per-statement prefix is refused. On a node whose
 secrets service does not act for sessions (or that has none) the call reads with the node's secrets, as everything does
-there.
+there. The call's connection carries the session's memory budget, its portable settings and its
+variables, and runs the user context scripts before the call (spec 212; see [User context
+scripts](#user-context-scripts)). A call in the user's context is no part of a column's definition: a principal's `DEFAULT`, generated column
+or `CHECK` that calls a function granted `AS USER` is refused - stored, it would run in the session of whoever writes
+the table later.
 
 ```sql
 ACL ADMIN CREATE VIRTUAL TABLE FUNCTION lake.files(path VARCHAR) RETURNS TABLE (id BIGINT)
@@ -508,6 +512,8 @@ ALTER ROLE <role> SET CLAIMS (<name> = '<value>', …) | '<name> = <value>, …'
 ALTER ROLE <role> SET COMMENT '<text>'
 ALTER ROLE <role> SET SESSION SCRIPT '<sql>' [ON ERROR FAIL SESSION | CONTINUE]   -- spec 181: Session scripts
 ALTER ROLE <role> DROP SESSION SCRIPT
+ALTER ROLE <role> SET USER CONTEXT SCRIPT '<sql>' [ON ERROR FAIL CALL | CONTINUE] -- spec 212: User context scripts
+ALTER ROLE <role> DROP USER CONTEXT SCRIPT
 DROP ROLE [IF EXISTS] <role>
 ```
 
@@ -1098,6 +1104,8 @@ ALTER RESOURCE GROUP <group> SET (<limit> <value>, …)   -- only the limits nam
 ALTER RESOURCE GROUP <group> SET COMMENT '<text>'
 ALTER RESOURCE GROUP <group> [FOR ROLE <role>] SET SESSION SCRIPT '<sql>' [ON ERROR FAIL SESSION | CONTINUE]
 ALTER RESOURCE GROUP <group> [FOR ROLE <role>] DROP SESSION SCRIPT     -- spec 181: Session scripts
+ALTER RESOURCE GROUP <group> [FOR ROLE <role>] SET USER CONTEXT SCRIPT '<sql>' [ON ERROR FAIL CALL | CONTINUE]
+ALTER RESOURCE GROUP <group> [FOR ROLE <role>] DROP USER CONTEXT SCRIPT -- spec 212: User context scripts
 DROP RESOURCE GROUP [IF EXISTS] <group>
 GRANT  RESOURCE GROUP <group> TO   ROLE <role>
 REVOKE RESOURCE GROUP <group> FROM ROLE <role>
@@ -1269,6 +1277,79 @@ ACL ADMIN ALTER RESOURCE GROUP north SET SESSION SCRIPT 'SET VARIABLE region = '
 ACL ADMIN ALTER ROLE etl SET SESSION SCRIPT 'SET TimeZone = ''UTC''' ON ERROR CONTINUE;
 ACL ADMIN ALTER RESOURCE GROUP north FOR ROLE analyst SET SESSION SCRIPT 'SET VARIABLE desk = ''north analysts''';
 ACL ADMIN ALTER ROLE etl DROP SESSION SCRIPT;
+```
+
+## User context scripts
+
+```sql
+ALTER RESOURCE GROUP <group> [FOR ROLE <role>] SET USER CONTEXT SCRIPT '<sql>' [ON ERROR FAIL CALL | CONTINUE]
+ALTER RESOURCE GROUP <group> [FOR ROLE <role>] DROP USER CONTEXT SCRIPT
+ALTER ROLE <role> SET USER CONTEXT SCRIPT '<sql>' [ON ERROR FAIL CALL | CONTINUE]
+ALTER ROLE <role> DROP USER CONTEXT SCRIPT
+```
+
+A call in the user's context (spec 207: `acl_user_call`, `acl_user_call_scalar`, a function granted `AS USER`) runs on
+a connection acl opens for the call. Spec 212 decides what that connection starts with.
+
+**What the call's connection carries from the session's.** The connection that made the call is running the client's
+statement, and the call is a part of that statement. So the call's connection takes a fixed list from it:
+
+| carried | why |
+| --- | --- |
+| `operator_memory_limit` | the session's memory budget bounds its call too |
+| the portable settings set on the session (`TimeZone`, `Calendar`, `acl_metadata_max_rows`, `acl_correlation_id`, `acl_traceparent`, `acl_lineage_*`) | what the client set, and what links the call's statement, and its scripts' statements, to the client's in the audit, a trace and lineage: the client's statement reads a table function, which a lineage run does not name, so the call's statement is the run that names what the call reads |
+| every variable | what the session scripts set; a principal sets none |
+
+Nothing else is carried: not the session's `USE` (a definition reads the same whatever the reader `USE`d), and no other
+local setting. A session script runs as the node and may have put a credential on the session's connection; the call's
+connection exists so that only the user's credentials are used there. The node-wide HTTP metadata cache and the node's
+`s3_*` credentials stay off on it, whatever was carried or set.
+
+**A user context script** is SQL an administrator writes for that connection. It is a second kind of session script,
+set at the same three levels and resolved in the same order (the group's, each role's, each grant's; see
+[Session scripts](#session-scripts)), with the same four `acl_session_*` variables set first.
+
+- **When it runs.** On every call, after the carried state and before the call's own text: at bind and at execution
+  for a table call, at bind and once on each worker thread for a scalar call. It runs on a call of every session, a
+  session the gateway opened with `acl_session_open` included. The client's interrupt stops a script as it stops the
+  call, and a session that ends while the scripts run stops them: no script runs without the user's session.
+- **As whom.** As the node, unprefixed and outside the ACL, like a session script, but in the user's context: its
+  statements see the session as the user's, so a secrets service acting for sessions resolves the user's secrets for
+  them.
+- **What it is for.**
+  - A budget of the call's own, smaller or larger than the session's: `SET operator_memory_limit` here wins over the
+    carried value. The call streams into the client's statement, so a session's peak is the session's budget plus the
+    call's. By default that is about twice the session's budget; the node's `memory_limit` stays the ceiling.
+  - Variables only the call's definitions read.
+  - Preparing access as the user: a temporary secret from the user's token, or a setting the user's reads need.
+- **Keep it to `SET` and `SET VARIABLE`.** It runs on every call, so `ATTACH`, a persistent secret and other
+  instance-wide statements repeat on every call: they fail on "already exists", or act for every session at once. A
+  transaction it leaves open is committed after it; one it leaves invalidated counts as its failure.
+- **`ON ERROR`.** `FAIL CALL`, the default, fails the call and so the client's statement. The principal is told
+  `acl_user_call: the call's script failed (<class>)`, never the script's text nor the error's message. `CONTINUE`
+  records the failure and runs the call. The audit records a `session` event: `call_script_ran`,
+  `call_script_failed` or `call_refused`, reason code `call_script`, naming the script's level and owner; the session
+  stays open either way. The counters are `acl.user_calls.scripts_ran{door}`, `acl.user_calls.script_failed{door}`
+  and `acl.user_calls.refused{door, reason_code}`, once per call scope.
+- **Read from the policy.** The scripts are read as the call's own statement is resolved: from the policy cache, and
+  from the store after the policy moved. A call whose scripts cannot be read is refused, as its statement would be: a
+  script may be what bounds the call.
+- **Who writes and reads.** The `policy` bundle alone, as for session scripts. `platform.roles`,
+  `platform.resource_groups` and `platform.role_resource_groups` carry `call_script` and `call_on_error` (`fail` or
+  `continue`, NULL where none is set). A reader by a point grant, or a catalog admin, sees no script.
+- **Functions.** `acl_set_session_script(group, role, sql, on_error, 'call')` and `acl_drop_session_script(group, role,
+  'call')`. `platform.set_session_script` / `drop_session_script` take the same `kind := 'call'`.
+
+:::warning A user context script acts as the node, with the user's credentials
+Whoever holds the `policy` bundle can already act as the node through a session script. A user context script also
+acts with each user's own credentials, inside that user's calls: that is its purpose. Give the bundle as you give
+`passthrough` (see [security](security.md)).
+:::
+
+```sql
+ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SET operator_memory_limit = ''512MB''';
+ACL ADMIN ALTER RESOURCE GROUP north SET USER CONTEXT SCRIPT 'SET VARIABLE lake_region = ''eu''' ON ERROR CONTINUE;
+ACL ADMIN ALTER ROLE analyst DROP USER CONTEXT SCRIPT;
 ```
 
 ## Sources

@@ -201,8 +201,10 @@ in a client's transaction at its COMMIT - `SourceChangesAtCommit`; the version n
 the commit). `acl_refresh_source(database[, schema[, table]])` / `platform.refresh_source` (INFRASTRUCTURE) and the
 principal's `refresh_source('<virtual name>')` (node category, granted by name; answered in the rewrite -
 `RefreshSourceNow` resolves - `SourceTargets`: a catalog's sources, an object's table read with `select`, a live alias's
-schema its grants reach; the operator's object by its record - and emits `system.main.acl_refresh_source_rows(<list>)`,
-which writes at execution; refused in a view's body) write rows for every node, its own too. A source row is no
+schema its grants reach; the operator's object by its record - and answers a constant, its targets a record
+`acl_refresh_source_rows(db, schema, table, …)` on the decision's note: written once per execution, after the
+statement; refused in a view's body and a column's definition; the operator's own function writes once per name a
+chunk) write rows for every node, its own too. A source row is no
 catalog record (`HasCatalogRecord`: EXPLAIN drops it, EXPLAIN ANALYZE keeps it, an implicit PIVOT admits it); an
 autocommit row that cannot be written is counted, never the DDL's error; a node inside the schema window writes none. `EnsureFresh` collects the `source` rows past what the node holds (not its
 own, targeted or not; the watermark `meta.changes_pruned` - kept by every prune - read after the rows: a node behind it,

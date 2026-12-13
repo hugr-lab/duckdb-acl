@@ -156,6 +156,91 @@ bool RunSessionScripts(PolicyStore &store, Connection &con, const string &handle
 	}
 }
 
+bool CallScriptsOf(PolicyStore &store, const string &handle, const string &door, vector<SessionScript> &scripts,
+                   string &error_class) {
+	scripts.clear();
+	error_class.clear();
+	try {
+		PolicyStore::SessionRef ref;
+		if (!store.SessionRefOf(handle, ref)) {
+			error_class = "session ended";
+			return false;
+		}
+		scripts = store.SessionScriptsFor(ref.principal.roles, store.SessionScriptGroup(ref.limits), true);
+		return true;
+	} catch (std::exception &ex) {
+		// the policy source did not answer: a call whose setup is unknown is not run as if it had none
+		error_class = ErrorClass(ErrorData(ex));
+	} catch (...) {
+		error_class = "Unknown";
+	}
+	try {
+		store.AuditSessionScript(door, handle, nullptr, error_class, "call_refused", true);
+	} catch (...) { // NOLINT: the call fails either way
+	}
+	return false;
+}
+
+bool RunCallScripts(PolicyStore &store, Connection &con, const string &handle, const string &door,
+                    const vector<SessionScript> &scripts, string &error_class) {
+	error_class.clear();
+	if (scripts.empty()) {
+		return true;
+	}
+	auto audit = [&](const SessionScript *script, const string &failed, const char *detail) {
+		try {
+			store.AuditSessionScript(door, handle, script, failed, detail, true);
+		} catch (...) { // NOLINT: an audit that could not be written decides nothing here
+		}
+	};
+	try {
+		PolicyStore::SessionRef ref;
+		if (!store.SessionRefOf(handle, ref)) {
+			error_class = "session ended";
+			return false;
+		}
+		// the call's connection is bound to the session: its scripts are the node's, undecided while they run
+		DoorInternalScope internal(*con.context);
+		auto set = con.Query(VariablesSql(ref.principal.roles, ref.limits.groups, store.SessionScriptGroup(ref.limits),
+		                                  ref.principal.subject));
+		if (set->HasError()) {
+			error_class = ErrorClass(set->GetErrorObject());
+			audit(nullptr, error_class, "call_refused");
+			return false;
+		}
+		for (auto &script : scripts) {
+			// the session may have ended while an earlier script ran (KILL SESSION, the client gone): nothing would be
+			// published for this one, and a secrets service would answer as the node's - the call stops instead
+			if (!store.SessionRefOf(handle, ref)) {
+				error_class = "session ended";
+				return false;
+			}
+			auto result = con.Query(script.sql);
+			auto failed = result->HasError() ? ErrorClass(result->GetErrorObject()) : string();
+			auto settled = SettleTransaction(con);
+			if (failed.empty()) {
+				failed = settled;
+			}
+			if (failed.empty()) {
+				audit(&script, string(), "call_script_ran");
+				continue;
+			}
+			audit(&script, failed, script.fail_session ? "call_refused" : "call_script_failed");
+			if (script.fail_session) {
+				error_class = failed;
+				return false;
+			}
+		}
+		return true;
+	} catch (std::exception &ex) {
+		error_class = ErrorClass(ErrorData(ex));
+	} catch (...) {
+		error_class = "Unknown";
+	}
+	audit(nullptr, error_class, "call_refused");
+	return false;
+}
+
 bool PrepareSession(PolicyStore &store, Connection &con, const string &handle, const string &door) {
 	vector<SessionScript> scripts;
 	if (!SessionScriptsOf(store, handle, door, scripts)) {

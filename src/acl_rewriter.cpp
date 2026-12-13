@@ -1117,10 +1117,14 @@ private:
 		NoteSourceDdl(target.phys_schema, name.GetIdentifierName()); // spec 214
 	}
 
-	//! spec 214: a follow-up that is a source's row (`acl_source_changed`), not a catalog record
+	//! spec 214: a follow-up that is a source's row (`acl_source_changed`, a principal's `refresh_source`'s
+	//! `acl_refresh_source_rows`), not a catalog record
 	static bool IsSourceRow(const unique_ptr<SQLStatement> &follow_up) {
-		return follow_up->type == StatementType::PRAGMA_STATEMENT &&
-		       follow_up->Cast<PragmaStatement>().info->name.GetIdentifierName() == "acl_source_changed";
+		if (follow_up->type != StatementType::PRAGMA_STATEMENT) {
+			return false;
+		}
+		auto &name = follow_up->Cast<PragmaStatement>().info->name.GetIdentifierName();
+		return name == "acl_source_changed" || name == "acl_refresh_source_rows";
 	}
 	//! a follow-up that writes the virtual catalog's record - what EXPLAIN and an implicit PIVOT refuse
 	bool HasCatalogRecord() const {
@@ -5304,6 +5308,9 @@ private:
 	//! CHECK constraints are written by the principal, so they pass the type gate and the walker (a
 	//! function in a DEFAULT is a function call like any other)
 	void RewriteColumnDefinitions(CreateTableInfo &info) {
+		// a DEFAULT, a generated column, a CHECK is stored and runs for whoever writes the table later: no call acl
+		// emits in a principal's place (a call in the user's context, a source refresh) may be stored there
+		in_column_definition = true;
 		for (idx_t i = 0; i < info.columns.LogicalColumnCount(); i++) {
 			auto &column = info.columns.GetColumnMutable(LogicalIndex(i));
 			GateLogicalType(column.TypeMutable());
@@ -5323,6 +5330,7 @@ private:
 				RewriteExpr(constraint->Cast<CheckConstraint>().expression);
 			}
 		}
+		in_column_definition = false;
 	}
 
 	void RewriteExpr(unique_ptr<ParsedExpression> &expr) {
@@ -5455,6 +5463,12 @@ private:
 			}
 			GateTypeTextArguments(function);
 			if (scalar_as_user) {
+				if (in_column_definition) {
+					// stored, it would run in the session and the user's context of whoever writes the table later
+					Deny(Reason::FUNCTION_DENIED, "function \"" + name +
+					                                  "\" is granted AS USER - a call in the user's context is no "
+					                                  "part of a column's definition");
+				}
 				// spec 207: a grant AS USER - its arguments rewritten first, then the call routed (the routing is acl's
 				// own call, never judged again)
 				ParsedExpressionIterator::EnumerateChildren(
@@ -5915,6 +5929,9 @@ private:
 	//! spec 169: while a principal's view is created (its author's resolution) - its virtual function calls name
 	//! their catalog
 	bool creating_view = false;
+	//! a principal's column definitions (DEFAULT, generated, CHECK) are being rewritten: stored, they run for whoever
+	//! writes the table later - no call acl emits in a principal's place is stored there
+	bool in_column_definition = false;
 	//! spec 169: the principal's views whose query is being rewritten under the reader's grants, outermost first
 	vector<string> invoker_views;
 	//! spec 169: the refusal is of the views' own nesting (a cycle, too deep, too large) - said as it is
@@ -6035,31 +6052,29 @@ public:
 		if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
 			Deny(Reason::FUNCTION_DENIED, "refresh_source takes one name, written as a constant");
 		}
-		if (creating_view || !invoker_views.empty()) {
-			// a view's body is rewritten at create and at every read: its call would refresh at each one
-			Deny(Reason::FUNCTION_DENIED, "refresh_source is no part of a view - call it in a statement of its own");
+		if (creating_view || !invoker_views.empty() || in_column_definition) {
+			// a view's body is rewritten at create and at every read, a column's definition runs on every write: its
+			// call would refresh at each one
+			Deny(Reason::FUNCTION_DENIED, "refresh_source is no part of a view or a column's definition - call it in "
+			                              "a statement of its own");
 		}
-		// resolved now, under the principal; written when the statement runs - never by an EXPLAIN, a branch not
-		// taken, a statement refused later in its rewrite (acl_refresh_source_rows: acl's own call, past the gate)
+		// resolved now, under the principal; written ONCE per execution, after the statement, as its record
+		// (acl_refresh_source_rows rides on the decision's note) - never by an EXPLAIN, a statement refused later in
+		// its rewrite, nor once per row
 		auto targets = store.SourceTargets(&principal, value.ToString());
-		unique_ptr<ParsedExpression> answer;
-		if (targets.empty()) {
-			answer = ConstantExpression::FromValue(Value("0 source(s) refreshed"));
-		} else {
+		if (!targets.empty()) {
+			// the targets flat, three VARCHARs each: a record's arguments are literals (a LIST is none)
 			vector<Value> parts;
 			for (auto &target : targets) {
 				parts.emplace_back(target.database);
 				parts.emplace_back(target.schema);
 				parts.emplace_back(target.table);
 			}
-			vector<FunctionArgument> call_args;
-			call_args.emplace_back(ConstantExpression::FromValue(Value::LIST(LogicalType::VARCHAR, std::move(parts))));
-			answer = make_uniq<FunctionExpression>(QualifiedName::FromPath({Identifier("system"), Identifier("main"),
-			                                                                Identifier("acl_refresh_source_rows")}),
-			                                       std::move(call_args));
+			follow_ups.push_back(AclRecord("acl_refresh_source_rows", parts));
 		}
+		auto answer = ConstantExpression::FromValue(Value(to_string(targets.size()) + " source(s) refreshed"));
 		answer->SetAlias(alias.GetIdentifierName().empty() ? Identifier("refresh_source") : std::move(alias));
-		return answer;
+		return std::move(answer);
 	}
 
 	//! spec 177: a database the statement reads - attached now when it is one the node keeps lazy. The policy named it

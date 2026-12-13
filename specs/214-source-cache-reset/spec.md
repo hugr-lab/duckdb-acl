@@ -186,6 +186,20 @@ for a DDL acl saw. Without an orchestrator (several acl nodes on one store), the
 10. **A principal's schema** must be one its grants reach (a name under it resolves with `select`). An object must be
     read with `select` held; keys are compared with keys.
 
+### The second review pass (on the fixes)
+
+- **A principal's `refresh_source` is a record**, not an expression: the rewrite answers a constant and puts
+  `acl_refresh_source_rows(database, schema, table, …)` on the decision's note, so it is written once per execution,
+  after the statement - `SELECT refresh_source('c.x') FROM range(n)` is one version, not n. The arguments are flat
+  VARCHARs: a record's arguments are literals, and a LIST is none.
+- **No call acl emits is stored in a column's definition**: `refresh_source`, and a function granted `AS USER` (spec
+  207), are refused in a principal's DEFAULT, generated column and CHECK (`in_column_definition`) - stored, they would
+  run for whoever writes the table later.
+- **The operator's `refresh_source`** writes once per name a chunk.
+- **A catalog's name is compared as a key** in `SourceTargets`, as an object's is.
+
+Built in PR #387 with spec 212: #386 had merged by then.
+
 ## Testing
 
 - **`acl_source_cache_reset.test`**, with scripts that write a row so a run is seen:

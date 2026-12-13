@@ -1513,9 +1513,10 @@ void AclRevokeResourceGroupFunc(DataChunk &args, ExpressionState &state, Vector 
 	BindResourceGroup(args, state, result, "acl_revoke_resource_group", true);
 }
 
-//! spec 181: acl_set_session_script(group, role, sql[, on_error]) / acl_drop_session_script(group, role) - a resource
-//! group's (role ''), a role's (group '') or a role's grant of the group (both): the SQL a session runs as the node
-//! when it opens, stored as written; on_error 'fail' (the default) or 'continue'
+//! spec 181: acl_set_session_script(group, role, sql[, on_error[, kind]]) / acl_drop_session_script(group, role[,
+//! kind]) - a resource group's (role ''), a role's (group '') or a role's grant of the group (both): the SQL a session
+//! runs as the node when it opens, stored as written; on_error 'fail' (the default) or 'continue'. Spec 212: kind
+//! 'call' is a user context script - run on a call's connection in the user's context
 void SessionScriptFunc(DataChunk &args, ExpressionState &state, Vector &result, bool remove) {
 	auto fn = remove ? "acl_drop_session_script" : "acl_set_session_script";
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -1530,7 +1531,12 @@ void SessionScriptFunc(DataChunk &args, ExpressionState &state, Vector &result, 
 				throw InvalidInputException("%s: on_error is fail or continue, got \"%s\"", fn, on_error);
 			}
 		}
-		StoreOf(state).CatalogSessionScript(group, role, sql, on_error, remove);
+		// spec 212: the kind - 'session' (the default) or 'call', a user context script
+		auto kind = StringUtil::Lower(OptionalArg(args, remove ? 2 : 4, row, "session"));
+		if (kind != "session" && kind != "call") {
+			throw InvalidInputException("%s: kind is session or call, got \"%s\"", fn, kind);
+		}
+		StoreOf(state).CatalogSessionScript(group, role, sql, on_error, remove, kind == "call");
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
@@ -1804,18 +1810,16 @@ void AclSourceChangedFunc(DataChunk &args, ExpressionState &state, Vector &resul
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
 
-//! spec 214: acl_refresh_source_rows([database, schema, table, ...]) - a principal's refresh_source, resolved in its
-//! rewrite under its grants, written here when the statement runs (acl's own call: never a principal's text)
+//! spec 214: acl_refresh_source_rows(database, schema, table, ...) - a principal's refresh_source, resolved in its
+//! rewrite under its grants, written here as the statement's record: once per execution, after it (acl's own call:
+//! never a principal's text)
 void AclRefreshSourceRowsFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	vector<Value> answers;
 	for (idx_t row = 0; row < args.size(); row++) {
-		auto list = args.data[0].GetValue(row);
 		vector<PolicyStore::SourceTarget> targets;
-		if (!list.IsNull()) {
-			auto &parts = ListValue::GetChildren(list);
-			for (idx_t i = 0; i + 2 < parts.size(); i += 3) {
-				targets.push_back({parts[i].ToString(), parts[i + 1].ToString(), parts[i + 2].ToString()});
-			}
+		for (idx_t column = 0; column + 2 < args.ColumnCount(); column += 3) {
+			targets.push_back({OptionalArg(args, column, row, ""), OptionalArg(args, column + 1, row, ""),
+			                   OptionalArg(args, column + 2, row, "")});
 		}
 		StoreOf(state).NoteSourceTargets(targets, false);
 		answers.push_back(Value(std::to_string(targets.size()) + " source(s) refreshed"));
@@ -1845,10 +1849,17 @@ void AclRefreshSourceFunc(DataChunk &args, ExpressionState &state, Vector &resul
 void RefreshSourceFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &store = StoreOf(state);
 	vector<Value> answers;
+	// one version per name in a chunk, not per row: `SELECT refresh_source('c') FROM range(n)` writes once a chunk
+	std::map<string, string> done;
 	for (idx_t row = 0; row < args.size(); row++) {
-		auto targets = store.SourceTargets(nullptr, RequiredArg(args, 0, row, "refresh_source", "name"));
-		store.NoteSourceTargets(targets, false);
-		answers.push_back(Value(std::to_string(targets.size()) + " source(s) refreshed"));
+		auto name = RequiredArg(args, 0, row, "refresh_source", "name");
+		auto known = done.find(name);
+		if (known == done.end()) {
+			auto targets = store.SourceTargets(nullptr, name);
+			store.NoteSourceTargets(targets, false);
+			known = done.emplace(name, std::to_string(targets.size()) + " source(s) refreshed").first;
+		}
+		answers.push_back(Value(known->second));
 	}
 	for (idx_t row = 0; row < args.size(); row++) {
 		result.SetValue(row, answers[row]);
@@ -2617,15 +2628,22 @@ void DropRelationRecord(ClientContext &context, const FunctionParameters &parame
 void SourceChangedRecord(ClientContext &context, const FunctionParameters &parameters) {
 	RunRecord(context, parameters, "acl_source_changed", nullptr);
 }
+void RefreshSourceRowsRecord(ClientContext &context, const FunctionParameters &parameters) {
+	RunRecord(context, parameters, "acl_refresh_source_rows", nullptr);
+}
 void SessionUseRecord(ClientContext &context, const FunctionParameters &parameters) {
 	RunRecord(context, parameters, "acl_session_use", "USE: the session is no longer open - nothing was recorded");
 }
 
 const std::pair<const char *, pragma_function_t> RECORD_PRAGMAS[] = {
-    {"acl_register_created", RegisterCreatedRecord}, {"acl_register_existing", RegisterExistingRecord},
-    {"acl_register_view", RegisterViewRecord},       {"acl_rename_relation", RenameRelationRecord},
-    {"acl_drop_relation", DropRelationRecord},       {"acl_session_use", SessionUseRecord},
+    {"acl_register_created", RegisterCreatedRecord},
+    {"acl_register_existing", RegisterExistingRecord},
+    {"acl_register_view", RegisterViewRecord},
+    {"acl_rename_relation", RenameRelationRecord},
+    {"acl_drop_relation", DropRelationRecord},
+    {"acl_session_use", SessionUseRecord},
     {"acl_source_changed", SourceChangedRecord}, // spec 214
+    {"acl_refresh_source_rows", RefreshSourceRowsRecord},
 };
 
 //! acl_session_view_as(role) (spec 120.3): the session the statement runs under (its AclConnection - the caller's
@@ -2929,8 +2947,9 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 			refresh.AddFunction(function);
 		}
 		loader.RegisterFunction(refresh);
-		ScalarFunction rows(Identifier("acl_refresh_source_rows"), {LogicalType::LIST(v)}, LogicalType::VARCHAR,
-		                    AclRefreshSourceRowsFunc);
+		// three VARCHARs per target, as many targets as the name stood for
+		ScalarFunction rows(Identifier("acl_refresh_source_rows"), {v, v, v}, LogicalType::VARCHAR,
+		                    AclRefreshSourceRowsFunc, nullptr, nullptr, nullptr, v);
 		MarkAclScalar(rows, store);
 		loader.RegisterFunction(rows);
 		ScalarFunction by_name(Identifier("refresh_source"), {v}, LogicalType::VARCHAR, RefreshSourceFunc);
@@ -2974,8 +2993,9 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	register_admin_set("acl_drop_resource_group", {{v}, {v, v}}, AclDropResourceGroupFunc);
 	register_admin("acl_grant_resource_group", {v, v}, AclGrantResourceGroupFunc);
 	register_admin("acl_revoke_resource_group", {v, v}, AclRevokeResourceGroupFunc);
-	register_admin_set("acl_set_session_script", {{v, v, v}, {v, v, v, v}}, AclSetSessionScriptFunc); // spec 181
-	register_admin("acl_drop_session_script", {v, v}, AclDropSessionScriptFunc);
+	// spec 181; spec 212: a kind last - 'session' (the default) or 'call'
+	register_admin_set("acl_set_session_script", {{v, v, v}, {v, v, v, v}, {v, v, v, v, v}}, AclSetSessionScriptFunc);
+	register_admin_set("acl_drop_session_script", {{v, v}, {v, v, v}}, AclDropSessionScriptFunc);
 	// the session contract both doors stand on (spec 040): open once, prefix every statement, close
 	auto register_session_text = [&](const string &name, vector<LogicalType> arguments, const scalar_function_t &fn) {
 		ScalarFunction function(Identifier(name), std::move(arguments), LogicalType::VARCHAR, fn);
