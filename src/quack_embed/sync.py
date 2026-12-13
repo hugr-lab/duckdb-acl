@@ -375,16 +375,9 @@ PATCHES = {
             "\t\t}\n",
             "\t\tif (!acl::AclQuackHeartbeatIgnored(db, received_message->Type() == MessageType::HEARTBEAT_REQUEST) &&\n"
             "\t\t    !RenewConnectionLease(header.connection_id, connection)) {\n"
-            "\t\t\treturn make_uniq<ErrorResponse>(\"acl: this connection closed on this node - no message from its "
-            "client in time - connect again\");\n"
+            "\t\t\treturn make_uniq<ErrorResponse>(\"acl: this connection's lease ran out on this node - connect "
+            "again\");\n"
             "\t\t}\n",
-        ),
-        # spec 217: a connection a seat sweep closes ends its running statement with the same words a client reads on
-        # its next message - quack's own "connection heartbeat lease expired" names its mechanism, not the cause
-        (
-            "\tAbortStatement(connection, \"connection heartbeat lease expired\");\n",
-            "\tAbortStatement(connection, \"acl: this connection closed on this node - no message from its client in time - \"\n"
-            "\t                           \"connect again\");\n",
         ),
         # spec 217: a request counts as a sign of life as it ends too - the client waited for it, so a long one is not
         # followed by a silence it did not keep (quack's latched expiry stays: an expired connection is not revived)

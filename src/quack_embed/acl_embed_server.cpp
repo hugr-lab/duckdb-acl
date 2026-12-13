@@ -242,8 +242,7 @@ void QuackServer::CleanupExpiredConnection(QuackConnection &connection) {
 	}
 	// Interrupt() cannot wake a producer that is parked on the buffer capacity. Abort and join it
 	// here, not in ~QuackConnection, so the connection is quiet before the handler continues.
-	AbortStatement(connection, "acl: this connection closed on this node - no message from its client in time - "
-	                           "connect again");
+	AbortStatement(connection, "connection heartbeat lease expired");
 }
 
 bool QuackServer::RenewConnectionLease(const string &connection_id, const shared_ptr<QuackConnection> &connection) {
@@ -650,8 +649,7 @@ unique_ptr<QuackMessage> QuackServer::DispatchMessage(DatabaseInstance &db, Memo
 		// Only supported, structurally valid messages for an existing session renew its lease.
 		if (!acl::AclQuackHeartbeatIgnored(db, received_message->Type() == MessageType::HEARTBEAT_REQUEST) &&
 		    !RenewConnectionLease(header.connection_id, connection)) {
-			return make_uniq<ErrorResponse>(
-			    "acl: this connection closed on this node - no message from its client in time - connect again");
+			return make_uniq<ErrorResponse>("acl: this connection's lease ran out on this node - connect again");
 		}
 	}
 

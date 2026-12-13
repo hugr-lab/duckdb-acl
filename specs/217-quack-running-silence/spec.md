@@ -9,10 +9,10 @@
 
 A quack connection lives while its client shows it is there: every message counts, and the client sends a heartbeat
 every third of the timeout it asked for (60 s by default). A client silent longer is taken as gone and its connection
-closed. quack calls this timeout a "heartbeat lease"; acl's words for it are the client's silence timeout, and its
-message is now `acl: this connection closed on this node - no message from its client in time - connect again`. On a
-starved node the heartbeats did not get through, and four statements of a slow load run failed so - some while they
-ran. Now a connection whose statement is in flight is kept while the client is silent, up to
+closed. quack calls this timeout a "heartbeat lease"; acl's docs call it the client's silence timeout, and its
+message stays `acl: this connection's lease ran out on this node - connect again` (the owner, 2026-12-13: keep the
+text). On a starved node the heartbeats did not get through, and four statements of a slow load run failed so - some
+while they ran. Now a connection whose statement is in flight is kept while the client is silent, up to
 `acl_quack_running_silence_max` (an hour), and a request counts as a sign of life when it ends as well as when it
 arrives.
 
@@ -45,15 +45,13 @@ failed so in the run with the staleness check on (the nodes stalled), none witho
   without a bound its seat and its stream's bytes in the pool would never be freed.
 - **A request ending is a sign of life**: the client waited for it, so a long PREPARE or FETCH is not followed by a
   silence the client did not keep. A connection already closed stays closed (quack latches the expiry).
-- **One sentence for a closed connection**: `acl: this connection closed on this node - no message from its client in
-  time - connect again`, both where its next message is refused (spec 135's hunk) and where a seat sweep ends its
-  running statement (quack's `connection heartbeat lease expired` before). A client that reconnects on `- connect
-  again` keeps working; hugr-node's pool matched the old sentence and moves to the new one with its re-pin.
+- **The messages stay** (the owner, 2026-12-13): a refused message is `acl: this connection's lease ran out on this
+  node - connect again` (spec 135), a statement a sweep ends `connection heartbeat lease expired` (quack's) - clients
+  and hugr-node's pool match them.
 - **The patches** (`sync.py`, the embed's own, guarded like every other):
   - `LeaseExpiredLocked`: the timeout from `acl::AclQuackSilenceSeconds(*this)`;
   - the end of `DispatchMessage`: a request ending counts, after `HandleMessageInternal`;
-  - spec 135's refusal: the new sentence, and the test knob below;
-  - `CleanupExpiredConnection`'s abort: the new sentence.
+  - beside spec 135's refusal: the test knob below.
 - **For tests** (GLOBAL, never set on a node): `acl_quack_debug_heartbeats_ignored` - a heartbeat counts as no message,
   as on a node too starved to serve one; `acl_quack_debug_statement_delay_ms` - a statement waits that long before it runs,
   its connection `ACTIVE` meanwhile (quack's own debug delays are random).
@@ -77,9 +75,9 @@ a server that ignores heartbeats and delays a statement 3 s before it runs, two 
 during it:
 
 - with `acl_quack_running_silence_max = 1` (no more than the client's own timeout) the statement is closed mid-flight
-  with the new sentence, as before this spec;
+  as before this spec;
 - with the default it completes (4096 rows) through both sweeps;
-- an idle connection whose heartbeats go unserved still closes after its timeout, with the new sentence.
+- an idle connection whose heartbeats go unserved still closes after its timeout (`lease ran out`).
 
 ## Alternatives considered
 

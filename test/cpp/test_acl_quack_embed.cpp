@@ -290,7 +290,7 @@ int main(int argc, char *argv[]) {
 			// before
 			Exec(con, "SET GLOBAL acl_quack_running_silence_max = 1");
 			auto bounded = read_while_swept("silence_bounded");
-			Check(bounded.first == -1 && bounded.second.find("no message from its client in time") != std::string::npos,
+			Check(bounded.first == -1 && bounded.second.find("lease") != std::string::npos,
 			      "a statement the bound does not cover is closed mid-flight: " + bounded.second);
 			// the default (an hour): the statement keeps its connection while it runs
 			Exec(con, "RESET GLOBAL acl_quack_running_silence_max");
@@ -304,7 +304,7 @@ int main(int argc, char *argv[]) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(2500));
 			auto idle = con.Query("SELECT count(*) FROM silence_idle.main.leased_rows");
 			Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = false");
-			Check(idle->HasError() && idle->GetError().find("no message from its client in time") != std::string::npos,
+			Check(idle->HasError() && idle->GetError().find("lease ran out") != std::string::npos,
 			      "an idle connection whose heartbeats go unserved closes: " +
 			          (idle->HasError() ? idle->GetError() : std::string("answered")));
 			con.Query("DETACH silence_idle");
