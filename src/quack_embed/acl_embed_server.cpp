@@ -44,7 +44,9 @@ QuackConnection::QuackConnection(string connection_id_p, idx_t heartbeat_timeout
 }
 
 bool QuackConnection::LeaseExpiredLocked(time_point<steady_clock> now) {
-	if (!lease_expired && LeaseTimeoutElapsed(lease_last_renewed_at, now, heartbeat_timeout_seconds)) {
+	// acl (spec 217): a statement in flight keeps its connection through the client's silence
+	// (acl_quack_running_silence_max)
+	if (!lease_expired && LeaseTimeoutElapsed(lease_last_renewed_at, now, acl::AclQuackSilenceSeconds(*this))) {
 		lease_expired = true;
 	}
 	return lease_expired;
@@ -645,7 +647,8 @@ unique_ptr<QuackMessage> QuackServer::DispatchMessage(DatabaseInstance &db, Memo
 	}
 	if (connection) {
 		// Only supported, structurally valid messages for an existing session renew its lease.
-		if (!RenewConnectionLease(header.connection_id, connection)) {
+		if (!acl::AclQuackHeartbeatIgnored(db, received_message->Type() == MessageType::HEARTBEAT_REQUEST) &&
+		    !RenewConnectionLease(header.connection_id, connection)) {
 			return make_uniq<ErrorResponse>("acl: this connection's lease ran out on this node - connect again");
 		}
 	}
@@ -657,6 +660,13 @@ unique_ptr<QuackMessage> QuackServer::DispatchMessage(DatabaseInstance &db, Memo
 		response = HandleMessageInternal(db, *received_message, connection);
 	} catch (std::exception &ex) {
 		response = make_uniq<ErrorResponse>(ErrorData(ex));
+	}
+	// acl (spec 217): a request ending is a sign of life too - not a heartbeat a test's starved node ignores
+	if (connection && !acl::AclQuackHeartbeatIgnored(db, received_message->Type() == MessageType::HEARTBEAT_REQUEST)) {
+		annotated_lock_guard<annotated_mutex> lease(connection->lease_lock);
+		if (!connection->lease_expired) {
+			connection->lease_last_renewed_at = steady_clock::now();
+		}
 	}
 
 	return response;

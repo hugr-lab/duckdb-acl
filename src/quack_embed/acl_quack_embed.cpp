@@ -90,6 +90,21 @@ void RegisterAclQuackEmbed(ExtensionLoader &loader) {
 	                          "acl_quack_server_max_connections / this many clients (0 = no seat accounting)",
 	                          LogicalType::UBIGINT, Value::UBIGINT(acl::ACL_QUACK_CLIENT_DEPTH_DEFAULT), nullptr,
 	                          SetScope::GLOBAL);
+	// spec 217: a statement in flight keeps its connection while the client stays silent - up to this many seconds
+	// (a client that died mid-stream leaves its statement active: the bound frees its seat and stream)
+	config.AddExtensionOption("acl_quack_running_silence_max",
+	                          "acl embedded door: seconds a running statement keeps its connection while the client "
+	                          "sends nothing (0 = as long as it runs)",
+	                          LogicalType::UBIGINT, Value::UBIGINT(acl::ACL_QUACK_RUNNING_SILENCE_MAX_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("acl_quack_debug_statement_delay_ms",
+	                          "acl embedded door, for tests: milliseconds a statement waits before it runs, its "
+	                          "connection active meanwhile",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("acl_quack_debug_heartbeats_ignored",
+	                          "acl embedded door, for tests: a heartbeat counts as no message (a node too starved to "
+	                          "serve one)",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), nullptr, SetScope::GLOBAL);
 	// spec 080 / 187: the bytes the node's quack streams may hold together in duckdb's pool, and how long a
 	// statement waits for room before it fails with the reason (25 s: the quack client's own HTTP timeout is
 	// duckdb's http_timeout, 30 s, and the refusal must reach it first)

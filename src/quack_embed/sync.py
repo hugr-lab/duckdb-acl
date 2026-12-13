@@ -366,15 +366,52 @@ PATCHES = {
             "again\");\n"
             "\t\t}\n",
         ),
-        # spec 135: a lease that ran out but was not swept yet is the same case to a client: connect again
+        # spec 135: a client silent past its timeout (quack's "heartbeat lease" that ran out) but not swept yet is the same
+        # case to a client: connect again. spec 217: a test's starved node - a heartbeat counts as no message
+        # (acl_quack_debug_heartbeats_ignored)
         (
             "\t\tif (!RenewConnectionLease(header.connection_id, connection)) {\n"
             "\t\t\treturn make_uniq<ErrorResponse>(\"Connection heartbeat lease expired\");\n"
             "\t\t}\n",
-            "\t\tif (!RenewConnectionLease(header.connection_id, connection)) {\n"
+            "\t\tif (!acl::AclQuackHeartbeatIgnored(db, received_message->Type() == MessageType::HEARTBEAT_REQUEST) &&\n"
+            "\t\t    !RenewConnectionLease(header.connection_id, connection)) {\n"
             "\t\t\treturn make_uniq<ErrorResponse>(\"acl: this connection's lease ran out on this node - connect "
             "again\");\n"
             "\t\t}\n",
+        ),
+        # spec 217: a request counts as a sign of life as it ends too - the client waited for it, so a long one is not
+        # followed by a silence it did not keep (quack's latched expiry stays: an expired connection is not revived)
+        (
+            "\tunique_ptr<QuackMessage> response;\n"
+            "\ttry {\n"
+            "\t\tresponse = HandleMessageInternal(db, *received_message, connection);\n"
+            "\t} catch (std::exception &ex) {\n"
+            "\t\tresponse = make_uniq<ErrorResponse>(ErrorData(ex));\n"
+            "\t}\n"
+            "\n"
+            "\treturn response;\n",
+            "\tunique_ptr<QuackMessage> response;\n"
+            "\ttry {\n"
+            "\t\tresponse = HandleMessageInternal(db, *received_message, connection);\n"
+            "\t} catch (std::exception &ex) {\n"
+            "\t\tresponse = make_uniq<ErrorResponse>(ErrorData(ex));\n"
+            "\t}\n"
+            "\t// acl (spec 217): a request ending is a sign of life too - not a heartbeat a test's starved node ignores\n"
+            "\tif (connection && !acl::AclQuackHeartbeatIgnored(db, received_message->Type() == MessageType::HEARTBEAT_REQUEST)) {\n"
+            "\t\tannotated_lock_guard<annotated_mutex> lease(connection->lease_lock);\n"
+            "\t\tif (!connection->lease_expired) {\n"
+            "\t\t\tconnection->lease_last_renewed_at = steady_clock::now();\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\n"
+            "\treturn response;\n",
+        ),
+        # spec 217: a statement in flight (query_state ACTIVE, PREPARE to the stream's end) keeps its connection through
+        # the client's silence, up to acl_quack_running_silence_max - the lazy check and the CONNECT seat sweep read this
+        (
+            "\tif (!lease_expired && LeaseTimeoutElapsed(lease_last_renewed_at, now, heartbeat_timeout_seconds)) {\n",
+            "\t// acl (spec 217): a statement in flight keeps its connection through the client's silence (acl_quack_running_silence_max)\n"
+            "\tif (!lease_expired && LeaseTimeoutElapsed(lease_last_renewed_at, now, acl::AclQuackSilenceSeconds(*this))) {\n",
         ),
         # spec 079: a connection the server drops ends its acl session at once - quack's own DISCONNECT
         # and a heartbeat lease noticed expired - instead of the session waiting out

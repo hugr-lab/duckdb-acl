@@ -93,3 +93,17 @@ CREATE/drain/promote/DROP through specs 016/042/051 is the pattern instead.
 **Also in this door's code**, documented with their areas: spec 084's registries at exit (flight-door.md), spec 085's
 resource limits on the door connection (sessions.md), spec 187's batches in the pool (`AclQuackPoolGrowth`,
 `AclQuackPoolAdmit` - pool.md), spec 192's `POST /acl/token` (identity.md).
+
+**Spec 217 — a statement in flight keeps its connection while the client is silent**: quack's silence timeout (it calls
+it a heartbeat lease: `LeaseExpiredLocked`, `RenewConnectionLease` in the generated acl_embed_server.cpp) closes a
+connection once the client's timeout passed since its last message - lazily at its next message and in every CONNECT's
+seat sweep (spec 079), which interrupts the running statement. Now (three `sync.py` hunks): while `query_state` is
+`ACTIVE` (PREPARE to the stream's end or a cancel) the timeout is `max(client's, acl_quack_running_silence_max)`
+(`acl::AclQuackSilenceSeconds`, acl_quack_door.cpp; GLOBAL, 3600, 0 = while it runs - the bound frees a client that died
+mid-stream); a request ending counts as a sign of life too (`DispatchMessage`, after `HandleMessageInternal`; quack's
+latched expiry stays); the messages stay (the owner's choice): `acl: this connection's lease ran out on this node -
+connect again` (spec 135) and quack's `connection heartbeat lease expired` at a sweep's abort - hugr-node's pool matches
+them. Test knobs (GLOBAL): `acl_quack_debug_heartbeats_ignored` (a heartbeat counts as no message),
+`acl_quack_debug_statement_delay_ms` (a fixed wait in `AclQuackStatementStarting`, the connection ACTIVE). Test
+`test_acl_quack_embed.cpp` (a 1 s timeout, sweeps during a 3 s statement: closed with the bound at 1, completed with the
+default; an idle connection still closes).
