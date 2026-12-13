@@ -29,6 +29,12 @@ statement ok
 CREATE TABLE phys.main.orders AS SELECT 1 AS id;
 
 statement ok
+CREATE TABLE phys.main.pv AS SELECT * FROM (VALUES ('a', 1), ('b', 2)) t(k, v);
+
+statement ok
+CREATE SCHEMA phys.secret;
+
+statement ok
 ACL ADMIN CREATE VIRTUAL CATALOG c;
 
 statement ok
@@ -38,10 +44,16 @@ statement ok
 ACL ADMIN CREATE VIRTUAL SCHEMA c.marts AS phys.marts;
 
 statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.pv AS phys.main.pv;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.secret AS phys.secret;
+
+statement ok
 ACL ADMIN CREATE ROLE etl;
 
 statement ok
-ACL ADMIN GRANT CATALOG c TO ROLE etl WITH (select) MAIN;
+ACL ADMIN GRANT CATALOG c TO ROLE etl WITH (select, explain) MAIN;
 
 statement ok
 ACL ADMIN GRANT SCHEMA c.marts TO ROLE etl WITH (select, insert, create, drop);
@@ -268,6 +280,150 @@ query TT
 SELECT db, lvl FROM memory.main.reset_log;
 ----
 phys	SOURCE
+
+# --- review: EXPLAIN runs no DDL (no row); EXPLAIN ANALYZE does (its row stays) ------------------------------------
+
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+ACL ROLE "etl" EXPLAIN CREATE TABLE c.marts.e AS SELECT 1 AS i;
+
+query I
+SELECT stored_version() = getvariable('before');
+----
+true
+
+statement ok
+ACL ROLE "etl" EXPLAIN ANALYZE CREATE TABLE c.marts.e AS SELECT 1 AS i;
+
+query TT
+SELECT kind, name FROM store.acl.policy_changes WHERE version = stored_version();
+----
+source	marts.e
+
+# an implicit PIVOT's CTAS under a live alias is admitted: the source's row rides on the note, splitting no step
+statement ok
+ACL ROLE "etl" CREATE TABLE c.marts.p AS PIVOT c.pv ON k USING sum(v);
+
+query TT
+SELECT kind, name FROM store.acl.policy_changes WHERE version = stored_version();
+----
+source	marts.p
+
+# a principal's refresh_source writes when the statement runs - an EXPLAIN of it writes nothing; never in a view
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+ACL ROLE "etl" EXPLAIN SELECT refresh_source('c.marts');
+
+query I
+SELECT stored_version() = getvariable('before');
+----
+true
+
+statement error
+ACL ROLE "etl" CREATE VIEW c.marts.rv AS SELECT refresh_source('c.marts') AS r;
+----
+refresh_source is no part of a view
+
+# a schema its grants do not reach stands on nothing for it
+statement ok
+ACL ADMIN GRANT SCHEMA c.secret TO ROLE etl CAPS '{}';
+
+query T
+ACL ROLE "etl" SELECT refresh_source('c.secret');
+----
+0 source(s) refreshed
+
+# the operator's refresh_source by an object's name reads its record
+statement ok
+DELETE FROM memory.main.reset_log;
+
+query T
+SELECT refresh_source('c.orders');
+----
+1 source(s) refreshed
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TTT
+SELECT db, tbl, lvl FROM memory.main.reset_log;
+----
+phys	orders	TABLE
+
+# a schema's row from another node: its reset runs, and acl's own entries for every name under it go (the full flush)
+statement ok
+DELETE FROM memory.main.reset_log;
+
+statement ok
+CREATE MACRO role_loads() AS (SELECT coalesce(sum(value), 0) FROM acl_metrics() WHERE name = 'acl.policy.cache_loads' AND attributes LIKE '%"role"%');
+
+statement ok
+SET VARIABLE loads = role_loads();
+
+statement ok
+INSERT INTO store.acl.policy_changes VALUES (stored_version() + 1, 'source', 'phys', 'marts');
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TT
+SELECT sch, lvl FROM memory.main.reset_log;
+----
+marts	SCHEMA
+
+query I
+SELECT role_loads() > getvariable('loads');
+----
+true
+
+# more than 1000 versions behind: the log is not read on a statement's path - every attached source resets
+statement ok
+DELETE FROM memory.main.reset_log;
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1001 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TT
+SELECT db, lvl FROM memory.main.reset_log;
+----
+phys	SOURCE
+
+# a node inside the schema window serves and never writes: a principal's DDL stands, and writes no row
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+UPDATE store.acl.meta SET "value" = '33' WHERE "key" = 'schema_version';
+
+statement ok
+ACL ROLE "etl" CREATE TABLE c.marts.w AS SELECT 1 AS i;
+
+query I
+SELECT stored_version() = getvariable('before');
+----
+true
+
+statement ok
+UPDATE store.acl.meta SET "value" = '32' WHERE "key" = 'schema_version';
+
+statement ok
+SELECT acl_use_db('store', 'acl', false);
 
 # --- the bindings: back to the extension type's defaults (duckdb: nothing) -----------------------------------------
 

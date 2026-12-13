@@ -165,6 +165,27 @@ for a DDL acl saw. Without an orchestrator (several acl nodes on one store), the
   backend's lock, through `RunSourceResets`.
 - **The catalogs attached now** are read from `duckdb_databases()`, never the store's own database.
 
+### The review's findings (PR #386), fixed
+
+1. **A row that cannot be written** does not fail a principal's autocommit DDL, which has already committed in the
+   source: it is counted (`acl.source.cache_resets{level: row, outcome: unwritten}`). A node inside the schema window
+   writes no row.
+2. **An implicit PIVOT's CTAS** under a live alias is admitted again. A source's row is no catalog record
+   (`HasCatalogRecord`).
+3. **EXPLAIN ANALYZE** runs the DDL, so its row stays. Only a plain EXPLAIN drops it.
+4. **The prune watermark** is read after the rows, so a prune in between shows as lost, never as a quiet gap.
+5. **A schema-level or source-level row** makes the version a full flush. acl's entries for every name under it, a
+   "not found" included, go; its reset still runs.
+6. **A principal's `refresh_source`** is resolved in the rewrite and written when the statement runs
+   (`system.main.acl_refresh_source_rows(<targets>)`), so an EXPLAIN, a branch not taken or a statement refused later
+   write nothing. In a view's body it is refused.
+7. **More than 1000 versions behind**, the log is not read on a statement's path: a full flush, and every attached
+   source resets.
+8. **The operator's `refresh_source('<catalog>.<schema>.<table>')`** reads the object's record (`relations.phys`).
+9. **A commit that fails** takes back its version's own-mark.
+10. **A principal's schema** must be one its grants reach (a name under it resolves with `select`). An object must be
+    read with `select` held; keys are compared with keys.
+
 ## Testing
 
 - **`acl_source_cache_reset.test`**, with scripts that write a row so a run is seen:

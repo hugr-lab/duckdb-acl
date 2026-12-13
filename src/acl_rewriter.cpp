@@ -442,16 +442,12 @@ public:
 			}
 			auto &explain = stmt.Cast<ExplainStatement>();
 			RewriteStatement(*explain.stmt);
-			// spec 214: an EXPLAIN runs no DDL, so no source changed - its 'source' row goes
-			follow_ups.erase(
-			    std::remove_if(follow_ups.begin(), follow_ups.end(),
-			                   [](const unique_ptr<SQLStatement> &follow_up) {
-				                   return follow_up->type == StatementType::PRAGMA_STATEMENT &&
-				                          follow_up->Cast<PragmaStatement>().info->name.GetIdentifierName() ==
-				                              "acl_source_changed";
-			                   }),
-			    follow_ups.end());
-			if (!follow_ups.empty()) {
+			if (explain.explain_type != ExplainType::EXPLAIN_ANALYZE) {
+				// spec 214: an EXPLAIN runs no DDL, so no source changed - its 'source' row goes (EXPLAIN ANALYZE runs
+				// the statement: its row stays, and rides on the note as any statement's)
+				follow_ups.erase(std::remove_if(follow_ups.begin(), follow_ups.end(), IsSourceRow), follow_ups.end());
+			}
+			if (HasCatalogRecord()) {
 				// spec 151: a statement with a record writes the virtual catalog - the record would run in the
 				// EXPLAIN's place, or beside a plan that made nothing
 				Deny(Reason::STATEMENT_TYPE, "EXPLAIN of a statement that writes the virtual catalog's record is not "
@@ -584,10 +580,11 @@ public:
 		for (auto &part : multi.statements) {
 			part->query = multi.query;
 		}
-		if (replacement || drop_statement || !follow_ups.empty()) {
+		if (replacement || drop_statement || HasCatalogRecord()) {
 			// a statement the rewrite would replace, drop or follow up (a PRAGMA answered as a SELECT,
 			// a DDL with a catalog record) has no place behind the parser's enum steps: they would be
-			// left without it, or it without them. Refused rather than reshaped.
+			// left without it, or it without them. Refused rather than reshaped. A source's row (spec 214)
+			// rides on the decision's note, not as a statement: no step is split from it
 			Deny(Reason::STATEMENT_TYPE,
 			     "statement type " + StatementTypeToString(last.type) + " is not permitted with an implicit PIVOT");
 		}
@@ -1118,6 +1115,21 @@ private:
 			                                       Value(target.origin), Value(AuthorOf(principal))}));
 		}
 		NoteSourceDdl(target.phys_schema, name.GetIdentifierName()); // spec 214
+	}
+
+	//! spec 214: a follow-up that is a source's row (`acl_source_changed`), not a catalog record
+	static bool IsSourceRow(const unique_ptr<SQLStatement> &follow_up) {
+		return follow_up->type == StatementType::PRAGMA_STATEMENT &&
+		       follow_up->Cast<PragmaStatement>().info->name.GetIdentifierName() == "acl_source_changed";
+	}
+	//! a follow-up that writes the virtual catalog's record - what EXPLAIN and an implicit PIVOT refuse
+	bool HasCatalogRecord() const {
+		for (auto &follow_up : follow_ups) {
+			if (!IsSourceRow(follow_up)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	//! spec 214: a physical DDL's 'source' row, after the statement - every other node resets the attached catalog's
@@ -6023,11 +6035,31 @@ public:
 		if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
 			Deny(Reason::FUNCTION_DENIED, "refresh_source takes one name, written as a constant");
 		}
+		if (creating_view || !invoker_views.empty()) {
+			// a view's body is rewritten at create and at every read: its call would refresh at each one
+			Deny(Reason::FUNCTION_DENIED, "refresh_source is no part of a view - call it in a statement of its own");
+		}
+		// resolved now, under the principal; written when the statement runs - never by an EXPLAIN, a branch not
+		// taken, a statement refused later in its rewrite (acl_refresh_source_rows: acl's own call, past the gate)
 		auto targets = store.SourceTargets(&principal, value.ToString());
-		store.NoteSourceTargets(targets, false);
-		auto answer = ConstantExpression::FromValue(Value(to_string(targets.size()) + " source(s) refreshed"));
+		unique_ptr<ParsedExpression> answer;
+		if (targets.empty()) {
+			answer = ConstantExpression::FromValue(Value("0 source(s) refreshed"));
+		} else {
+			vector<Value> parts;
+			for (auto &target : targets) {
+				parts.emplace_back(target.database);
+				parts.emplace_back(target.schema);
+				parts.emplace_back(target.table);
+			}
+			vector<FunctionArgument> call_args;
+			call_args.emplace_back(ConstantExpression::FromValue(Value::LIST(LogicalType::VARCHAR, std::move(parts))));
+			answer = make_uniq<FunctionExpression>(QualifiedName::FromPath({Identifier("system"), Identifier("main"),
+			                                                                Identifier("acl_refresh_source_rows")}),
+			                                       std::move(call_args));
+		}
 		answer->SetAlias(alias.GetIdentifierName().empty() ? Identifier("refresh_source") : std::move(alias));
-		return std::move(answer);
+		return answer;
 	}
 
 	//! spec 177: a database the statement reads - attached now when it is one the node keeps lazy. The policy named it

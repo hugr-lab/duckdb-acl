@@ -1793,9 +1793,36 @@ void AclSourceChangedFunc(DataChunk &args, ExpressionState &state, Vector &resul
 			later->targets.insert(later->targets.end(), targets.begin(), targets.end());
 			continue;
 		}
-		StoreOf(state).NoteSourceTargets(targets, true);
+		try {
+			StoreOf(state).NoteSourceTargets(targets, true);
+		} catch (...) {
+			// after an autocommit the DDL committed in the source already: a row that could not be written is no
+			// error of the statement's - the other nodes see the change at their source's TTL, or by refresh_source
+			StoreOf(state).CountSourceReset(targets.front().database, "row", "unwritten");
+		}
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+
+//! spec 214: acl_refresh_source_rows([database, schema, table, ...]) - a principal's refresh_source, resolved in its
+//! rewrite under its grants, written here when the statement runs (acl's own call: never a principal's text)
+void AclRefreshSourceRowsFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	vector<Value> answers;
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto list = args.data[0].GetValue(row);
+		vector<PolicyStore::SourceTarget> targets;
+		if (!list.IsNull()) {
+			auto &parts = ListValue::GetChildren(list);
+			for (idx_t i = 0; i + 2 < parts.size(); i += 3) {
+				targets.push_back({parts[i].ToString(), parts[i + 1].ToString(), parts[i + 2].ToString()});
+			}
+		}
+		StoreOf(state).NoteSourceTargets(targets, false);
+		answers.push_back(Value(std::to_string(targets.size()) + " source(s) refreshed"));
+	}
+	for (idx_t row = 0; row < args.size(); row++) {
+		result.SetValue(row, answers[row]);
+	}
 }
 
 //! spec 214: acl_refresh_source(database[, schema[, table]]) - a change outside acl (an ETL tool, a migration, an ACL
@@ -2902,6 +2929,10 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 			refresh.AddFunction(function);
 		}
 		loader.RegisterFunction(refresh);
+		ScalarFunction rows(Identifier("acl_refresh_source_rows"), {LogicalType::LIST(v)}, LogicalType::VARCHAR,
+		                    AclRefreshSourceRowsFunc);
+		MarkAclScalar(rows, store);
+		loader.RegisterFunction(rows);
 		ScalarFunction by_name(Identifier("refresh_source"), {v}, LogicalType::VARCHAR, RefreshSourceFunc);
 		MarkAclScalar(by_name, store);
 		loader.RegisterFunction(by_name);

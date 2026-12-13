@@ -2229,8 +2229,10 @@ void PolicyStore::NoteSourceChanged(const string &database, const string &schema
 }
 
 void PolicyStore::NoteSourceTargets(const vector<SourceTarget> &targets, bool own) {
-	if (!catalog || catalog->FunctionMode() || targets.empty()) {
-		return; // one node on a function driver or in memory: no other node to tell
+	if (!catalog || catalog->FunctionMode() || targets.empty() || catalog->compat_read_only) {
+		// one node on a function driver or in memory: no other node to tell; a node inside the schema window serves
+		// and never writes (spec 094) - the others see the change at their source's TTL
+		return;
 	}
 	vector<acl_detail::CatalogBackend::PolicyChange> rows;
 	for (auto &target : targets) {
@@ -2272,19 +2274,34 @@ vector<PolicyStore::SourceTarget> PolicyStore::SourceTargets(optional_ptr<const 
 		}
 		return targets;
 	}
+	auto catalog_key = NamePath::QuotePart(path.Head());
 	if (principal) {
 		bool held = false;
 		for (auto &granted : PrincipalCatalogsWithCap(*principal, "select")) {
-			held = held || KeyFold(granted) == KeyFold(path.Head());
+			held = held || KeyFold(granted) == KeyFold(catalog_key); // keys with keys
 		}
 		if (!held) {
 			return targets;
 		}
 	}
-	// an object: its physical table
+	// an object: its physical table - a principal's as it reads it, the operator's as the record names it
+	string object_phys;
 	TablePolicy policy;
-	if (principal ? ResolveTable(*principal, name, policy, "select") : false) {
-		auto parts = split(policy.phys);
+	if (principal) {
+		if (ResolveTable(*principal, name, policy, "select") && policy.caps.count("select")) {
+			object_phys = policy.phys; // read as the rewriter reads it: found, and select held
+		}
+	} else {
+		auto record = catalog->Query("SELECT \"phys\" FROM " + catalog->Tbl("relations") + " WHERE " +
+		                             KeyEqSql("\"vcat\"", Lit(catalog_key)) + " AND " +
+		                             KeyEqSql("\"vname\"", Lit(path.Rest().ToKey())) + " AND \"phys\" IS NOT NULL");
+		ResultRows found(*record);
+		if (found.Count() > 0) {
+			object_phys = found.GetValue(0, 0).ToString();
+		}
+	}
+	if (!object_phys.empty()) {
+		auto parts = split(object_phys);
 		if (parts.size() == 3) {
 			targets.push_back({parts[0], parts[1], parts[2]});
 		} else if (parts.size() == 2) {
@@ -2294,11 +2311,18 @@ vector<PolicyStore::SourceTarget> PolicyStore::SourceTargets(optional_ptr<const 
 			return targets;
 		}
 	}
-	// a live schema alias: its physical schema
+	// a live schema alias: its physical schema - for a principal only one its grants reach (a name under it reads)
 	auto rest = path.Rest().ToKey();
+	if (principal) {
+		TablePolicy under;
+		if (!ResolveTable(*principal, NamePath::JoinKeys(name, "acl_refresh_probe"), under, "select") ||
+		    !under.from_schema_alias || !under.caps.count("select")) {
+			return targets;
+		}
+	}
 	auto alias = catalog->Query("SELECT \"phys_path\" FROM " + catalog->Tbl("schemas") + " WHERE " +
-	                            KeyEqSql("\"vcat\"", Lit(NamePath::QuotePart(path.Head()))) + " AND " +
-	                            KeyEqSql("\"path\"", Lit(rest)) + " AND \"phys_path\" IS NOT NULL");
+	                            KeyEqSql("\"vcat\"", Lit(catalog_key)) + " AND " + KeyEqSql("\"path\"", Lit(rest)) +
+	                            " AND \"phys_path\" IS NOT NULL");
 	ResultRows rows(*alias);
 	for (idx_t row = 0; row < rows.Count(); row++) {
 		auto parts = split(rows.GetValue(0, row).ToString());
