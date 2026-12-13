@@ -1,8 +1,8 @@
 # Spec 214: a source's metadata cache, reset on every node - scripts bound to the attached physical catalog
 
 - **Status**: implemented (the owner, 2026-12-13: "build 214 first"). The delivery is spec 213's: notices with hugr-node
-  057 / hugr-platform 023, the poll without. Not built: the `ALTER PHYSICAL CATALOG … CACHE RESET` grammar - the
-  functions and platform functions write. The view `platform.source_cache_resets` is spec 215's
+  057 / hugr-platform 023, the poll without. The grammar is spec 218's (`ALTER SOURCE … SET | DROP CACHE RESET`,
+  `REFRESH SOURCE`), the view `platform.source_cache_resets` spec 215's
 - **Date**: 2026-12-12
 - **Author**: the owner's direction after spec 213, Claude
 

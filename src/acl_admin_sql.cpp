@@ -153,6 +153,9 @@ const char *FormUsage(const string &form) {
 	    {"AclFormAddTable", "write ADD TABLE <physical table> AS <catalog>.<name> [COLUMNS (...)] [RLS (...)]"},
 	    {"AclFormAdd", "write ADD VIEW | SCHEMA | SCALAR | TABLE FUNCTION | TABLE ..."},
 	    {"AclFormGrantSource", "write GRANT SOURCE <database>[.<schema>] TO ROLE <role>"},
+	    {"AclFormAlterSource", "write ALTER SOURCE <database> SET CACHE RESET TABLE | SCHEMA | SOURCE '<sql>' | DROP "
+	                           "CACHE RESET [TABLE | SCHEMA | SOURCE]"},
+	    {"AclFormRefreshSource", "write REFRESH SOURCE <database>[.<schema>[.<table>]]"},
 	    {"AclFormGrantResource", "write GRANT RESOURCE GROUP <group> TO ROLE <role>"},
 	    {"AclFormGrantAdmin", "write GRANT ADMIN <scope> TO ROLE <role>"},
 	    {"AclFormGrantFunction", "write GRANT FUNCTION [CATEGORY] <name> [TABLE | SCALAR] TO ROLE <role> | ALL ROLES"},

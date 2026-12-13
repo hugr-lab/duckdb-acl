@@ -473,3 +473,115 @@ statement error
 SELECT acl_set_source_cache_reset('phys', 'COLUMN', 'SELECT 1');
 ----
 TABLE, SCHEMA or SOURCE
+
+# --- spec 218: the grammar - ALTER SOURCE … SET | DROP CACHE RESET, REFRESH SOURCE ----------------------------------
+
+statement ok
+ACL ADMIN CREATE ROLE pol218;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE pol218;
+
+# the refresh is the cluster bundle's (hugr-node's) or passthrough's: on an open node, passthrough
+statement ok
+ACL ADMIN CREATE ROLE ops218;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE ops218;
+
+# a level's own script, one per statement - the policy bundle's
+statement ok
+ACL ROLE "pol218" ALTER SOURCE phys SET CACHE RESET TABLE 'INSERT INTO memory.main.reset_log VALUES (${database}, ${schema}, ${table}, ''TABLE'')';
+
+statement ok
+ACL ROLE "pol218" ALTER SOURCE phys SET CACHE RESET SOURCE 'INSERT INTO memory.main.reset_log VALUES (${database}, NULL, NULL, ''SOURCE'')';
+
+# '' sets nothing at that level (stored NONE)
+statement ok
+ACL ROLE "pol218" ALTER SOURCE phys SET CACHE RESET SCHEMA '';
+
+query TT
+SELECT "level", "sql" LIKE 'INSERT%' FROM store.acl.source_cache_reset WHERE "database" = 'phys' ORDER BY 1;
+----
+SCHEMA	false
+SOURCE	true
+TABLE	true
+
+# REFRESH SOURCE: a database, a schema, a table - each part as written; every node resets it, this one too
+statement ok
+DELETE FROM memory.main.reset_log;
+
+statement ok
+ACL ROLE "ops218" REFRESH SOURCE phys.main.orders;
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TTTT
+SELECT db, sch, tbl, lvl FROM memory.main.reset_log;
+----
+phys	main	orders	TABLE
+
+statement ok
+DELETE FROM memory.main.reset_log;
+
+statement ok
+ACL ROLE "ops218" REFRESH SOURCE phys;
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TT
+SELECT db, lvl FROM memory.main.reset_log;
+----
+phys	SOURCE
+
+# a path past the table is refused, naming the form
+statement error
+ACL ROLE "ops218" REFRESH SOURCE phys.main.orders.x;
+----
+<database>[.<schema>[.<table>]]
+
+# who: the scripts are the policy bundle's (passthrough holds it too), the refresh the cluster bundle's or passthrough's
+statement error
+ACL ROLE "etl" ALTER SOURCE phys SET CACHE RESET TABLE 'SELECT 1';
+----
+the principal has no ACL administration scope
+
+statement error
+ACL ROLE "pol218" REFRESH SOURCE phys;
+----
+requires the cluster bundle
+
+# DROP CACHE RESET: one level, then every level - back to the extension's default
+statement ok
+ACL ROLE "pol218" ALTER SOURCE phys DROP CACHE RESET TABLE;
+
+query T
+SELECT "level" FROM store.acl.source_cache_reset WHERE "database" = 'phys' ORDER BY 1;
+----
+SCHEMA
+SOURCE
+
+statement ok
+ACL ADMIN ALTER SOURCE phys DROP CACHE RESET;
+
+query I
+SELECT count(*) FROM store.acl.source_cache_reset WHERE "database" = 'phys';
+----
+0
+
+# a form no rule reads is refused in its own words
+statement error
+ACL ADMIN ALTER SOURCE phys SET CACHE RESET COLUMN 'SELECT 1';
+----
+write ALTER SOURCE <database> SET CACHE RESET TABLE | SCHEMA | SOURCE
+
+statement error
+ACL ADMIN REFRESH SOURCE;
+----
+write REFRESH SOURCE <database>[.<schema>[.<table>]]
