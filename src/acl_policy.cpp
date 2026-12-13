@@ -1532,6 +1532,8 @@ bool ClientSettingAllowed(const string &name) {
 	// spec 119: a session may lower the metadata row bound for itself (the setting refuses a raise)
 	// spec 135: the list is the session state's own (PORTABLE_SETTINGS): what a client may SET is what a moved
 	// session carries, one list for both
+	// never operator_memory_limit (spec 068, the owner 2026-12-13): the memory budget is a session script's or the
+	// operator's - a principal neither raises nor lowers it
 	return PortableSetting(name) != nullptr;
 }
 

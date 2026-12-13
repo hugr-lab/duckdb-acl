@@ -78,6 +78,11 @@ render-only settings, enforced in the gate as well as in whatever session-option
   that wants per-client settings gives its clients sessions (spec 040).
 - **A broader allowlist (`search_path`, `preserve_insertion_order`, …)**: rejected for now —
   `search_path` changes resolution; the rest are not rendering. Each addition is a spec.
+- **`operator_memory_limit` on the list, lowered only** (2026-12-13, the owner): rejected — the memory budget is the
+  node's, set by a session script (spec 181) or the operator; a principal may not set it at all, not even lower. The
+  refusal is pinned in `acl_client_settings.test` (`SET`, `SET SESSION`, `RESET`, `PRAGMA`) and on a session of the
+  client's own in `test_acl_session.cpp`. A platform node locks its configuration with the setting in its
+  `allowed_configs` for the scripts; it never joins `PORTABLE_SETTINGS`.
 - **Storing the setting in the session record and injecting it**: rejected — duckdb's own
   per-connection setting is the mechanism; a session IS a connection (spec 050).
 
