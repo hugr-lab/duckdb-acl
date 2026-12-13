@@ -49,7 +49,7 @@ statement. When the scope opens its connection, it copies over from `caller` a f
 | carried | from | why |
 | --- | --- | --- |
 | `operator_memory_limit` | `ClientConfig::operator_memory_limit` | the session's memory budget bounds its call too |
-| the `PORTABLE_SETTINGS` set on `caller` but the lineage ones: `TimeZone`, `Calendar`, `acl_metadata_max_rows`, `acl_correlation_id`, `acl_traceparent` | its local settings | what the client set and what links the call to its statement - the list a moved session already carries (spec 135), one list |
+| the `PORTABLE_SETTINGS` set on `caller`: `TimeZone`, `Calendar`, `acl_metadata_max_rows`, `acl_correlation_id`, `acl_traceparent`, `acl_lineage_parent`, `acl_lineage_root_parent`, `acl_lineage_job` | its local settings | what the client set and what links the call to its statement - the list a moved session already carries (spec 135), one list |
 | every variable (`SET VARIABLE`) - decided by the owner | `ClientConfig::user_variables` | what the session scripts set (`acl_session_*` among them); a principal sets none (`SET` refused) |
 
 Not carried:
@@ -148,9 +148,10 @@ they fail on "already exists" or act for everyone. The docs say so, as they shou
   sql, on_error, 'call')`, `acl_drop_session_script(group, role, 'call')`, `kind :=` on the platform functions).
 - **Audit**: reason code `call_script` (a session script's stays `session_script`).
 - **The review's findings (PR #387)**:
-  - the lineage context (`acl_lineage_*`) is not carried. A read under a declared parent is a lineage run (spec 107),
-    and the client's statement, which reads the call, is that run already: the call's statement would repeat it on
-    every scope;
+  - the lineage context stays carried, as designed. The first review read it as a duplicate run; a test shows the
+    opposite: the client's statement reads a table function, which a lineage run does not name, so the call's statement
+    is the one run that names what the call reads (a read through a call is as many runs as the same read made
+    directly);
   - a call's script events are counted as a call's (`acl.user_calls.scripts_ran` / `script_failed` / `refused`), and
     a FAIL CALL failure is the detail `call_refused`, never `refused` - the session stays open;
   - a script that could not be read or prepared has reason code `call_script` too (`AuditSessionScript(…, call)`);
@@ -158,6 +159,16 @@ they fail on "already exists" or act for everyone. The docs say so, as they shou
     `acl_traceparent`, else the session's) with the session view;
   - the scripts are read on every scope through the policy cache, as the call's own statement is resolved: a call
     whose scripts cannot be read is refused (fail closed - a script may be what bounds it), documented.
+- **The second review pass**:
+  - the client's interrupt reaches a running script (`InterruptCarrier` around `RunCallScripts`, made only when there
+    are scripts - `CallScriptsOf` reads them first);
+  - the session is checked before each script: one that ended under them stops the call, so no script runs with no
+    session published (the node's secrets);
+  - `CallScriptsOf` / `RunCallScripts` never throw, so the scope always leaves the registry;
+  - the trace ids are bounded where they are read (`TraceFromContext` → `BoundTrace`): a principal sets them on its
+    own session;
+  - a call in the user's context is no part of a principal's column definition (spec 207's routing; with spec 214's
+    `refresh_source`, in the same PR).
 - **Not built**: a `kind` on `platform.session_scripts` and `try_session_script` - they list and try session scripts
   only. A follow-up if the console needs the resolved call scripts.
 

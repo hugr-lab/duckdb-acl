@@ -315,13 +315,41 @@ int main() {
 			      "does not, and the metadata cache stays off: " +
 			          seen + " (budget " + budget + ", node region " + region + ")");
 			Check(connections() == baseline, "after the carried call");
-			// the lineage context is not carried: the client's statement is the lineage run of what the call reads
+			// the lineage context is carried: the call's statement is the lineage run of what the call reads, under the
+			// client's job
 			Exec(setup, "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.lin_f() RETURNS TABLE (j VARCHAR) AS SELECT * FROM "
 			            "acl_user_call('SELECT coalesce(current_setting(''acl_lineage_job''), '''') AS j')");
 			Exec(con, "SET acl_lineage_job = 'job-212'");
 			auto job = under("SELECT '[' || j || ']' FROM c.lin_f()");
-			Check(job == "[]", "acl_lineage_job stays on the session's connection: " + job);
+			Check(job == "[job-212]", "acl_lineage_job reaches the call: " + job);
 			Exec(con, "RESET acl_lineage_job");
+			// ...nor does the session's declared parent reach it: the client's statement is the one lineage run
+			Exec(setup, "SET GLOBAL acl_lineage_namespace = 'acl://test'");
+			Exec(setup, "SET GLOBAL acl_lineage_level = 'on'");
+			auto runs = [&]() {
+				Exec(setup, "SELECT acl_lineage_flush()");
+				return std::stoi(
+				    One(setup, "SELECT count(*) FROM acl_lineage_events() WHERE event_type = 'RUN_COMPLETE'"));
+			};
+			auto set_parent =
+			    under("SET acl_lineage_parent = 'airflow/daily_load/01929e3a-0000-7000-8000-000000000001'");
+			Exec(setup, "CREATE TABLE memory.main.lt AS SELECT 1 AS id");
+			Exec(setup, "ACL ADMIN CREATE VIRTUAL TABLE c.lt AS memory.main.lt");
+			Exec(setup, "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.lt_f() RETURNS TABLE (id INTEGER) AS SELECT * FROM "
+			            "acl_user_call('SELECT id FROM c.lt')");
+			auto direct_before = runs();
+			auto direct = under("SELECT count(*) FROM c.lt");
+			auto direct_runs = runs() - direct_before;
+			auto before_runs = runs();
+			auto read = under("SELECT count(*) FROM c.lt_f()");
+			auto delta = runs() - before_runs;
+			Check(read == "1" && delta == direct_runs,
+			      "a read through a call names what the call reads in as many lineage runs as the same read made "
+			      "directly (the client's statement reads a table function, which no run names): " +
+			          std::to_string(delta) + " for " + std::to_string(direct_runs) + " (" + read + ", " + direct +
+			          ", " + set_parent + ")");
+			under("RESET acl_lineage_parent");
+			Exec(setup, "SET GLOBAL acl_lineage_level = 'off'");
 		});
 
 		Scenario(

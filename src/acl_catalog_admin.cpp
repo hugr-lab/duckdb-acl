@@ -2268,13 +2268,13 @@ vector<PolicyStore::SourceTarget> PolicyStore::SourceTargets(optional_ptr<const 
 		}
 		return parts;
 	};
-	if (path.Size() == 1) { // a virtual catalog: every source it stands on, whole
-		for (auto &database : CatalogSourceDatabases(principal, path.Head())) {
+	auto catalog_key = NamePath::QuotePart(path.Head()); // compared with keys, a key
+	if (path.Size() == 1) {                              // a virtual catalog: every source it stands on, whole
+		for (auto &database : CatalogSourceDatabases(principal, catalog_key)) {
 			targets.push_back({database, string(), string()});
 		}
 		return targets;
 	}
-	auto catalog_key = NamePath::QuotePart(path.Head());
 	if (principal) {
 		bool held = false;
 		for (auto &granted : PrincipalCatalogsWithCap(*principal, "select")) {

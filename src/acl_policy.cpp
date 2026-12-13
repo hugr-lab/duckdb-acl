@@ -1332,12 +1332,13 @@ void LineageFromContext(ClientContext &context, string &parent, string &root_par
 }
 
 void TraceFromContext(ClientContext &context, string &correlation_id, string &traceparent) {
+	// bounded where they are read (BoundTrace): a principal sets them on its own session, any length, any byte
 	Value value;
 	if (context.TryGetCurrentSetting("acl_correlation_id", value) && !value.IsNull()) {
-		correlation_id = value.ToString();
+		correlation_id = BoundTrace(value.ToString());
 	}
 	if (context.TryGetCurrentSetting("acl_traceparent", value) && !value.IsNull()) {
-		traceparent = value.ToString();
+		traceparent = BoundTrace(value.ToString());
 	}
 }
 

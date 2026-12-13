@@ -422,7 +422,9 @@ declares its result (`RETURNS`), and it needs a session: a gateway's per-stateme
 secrets service does not act for sessions (or that has none) the call reads with the node's secrets, as everything does
 there. The call's connection carries the session's memory budget, its portable settings and its
 variables, and runs the user context scripts before the call (spec 212; see [User context
-scripts](#user-context-scripts)).
+scripts](#user-context-scripts)). A call in the user's context is no part of a column's definition: a principal's `DEFAULT`, generated column
+or `CHECK` that calls a function granted `AS USER` is refused - stored, it would run in the session of whoever writes
+the table later.
 
 ```sql
 ACL ADMIN CREATE VIRTUAL TABLE FUNCTION lake.files(path VARCHAR) RETURNS TABLE (id BIGINT)
@@ -1295,12 +1297,11 @@ statement, and the call is a part of that statement. So the call's connection ta
 | carried | why |
 | --- | --- |
 | `operator_memory_limit` | the session's memory budget bounds its call too |
-| the portable settings set on the session (`TimeZone`, `Calendar`, `acl_metadata_max_rows`, `acl_correlation_id`, `acl_traceparent`) | what the client set, and what links the call's statement, and its scripts' statements, to the client's in the audit and in a trace |
+| the portable settings set on the session (`TimeZone`, `Calendar`, `acl_metadata_max_rows`, `acl_correlation_id`, `acl_traceparent`, `acl_lineage_*`) | what the client set, and what links the call's statement, and its scripts' statements, to the client's in the audit, a trace and lineage: the client's statement reads a table function, which a lineage run does not name, so the call's statement is the run that names what the call reads |
 | every variable | what the session scripts set; a principal sets none |
 
-Nothing else is carried: not the session's `USE` (a definition reads the same whatever the reader `USE`d), not the
-lineage context (`acl_lineage_*`: the client's statement, which reads the call, is already the lineage run of what the
-call reads), and no other local setting. A session script runs as the node and may have put a credential on the session's connection; the call's
+Nothing else is carried: not the session's `USE` (a definition reads the same whatever the reader `USE`d), and no other
+local setting. A session script runs as the node and may have put a credential on the session's connection; the call's
 connection exists so that only the user's credentials are used there. The node-wide HTTP metadata cache and the node's
 `s3_*` credentials stay off on it, whatever was carried or set.
 
@@ -1310,7 +1311,8 @@ set at the same three levels and resolved in the same order (the group's, each r
 
 - **When it runs.** On every call, after the carried state and before the call's own text: at bind and at execution
   for a table call, at bind and once on each worker thread for a scalar call. It runs on a call of every session, a
-  session the gateway opened with `acl_session_open` included.
+  session the gateway opened with `acl_session_open` included. The client's interrupt stops a script as it stops the
+  call, and a session that ends while the scripts run stops them: no script runs without the user's session.
 - **As whom.** As the node, unprefixed and outside the ACL, like a session script, but in the user's context: its
   statements see the session as the user's, so a secrets service acting for sessions resolves the user's secrets for
   them.

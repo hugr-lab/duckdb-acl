@@ -116,17 +116,15 @@ void HoldNodeSettingsOff(ClientContext &context) {
 
 //! spec 212: what a call's connection carries from the session's - the connection running the client's statement the
 //! call is a part of: its memory budget, the portable settings set on it (spec 135's list: what the client SET, and
-//! the trace ids linking the call to its statement), every variable (what the session scripts set; a principal sets
-//! none). Never anything else: acl's grammars, the replacement scans, the session's USE, a credential a script put
-//! there - nor the lineage context: a read under a declared parent is a lineage run (spec 107), and the client's
-//! statement, which reads the call, is that run already (the call's would repeat it per scope)
+//! the trace and lineage ids linking the call to its statement), every variable (what the session scripts set; a
+//! principal sets none). Never anything else: acl's grammars, the replacement scans, the session's USE, a credential a
+//! script put there. The lineage context is carried on purpose: the client's statement reads a table function, which
+//! a lineage run does not name - the call's statement, a read under the same declared parent, is the run that names
+//! what the call reads (spec 107)
 void CarrySessionState(ClientContext &caller, ClientContext &call) {
 	call.config.operator_memory_limit = caller.config.operator_memory_limit;
 	auto &db_config = DBConfig::GetConfig(call);
 	for (auto name : PORTABLE_SETTINGS) {
-		if (StringUtil::StartsWith(StringUtil::Lower(name), "acl_lineage_")) {
-			continue;
-		}
 		Value value;
 		auto found = caller.TryGetCurrentSetting(Identifier(name), value);
 		if (!found || found.GetScope() != SettingScope::LOCAL) {
@@ -140,6 +138,41 @@ void CarrySessionState(ClientContext &caller, ClientContext &call) {
 	}
 	call.config.user_variables = caller.config.user_variables;
 }
+
+class InterruptCarrier {
+public:
+	InterruptCarrier(ClientContext &caller, shared_ptr<ClientContext> call) {
+		watcher = std::thread([this, &caller, call] {
+			std::unique_lock<std::mutex> guard(lock);
+			while (!disarmed) {
+				if (caller.IsInterrupted()) {
+					call->Interrupt();
+					return;
+				}
+				wake.wait_for(guard, std::chrono::milliseconds(20));
+			}
+		});
+	}
+	void Disarm() {
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			disarmed = true;
+		}
+		wake.notify_all();
+		if (watcher.joinable() && watcher.get_id() != std::this_thread::get_id()) {
+			watcher.join();
+		}
+	}
+	~InterruptCarrier() {
+		Disarm();
+	}
+
+private:
+	std::mutex lock;
+	std::condition_variable wake;
+	bool disarmed = false;
+	std::thread watcher;
+};
 
 //! acl's connection for one call, bound to the reader's session: opened when this is made, interrupted, taken off the
 //! registry and destroyed when it goes - whatever ended the call. It never throws on the way out
@@ -178,7 +211,14 @@ public:
 		BindUserCall(*con->context, handle, door);
 		registered = store->user_calls.Add(view.session_id, con->context);
 		string failed;
-		if (!RunCallScripts(*store, *con, handle, door, failed)) {
+		vector<SessionScript> scripts;
+		bool prepared = CallScriptsOf(*store, handle, door, scripts, failed);
+		if (prepared && !scripts.empty()) {
+			// the client's interrupt reaches a script as it reaches the call (a script waiting on a remote source)
+			InterruptCarrier carrier(caller, con->context);
+			prepared = RunCallScripts(*store, *con, handle, door, scripts, failed);
+		}
+		if (!prepared) {
 			store->user_calls.Remove(registered);
 			if (failed == "session ended") {
 				throw InvalidInputException("%s: the session ended", CALL_NAME);
@@ -371,41 +411,6 @@ unique_ptr<SelectStatement> CallStatement(const string &text, const vector<Value
 	walk_node(*select->node);
 	return select;
 }
-
-class InterruptCarrier {
-public:
-	InterruptCarrier(ClientContext &caller, shared_ptr<ClientContext> call) {
-		watcher = std::thread([this, &caller, call] {
-			std::unique_lock<std::mutex> guard(lock);
-			while (!disarmed) {
-				if (caller.IsInterrupted()) {
-					call->Interrupt();
-					return;
-				}
-				wake.wait_for(guard, std::chrono::milliseconds(20));
-			}
-		});
-	}
-	void Disarm() {
-		{
-			std::lock_guard<std::mutex> guard(lock);
-			disarmed = true;
-		}
-		wake.notify_all();
-		if (watcher.joinable() && watcher.get_id() != std::this_thread::get_id()) {
-			watcher.join();
-		}
-	}
-	~InterruptCarrier() {
-		Disarm();
-	}
-
-private:
-	std::mutex lock;
-	std::condition_variable wake;
-	bool disarmed = false;
-	std::thread watcher;
-};
 
 struct UserCallFeed {
 	std::mutex lock;

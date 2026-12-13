@@ -200,8 +200,10 @@ of its result (the call's scope is made as the rows are pulled; `KeepTransient` 
 
 **Spec 212 — a call's connection: the session's state and a user context script**: `UserCallScope` (acl_user_call.cpp)
 opens the call's connection, then `CarrySessionState(caller, call)` (the caller's `operator_memory_limit`, the
-`PORTABLE_SETTINGS` set LOCAL on it but `acl_lineage_*`, every `user_variables` entry - nothing else: no grammar, no
-USE, no lineage context, no other local setting), `HoldNodeSettingsOff`, `BindUserCall`, `RunCallScripts` (acl_session_scripts.cpp: the session's
+`PORTABLE_SETTINGS` set LOCAL on it - the lineage ids too: the call's statement is the run that names what the call
+reads - every `user_variables` entry; nothing else: no grammar, no USE, no other local setting), `HoldNodeSettingsOff`,
+`BindUserCall`, `CallScriptsOf` + `RunCallScripts` under an `InterruptCarrier` (acl_session_scripts.cpp; never throw;
+the session checked before each script; the session's
 `SessionScriptsFor(roles, group, call=true)` - `call_script` / `call_on_error` on `roles`, `resource_groups`,
 `role_resource_groups`, schema v33, cached per role set + group + kind - the `acl_session_*` variables, each script
 under `DoorInternalScope`, `SettleTransaction`), and `HoldNodeSettingsOff` again. A FAIL CALL failure throws

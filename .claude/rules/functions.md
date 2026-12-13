@@ -55,7 +55,9 @@ takes none) / `acl_grant_function[_category](role, x, allowed, 'user')` store `f
 v30, `min_reader` 30; `CatalogWriteFunctionGrant(…, user_context)` names its columns, the seed's inserts too); the model
 keeps `keys_user` / `categories_user` beside the allowed rows and `Judge` sets `FunctionDecision::user_context` when ANY
 of the principal's roles admits the key AS USER (never widened back by another role's plain grant). The rewriter
-(`GateFunction(…, &user_context)`, off on acl's call connection - `in_user_call`) routes a table call into
+(`GateFunction(…, &user_context)`, off on acl's call connection - `in_user_call`; refused in a principal's column
+definition - `in_column_definition`: a DEFAULT, a generated column, a CHECK runs for whoever writes the table later)
+routes a table call into
 `acl_user_call_routed` (`RouteToUserCall`: the call's text with `$n`, named arguments kept - a named argument, `name =
 value` with an unqualified column on the left and `name => value`, as duckdb's table function binder reads them - the
 arguments the values; its

@@ -578,8 +578,8 @@ request and be served what another reader cached - is refused. A call needs a se
 refused. Whose secrets it reads is the node's configuration - with no secrets service acting for sessions, the node's.
 
 **What a call's connection starts with** (spec 212). It carries a fixed list from the session's connection: the memory
-budget (`operator_memory_limit`), the portable settings set there (`TimeZone`, `Calendar`, the trace ids) and the
-variables. It carries no other setting: a session script runs as the node and may have put a credential on the
+budget (`operator_memory_limit`), the portable settings set there (`TimeZone`, `Calendar`, the trace and lineage
+ids) and the variables. It carries no other setting: a session script runs as the node and may have put a credential on the
 session's connection, and that credential stays there. The metadata cache and the node's `s3_*` credentials are held
 off after everything else has run. A user context script (`ALTER ROLE … SET USER CONTEXT SCRIPT`) then runs there as
 the node, in the user's context: it acts with the user's credentials inside that user's calls. That is the `policy`
