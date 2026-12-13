@@ -247,6 +247,67 @@ int main(int argc, char *argv[]) {
 			Exec(con, "DETACH remote");
 		});
 
+		Scenario("a statement in flight holds its connection's lease when no heartbeat gets through (spec 217)", [&] {
+			// a node too starved to serve heartbeats: they renew nothing. The client's lease is 1 s; the statement
+			// takes 3 s before it runs, ACTIVE meanwhile, its last message older than the lease - and a CONNECT's
+			// seat sweep meanwhile lapses every connection whose lease has run out
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
+			Exec(con, "CREATE OR REPLACE TABLE leased_rows AS SELECT i FROM range(4096) t(i)");
+			Exec(con, "ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE c.leased_rows AS memory.main.leased_rows");
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+			auto read_while_swept = [&](const std::string &alias) {
+				Exec(con, "ATTACH 'quack:localhost:31975' AS " + alias + " (TYPE quack, TOKEN '" + std::string(TOKEN) +
+				              "', HEARTBEAT_TIMEOUT 1)");
+				Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = true");
+				Exec(con, "SET GLOBAL acl_quack_debug_statement_delay_ms = 3000");
+				std::string error;
+				int64_t rows = -1;
+				std::thread reader([&] {
+					Connection reading(db);
+					auto result = reading.Query("SELECT count(*)::BIGINT FROM (SELECT i + 0 AS j FROM " + alias +
+					                            ".main.leased_rows)");
+					if (result->HasError()) {
+						error = result->GetError();
+					} else {
+						rows = result->Collection().GetValue(0, 0).GetValue<int64_t>();
+					}
+				});
+				for (auto at_ms : {1500, 2200}) { // two seat sweeps while the statement waits, each past the 1 s lease
+					std::this_thread::sleep_for(std::chrono::milliseconds(at_ms == 1500 ? 1500 : 700));
+					Connection sweeping(db);
+					sweeping.Query("ATTACH 'quack:localhost:31975' AS sweep_" + std::to_string(at_ms) +
+					               " (TYPE quack, TOKEN '" + std::string(TOKEN) + "')");
+					sweeping.Query("DETACH sweep_" + std::to_string(at_ms));
+				}
+				reader.join();
+				Exec(con, "SET GLOBAL acl_quack_debug_statement_delay_ms = 0");
+				Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = false");
+				con.Query("DETACH " + alias);
+				return std::make_pair(rows, error);
+			};
+			// bounded below the client's lease: the running statement holds nothing - lapsed by the sweep, as before
+			Exec(con, "SET GLOBAL acl_quack_lease_active_max = 1");
+			auto bounded = read_while_swept("lease_bounded");
+			Check(bounded.first == -1 && bounded.second.find("lease") != std::string::npos,
+			      "a statement whose lease the bound does not extend is lapsed mid-stream: " + bounded.second);
+			// the default (an hour): the statement holds its connection's lease while it runs
+			Exec(con, "RESET GLOBAL acl_quack_lease_active_max");
+			auto held = read_while_swept("lease_held");
+			Check(held.first == 4096, "a running statement holds its lease through the sweeps: " +
+			                              (held.second.empty() ? std::to_string(held.first) : held.second));
+			// an idle connection still lapses when no heartbeat gets through
+			Exec(con, "ATTACH 'quack:localhost:31975' AS lease_idle (TYPE quack, TOKEN '" + std::string(TOKEN) +
+			              "', HEARTBEAT_TIMEOUT 1)");
+			Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = true");
+			std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+			auto idle = con.Query("SELECT count(*) FROM lease_idle.main.leased_rows");
+			Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = false");
+			Check(idle->HasError() && idle->GetError().find("lease") != std::string::npos,
+			      "an idle connection whose heartbeats go unserved lapses: " +
+			          (idle->HasError() ? idle->GetError() : std::string("answered")));
+			con.Query("DETACH lease_idle");
+		});
+
 		Scenario("a batch through the door answers as native quack: its first statement with rows (spec 150)", [&] {
 			Exec(con, "ATTACH 'quack:localhost:31975' AS batch (TYPE quack, TOKEN '" + std::string(TOKEN) + "')");
 			// one PREPARE carries the whole text, under the session's one prefix

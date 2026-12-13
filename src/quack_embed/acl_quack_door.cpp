@@ -22,6 +22,7 @@
 #include "quack_fetch_collector.hpp"
 #include "quack_rebalancer_sink.hpp"
 #include "quack_settings.hpp"
+#include "quack_server.hpp"
 #include "acl_lineage.hpp"
 #include "acl_quack_fetch_window.hpp"
 #include "acl_node_label.hpp"
@@ -35,6 +36,7 @@
 #include "acl_quack_server.hpp"
 #include "acl_session_scripts.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/common/thread.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/execution/operator/helper/physical_pragma.hpp"
@@ -375,6 +377,32 @@ idx_t SettingOr(DatabaseInstance &db, const char *name, idx_t fallback) {
 }
 
 } // namespace
+
+idx_t AclQuackLeaseSeconds(QuackConnection &connection) {
+	auto timeout = connection.heartbeat_timeout_seconds;
+	if (connection.query_state.load() != QuackQueryState::ACTIVE || !connection.duckdb_connection) {
+		return timeout;
+	}
+	try {
+		auto bound = SettingOr(*connection.duckdb_connection->context->db, "acl_quack_lease_active_max",
+		                       ACL_QUACK_LEASE_ACTIVE_MAX_DEFAULT);
+		if (bound == 0) {
+			return NumericLimits<idx_t>::Maximum(); // as long as it runs
+		}
+		return MaxValue(timeout, bound);
+	} catch (...) {
+		return timeout; // a setting that cannot be read: the client's own timeout, as before
+	}
+}
+
+bool AclQuackHeartbeatIgnored(DatabaseInstance &db, bool heartbeat) {
+	if (!heartbeat) {
+		return false;
+	}
+	Value value;
+	return DBConfig::GetConfig(db).TryGetCurrentSetting("acl_quack_debug_heartbeats_ignored", value) &&
+	       !value.IsNull() && value.GetValue<bool>();
+}
 
 shared_ptr<const ResourceLimits> AclQuackLimitsOf(ClientContext &context) {
 	auto state = context.registered_state->Get<AclQuackSessionLimits>(AclQuackSessionLimits::KEY);
@@ -798,6 +826,12 @@ void ApplySessionLimits(ClientContext &context, const ResourceLimits &limits) {
 
 void AclQuackStatementStarting(Connection &connection, const string &connection_id) {
 	try {
+		// spec 217, a test's: a statement that takes this long before it runs, its connection ACTIVE meanwhile (quack's
+		// own emit delays are random)
+		auto delay_ms = SettingOr(*connection.context->db, "acl_quack_debug_statement_delay_ms", 0);
+		if (delay_ms > 0) {
+			ThreadUtil::SleepMs(delay_ms);
+		}
 		auto store = PolicyStore::Of(*connection.context->db);
 		string handle;
 		PolicyStore::SessionRef ref;

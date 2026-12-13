@@ -81,6 +81,9 @@ Byte values are written as the node shows them, with the size in parentheses.
 | `acl_quack_result_ttl` | UBIGINT | `3600` | global | cluster | seconds an idle cached result is kept; `0` = it never expires | [Serving: the quack door](serving.md#the-quack-door) |
 | `acl_quack_enable_reconnects` | BOOLEAN | `false` | session | — | keep the last result until the client acknowledges it, for a reconnect | [Serving: the quack door](serving.md#the-quack-door) |
 | `acl_quack_debug_emit_delay_ms` | UBIGINT | `0` | session | — | debug: a random delay of up to this many ms before a batch is published | [Serving: the quack door](serving.md#the-quack-door) |
+| `acl_quack_lease_active_max` | UBIGINT | `3600` | global | cluster | seconds a running statement holds its connection's heartbeat lease past the client's last message; `0` = as long as it runs | [Serving: seats](serving.md#seats-and-the-load-report) |
+| `acl_quack_debug_heartbeats_ignored` | BOOLEAN | `false` | global | — | for tests: a heartbeat renews no lease, as on a node too starved to serve one | [Serving: seats](serving.md#seats-and-the-load-report) |
+| `acl_quack_debug_statement_delay_ms` | UBIGINT | `0` | global | — | for tests: a statement waits this long before it runs, its connection active | [Serving: seats](serving.md#seats-and-the-load-report) |
 
 ## Streams and memory
 

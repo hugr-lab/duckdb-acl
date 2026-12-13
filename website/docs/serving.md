@@ -504,7 +504,11 @@ and a quack client keeps one connection per FETCH in flight, which is its read-a
 So the door seats `acl_quack_server_max_connections / acl_quack_client_depth` clients, 16 by default.
 The next client is refused at connect with the reason: `acl: node at capacity - 16 of 16 quack
 clients seated (...); try another node`. A client that disconnects, or whose heartbeat lease runs
-out, frees its seat, and its session ends with it.
+out, frees its seat, and its session ends with it. The lease is the client's own timeout (60 s by default; the client
+heartbeats every third of it); every message renews it, as it arrives and as its answer goes. While the connection's
+statement runs - from its PREPARE until the client fetches the stream's end - the lease lasts up to
+`acl_quack_lease_active_max` past the client's last message (an hour; `0` = as long as it runs), so a statement on a
+node too busy to answer heartbeats in time is not lapsed by another client's connect (spec 217).
 
 Clients that set `quack_fetch_read_ahead = 8` let a node seat eight times as many. Setting
 `acl_quack_client_depth = 8` to match makes the door count them that way.
