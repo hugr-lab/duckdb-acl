@@ -605,9 +605,6 @@ bool CatalogBackend::ReadChanges(int64_t from, int64_t to, vector<PolicyChange> 
 	return targetable && NumericCast<int64_t>(versions.size()) == to - from;
 }
 
-namespace {
-
-//! spec 214: a level's script when the catalog has no binding of its own - by the extension that attached it
 string DefaultSourceReset(const string &type, const string &level) {
 	if (type == "mssql") {
 		if (level == "TABLE") {
@@ -629,7 +626,17 @@ string DefaultSourceReset(const string &type, const string &level) {
 	return string(); // sqlite, ducklake, duckdb: per transaction / snapshot - nothing to reset
 }
 
-} // namespace
+std::map<string, std::map<string, std::pair<string, string>>> CatalogBackend::SourceResetBindings() {
+	std::map<string, std::map<string, std::pair<string, string>>> bound;
+	auto bindings = Query("SELECT \"database\", \"level\", \"sql\" FROM " + Tbl("source_cache_reset"));
+	ResultRows rows(*bindings);
+	for (idx_t row = 0; row < rows.Count(); row++) {
+		auto database = rows.GetValue(0, row).ToString();
+		bound[KeyFold(database)][StringUtil::Upper(rows.GetValue(1, row).ToString())] = {
+		    database, rows.GetValue(2, row).IsNull() ? string() : rows.GetValue(2, row).ToString()};
+	}
+	return bound;
+}
 
 void CatalogBackend::RunSourceResets(const vector<PolicyChange> &rows, bool every_source) {
 	static constexpr idx_t SCHEMA_TABLES = 32; // more tables of one schema in a batch: the schema's reset
@@ -657,19 +664,17 @@ void CatalogBackend::RunSourceResets(const vector<PolicyChange> &rows, bool ever
 				if (StringUtil::CIEquals(name, db_name)) {
 					continue; // the policy store is no source
 				}
+				if (!listed.GetValue(1, row).IsNull() &&
+				    StringUtil::CIEquals(listed.GetValue(1, row).ToString(), "tresor")) {
+					continue; // a secrets service is no source either - what runs is what platform.source_cache_resets
+					          // lists
+				}
 				attached[KeyFold(name)] = {name, listed.GetValue(1, row).IsNull() ? string()
 				                                                                  : listed.GetValue(1, row).ToString()};
 			}
 		}
 		// the catalogs' own bindings
-		std::map<string, std::map<string, string>> bound;
-		auto bindings = Query("SELECT \"database\", \"level\", \"sql\" FROM " + Tbl("source_cache_reset"));
-		ResultRows binding_rows(*bindings);
-		for (idx_t row = 0; row < binding_rows.Count(); row++) {
-			bound[KeyFold(binding_rows.GetValue(0, row).ToString())]
-			     [StringUtil::Upper(binding_rows.GetValue(1, row).ToString())] =
-			         binding_rows.GetValue(2, row).IsNull() ? string() : binding_rows.GetValue(2, row).ToString();
-		}
+		auto bound = SourceResetBindings();
 		// fold the rows per source
 		struct Plan {
 			bool source = false;
@@ -711,7 +716,7 @@ void CatalogBackend::RunSourceResets(const vector<PolicyChange> &rows, bool ever
 			string script;
 			auto own = bound.find(KeyFold(source.name));
 			if (own != bound.end() && own->second.count(level)) {
-				script = own->second[level];
+				script = own->second[level].second;
 			} else {
 				script = DefaultSourceReset(source.type, level);
 			}

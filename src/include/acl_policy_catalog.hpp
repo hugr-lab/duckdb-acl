@@ -722,6 +722,9 @@ struct CatalogBackend {
 	//! of a source -> the source), only for catalogs attached now; `every_source` resets every attached catalog's
 	//! whole source (rows were lost to pruning). Never throws: a failure is counted and audited
 	void RunSourceResets(const vector<PolicyChange> &rows, bool every_source);
+	//! spec 215: the stored bindings - folded database -> level (TABLE / SCHEMA / SOURCE) -> (the database as written,
+	//! its script as stored: `NONE` for a level set to nothing)
+	std::map<string, std::map<string, std::pair<string, string>>> SourceResetBindings();
 
 	//! Run admin write statements + the policy_version bump in one transaction
 	void Write(const vector<string> &statements);
@@ -1188,6 +1191,10 @@ struct CatalogBackend {
 	//! Every table carries a primary key: sources without rowids need one for DELETE/UPDATE
 	void InitSchema();
 };
+
+//! spec 214: a level's script when the catalog has no binding of its own - by the extension that attached it (`mssql`,
+//! `postgres`, `mysql`); '' for a level it has none at, and for every other type
+string DefaultSourceReset(const string &type, const string &level);
 
 } // namespace acl_detail
 

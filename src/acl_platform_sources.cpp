@@ -889,6 +889,94 @@ unique_ptr<GlobalTableFunctionState> PrincipalAliasesInit(ClientContext &, Table
 	return std::move(state);
 }
 
+//! acl_source_cache_resets() (spec 215): one row per (database, level) - every source this node has attached (not the
+//! policy store, a secrets service or a hidden database: `SourceDatabases`) and every database with a binding of its
+//! own - with the script a reset runs there: the binding (`origin` 'set', '' for a level set to nothing), else the
+//! attached extension's default (`origin` 'default', '' where it has none). A database not attached here has no type,
+//! so a level it binds nothing at shows ''. The operator's (acl_* is the never set); platform.source_cache_resets reads
+//! it for the readers its rights admit
+struct SourceResetsInfo : TableFunctionInfo {
+	explicit SourceResetsInfo(shared_ptr<PolicyStore> store_p) : store(std::move(store_p)) {
+	}
+	shared_ptr<PolicyStore> store;
+};
+
+struct SourceResetsBind : TableFunctionData {
+	shared_ptr<PolicyStore> store;
+};
+
+unique_ptr<FunctionData> SourceResetsBindFn(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                            vector<Identifier> &names) {
+	auto bind = make_uniq<SourceResetsBind>();
+	bind->store = input.info->Cast<SourceResetsInfo>().store;
+	for (auto &column : vector<std::pair<const char *, LogicalType>> {{"database", LogicalType::VARCHAR},
+	                                                                  {"type", LogicalType::VARCHAR},
+	                                                                  {"attached", LogicalType::BOOLEAN},
+	                                                                  {"level", LogicalType::VARCHAR},
+	                                                                  {"sql", LogicalType::VARCHAR},
+	                                                                  {"origin", LogicalType::VARCHAR}}) {
+		names.push_back(Identifier(column.first));
+		types.push_back(column.second);
+	}
+	return std::move(bind);
+}
+
+unique_ptr<GlobalTableFunctionState> SourceResetsInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &store = *input.bind_data->Cast<SourceResetsBind>().store;
+	auto state = make_uniq<SourcesState>();
+	struct Database {
+		string name;
+		Value type;
+		bool attached = false;
+	};
+	std::map<string, Database> databases; // by the folded name, so the order is the name's
+	for (auto &db : SourceDatabases(context, store)) {
+		auto name = db->GetName().GetIdentifierName();
+		databases[KeyFold(name)] = {name, Value(db->GetCatalog().GetCatalogType()), true};
+	}
+	std::map<string, std::map<string, std::pair<string, string>>> bound;
+	if (store.catalog && !store.catalog->FunctionMode()) {
+		bound = store.catalog->SourceResetBindings();
+	}
+	// a database attached here that is no source (the policy store, a secrets service, system / temp / hidden) is never
+	// listed, whatever a binding names
+	case_insensitive_set_t not_sources;
+	for (auto &db : DatabaseManager::Get(context).GetDatabases(context)) {
+		auto name = db->GetName().GetIdentifierName();
+		if (!databases.count(KeyFold(name))) {
+			not_sources.insert(name);
+		}
+	}
+	if (store.catalog) {
+		not_sources.insert(store.catalog->db_name);
+	}
+	for (auto &entry : bound) {
+		auto &name = entry.second.begin()->second.first;
+		if (!databases.count(entry.first) && !entry.second.empty() && !not_sources.count(name)) {
+			databases[entry.first] = {name, Value(LogicalType::VARCHAR), false};
+		}
+	}
+	for (auto &entry : databases) {
+		auto own = bound.find(entry.first);
+		for (auto level : {"TABLE", "SCHEMA", "SOURCE"}) {
+			string sql;
+			bool set = own != bound.end() && own->second.count(level);
+			if (set) {
+				sql = own->second.at(level).second;
+				StringUtil::Trim(sql);
+				if (StringUtil::CIEquals(sql, "NONE")) {
+					sql.clear(); // a level set to nothing: no reset there
+				}
+			} else if (entry.second.attached) {
+				sql = acl_detail::DefaultSourceReset(entry.second.type.ToString(), level);
+			}
+			state->rows.push_back({Value(entry.second.name), entry.second.type, Value::BOOLEAN(entry.second.attached),
+			                       Value(level), Value(sql), Value(set ? "set" : "default")});
+		}
+	}
+	return std::move(state);
+}
+
 void RegisterAclPlatformSources(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {
 	for (auto columns : {false, true}) {
 		auto name = string(columns ? "acl_platform_attached_columns" : "acl_platform_attached");
@@ -922,6 +1010,12 @@ void RegisterAclPlatformSources(ExtensionLoader &loader, const shared_ptr<Policy
 		                      PrincipalAliasesBindFn, PrincipalAliasesInit);
 		aliases.function_info = make_shared_ptr<PrincipalRelationsInfo>(store);
 		loader.RegisterFunction(aliases);
+	}
+	{
+		TableFunction resets(Identifier("acl_source_cache_resets"), {}, SourcesScan, SourceResetsBindFn,
+		                     SourceResetsInit);
+		resets.function_info = make_shared_ptr<SourceResetsInfo>(store);
+		loader.RegisterFunction(resets);
 	}
 	for (auto grant : {true, false}) {
 		auto name = grant ? "acl_grant_source" : "acl_revoke_source";

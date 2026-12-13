@@ -55,3 +55,11 @@ statement error
 ACL ROLE "analyst" SELECT * FROM mysql_query('my', 'SELECT * FROM orders');
 ----
 <REGEX>:.*not allowed.*
+
+# spec 215: the extension's cache reset defaults, as platform.source_cache_resets lists them (spec 214)
+query TTTT
+SELECT "type", level, sql, origin FROM acl_source_cache_resets() WHERE "database" = 'my' ORDER BY list_position(['TABLE', 'SCHEMA', 'SOURCE'], level);
+----
+mysql	TABLE	CALL mysql_clear_cache()	default
+mysql	SCHEMA	CALL mysql_clear_cache()	default
+mysql	SOURCE	CALL mysql_clear_cache()	default

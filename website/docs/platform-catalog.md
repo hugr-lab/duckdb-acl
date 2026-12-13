@@ -168,12 +168,23 @@ Policy views (the `policy` bundle; marked *c* - also a catalog admin, narrowed):
 | `cluster_items` † | scope, kind, name, spec `MAP(VARCHAR, VARCHAR)`, class, version BIGINT, depends_on VARCHAR[], comment |
 | `cluster_effective` † | the same, what applies to this node (spec 096) |
 | `catalog_schema` | build, build_min_reader, catalog, min_reader (BIGINT), mode |
+| `source_cache_resets` *c* | database, type, attached BOOLEAN, level (`TABLE` / `SCHEMA` / `SOURCE`), sql, origin (`set` / `default`) - spec 215, below |
 
 `created_by` (spec 120): who defined the object first - `<issuer>|<subject>` for a token, the role for a gateway's
 `ACL ROLE`, NULL for the operator's own SQL, the anonymous gateway and anything defined before schema v22; a
 redefinition and a rename keep it. It is a fact, never a right. What the check (`source_not_granted`) judges is the
 current definition's writer: the roles the source gate bound when it was written (an administrator below `policy`),
 dropped when another writer redefines the object.
+
+`source_cache_resets` (spec 215): the script that resets each physical catalog's metadata cache, per level (spec
+214) - one row per (database, level), for every source the answering node has attached (never the policy store, a
+secrets service or a hidden database) and every database that has a binding of its own. `sql` is the catalog's own
+script (`origin` = `set`; `''` for a level set to nothing) or its extension's default (`origin` = `default`; `''` where
+the extension has none - every type but mssql, PostgreSQL's source level and MySQL). A database bound but not attached
+on this node has no `type`, and the levels it binds nothing at show `''`. The attached catalogs are the node's own, so a
+console reads the view from a node of the group whose catalogs it shows. `sql` is the `policy` bundle's alone (a script
+runs as the node): a reader by a point grant sees the rows with `sql` NULL, and a catalog admin the databases its
+catalogs are over, `sql` NULL.
 
 Node views (the `observe` bundle):
 
@@ -193,7 +204,8 @@ profile_value, scope) is this node against its profile; on a standalone node it 
 
 Unmarked columns are VARCHAR. The views that read the policy catalog's tables need a catalog policy
 source (`acl_use_db`); in memory mode and behind a function driver they refuse with a clear error, while
-the node views, `jwks_cache`, the function views, the cluster views and `catalog_schema` answer.
+the node views, `jwks_cache`, the function views, the cluster views, `catalog_schema` and `source_cache_resets` (the
+extensions' defaults only) answer.
 
 ```sql
 -- what can analyst do in sales, and through which grant?

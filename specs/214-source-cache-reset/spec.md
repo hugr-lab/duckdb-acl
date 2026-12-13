@@ -1,8 +1,8 @@
 # Spec 214: a source's metadata cache, reset on every node - scripts bound to the attached physical catalog
 
 - **Status**: implemented (the owner, 2026-12-13: "build 214 first"). The delivery is spec 213's: notices with hugr-node
-  057 / hugr-platform 023, the poll without. Not built: the `ALTER PHYSICAL CATALOG … CACHE RESET` grammar and the
-  `platform.source_cache_resets` view - the functions and platform functions write and the table shows the bindings
+  057 / hugr-platform 023, the poll without. Not built: the `ALTER PHYSICAL CATALOG … CACHE RESET` grammar - the
+  functions and platform functions write. The view `platform.source_cache_resets` is spec 215's
 - **Date**: 2026-12-12
 - **Author**: the owner's direction after spec 213, Claude
 
@@ -63,7 +63,7 @@ the platform (an ETL tool, a migration) reach no node at all.
   - `ALTER PHYSICAL CATALOG <database> SET CACHE RESET (TABLE '<sql>', SCHEMA '<sql>', SOURCE '<sql>')` /
     `… DROP CACHE RESET [TABLE | SCHEMA | SOURCE]`;
   - the `policy` bundle's alone, as session scripts are (a script is the node's power);
-  - `platform.source_cache_resets` lists them.
+  - `platform.source_cache_resets` lists them (spec 215).
 
   On the platform, `CLUSTER ATTACH … CACHE RESET (…)` may write the same binding beside the source's definition
   (hugr-node's).

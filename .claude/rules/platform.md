@@ -246,3 +246,18 @@ adds the platform part's note after a call that succeeded. A table call, a direc
 calls answer as before. On Flight a management statement runs at GetFlightInfo and its prepared form announces the
 answer's schema (`KindOfClientStatement`; JDBC takes an empty one for an update). Tests `test_acl_mgmt_answer.cpp`, e2e
 `admin.sh`.
+
+**Spec 215 — platform.source_cache_resets**: what spec 214's reset runs, per (database, level) - every source the
+answering node has attached (`SourceDatabases`, as `platform.attached`: not system / temp / hidden, not the policy
+store, not a tresor) and every database with a binding of its own not attached here (a binding naming an attached
+non-source is never listed); columns `database`, `type` (`GetCatalogType()`, NULL when not attached here), `attached`,
+`level`, `sql` (the binding - `NONE` shown `''` - else `acl_detail::DefaultSourceReset`, '' where none; a database not
+attached has no type: its unset levels ''), `origin` (`set` / `default`). Read through the operator's table function
+`acl_source_cache_resets()` (acl_platform_sources.cpp; the bindings by `CatalogBackend::SourceResetBindings`, shared
+with `RunSourceResets`, folded so a binding in another case is the attached catalog's) by `SourceCacheResetsBody`
+(acl_platform.cpp, special-cased in `PlatformViewSql`): `PlatformViewClass::CATALOG` - the policy bundle reads `sql`, a
+point grant every row with `sql` NULL, a catalog admin the databases its catalogs are over (`CatalogSourceDatabases`)
+with `sql` NULL. Node-local: a console reads it from a node of the group whose catalogs it shows; in memory mode /
+behind a driver the defaults only, and a catalog admin behind a driver none (`CatalogSourceDatabases` answers nothing in
+function mode). Tests `platform_source_cache_resets.test`, the defaults in integration `acl_sqlserver.test` /
+`acl_postgres.test` / `acl_mysql.test`.

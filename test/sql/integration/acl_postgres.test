@@ -81,3 +81,11 @@ statement error
 ACL ROLE "analyst" SELECT * FROM postgres_scan('${ACL_PG_DSN}', 'public', 'orders');
 ----
 <REGEX>:.*not allowed.*
+
+# spec 215: the extension's cache reset defaults, as platform.source_cache_resets lists them (spec 214)
+query TTTT
+SELECT "type", level, sql, origin FROM acl_source_cache_resets() WHERE "database" = 'pg' ORDER BY list_position(['TABLE', 'SCHEMA', 'SOURCE'], level);
+----
+postgres	TABLE	(empty)	default
+postgres	SCHEMA	(empty)	default
+postgres	SOURCE	CALL postgres_clear_cache()	default
