@@ -1194,8 +1194,9 @@ struct PolicyStore {
 	//! the only trace of SQL that runs unprefixed), `script_failed` (it failed ON ERROR CONTINUE: served on) or
 	//! `refused` (ON ERROR FAIL SESSION, or the scripts could not be resolved: `script` null). The event names the
 	//! script's level and owner and the error's class, never its text nor the error's message.
+	//! spec 181 / 212: a script's event - `call` for a user context script's (also where `script` is null)
 	void AuditSessionScript(const string &door, const string &handle, const SessionScript *script,
-	                        const string &error_class, const char *detail);
+	                        const string &error_class, const char *detail, bool call = false);
 	void CatalogDropFunctionCategory(const string &name, bool if_exists);
 	//! add=true inserts the keys as members (the category must exist), add=false removes them
 	void CatalogFunctionCategoryMembers(const string &name, const vector<FunctionKey> &keys, bool add);

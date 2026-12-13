@@ -95,7 +95,7 @@ public:
 			acl::AclSessionView view;
 			if (connection && connection->Current(view)) {
 				user = view.user_context;
-				seen += (user ? "user:" : "session:") + view.session_id;
+				seen += (user ? "user:" : "session:") + view.session_id + " cid:" + view.correlation_id;
 			} else {
 				seen += "node";
 			}
@@ -296,9 +296,13 @@ int main() {
 			     "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.state_f() RETURNS TABLE (s VARCHAR) AS SELECT * FROM "
 			     "acl_user_call('SELECT concat_ws(''|'', current_setting(''operator_memory_limit''), "
 			     "getvariable(''acl_t''), current_setting(''TimeZone''), current_setting(''acl_correlation_id''), "
-			     "current_setting(''s3_region''), current_setting(''enable_http_metadata_cache'')) AS s')");
-			Connection fresh(db);
-			auto region = One(fresh, "SELECT current_setting('s3_region')");
+			     "coalesce(current_setting(''s3_region''), ''unset''), "
+			     "current_setting(''enable_http_metadata_cache'')) AS s')");
+			std::string region;
+			{
+				Connection fresh(db); // what a connection of the node reads: never the session's value
+				region = One(fresh, "SELECT coalesce(current_setting('s3_region'), 'unset')");
+			}
 			Exec(con, "SET operator_memory_limit = '123MB'");
 			Exec(con, "SET VARIABLE acl_t = 'v1'");
 			Exec(con, "SET TimeZone = 'Asia/Tokyo'");
@@ -311,71 +315,91 @@ int main() {
 			      "does not, and the metadata cache stays off: " +
 			          seen + " (budget " + budget + ", node region " + region + ")");
 			Check(connections() == baseline, "after the carried call");
+			// the lineage context is not carried: the client's statement is the lineage run of what the call reads
+			Exec(setup, "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.lin_f() RETURNS TABLE (j VARCHAR) AS SELECT * FROM "
+			            "acl_user_call('SELECT coalesce(current_setting(''acl_lineage_job''), '''') AS j')");
+			Exec(con, "SET acl_lineage_job = 'job-212'");
+			auto job = under("SELECT '[' || j || ']' FROM c.lin_f()");
+			Check(job == "[]", "acl_lineage_job stays on the session's connection: " + job);
+			Exec(con, "RESET acl_lineage_job");
 		});
 
-		Scenario("spec 212 B: a user context script - after the carried state, before the call, in the user's "
-		         "context",
-		         [&] {
-			         Exec(setup, "CREATE TABLE call_runs(i INTEGER)");
-			         Exec(setup,
-			              "ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SET operator_memory_limit = "
-			              "''55MB''; SET VARIABLE acl_t = ''from-script''; SET SESSION enable_http_metadata_cache "
-			              "= true; INSERT INTO memory.main.call_runs VALUES (1)'");
-			         Exec(con, "SET operator_memory_limit = '55MB'");
-			         auto budget = One(con, "SELECT current_setting('operator_memory_limit')");
-			         Exec(con, "SET operator_memory_limit = '123MB'");
-			         auto seen = under("SELECT s FROM c.state_f()");
-			         Check(Has(seen, budget + "|from-script|") && Has(seen, "|false"),
-			               "the script's budget and variable win over the carried ones; the cache it turned on is "
-			               "held off again: " +
-			                   seen);
-			         auto runs = One(setup, "SELECT count(*) FROM call_runs");
-			         Check(std::stoi(runs) >= 2, "a table call runs it at bind and at execution: " + runs);
-			         Exec(setup, "DELETE FROM call_runs");
-			         auto scalar = under("SELECT string_agg(c.up(v), ',' ORDER BY i) FROM (VALUES (1, 'a'), (2, 'b')) "
-			                             "t(i, v)");
-			         Check(scalar == "A!,B!", "a scalar call under the script: " + scalar);
-			         runs = One(setup, "SELECT count(*) FROM call_runs");
-			         Check(std::stoi(runs) >= 2, "a scalar call runs it at bind and on its worker: " + runs);
-			         Check(connections() == baseline, "after the scripted calls");
+		Scenario(
+		    "spec 212 B: a user context script - after the carried state, before the call, in the user's "
+		    "context",
+		    [&] {
+			    Exec(setup, "CREATE TABLE call_runs(i INTEGER)");
+			    Exec(setup, "ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SET operator_memory_limit = "
+			                "''55MB''; SET VARIABLE acl_t = ''from-script''; SET SESSION enable_http_metadata_cache "
+			                "= true; INSERT INTO memory.main.call_runs VALUES (1)'");
+			    Exec(con, "SET operator_memory_limit = '55MB'");
+			    auto budget = One(con, "SELECT current_setting('operator_memory_limit')");
+			    Exec(con, "SET operator_memory_limit = '123MB'");
+			    auto seen = under("SELECT s FROM c.state_f()");
+			    Check(Has(seen, budget + "|from-script|") && Has(seen, "|false"),
+			          "the script's budget and variable win over the carried ones; the cache it turned on is "
+			          "held off again: " +
+			              seen);
+			    auto runs = One(setup, "SELECT count(*) FROM call_runs");
+			    Check(std::stoi(runs) >= 2, "a table call runs it at bind and at execution: " + runs);
+			    Exec(setup, "DELETE FROM call_runs");
+			    auto scalar = under("SELECT string_agg(c.up(v), ',' ORDER BY i) FROM (VALUES (1, 'a'), (2, 'b')) "
+			                        "t(i, v)");
+			    Check(scalar == "A!,B!", "a scalar call under the script: " + scalar);
+			    runs = One(setup, "SELECT count(*) FROM call_runs");
+			    Check(std::stoi(runs) >= 2, "a scalar call runs it at bind and on its worker: " + runs);
+			    Check(connections() == baseline, "after the scripted calls");
 
-			         // the script's statements see the session as the user's: the fake storage answers there only
-			         Exec(setup, "ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SELECT count(*) FROM "
-			                     "read_parquet(''" +
-			                         server.Url() + "'')'");
-			         TakeLookups();
-			         seen = under("SELECT s FROM c.state_f()");
-			         bool user = false;
-			         for (auto &lookup : TakeLookups()) {
-				         user = user || Has(lookup, "user:");
-			         }
-			         Check(!Has(seen, "ERROR") && user,
-			               "a script reading with the user's secret runs (a call that reads no file): " + seen);
+			    // the script's statements see the session as the user's: the fake storage answers there only
+			    Exec(setup, "ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SELECT count(*) FROM "
+			                "read_parquet(''" +
+			                    server.Url() + "'')'");
+			    TakeLookups();
+			    seen = under("SELECT s FROM c.state_f()");
+			    bool user = false;
+			    bool linked = false;
+			    for (auto &lookup : TakeLookups()) {
+				    user = user || Has(lookup, "user:");
+				    linked = linked || (Has(lookup, "user:") && Has(lookup, "cid:corr-212"));
+			    }
+			    Check(!Has(seen, "ERROR") && user,
+			          "a script reading with the user's secret runs (a call that reads no file): " + seen);
+			    Check(linked, "...its lookups carry the client statement's correlation id");
 
-			         Exec(setup, "SET GLOBAL acl_audit_level = 'all'");
-			         Exec(setup, "ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SELECT error(''boom-212'')'");
-			         auto failed = under("SELECT s FROM c.state_f()");
-			         Check(Has(failed, "the call's script failed (Invalid Input)") && !Has(failed, "boom-212"),
-			               "FAIL CALL fails the statement with the class only: " + failed);
-			         Check(connections() == baseline, "after a call whose script failed");
-			         Exec(setup, "SELECT acl_audit_flush()");
-			         auto event = One(setup, "SELECT reason_code || ' ' || reason FROM acl_audit_events() WHERE kind = "
-			                                 "'session' AND detail = 'refused' ORDER BY seq DESC LIMIT 1");
-			         Check(Has(event, "call_script") && Has(event, "the user context script of role \"analyst\"") &&
-			                   !Has(event, "boom-212"),
-			               "the audit names the script's owner, never its text nor its message: " + event);
+			    Exec(setup, "SET GLOBAL acl_audit_level = 'all'");
+			    Exec(setup, "ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SELECT error(''boom-212'')'");
+			    auto metric = [&](const std::string &name) {
+				    return One(setup, "SELECT coalesce(sum(value), 0) FROM acl_metrics() WHERE name = '" + name + "'");
+			    };
+			    auto closed = metric("acl.sessions.closed");
+			    auto refused = metric("acl.sessions.refused");
+			    auto failed = under("SELECT s FROM c.state_f()");
+			    Check(Has(failed, "the call's script failed (Invalid Input)") && !Has(failed, "boom-212"),
+			          "FAIL CALL fails the statement with the class only: " + failed);
+			    Check(metric("acl.user_calls.refused") != "0" && metric("acl.user_calls.scripts_ran") != "0",
+			          "a call's scripts are counted as a call's: refused " + metric("acl.user_calls.refused") +
+			              ", ran " + metric("acl.user_calls.scripts_ran"));
+			    Check(metric("acl.sessions.closed") == closed && metric("acl.sessions.refused") == refused,
+			          "...never as a session closed or refused");
+			    Check(connections() == baseline, "after a call whose script failed");
+			    Exec(setup, "SELECT acl_audit_flush()");
+			    auto event = One(setup, "SELECT reason_code || ' ' || reason FROM acl_audit_events() WHERE kind = "
+			                            "'session' AND detail = 'call_refused' ORDER BY seq DESC LIMIT 1");
+			    Check(Has(event, "call_script") && Has(event, "the user context script of role \"analyst\"") &&
+			              !Has(event, "boom-212"),
+			          "the audit names the script's owner, never its text nor its message: " + event);
 
-			         Exec(setup, "ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SELECT error(''boom-212'')' ON "
-			                     "ERROR CONTINUE");
-			         seen = under("SELECT s FROM c.state_f()");
-			         Check(!Has(seen, "ERROR"), "CONTINUE: the call runs: " + seen);
-			         Exec(setup, "SELECT acl_audit_flush()");
-			         event = One(setup, "SELECT count(*) FROM acl_audit_events() WHERE kind = 'session' AND detail = "
-			                            "'call_script_failed'");
-			         Check(event != "0", "...and the failure is audited: " + event);
-			         Exec(setup, "ACL ADMIN ALTER ROLE analyst DROP USER CONTEXT SCRIPT");
-			         Exec(setup, "SET GLOBAL acl_audit_level = 'denied'");
-		         });
+			    Exec(setup, "ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SELECT error(''boom-212'')' ON "
+			                "ERROR CONTINUE");
+			    seen = under("SELECT s FROM c.state_f()");
+			    Check(!Has(seen, "ERROR"), "CONTINUE: the call runs: " + seen);
+			    Exec(setup, "SELECT acl_audit_flush()");
+			    event = One(setup, "SELECT count(*) FROM acl_audit_events() WHERE kind = 'session' AND detail = "
+			                       "'call_script_failed'");
+			    Check(event != "0", "...and the failure is audited: " + event);
+			    Exec(setup, "ACL ADMIN ALTER ROLE analyst DROP USER CONTEXT SCRIPT");
+			    Exec(setup, "RESET GLOBAL acl_audit_level");
+		    });
 
 		Scenario("a session that ends interrupts its running call", [&] {
 			// a long call: three billion rows hashed inside the call, nothing matching

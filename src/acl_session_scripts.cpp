@@ -170,7 +170,7 @@ bool RunCallScripts(PolicyStore &store, Connection &con, const string &handle, c
 	} catch (std::exception &ex) {
 		// the policy source did not answer: a call whose setup is unknown is not run as if it had none
 		error_class = ErrorClass(ErrorData(ex));
-		store.AuditSessionScript(door, handle, nullptr, error_class, "refused");
+		store.AuditSessionScript(door, handle, nullptr, error_class, "call_refused", true);
 		return false;
 	}
 	if (scripts.empty()) {
@@ -183,7 +183,7 @@ bool RunCallScripts(PolicyStore &store, Connection &con, const string &handle, c
 		                                  ref.principal.subject));
 		if (set->HasError()) {
 			error_class = ErrorClass(set->GetErrorObject());
-			store.AuditSessionScript(door, handle, nullptr, error_class, "refused");
+			store.AuditSessionScript(door, handle, nullptr, error_class, "call_refused", true);
 			return false;
 		}
 		for (auto &script : scripts) {
@@ -198,7 +198,7 @@ bool RunCallScripts(PolicyStore &store, Connection &con, const string &handle, c
 				continue;
 			}
 			store.AuditSessionScript(door, handle, &script, failed,
-			                         script.fail_session ? "refused" : "call_script_failed");
+			                         script.fail_session ? "call_refused" : "call_script_failed");
 			if (script.fail_session) {
 				error_class = failed;
 				return false;
@@ -207,7 +207,7 @@ bool RunCallScripts(PolicyStore &store, Connection &con, const string &handle, c
 		return true;
 	} catch (std::exception &ex) {
 		error_class = ErrorClass(ErrorData(ex));
-		store.AuditSessionScript(door, handle, nullptr, error_class, "refused");
+		store.AuditSessionScript(door, handle, nullptr, error_class, "call_refused", true);
 		return false;
 	}
 }

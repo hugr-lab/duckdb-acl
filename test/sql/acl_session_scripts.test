@@ -518,3 +518,4 @@ ACL ROLE "cat" ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SELECT 1';
 statement error
 ACL ROLE "analyst" ALTER RESOURCE GROUP west DROP USER CONTEXT SCRIPT;
 ----
+<REGEX>:.*the principal has no ACL administration scope.*

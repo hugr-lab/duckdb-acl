@@ -609,15 +609,25 @@ public:
 		if (!store || !store->SessionRefOf(binding->value, ref)) {
 			return;
 		}
+		// the client statement's trace, carried onto the call's connection (spec 212 A), links the script's statements
+		// to it - the session's own where the client set none
+		string correlation_id, traceparent;
+		TraceFromContext(context, correlation_id, traceparent);
 		AclSessionView view;
 		view.session_id = ref.id;
 		view.principal = ref.principal;
 		view.door = ref.door;
 		view.opened_at = ref.opened_at;
 		view.expires_at = ref.expires_at;
-		view.correlation_id = ref.correlation_id;
-		view.traceparent = ref.traceparent;
+		view.correlation_id = correlation_id.empty() ? ref.correlation_id : correlation_id;
+		view.traceparent = traceparent.empty() ? ref.traceparent : traceparent;
 		view.user_context = true;
+		if (!view.correlation_id.empty() || WellFormedTraceparent(view.traceparent)) {
+			AclStatementTrace trace;
+			trace.traceparent = WellFormedTraceparent(view.traceparent) ? view.traceparent : string();
+			trace.correlation_id = view.correlation_id;
+			published_trace = PublishStatementTrace(context, std::move(trace));
+		}
 		published_session = PublishStatementSession(context, std::move(view));
 	}
 

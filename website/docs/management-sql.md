@@ -1295,11 +1295,12 @@ statement, and the call is a part of that statement. So the call's connection ta
 | carried | why |
 | --- | --- |
 | `operator_memory_limit` | the session's memory budget bounds its call too |
-| the portable settings set on the session (`TimeZone`, `Calendar`, `acl_metadata_max_rows`, `acl_correlation_id`, `acl_traceparent`, `acl_lineage_*`) | what the client set, and what links the call's statement to the client's in the audit and in lineage |
+| the portable settings set on the session (`TimeZone`, `Calendar`, `acl_metadata_max_rows`, `acl_correlation_id`, `acl_traceparent`) | what the client set, and what links the call's statement, and its scripts' statements, to the client's in the audit and in a trace |
 | every variable | what the session scripts set; a principal sets none |
 
-Nothing else is carried: not the session's `USE` (a definition reads the same whatever the reader `USE`d), and no other
-local setting. A session script runs as the node and may have put a credential on the session's connection; the call's
+Nothing else is carried: not the session's `USE` (a definition reads the same whatever the reader `USE`d), not the
+lineage context (`acl_lineage_*`: the client's statement, which reads the call, is already the lineage run of what the
+call reads), and no other local setting. A session script runs as the node and may have put a credential on the session's connection; the call's
 connection exists so that only the user's credentials are used there. The node-wide HTTP metadata cache and the node's
 `s3_*` credentials stay off on it, whatever was carried or set.
 
@@ -1325,7 +1326,12 @@ set at the same three levels and resolved in the same order (the group's, each r
 - **`ON ERROR`.** `FAIL CALL`, the default, fails the call and so the client's statement. The principal is told
   `acl_user_call: the call's script failed (<class>)`, never the script's text nor the error's message. `CONTINUE`
   records the failure and runs the call. The audit records a `session` event: `call_script_ran`,
-  `call_script_failed` or `refused`, reason code `call_script`, naming the script's level and owner.
+  `call_script_failed` or `call_refused`, reason code `call_script`, naming the script's level and owner; the session
+  stays open either way. The counters are `acl.user_calls.scripts_ran{door}`, `acl.user_calls.script_failed{door}`
+  and `acl.user_calls.refused{door, reason_code}`, once per call scope.
+- **Read from the policy.** The scripts are read as the call's own statement is resolved: from the policy cache, and
+  from the store after the policy moved. A call whose scripts cannot be read is refused, as its statement would be: a
+  script may be what bounds the call.
 - **Who writes and reads.** The `policy` bundle alone, as for session scripts. `platform.roles`,
   `platform.resource_groups` and `platform.role_resource_groups` carry `call_script` and `call_on_error` (`fail` or
   `continue`, NULL where none is set). A reader by a point grant, or a catalog admin, sees no script.

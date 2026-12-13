@@ -553,7 +553,8 @@ void PolicyStore::AuditSessionRefused(const string &door, const string &handle, 
 }
 
 void PolicyStore::AuditSessionScript(const string &door, const string &handle, const SessionScript *script,
-                                     const string &error_class, const char *detail) {
+                                     const string &error_class, const char *detail, bool call) {
+	call = call || (script && script->call);
 	if (!audit) {
 		return;
 	}
@@ -563,24 +564,25 @@ void PolicyStore::AuditSessionScript(const string &door, const string &handle, c
 	auto known = SessionPrincipal(handle, principal, why) && SessionRefOf(handle, ref);
 	auto outcome = string(detail);
 	auto ran = outcome == "script_ran" || outcome == "call_script_ran";
-	auto refused = outcome == "refused";
+	auto refused = outcome == "refused" || outcome == "call_refused";
 	// names only: the level, whose script it is and the error's class - the SQL and the message may carry names a
 	// source's error puts there, or a connection string
 	string reason;
 	if (!script) {
-		reason = "the session's scripts could not be resolved (" + error_class + ")";
+		reason = call ? "the call's user context scripts could not be run (" + error_class + ")"
+		              : "the session's scripts could not be resolved (" + error_class + ")";
 	} else {
 		string owner = script->level == "group" ? "resource group \"" + script->group + "\""
 		               : script->level == "role"
 		                   ? "role \"" + script->role + "\""
 		                   : "role \"" + script->role + "\" in resource group \"" + script->group + "\"";
 		// spec 212: a user context script runs on a call's connection - a failure fails the call, not the session
-		reason = string(script->call ? "the user context script of " : "the session script of ") + owner +
+		reason = string(call ? "the user context script of " : "the session script of ") + owner +
 		         (ran ? string(" ran")
 		              : " failed (" + error_class + ")" +
-		                    (refused        ? string()
-		                     : script->call ? " - ON ERROR CONTINUE, the call runs"
-		                                    : " - ON ERROR CONTINUE, the session is served"));
+		                    (refused ? string()
+		                     : call  ? " - ON ERROR CONTINUE, the call runs"
+		                             : " - ON ERROR CONTINUE, the session is served"));
 	}
 	AuditEvent event;
 	// a script that ran is a decision of the node's (what ran on the principal's connection, as the node); one that
@@ -593,7 +595,7 @@ void PolicyStore::AuditSessionScript(const string &door, const string &handle, c
 	event.principal = known ? principal : Principal();
 	event.detail = outcome;
 	event.allowed = !refused;
-	event.reason_code = ran ? "" : script && script->call ? "call_script" : "session_script";
+	event.reason_code = ran ? "" : call ? "call_script" : "session_script";
 	event.reason = AuditReasonText(event.reason_code, reason);
 	event.duration_us = -1;
 	audit->Emit(std::move(event));

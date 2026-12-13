@@ -116,12 +116,17 @@ void HoldNodeSettingsOff(ClientContext &context) {
 
 //! spec 212: what a call's connection carries from the session's - the connection running the client's statement the
 //! call is a part of: its memory budget, the portable settings set on it (spec 135's list: what the client SET, and
-//! the ids linking the call to its statement), every variable (what the session scripts set; a principal sets none).
-//! Never anything else: acl's grammars, the replacement scans, the session's USE, a credential a script put there
+//! the trace ids linking the call to its statement), every variable (what the session scripts set; a principal sets
+//! none). Never anything else: acl's grammars, the replacement scans, the session's USE, a credential a script put
+//! there - nor the lineage context: a read under a declared parent is a lineage run (spec 107), and the client's
+//! statement, which reads the call, is that run already (the call's would repeat it per scope)
 void CarrySessionState(ClientContext &caller, ClientContext &call) {
 	call.config.operator_memory_limit = caller.config.operator_memory_limit;
 	auto &db_config = DBConfig::GetConfig(call);
 	for (auto name : PORTABLE_SETTINGS) {
+		if (StringUtil::StartsWith(StringUtil::Lower(name), "acl_lineage_")) {
+			continue;
+		}
 		Value value;
 		auto found = caller.TryGetCurrentSetting(Identifier(name), value);
 		if (!found || found.GetScope() != SettingScope::LOCAL) {
