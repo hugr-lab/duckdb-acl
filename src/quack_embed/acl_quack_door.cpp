@@ -378,14 +378,14 @@ idx_t SettingOr(DatabaseInstance &db, const char *name, idx_t fallback) {
 
 } // namespace
 
-idx_t AclQuackLeaseSeconds(QuackConnection &connection) {
+idx_t AclQuackSilenceSeconds(QuackConnection &connection) {
 	auto timeout = connection.heartbeat_timeout_seconds;
 	if (connection.query_state.load() != QuackQueryState::ACTIVE || !connection.duckdb_connection) {
 		return timeout;
 	}
 	try {
-		auto bound = SettingOr(*connection.duckdb_connection->context->db, "acl_quack_lease_active_max",
-		                       ACL_QUACK_LEASE_ACTIVE_MAX_DEFAULT);
+		auto bound = SettingOr(*connection.duckdb_connection->context->db, "acl_quack_running_silence_max",
+		                       ACL_QUACK_RUNNING_SILENCE_MAX_DEFAULT);
 		if (bound == 0) {
 			return NumericLimits<idx_t>::Maximum(); // as long as it runs
 		}

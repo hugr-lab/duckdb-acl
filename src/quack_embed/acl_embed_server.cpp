@@ -44,8 +44,9 @@ QuackConnection::QuackConnection(string connection_id_p, idx_t heartbeat_timeout
 }
 
 bool QuackConnection::LeaseExpiredLocked(time_point<steady_clock> now) {
-	// acl (spec 217): a statement in flight holds the lease past the client's silence (acl_quack_lease_active_max)
-	if (!lease_expired && LeaseTimeoutElapsed(lease_last_renewed_at, now, acl::AclQuackLeaseSeconds(*this))) {
+	// acl (spec 217): a statement in flight keeps its connection through the client's silence
+	// (acl_quack_running_silence_max)
+	if (!lease_expired && LeaseTimeoutElapsed(lease_last_renewed_at, now, acl::AclQuackSilenceSeconds(*this))) {
 		lease_expired = true;
 	}
 	return lease_expired;
@@ -241,7 +242,8 @@ void QuackServer::CleanupExpiredConnection(QuackConnection &connection) {
 	}
 	// Interrupt() cannot wake a producer that is parked on the buffer capacity. Abort and join it
 	// here, not in ~QuackConnection, so the connection is quiet before the handler continues.
-	AbortStatement(connection, "connection heartbeat lease expired");
+	AbortStatement(connection, "acl: this connection closed on this node - no message from its client in time - "
+	                           "connect again");
 }
 
 bool QuackServer::RenewConnectionLease(const string &connection_id, const shared_ptr<QuackConnection> &connection) {
@@ -648,7 +650,8 @@ unique_ptr<QuackMessage> QuackServer::DispatchMessage(DatabaseInstance &db, Memo
 		// Only supported, structurally valid messages for an existing session renew its lease.
 		if (!acl::AclQuackHeartbeatIgnored(db, received_message->Type() == MessageType::HEARTBEAT_REQUEST) &&
 		    !RenewConnectionLease(header.connection_id, connection)) {
-			return make_uniq<ErrorResponse>("acl: this connection's lease ran out on this node - connect again");
+			return make_uniq<ErrorResponse>(
+			    "acl: this connection closed on this node - no message from its client in time - connect again");
 		}
 	}
 
@@ -660,7 +663,7 @@ unique_ptr<QuackMessage> QuackServer::DispatchMessage(DatabaseInstance &db, Memo
 	} catch (std::exception &ex) {
 		response = make_uniq<ErrorResponse>(ErrorData(ex));
 	}
-	// acl (spec 217): renewed as the request ends too - not by a heartbeat a test's starved node ignores
+	// acl (spec 217): a request ending is a sign of life too - not a heartbeat a test's starved node ignores
 	if (connection && !acl::AclQuackHeartbeatIgnored(db, received_message->Type() == MessageType::HEARTBEAT_REQUEST)) {
 		annotated_lock_guard<annotated_mutex> lease(connection->lease_lock);
 		if (!connection->lease_expired) {

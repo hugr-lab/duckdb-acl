@@ -94,14 +94,16 @@ CREATE/drain/promote/DROP through specs 016/042/051 is the pattern instead.
 resource limits on the door connection (sessions.md), spec 187's batches in the pool (`AclQuackPoolGrowth`,
 `AclQuackPoolAdmit` - pool.md), spec 192's `POST /acl/token` (identity.md).
 
-**Spec 217 — a statement in flight holds its connection's lease**: quack's lease (`LeaseExpiredLocked`,
-`RenewConnectionLease` in the generated acl_embed_server.cpp) lapses a connection once the client's timeout passed since
-the last renewal - lazily at its next message and in every CONNECT's seat sweep (spec 079), which interrupts the running
-statement. Now (three `sync.py` hunks): while `query_state` is `ACTIVE` (PREPARE to the stream's end or a cancel) the
-timeout is `max(client's, acl_quack_lease_active_max)` (`acl::AclQuackLeaseSeconds`, acl_quack_door.cpp; GLOBAL, 3600, 0
-= while it runs - the bound frees a client that died mid-stream); a request renews the lease as it ends too
-(`DispatchMessage`, after `HandleMessageInternal`; a latched expiry stays). Test knobs (GLOBAL):
-`acl_quack_debug_heartbeats_ignored` (a heartbeat renews nothing - beside spec 135's refusal hunk),
-`acl_quack_debug_statement_delay_ms` (a fixed wait in `AclQuackStatementStarting`, the connection ACTIVE). Test
-`test_acl_quack_embed.cpp` (a 1 s lease, sweeps during a 3 s statement: lapsed with the bound at 1, completed with the
-default; an idle connection still lapses).
+**Spec 217 — a statement in flight keeps its connection while the client is silent**: quack's silence timeout (it calls
+it a heartbeat lease: `LeaseExpiredLocked`, `RenewConnectionLease` in the generated acl_embed_server.cpp) closes a
+connection once the client's timeout passed since its last message - lazily at its next message and in every CONNECT's
+seat sweep (spec 079), which interrupts the running statement. Now (four `sync.py` hunks): while `query_state` is
+`ACTIVE` (PREPARE to the stream's end or a cancel) the timeout is `max(client's, acl_quack_running_silence_max)`
+(`acl::AclQuackSilenceSeconds`, acl_quack_door.cpp; GLOBAL, 3600, 0 = while it runs - the bound frees a client that died
+mid-stream); a request ending counts as a sign of life too (`DispatchMessage`, after `HandleMessageInternal`; quack's
+latched expiry stays); one sentence for a closed connection, `acl: this connection closed on this node - no message from
+its client in time - connect again`, at the refused message (spec 135's hunk) and at a sweep's abort
+(`CleanupExpiredConnection`) - hugr-node's pool matches it. Test knobs (GLOBAL): `acl_quack_debug_heartbeats_ignored` (a
+heartbeat counts as no message), `acl_quack_debug_statement_delay_ms` (a fixed wait in `AclQuackStatementStarting`, the
+connection ACTIVE). Test `test_acl_quack_embed.cpp` (a 1 s timeout, sweeps during a 3 s statement: closed with the bound
+at 1, completed with the default; an idle connection still closes).

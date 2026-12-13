@@ -247,10 +247,10 @@ int main(int argc, char *argv[]) {
 			Exec(con, "DETACH remote");
 		});
 
-		Scenario("a statement in flight holds its connection's lease when no heartbeat gets through (spec 217)", [&] {
-			// a node too starved to serve heartbeats: they renew nothing. The client's lease is 1 s; the statement
-			// takes 3 s before it runs, ACTIVE meanwhile, its last message older than the lease - and a CONNECT's
-			// seat sweep meanwhile lapses every connection whose lease has run out
+		Scenario("a statement in flight keeps its connection while no heartbeat gets through (spec 217)", [&] {
+			// a node too starved to serve heartbeats: they count as no message. The client may be silent 1 s; the
+			// statement takes 3 s before it runs, ACTIVE meanwhile, its last message older than that - and a
+			// CONNECT's seat sweep meanwhile closes every connection whose client was silent too long
 			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
 			Exec(con, "CREATE OR REPLACE TABLE leased_rows AS SELECT i FROM range(4096) t(i)");
 			Exec(con, "ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE c.leased_rows AS memory.main.leased_rows");
@@ -272,7 +272,8 @@ int main(int argc, char *argv[]) {
 						rows = result->Collection().GetValue(0, 0).GetValue<int64_t>();
 					}
 				});
-				for (auto at_ms : {1500, 2200}) { // two seat sweeps while the statement waits, each past the 1 s lease
+				// two seat sweeps while the statement waits, each past the 1 s silence
+				for (auto at_ms : {1500, 2200}) {
 					std::this_thread::sleep_for(std::chrono::milliseconds(at_ms == 1500 ? 1500 : 700));
 					Connection sweeping(db);
 					sweeping.Query("ATTACH 'quack:localhost:31975' AS sweep_" + std::to_string(at_ms) +
@@ -285,27 +286,28 @@ int main(int argc, char *argv[]) {
 				con.Query("DETACH " + alias);
 				return std::make_pair(rows, error);
 			};
-			// bounded below the client's lease: the running statement holds nothing - lapsed by the sweep, as before
-			Exec(con, "SET GLOBAL acl_quack_lease_active_max = 1");
-			auto bounded = read_while_swept("lease_bounded");
-			Check(bounded.first == -1 && bounded.second.find("lease") != std::string::npos,
-			      "a statement whose lease the bound does not extend is lapsed mid-stream: " + bounded.second);
-			// the default (an hour): the statement holds its connection's lease while it runs
-			Exec(con, "RESET GLOBAL acl_quack_lease_active_max");
-			auto held = read_while_swept("lease_held");
-			Check(held.first == 4096, "a running statement holds its lease through the sweeps: " +
+			// bounded below the client's own timeout: the running statement keeps nothing - closed by the sweep, as
+			// before
+			Exec(con, "SET GLOBAL acl_quack_running_silence_max = 1");
+			auto bounded = read_while_swept("silence_bounded");
+			Check(bounded.first == -1 && bounded.second.find("no message from its client in time") != std::string::npos,
+			      "a statement the bound does not cover is closed mid-flight: " + bounded.second);
+			// the default (an hour): the statement keeps its connection while it runs
+			Exec(con, "RESET GLOBAL acl_quack_running_silence_max");
+			auto held = read_while_swept("silence_held");
+			Check(held.first == 4096, "a running statement keeps its connection through the sweeps: " +
 			                              (held.second.empty() ? std::to_string(held.first) : held.second));
-			// an idle connection still lapses when no heartbeat gets through
-			Exec(con, "ATTACH 'quack:localhost:31975' AS lease_idle (TYPE quack, TOKEN '" + std::string(TOKEN) +
+			// an idle connection still closes when no heartbeat gets through
+			Exec(con, "ATTACH 'quack:localhost:31975' AS silence_idle (TYPE quack, TOKEN '" + std::string(TOKEN) +
 			              "', HEARTBEAT_TIMEOUT 1)");
 			Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = true");
 			std::this_thread::sleep_for(std::chrono::milliseconds(2500));
-			auto idle = con.Query("SELECT count(*) FROM lease_idle.main.leased_rows");
+			auto idle = con.Query("SELECT count(*) FROM silence_idle.main.leased_rows");
 			Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = false");
-			Check(idle->HasError() && idle->GetError().find("lease") != std::string::npos,
-			      "an idle connection whose heartbeats go unserved lapses: " +
+			Check(idle->HasError() && idle->GetError().find("no message from its client in time") != std::string::npos,
+			      "an idle connection whose heartbeats go unserved closes: " +
 			          (idle->HasError() ? idle->GetError() : std::string("answered")));
-			con.Query("DETACH lease_idle");
+			con.Query("DETACH silence_idle");
 		});
 
 		Scenario("a batch through the door answers as native quack: its first statement with rows (spec 150)", [&] {

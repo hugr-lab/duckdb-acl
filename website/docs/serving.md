@@ -503,12 +503,14 @@ The door keeps a worker thread per keep-alive connection (spec 079),
 and a quack client keeps one connection per FETCH in flight, which is its read-ahead: 64 by default.
 So the door seats `acl_quack_server_max_connections / acl_quack_client_depth` clients, 16 by default.
 The next client is refused at connect with the reason: `acl: node at capacity - 16 of 16 quack
-clients seated (...); try another node`. A client that disconnects, or whose heartbeat lease runs
-out, frees its seat, and its session ends with it. The lease is the client's own timeout (60 s by default; the client
-heartbeats every third of it); every message renews it, as it arrives and as its answer goes. While the connection's
-statement runs - from its PREPARE until the client fetches the stream's end - the lease lasts up to
-`acl_quack_lease_active_max` past the client's last message (an hour; `0` = as long as it runs), so a statement on a
-node too busy to answer heartbeats in time is not lapsed by another client's connect (spec 217).
+clients seated (...); try another node`. A client that disconnects, or stays silent too long, frees its seat, and
+its session ends with it. How long a client may stay silent is its own timeout (60 s by default - quack calls it a
+heartbeat lease; the client sends a heartbeat every third of it), and every message counts: a heartbeat, a request as
+it arrives and as its answer goes. A client silent longer is taken as gone: its next message is answered `acl: this
+connection closed on this node - no message from its client in time - connect again`, and another client's connect
+closes it meanwhile. While the connection's statement runs - from its PREPARE until the client fetches the stream's
+end - it may stay silent up to `acl_quack_running_silence_max` (an hour; `0` = as long as it runs), so a statement on a
+node too busy to answer heartbeats in time is not closed under it (spec 217).
 
 Clients that set `quack_fetch_read_ahead = 8` let a node seat eight times as many. Setting
 `acl_quack_client_depth = 8` to match makes the door count them that way.
@@ -826,7 +828,7 @@ the metrics are in [Observability](observability.md#the-audit).
 | client: `acl: a transaction needs a connection-long session ...` / `acl: a session option needs a connection-long session ...` | the client does not echo the session cookie (ADBC: enable the cookie middleware) |
 | client: `no access to object ...` | a physical name, a name outside the grant, or another session's temp table |
 | client: `acl: the session moved to another node and lost its ...` / `... could not restore its ...` | the client's node went away (or its session died there) while the session held a transaction, temp tables or the view-as mode, or its `USE` / a setting no longer passes; the statement did not run, the next one works on a new session (spec 135) |
-| quack client: `acl: this connection is not known on this node - connect again` / `acl: this connection's lease ran out on this node - connect again` | the connection's node restarted, another node got the request, or its heartbeat lease ran out; ATTACH again (hugr_node's federation client reconnects by itself) |
+| quack client: `acl: this connection is not known on this node - connect again` / `acl: this connection closed on this node - no message from its client in time - connect again` | the connection's node restarted, another node got the request, or the client was silent past its timeout (no heartbeat got through, and no statement of it was running - spec 217); ATTACH again (hugr_node's federation client reconnects by itself) |
 | client: `acl: this connection's session viewed the catalog as a role and is gone - connect again` | a session in the view-as mode ended (here, or on the node it moved from) and the client only SET the mode; declare it with `x-acl-view-as`, or open a new connection |
 | client: `EXPLAIN needs the explain capability` | grant `explain` on the MAIN catalog grant, by name |
 | client: `... is not permitted under ACL: only the client-local rendering settings ...` | `SET` of anything but `TimeZone`/`Calendar` |

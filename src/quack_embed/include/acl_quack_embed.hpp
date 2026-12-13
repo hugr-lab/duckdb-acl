@@ -36,8 +36,8 @@ namespace acl {
 
 //! spec 079: the workers a quack client reserves by default - its default read-ahead (64 on 16 cores)
 static constexpr idx_t ACL_QUACK_CLIENT_DEPTH_DEFAULT = 64;
-//! spec 217: seconds a running statement holds its connection's lease past the client's last message (an hour)
-static constexpr idx_t ACL_QUACK_LEASE_ACTIVE_MAX_DEFAULT = 3600;
+//! spec 217: seconds a running statement keeps its connection while the client stays silent (an hour)
+static constexpr idx_t ACL_QUACK_RUNNING_SILENCE_MAX_DEFAULT = 3600;
 
 //! Register the embedded server's SQL surface: the acl_quack_* server settings the embedded graph
 //! reads, and the acl_quack_scan_data drain table function.
@@ -172,13 +172,14 @@ unique_ptr<AclQuackPoolGrowth> AclQuackPoolGrowthFor(ClientContext &context);
 //! them go (the owner, 2026-12-02: not kept, rather than the node's memory). Never throws.
 bool AclQuackPoolPressed(ClientContext &context, const shared_ptr<QuackResultStream> &stream);
 
-//! spec 217: how long a connection's heartbeat lease lasts past the client's last message - the client's timeout, or
-//! while the connection's statement runs (`query_state` ACTIVE: from its PREPARE to the stream's end) the larger
-//! `acl_quack_lease_active_max` (0 = as long as it runs): a starved node's heartbeats - or the client's - may not get
-//! through while it works. Read under the connection's lease lock; never throws
-idx_t AclQuackLeaseSeconds(QuackConnection &connection);
-//! spec 217, a test's: `acl_quack_debug_heartbeats_ignored` - a heartbeat renews nothing, as a node too starved to
-//! serve one (its other messages still do)
+//! spec 217: how long a client may stay silent (no message - a heartbeat, a request) before its connection closes -
+//! its own timeout, or while the connection's statement runs (`query_state` ACTIVE: from its PREPARE to the stream's
+//! end) the larger `acl_quack_running_silence_max` (0 = as long as it runs): a starved node's heartbeats - or the
+//! client's - may not get through while it works. quack calls the timeout a heartbeat lease. Read under the
+//! connection's lease lock; never throws
+idx_t AclQuackSilenceSeconds(QuackConnection &connection);
+//! spec 217, a test's: `acl_quack_debug_heartbeats_ignored` - a heartbeat counts as no message, as on a node too
+//! starved to serve one (its other messages still count)
 bool AclQuackHeartbeatIgnored(DatabaseInstance &db, bool heartbeat);
 
 class AclQuackSeatClaim {
