@@ -159,7 +159,7 @@ int64_t CatalogBackend::WriteWithReads(
 		rollback();
 		throw;
 	}
-	if (statements.empty() && string(version_key) == "policy_version") {
+	if (statements.empty() && (!changes || changes->empty()) && string(version_key) == "policy_version") {
 		// spec 213 A: a policy write that wrote nothing (a rename of an object no record names) is no new version -
 		// nothing for any node to adopt, no cache to drop; it answers the version as it stands
 		auto now =
@@ -213,11 +213,15 @@ int64_t CatalogBackend::WriteWithReads(
 		};
 		for (auto &change : *changes) {
 			log("INSERT INTO " + Tbl("policy_changes") + " (\"version\", \"kind\", \"vcat\", \"name\") VALUES (" +
-			    std::to_string(version) + ", 'object', " + Lit(change.vcat) + ", " + Lit(change.vname) + ")");
+			    std::to_string(version) + ", " + Lit(change.kind) + ", " + Lit(change.vcat) + ", " + Lit(change.vname) +
+			    ")");
 		}
 		auto kept = SettingInt64("acl_policy_changes_kept", 1024);
 		if (kept > 0) { // 0: the platform prunes (acl_prune_policy_changes)
 			log("DELETE FROM " + Tbl("policy_changes") + " WHERE \"version\" <= " + std::to_string(version - kept));
+			// spec 214: a node behind this has lost rows - it resets every attached source as well as flushing
+			log("UPDATE " + Tbl("meta") + " SET \"value\" = CAST(greatest(CAST(\"value\" AS BIGINT), " +
+			    std::to_string(version - kept) + ") AS VARCHAR) WHERE \"key\" = 'changes_pruned'");
 		}
 	}
 	if (before_commit) {
@@ -376,10 +380,9 @@ void CatalogBackend::EnsureFresh() {
 		throw;
 	}
 	// spec 213 C: a version the log proves changed only objects - every version past the adopted one has rows, all
-	// objects' - drops only what those names shaped; anything else (a version with no row, too many, an unreadable log,
-	// a function driver) is the full flush
-	// many writers at once (one batch per interval under notices): up to 1000 versions apply targeted - the writer
-	// keeps 1024 behind its own
+	// objects' (or, spec 214, sources') - drops only what those names shaped; anything else (a version with no row, too
+	// many, an unreadable log, a function driver) is the full flush. Many writers at once (one batch per interval under
+	// notices): up to 1000 versions apply targeted - the writer keeps 1024 behind its own
 	static constexpr int64_t TARGETED_MAX = 1000;
 	int64_t adopted;
 	{
@@ -387,37 +390,87 @@ void CatalogBackend::EnsureFresh() {
 		adopted = version;
 	}
 	vector<PolicyChange> changes;
-	bool targeted = false;
-	if (!function_mode && adopted >= 0 && current > adopted && current - adopted <= TARGETED_MAX) {
+	bool read = false;     // the rows of (adopted, current] were read
+	bool lost = false;     // spec 214: some of them were pruned - a source's reset among them, maybe
+	bool targeted = false; // ... and they prove the versions changed objects and sources only
+	if (!function_mode && adopted >= 0 && current > adopted) {
 		try {
-			targeted = ReadChanges(adopted, current, changes);
+			if (current - adopted > TARGETED_MAX) {
+				lost = true; // too far behind to read the log on a statement's path: flush, and reset every source
+			} else {
+				targeted = ReadChanges(adopted, current, changes);
+				// the watermark is read AFTER the rows: a prune between the two shows as lost, never as a quiet gap
+				lost = adopted < PrunedThrough();
+				read = !lost;
+				targeted = targeted && read;
+				for (auto &change : changes) {
+					// a source's schema or whole source: acl's own entries for every name under it would have to go -
+					// the full flush (an explicit refresh's, rare); its reset still runs
+					if (change.kind == "source") {
+						NamePath named;
+						string why;
+						if (!NamePath::TryFromKey(change.vname, named, why) || named.Size() != 2) {
+							targeted = false;
+						}
+					}
+				}
+			}
 		} catch (...) {
+			lost = true;
 			targeted = false;
+			read = false;
 		}
 	}
-	lock_guard<mutex> guard(lock);
-	if (current != version) {
-		if (targeted && version == adopted) {
+	vector<PolicyChange> resets; // spec 214: the sources' rows this node runs a script for
+	bool reset_every = false;
+	{
+		lock_guard<mutex> guard(lock);
+		if (current == version) {
+			return;
+		}
+		if (read) {
 			for (auto &change : changes) {
-				name_generations[NameLeaf(change.vname)]++;
+				// past what the node holds now (another thread may have applied some), and not this node's own DDL's
+				if (change.kind == "source" && change.version > version && !own_source_versions.count(change.version)) {
+					resets.push_back(change);
+				}
 			}
-			objects_generation++;
+		}
+		reset_every = lost && version != -1; // a first load has no source cache to keep
+		own_source_versions.erase(own_source_versions.begin(), own_source_versions.upper_bound(current));
+		if (targeted && version == adopted) {
+			bool objects = false;
+			for (auto &change : changes) {
+				if (!change.vname.empty()) {
+					// an object's name, or a source's table: acl's own entries for the name go ("not found" too)
+					name_generations[NameLeaf(change.vname)]++;
+				}
+				objects = objects || change.kind == "object";
+			}
+			if (objects) {
+				// the names index and the listings hold a virtual catalog's objects; a source's table under a live
+				// alias is in neither (its catalog lists it) - a source-only version leaves them
+				objects_generation++;
+			}
 			version = current;
 			if (on_policy) {
 				on_policy("reloaded", "objects"); // only what the named objects shaped was dropped
 			}
-			return;
+		} else {
+			if (version != -1 && on_policy) {
+				on_policy("reloaded", string()); // a version this node had already adopted was replaced
+			}
+			version = current;
+			cache_epoch = NewCacheEpoch(); // spec 189: the old version's entries are never read again
+			name_generations.clear();      // spec 213: the new epoch's keys start over
+			function_model.reset();
+			identity_model.reset();
+			fn_grants.clear();
+			fn_grants_loaded.clear();
 		}
-		if (version != -1 && on_policy) {
-			on_policy("reloaded", string()); // a version this node had already adopted was replaced
-		}
-		version = current;
-		cache_epoch = NewCacheEpoch(); // spec 189: the object cache's entries of the old version are never read again
-		name_generations.clear();      // spec 213: the new epoch's keys start over
-		function_model.reset();
-		identity_model.reset();
-		fn_grants.clear();
-		fn_grants_loaded.clear();
+	}
+	if (!resets.empty() || reset_every) {
+		RunSourceResets(resets, reset_every); // outside the lock: the scripts are SQL
 	}
 }
 
@@ -467,14 +520,60 @@ int64_t CatalogBackend::PruneChanges(int64_t keep) {
 	auto instance = Db();
 	Connection con(*instance);
 	RequireWritableSchema(con); // a node inside the window serves and never writes (spec 094)
-	auto result = con.Query("DELETE FROM " + Tbl("policy_changes") +
-	                        " WHERE \"version\" <= (SELECT CAST(\"value\" AS BIGINT) FROM " + Tbl("meta") +
-	                        " WHERE \"key\" = 'policy_version') - " + std::to_string(keep));
-	if (result->HasError()) {
-		StoreFailed("write failed: ", result->GetErrorObject());
-	}
+	auto run = [&](const string &sql) {
+		auto result = con.Query(sql);
+		if (result->HasError()) {
+			con.Query("ROLLBACK");
+			StoreFailed("write failed: ", result->GetErrorObject());
+		}
+		return result;
+	};
+	run("BEGIN");
+	auto through = "(SELECT CAST(\"value\" AS BIGINT) FROM " + Tbl("meta") + " WHERE \"key\" = 'policy_version') - " +
+	               std::to_string(keep);
+	auto result = run("DELETE FROM " + Tbl("policy_changes") + " WHERE \"version\" <= " + through);
+	// spec 214: the watermark moves with the rows, in the same commit
+	run("UPDATE " + Tbl("meta") + " SET \"value\" = CAST(greatest(CAST(\"value\" AS BIGINT), " + through +
+	    ") AS VARCHAR) WHERE \"key\" = 'changes_pruned'");
+	run("COMMIT");
 	ResultRows rows(*result);
 	return rows.Count() == 1 && !rows.GetValue(0, 0).IsNull() ? rows.GetValue(0, 0).GetValue<int64_t>() : 0;
+}
+
+int64_t CatalogBackend::PrunedThrough() {
+	auto result = Query("SELECT CAST(\"value\" AS BIGINT) FROM " + Tbl("meta") + " WHERE \"key\" = 'changes_pruned'");
+	ResultRows rows(*result);
+	return rows.Count() == 1 && !rows.GetValue(0, 0).IsNull() ? rows.GetValue(0, 0).GetValue<int64_t>() : 0;
+}
+
+int64_t CatalogBackend::WriteSourceChanges(const vector<PolicyChange> &changes, bool own) {
+	vector<PolicyChange> rows;
+	for (auto &change : changes) {
+		rows.push_back(change);
+		rows.back().kind = "source";
+	}
+	// the version is noted as this node's own before the commit, so no apply of it - on any thread of this node - runs
+	// a script for what the DDL's own passage reset already; a commit that fails takes the note back (another writer
+	// may commit that version number)
+	int64_t noted = -1;
+	try {
+		return WriteWithReads([](const std::function<unique_ptr<QueryResult>(const string &)> &, vector<string> &) {},
+		                      "policy_version",
+		                      [&](int64_t written) {
+			                      if (own) {
+				                      lock_guard<mutex> guard(lock);
+				                      own_source_versions.insert(written);
+				                      noted = written;
+			                      }
+		                      },
+		                      nullptr, &rows);
+	} catch (...) {
+		if (noted >= 0) {
+			lock_guard<mutex> guard(lock);
+			own_source_versions.erase(noted);
+		}
+		throw;
+	}
 }
 
 bool CatalogBackend::ReadChanges(int64_t from, int64_t to, vector<PolicyChange> &out) {
@@ -484,17 +583,183 @@ bool CatalogBackend::ReadChanges(int64_t from, int64_t to, vector<PolicyChange> 
 	                    " WHERE \"version\" > " + std::to_string(from) + " AND \"version\" <= " + std::to_string(to));
 	ResultRows rows(*result);
 	std::set<int64_t> versions;
+	bool targetable = true;
 	for (idx_t row = 0; row < rows.Count(); row++) {
 		auto kind = rows.GetValue(1, row);
 		auto vcat = rows.GetValue(2, row);
 		auto name = rows.GetValue(3, row);
-		if (kind.IsNull() || kind.ToString() != "object" || vcat.IsNull() || name.IsNull()) {
-			return false;
+		auto written = rows.GetValue(0, row).GetValue<int64_t>();
+		versions.insert(written);
+		auto kind_text = kind.IsNull() ? string() : kind.ToString();
+		if ((kind_text != "object" && kind_text != "source") || vcat.IsNull() || name.IsNull()) {
+			targetable = false; // a row of anything else: the full flush - the sources' rows still run (spec 214)
+			continue;
 		}
-		versions.insert(rows.GetValue(0, row).GetValue<int64_t>());
-		out.push_back({vcat.ToString(), name.ToString()});
+		PolicyChange change;
+		change.vcat = vcat.ToString();
+		change.vname = name.ToString();
+		change.kind = kind_text;
+		change.version = written;
+		out.push_back(std::move(change));
 	}
-	return NumericCast<int64_t>(versions.size()) == to - from;
+	return targetable && NumericCast<int64_t>(versions.size()) == to - from;
+}
+
+namespace {
+
+//! spec 214: a level's script when the catalog has no binding of its own - by the extension that attached it
+string DefaultSourceReset(const string &type, const string &level) {
+	if (type == "mssql") {
+		if (level == "TABLE") {
+			return "SELECT mssql_invalidate_cache(${database}, ${schema}, ${table})";
+		}
+		if (level == "SCHEMA") {
+			return "SELECT mssql_invalidate_cache(${database}, ${schema})";
+		}
+		return "SELECT mssql_invalidate_cache(${database})";
+	}
+	if (type == "postgres") {
+		// a table's or a schema's change: pg_staleness_query_enabled (a resource group's script) checks them; the
+		// whole source - the explicit command, or rows lost to pruning - clears every PostgreSQL attachment's cache
+		return level == "SOURCE" ? "CALL postgres_clear_cache()" : string();
+	}
+	if (type == "mysql") {
+		return "CALL mysql_clear_cache()";
+	}
+	return string(); // sqlite, ducklake, duckdb: per transaction / snapshot - nothing to reset
+}
+
+} // namespace
+
+void CatalogBackend::RunSourceResets(const vector<PolicyChange> &rows, bool every_source) {
+	static constexpr idx_t SCHEMA_TABLES = 32; // more tables of one schema in a batch: the schema's reset
+	static constexpr idx_t SOURCE_SCHEMAS = 8; // more schemas of one source: the source's reset
+	auto count = [&](const string &database, const string &level, const string &outcome) {
+		if (on_source_reset) {
+			on_source_reset(database, level, outcome);
+		}
+	};
+	try {
+		auto instance = Db();
+		Connection con(*instance);
+		// the catalogs this node has attached now - a lazy source not woken, one outside the group's set, have no
+		// cache
+		struct Attached {
+			string name;
+			string type;
+		};
+		std::map<string, Attached> attached;
+		auto databases = con.Query("SELECT database_name, type FROM duckdb_databases() WHERE NOT internal");
+		if (!databases->HasError()) {
+			ResultRows listed(*databases);
+			for (idx_t row = 0; row < listed.Count(); row++) {
+				auto name = listed.GetValue(0, row).ToString();
+				if (StringUtil::CIEquals(name, db_name)) {
+					continue; // the policy store is no source
+				}
+				attached[KeyFold(name)] = {name, listed.GetValue(1, row).IsNull() ? string()
+				                                                                  : listed.GetValue(1, row).ToString()};
+			}
+		}
+		// the catalogs' own bindings
+		std::map<string, std::map<string, string>> bound;
+		auto bindings = Query("SELECT \"database\", \"level\", \"sql\" FROM " + Tbl("source_cache_reset"));
+		ResultRows binding_rows(*bindings);
+		for (idx_t row = 0; row < binding_rows.Count(); row++) {
+			bound[KeyFold(binding_rows.GetValue(0, row).ToString())]
+			     [StringUtil::Upper(binding_rows.GetValue(1, row).ToString())] =
+			         binding_rows.GetValue(2, row).IsNull() ? string() : binding_rows.GetValue(2, row).ToString();
+		}
+		// fold the rows per source
+		struct Plan {
+			bool source = false;
+			std::map<string, std::pair<bool, std::set<string>>> schemas; // schema -> (whole schema, tables)
+		};
+		std::map<string, Plan> plans;
+		if (every_source) {
+			for (auto &entry : attached) {
+				plans[entry.first].source = true;
+			}
+		}
+		for (auto &row : rows) {
+			auto folded = KeyFold(row.vcat);
+			if (!attached.count(folded)) {
+				count(row.vcat, string(), "skipped"); // not attached here: nothing cached to reset
+				continue;
+			}
+			auto &plan = plans[folded];
+			vector<string> parts;
+			if (!row.vname.empty()) {
+				NamePath path;
+				string error;
+				if (!NamePath::TryFromKey(row.vname, path, error) || path.Size() == 0 || path.Size() > 2) {
+					plan.source = true; // a name it cannot read: the whole source
+					continue;
+				}
+				parts = path.Parts();
+			}
+			if (parts.empty()) {
+				plan.source = true;
+			} else if (parts.size() == 1) {
+				plan.schemas[parts[0]].first = true;
+			} else {
+				plan.schemas[parts[0]].second.insert(parts[1]);
+			}
+		}
+		std::set<string> ran; // a script whose text ran once in this batch (PostgreSQL's one clear) runs no more
+		auto run = [&](const Attached &source, const string &level, const string &schema, const string &table) {
+			string script;
+			auto own = bound.find(KeyFold(source.name));
+			if (own != bound.end() && own->second.count(level)) {
+				script = own->second[level];
+			} else {
+				script = DefaultSourceReset(source.type, level);
+			}
+			StringUtil::Trim(script);
+			if (script.empty() || StringUtil::CIEquals(script, "NONE")) {
+				return;
+			}
+			// the names come from a principal's DDL: literals only, never spliced as text
+			script = StringUtil::Replace(script, "${database}", Lit(source.name));
+			script = StringUtil::Replace(script, "${schema}", Lit(schema));
+			script = StringUtil::Replace(script, "${table}", Lit(table));
+			if (!ran.insert(script).second) {
+				return;
+			}
+			auto result = con.Query(script);
+			if (result->HasError()) {
+				count(source.name, level, "failed");
+				if (on_policy) {
+					on_policy("source_reset_failed",
+					          Exception::ExceptionTypeToString(result->GetErrorObject().Type())); // the class only
+				}
+				return;
+			}
+			count(source.name, level, "ok");
+		};
+		for (auto &entry : plans) {
+			auto &plan = entry.second;
+			auto &source = attached[entry.first];
+			if (plan.source || plan.schemas.size() > SOURCE_SCHEMAS) {
+				run(source, "SOURCE", string(), string());
+				continue;
+			}
+			for (auto &schema : plan.schemas) {
+				if (schema.second.first || schema.second.second.size() > SCHEMA_TABLES) {
+					run(source, "SCHEMA", schema.first, string());
+					continue;
+				}
+				for (auto &table : schema.second.second) {
+					run(source, "TABLE", schema.first, table);
+				}
+			}
+		}
+	} catch (std::exception &ex) {
+		count(string(), string(), "failed");
+		if (on_policy) {
+			on_policy("source_reset_failed", Exception::ExceptionTypeToString(ErrorData(ex).Type()));
+		}
+	}
 }
 
 string CatalogBackend::CacheKey(const string &key, uint64_t &epoch) {
@@ -913,9 +1178,9 @@ bool CatalogBackend::ResolveTable(const Principal &principal, const string &vnam
 		return kept->first;
 	}
 	TablePolicy policy;
-	// spec 203 / 205: the relation reading, then the alias reading (from the same chunks, no read of its own), from one
-	// version's chunks - a table store's (ChunkRows: the adopted version's, else one snapshot's) or a driver's answers
-	// for this name, composed alike: one rule
+	// spec 203 / 205: the relation reading, then the alias reading (from the same chunks, no read of its own), from
+	// one version's chunks - a table store's (ChunkRows: the adopted version's, else one snapshot's) or a driver's
+	// answers for this name, composed alike: one rule
 	auto rows = ChunkRows([&](ChunkScope &scope) {
 		if (function_mode) {
 			scope.cached = false;
@@ -929,8 +1194,8 @@ bool CatalogBackend::ResolveTable(const Principal &principal, const string &vnam
 		found = true;
 		policy.from_schema_alias = true;
 	}
-	if (!rows.from_snapshot) { // spec 205: a snapshot's answer is a version the node has not adopted - answered, not
-		                       // kept
+	if (!rows.from_snapshot) { // spec 205: a snapshot's answer is a version the node has not adopted - answered,
+		                       // not kept
 		Keep("acl_objects", cache_key, read_at, make_shared_ptr<const CachedPolicy>(found, policy),
 		     TextBytes(cache_key) + policy.EstimatedBytes());
 	}
@@ -1122,8 +1387,8 @@ bool CatalogBackend::LookupRelation(const Principal &principal, const string &vn
 		}
 	}
 	// remaining rows of the winning interpretation differ only by role: union their caps, and the
-	// policies of their grant chains (spec 011) - spec 145: of the rows that hold the capability exercised, so a role
-	// that may not do it (an ingest role's `insert` only, an object grant's '{}') lifts no other role's policy
+	// policies of their grant chains (spec 011) - spec 145: of the rows that hold the capability exercised, so a
+	// role that may not do it (an ingest role's `insert` only, an object grant's '{}') lifts no other role's policy
 	GrantUnion grants;
 	vector<std::pair<string, GrantPolicy>> united; // spec 146: each role's own, for RoleUnionWidens
 	auto role_column = result_rows.ColumnCount() - 1;
@@ -1164,8 +1429,8 @@ bool CatalogBackend::LookupRelation(const Principal &principal, const string &vn
 
 namespace {
 
-//! spec 172: a stored ON INSERT / ON UPDATE expression in physical names - each column reference (bare or `new.x`) of a
-//! virtual column the object renames read as its physical column
+//! spec 172: a stored ON INSERT / ON UPDATE expression in physical names - each column reference (bare or `new.x`)
+//! of a virtual column the object renames read as its physical column
 string PhysicalWriteValue(const string &expr, const vector<std::pair<string, string>> &renames) {
 	auto parsed = Parser(ParserOptions::Builtin()).ParseExpressionList(expr);
 	if (parsed.size() != 1) {
@@ -1338,9 +1603,9 @@ void CatalogBackend::ApplyTypeFacts(const PolicyRows &row, TablePolicy &out) {
 
 namespace {
 
-//! spec 158: a mask reads the object's columns - in physical terms, each reference to one of them (unqualified, not a
-//! lambda's parameter) replaced by what the object reads it from (`object_columns`: name -> its expression, '' the
-//! source's column of that name)
+//! spec 158: a mask reads the object's columns - in physical terms, each reference to one of them (unqualified, not
+//! a lambda's parameter) replaced by what the object reads it from (`object_columns`: name -> its expression, ''
+//! the source's column of that name)
 string OverObject(const string &mask, const vector<std::pair<string, string>> &object_columns) {
 	auto parsed = Parser(ParserOptions::Builtin()).ParseExpressionList(mask);
 	if (parsed.size() != 1) {
@@ -1451,8 +1716,8 @@ bool MaskReadsColumnsPlainly(const string &mask, string &why) {
 namespace {
 
 //! spec 158: the roles' test as a COLUMNS selector over a read's own columns ("*" for every column)
-//! spec 158, 099: a mask is stored cast to its column's source type; where the object exposes that column as another
-//! type (`TablePolicy::casts`), the mask is read as that type too - a mask never changes what a column is
+//! spec 158, 099: a mask is stored cast to its column's source type; where the object exposes that column as
+//! another type (`TablePolicy::casts`), the mask is read as that type too - a mask never changes what a column is
 string ExposedMask(const string &mask, const string &column, const vector<std::pair<string, string>> &casts) {
 	for (auto &cast : casts) {
 		if (StringUtil::CIEquals(cast.first, column)) {
@@ -1463,8 +1728,8 @@ string ExposedMask(const string &mask, const string &column, const vector<std::p
 }
 
 //! spec 158 stage 2: the source column an object's column `name` reads as it is, under a list holding a star - a
-//! named item's by stage 1's rule (a plain reference names it), a RENAME's source, a column the star passes by its own
-//! name; '' for one computed (a named expression, a REPLACE)
+//! named item's by stage 1's rule (a plain reference names it), a RENAME's source, a column the star passes by its
+//! own name; '' for one computed (a named expression, a REPLACE)
 string StarCastKey(const DeclaredList &list, const string &name) {
 	string star;
 	for (auto &item : list) {
@@ -1505,8 +1770,8 @@ string ColumnsSelector(const ColumnTest &test) {
 	       (test.kind == ColumnTest::Kind::EXCEPT ? " NOT IN (" : " IN (") + StringUtil::Join(names, ", ") + "))";
 }
 
-//! spec 196: what a wrapping puts before and after the query it wraps - kept where a principal's view is read, so the
-//! reader's read takes the shape's place without the shape being looked for
+//! spec 196: what a wrapping puts before and after the query it wraps - kept where a principal's view is read, so
+//! the reader's read takes the shape's place without the shape being looked for
 struct Wrapping {
 	string before;
 	string after;
@@ -1532,8 +1797,8 @@ string GrantOver(const RoleColumns &columns, const string &inner) {
 	return parts.before + inner + parts.after;
 }
 
-//! spec 194: an item that reads the column of its own name - `x`, `"x"`, or `x AS x` (a declared list keeps that as its
-//! expression) - is the column itself: lineage tags it visible, never masked
+//! spec 194: an item that reads the column of its own name - `x`, `"x"`, or `x AS x` (a declared list keeps that as
+//! its expression) - is the column itself: lineage tags it visible, never masked
 bool ReadsOwnColumn(const string &expr, const string &name) {
 	return expr.empty() || StringUtil::CIEquals(expr, name) || StringUtil::CIEquals(expr, Ident(name));
 }
@@ -1578,9 +1843,10 @@ void CatalogBackend::ApplyGrantPolicy(const string &vname, const GrantUnion &gra
 		return;
 	}
 	if (!out.is_view && HoldsStar(object_columns)) {
-		// spec 158 stage 2: the object's list holds a star - read live, as duckdb expands it; the grant goes over that
-		// read as over an object with no list (the test and the masks by duckdb, over the object's columns), the
-		// predicate inside it, so RLS reads the source's values. Read-only: what it writes is known only at bind
+		// spec 158 stage 2: the object's list holds a star - read live, as duckdb expands it; the grant goes over
+		// that read as over an object with no list (the test and the masks by duckdb, over the object's columns),
+		// the predicate inside it, so RLS reads the source's values. Read-only: what it writes is known only at
+		// bind
 		if (!predicate.empty()) {
 			out.rls = out.rls.empty() ? predicate : "(" + out.rls + ") AND (" + predicate + ")";
 		}
@@ -1589,16 +1855,17 @@ void CatalogBackend::ApplyGrantPolicy(const string &vname, const GrantUnion &gra
 		if (restricts) {
 			auto exposed = columns;
 			for (auto &mask : exposed.masks) {
-				// a mask is read as the type the object exposes its column as (spec 099): the source column it reads
-				// as it is - by its name, or the one a RENAME or a plain item names; a computed one is no source's
+				// a mask is read as the type the object exposes its column as (spec 099): the source column it
+				// reads as it is - by its name, or the one a RENAME or a plain item names; a computed one is no
+				// source's
 				auto key = StarCastKey(object_columns, mask.first);
 				if (!key.empty()) {
 					mask.second = ExposedMask(mask.second, key, out.casts);
 				}
 			}
 			read = GrantOver(exposed, read);
-			// what the grants keep, for the screens that list a role's columns (lineage's tags, spec 107): read-only,
-			// so nothing is written by it
+			// what the grants keep, for the screens that list a role's columns (lineage's tags, spec 107):
+			// read-only, so nothing is written by it
 			if (columns.test.kind == ColumnTest::Kind::ONLY) {
 				out.visible_columns.insert(columns.test.names.begin(), columns.test.names.end());
 			} else {
@@ -1657,9 +1924,9 @@ void CatalogBackend::ApplyGrantPolicy(const string &vname, const GrantUnion &gra
 		}
 	}
 	if (object_columns.empty()) {
-		// the object's columns are its source's, read live (no list of its own): the test and the masks go to duckdb
-		// over the read (a mask of a column the source lost refuses at bind); the predicate stays inside, so RLS
-		// reads the source's values
+		// the object's columns are its source's, read live (no list of its own): the test and the masks go to
+		// duckdb over the read (a mask of a column the source lost refuses at bind); the predicate stays inside, so
+		// RLS reads the source's values
 		auto exposed = columns;
 		for (auto &mask : exposed.masks) {
 			mask.second = ExposedMask(mask.second, mask.first, out.casts);
@@ -1802,8 +2069,8 @@ bool CatalogBackend::LookupSchemaAlias(const Principal &principal, const string 
 	        .ToKey();
 	out.subquery_form = false;
 	out.writable = true; // an aliased schema maps onto real tables
-	// spec 205: an alias that names no physical schema (a driver's NULL, an empty path) reads nothing - joined to an
-	// empty prefix the tail alone would bind through the connection's search path, a table nobody mapped
+	// spec 205: an alias that names no physical schema (a driver's NULL, an empty path) reads nothing - joined to
+	// an empty prefix the tail alone would bind through the connection's search path, a table nobody mapped
 	auto phys_path = result_rows.GetValue(2, 0);
 	if (phys_path.IsNull() || phys_path.ToString().empty()) {
 		NoteDenyReason(Reason::POLICY_ERROR);
@@ -2026,7 +2293,8 @@ void CatalogBackend::ResolveFunctions(const Principal &principal, const vector<V
 			missing.push_back(i);
 		}
 	}
-	// spec 205 step 4: the verdicts from the policy's chunks (the function rows a batch at a time, kept per version)
+	// spec 205 step 4: the verdicts from the policy's chunks (the function rows a batch at a time, kept per
+	// version)
 	if (!missing.empty()) {
 		ResolveFunctionsFromChunks(principal, keys, missing, out);
 	}
@@ -2055,10 +2323,10 @@ void CatalogBackend::ApplyFunctionGrantPolicy(const string &vname, bool table_ki
 	if (!restricts) {
 		return;
 	}
-	// spec 038, 158: a function's returns cannot be known without calling it, so the grant is not folded in here but
-	// expressed as SQL the engine resolves while binding: its test as a COLUMNS selector over the result (a name the
-	// function does not return keeps nothing), its masks a REPLACE (one it cannot apply refuses). Naming and shaping a
-	// function's output stays with its declaration in the catalog.
+	// spec 038, 158: a function's returns cannot be known without calling it, so the grant is not folded in here
+	// but expressed as SQL the engine resolves while binding: its test as a COLUMNS selector over the result (a
+	// name the function does not return keeps nothing), its masks a REPLACE (one it cannot apply refuses). Naming
+	// and shaping a function's output stays with its declaration in the catalog.
 	string inner = "SELECT * FROM \"__acl_inner\"";
 	if (!out.rls.empty()) {
 		inner += " WHERE " + out.rls;
@@ -2103,8 +2371,8 @@ bool CatalogBackend::PrincipalMainCap(const Principal &principal, const string &
 }
 
 vector<string> CatalogBackend::PrincipalCatalogsWithCap(const Principal &principal, const string &capability) {
-	// spec 203: by SQL, never from the chunks - its answer (the `lineage` catalogs) filters a listing's SQL that reads
-	// the store as it is now
+	// spec 203: by SQL, never from the chunks - its answer (the `lineage` catalogs) filters a listing's SQL that
+	// reads the store as it is now
 	vector<string> out;
 	if (principal.roles.empty()) {
 		return out;
@@ -2540,8 +2808,8 @@ void CatalogBackend::LoadRights(const Principal &principal, RightsRows &out) {
 		return;
 	}
 	EnsureFresh();
-	// spec 203: an entry of the object cache (`acl_rights`); spec 147 review: what is computed across a version change
-	// is answered, not kept (Keep checks the epoch)
+	// spec 203: an entry of the object cache (`acl_rights`); spec 147 review: what is computed across a version
+	// change is answered, not kept (Keep checks the epoch)
 	uint64_t read_at;
 	auto key = CacheKey(RoleSig(principal), read_at);
 	if (auto kept = Kept<RightsRows>("acl_rights", key)) {
@@ -2636,8 +2904,8 @@ void CatalogBackend::KnownRoles(const vector<string> &values, case_insensitive_s
 		return;
 	}
 	EnsureFresh();
-	// spec 147: answered per policy version - a gateway statement asks for every role its token claims; spec 203: an
-	// entry of the object cache each (`acl_known_role`, exact: roles compare exactly)
+	// spec 147: answered per policy version - a gateway statement asks for every role its token claims; spec 203:
+	// an entry of the object cache each (`acl_known_role`, exact: roles compare exactly)
 	vector<string> missing;
 	uint64_t read_at = 0; // an answer computed across a version change is not kept (Keep checks the epoch)
 	for (auto &value : values) {
@@ -2965,6 +3233,9 @@ void PolicyStore::EnableCatalog(DatabaseInstance &db, const string &db_name, con
 		if (node_traits.policy_written) {
 			node_traits.policy_written(version); // spec 213 D
 		}
+	};
+	backend->on_source_reset = [this](const string &database, const string &level, const string &outcome) {
+		CountSourceReset(database, level, outcome);
 	};
 	backend->on_union_widens = [this](const string &object, const string &capability,
 	                                  const vector<UnionWidening> &pairs) {

@@ -43,12 +43,12 @@ ACL ADMIN GRANT CATALOG c TO ROLE r MAIN;
 query T
 SELECT acl_catalog_schema();
 ----
-{'build': 31, 'build_min_reader': 30, 'catalog': 31, 'min_reader': 30, 'mode': current}
+{'build': 32, 'build_min_reader': 30, 'catalog': 32, 'min_reader': 30, 'mode': current}
 
 # --- a newer catalog inside its window, migrated under the running node: served, never written ---
 
 statement ok
-UPDATE store.acl.meta SET "value" = '32' WHERE "key" = 'schema_version';
+UPDATE store.acl.meta SET "value" = '33' WHERE "key" = 'schema_version';
 
 statement ok
 UPDATE store.acl.meta SET "value" = '30' WHERE "key" = 'min_reader_version';
@@ -66,7 +66,7 @@ read_only
 statement error
 ACL ADMIN CREATE ROLE other;
 ----
-<REGEX>:.*schema version 32 and this node's build writes 31 - policy is written from a node of the catalog's build.*
+<REGEX>:.*schema version 33 and this node's build writes 32 - policy is written from a node of the catalog's build.*
 
 # the refused write wrote nothing
 query I
@@ -77,7 +77,7 @@ SELECT count(*) FROM store.acl.roles WHERE "role" = 'other';
 # --- outside the window: the running node stops serving (fail closed) -----------------------------
 
 statement ok
-UPDATE store.acl.meta SET "value" = '32' WHERE "key" = 'min_reader_version';
+UPDATE store.acl.meta SET "value" = '33' WHERE "key" = 'min_reader_version';
 
 # the principal is told the store failed (spec 211); what to do - upgrade the node - is the operator's: the audit's
 # reason and the operator's own statements say it
@@ -90,7 +90,7 @@ statement ok
 SELECT acl_audit_flush();
 
 query I
-SELECT (reason LIKE '%schema version 32, readable from build 32 on, and this build is 31 - upgrade the node%')::INTEGER
+SELECT (reason LIKE '%schema version 33, readable from build 33 on, and this build is 32 - upgrade the node%')::INTEGER
 FROM acl_audit_events() WHERE kind = 'statement' AND verdict = 'denied' ORDER BY seq DESC LIMIT 1;
 ----
 1
@@ -109,7 +109,7 @@ SELECT acl_migrate_catalog('store', 'acl');
 # --- an older catalog: refused with what to do, then migrated by the embedded steps ------------------
 
 statement ok
-UPDATE store.acl.meta SET "value" = '31' WHERE "key" = 'schema_version';
+UPDATE store.acl.meta SET "value" = '32' WHERE "key" = 'schema_version';
 
 statement ok
 UPDATE store.acl.meta SET "value" = '30' WHERE "key" = 'min_reader_version';
@@ -193,7 +193,7 @@ UPDATE store.acl.meta SET "value" = '15' WHERE "key" = 'min_reader_version';
 statement error
 SELECT acl_use_db('store', 'acl', false);
 ----
-<REGEX>:.*schema version 16 and this build reads 31 - migrate it first: SELECT acl_migrate_catalog\('store', 'acl'\).*
+<REGEX>:.*schema version 16 and this build reads 32 - migrate it first: SELECT acl_migrate_catalog\('store', 'acl'\).*
 
 statement error
 SELECT acl_use_db('store', 'acl', true);
@@ -203,12 +203,12 @@ SELECT acl_use_db('store', 'acl', true);
 query T
 SELECT acl_migrate_catalog('store', 'acl');
 ----
-"store"."acl" migrated from schema version 16 to 31 (readable from build 30 on)
+"store"."acl" migrated from schema version 16 to 32 (readable from build 30 on)
 
 query T
 SELECT acl_migrate_catalog('store');
 ----
-"store"."acl" is already schema version 31
+"store"."acl" is already schema version 32
 
 statement ok
 SELECT acl_use_db('store', 'acl', false);
@@ -216,7 +216,7 @@ SELECT acl_use_db('store', 'acl', false);
 query T
 SELECT acl_catalog_schema();
 ----
-{'build': 31, 'build_min_reader': 30, 'catalog': 31, 'min_reader': 30, 'mode': current}
+{'build': 32, 'build_min_reader': 30, 'catalog': 32, 'min_reader': 30, 'mode': current}
 
 # spec 095: the issuer became the short form - its keys, algorithms and client secret are gone, the
 # rest is its implicit client, and its mapping is scoped to that client (its only one)

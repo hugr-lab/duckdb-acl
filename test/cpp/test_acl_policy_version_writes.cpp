@@ -82,10 +82,11 @@ int main(int argc, char *argv[]) {
 			    auto told = seen.size();
 			    Exec(con, "ACL ROLE \"analyst\" CREATE TABLE c.marts.t AS SELECT 1 AS i");
 			    Exec(con, "ACL ROLE \"analyst\" ALTER TABLE c.marts.t RENAME TO t2");
-			    Check(seen.size() == told,
-			          "a principal's table and rename under a live alias wrote nothing, told nothing");
+			    // spec 214: no record, but the source's DDL - a 'source' row each, told like any version
+			    Check(seen.size() == told + 2 && seen.back() == stored(),
+			          "a principal's table and rename under a live alias told their sources' versions");
 			    Exec(con, "ACL ROLE \"analyst\" CREATE VIEW c.marts.v AS SELECT 1 AS i");
-			    Check(seen.size() == told + 1 && seen.back() == stored(), "a view's record told its version");
+			    Check(seen.size() == told + 3 && seen.back() == stored(), "a view's record told its version");
 			    store->node_traits.policy_written = nullptr;
 		    });
 

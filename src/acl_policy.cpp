@@ -1155,6 +1155,13 @@ void PolicyStore::AuditRecordNotUndone(const string &object, const string &reaso
 	audit->Emit(std::move(event));
 }
 
+void PolicyStore::CountSourceReset(const string &database, const string &level, const string &outcome) {
+	if (audit) { // spec 214: what a node's resets of its sources' caches did, by source, level and outcome
+		audit->Hooks().Counters().Add("acl.source.cache_resets",
+		                              {{"database", database}, {"level", level}, {"outcome", outcome}}, 1);
+	}
+}
+
 void PolicyStore::CountCacheLoad(const char *kind, int64_t count) {
 	if (audit) {
 		audit->Hooks().Counters().Add("acl.policy.cache_loads", {{"kind", kind}}, count);

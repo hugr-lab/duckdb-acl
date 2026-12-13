@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS <functions>("vcat" ACL_KEY_TEXT, "vname" ACL_KEY_TEXT
 -- what those names shaped. The writer prunes rows 1024 versions behind its own.
 CREATE TABLE IF NOT EXISTS <policy_changes>("version" BIGINT, "kind" VARCHAR, "vcat" VARCHAR, "name" VARCHAR);
 
+-- spec 214 (schema v32): the SQL that resets an attached physical catalog's metadata cache on the other nodes, per level
+-- ('TABLE' | 'SCHEMA' | 'SOURCE'); ${database} / ${schema} / ${table} are substituted as SQL literals. A catalog with no
+-- row here takes its extension type's defaults; 'NONE' runs nothing at that level.
+CREATE TABLE IF NOT EXISTS <source_cache_reset>("database" ACL_KEY_TEXT, "level" ACL_KEY_TEXT, "sql" VARCHAR, PRIMARY KEY ("database", "level"));
+
 -- spec 181 (schema v29): a session script - SQL the node runs on a session's own connection when it opens, as
 -- written; `session_on_error` is 'fail' (the default, NULL) or 'continue'. Here: a role's; on resource_groups: the
 -- group's; on role_resource_groups: a role's grant of the group.
@@ -152,10 +157,13 @@ CREATE TABLE IF NOT EXISTS <cluster_deps>("scope" ACL_KEY_TEXT, "name" ACL_KEY_T
 -- @seed function_categories
 
 -- @section schema
-INSERT INTO <meta> SELECT 'schema_version', '31' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'schema_version');
+INSERT INTO <meta> SELECT 'schema_version', '32' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'schema_version');
 
 
 INSERT INTO <meta> SELECT 'policy_version', '1' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'policy_version');
+-- spec 214: the highest version whose policy_changes rows may have been pruned - a node behind it has lost rows (a
+-- source's reset among them) and resets every attached source as well as flushing
+INSERT INTO <meta> SELECT 'changes_pruned', '0' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'changes_pruned');
 INSERT INTO <meta> SELECT 'config_version', '0' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'config_version');
 -- spec 094: the oldest build that may read this catalog (it then serves, and never writes). Equal to the
 -- min_reader the latest step in schema/migrations/ declares; gen_schema checks the two agree.

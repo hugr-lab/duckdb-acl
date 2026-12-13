@@ -1,0 +1,441 @@
+# name: test/sql/acl_source_cache_reset.test
+# description: spec 214 - a source's metadata cache reset on every other node: a principal's physical DDL writes a
+# 'source' row to the policy log, and a node that applies it runs the attached catalog's bound script (its own DDL's
+# node does not: its extension reset as the DDL passed); only attached catalogs, folded per batch, names as literals;
+# refresh_source for a change outside acl; rows lost to pruning reset every attached source
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE SCHEMA phys.marts;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT 1 AS id;
+
+statement ok
+CREATE TABLE phys.main.pv AS SELECT * FROM (VALUES ('a', 1), ('b', 2)) t(k, v);
+
+statement ok
+CREATE SCHEMA phys.secret;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.marts AS phys.marts;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.pv AS phys.main.pv;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.secret AS phys.secret;
+
+statement ok
+ACL ADMIN CREATE ROLE etl;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE etl WITH (select, explain) MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.marts TO ROLE etl WITH (select, insert, create, drop);
+
+# the scripts show what ran: each writes a row (the names as the literals the node substituted)
+statement ok
+CREATE TABLE memory.main.reset_log(db VARCHAR, sch VARCHAR, tbl VARCHAR, lvl VARCHAR);
+
+statement ok
+SELECT acl_set_source_cache_reset('phys', 'TABLE', 'INSERT INTO memory.main.reset_log VALUES (${database}, ${schema}, ${table}, ''TABLE'')');
+
+statement ok
+SELECT acl_set_source_cache_reset('phys', 'SCHEMA', 'INSERT INTO memory.main.reset_log VALUES (${database}, ${schema}, NULL, ''SCHEMA'')');
+
+statement ok
+SELECT acl_set_source_cache_reset('phys', 'SOURCE', 'INSERT INTO memory.main.reset_log VALUES (${database}, NULL, NULL, ''SOURCE'')');
+
+query TTT
+SELECT "database", "level", "sql" LIKE 'INSERT INTO memory.main.reset_log%' FROM store.acl.source_cache_reset ORDER BY 2;
+----
+phys	SCHEMA	true
+phys	SOURCE	true
+phys	TABLE	true
+
+statement ok
+CREATE MACRO stored_version() AS (SELECT CAST("value" AS BIGINT) FROM store.acl.meta WHERE "key" = 'policy_version');
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+# --- a principal's physical DDL: a 'source' row for the others; this node's extension reset as it passed ------------
+
+statement ok
+ACL ROLE "etl" CREATE TABLE c.marts.m AS SELECT 1 AS i;
+
+query TTT
+SELECT kind, vcat, name FROM store.acl.policy_changes WHERE version = stored_version();
+----
+source	phys	marts.m
+
+query I
+ACL ROLE "etl" SELECT i FROM c.marts.m;
+----
+1
+
+query I
+SELECT count(*) FROM memory.main.reset_log;
+----
+0
+
+# a rename names both tables, a drop the one
+statement ok
+ACL ROLE "etl" ALTER TABLE c.marts.m RENAME TO m2;
+
+query T
+SELECT list(name ORDER BY name) FROM store.acl.policy_changes WHERE kind = 'source' AND version = stored_version();
+----
+[marts.m, marts.m2]
+
+statement ok
+ACL ROLE "etl" DROP TABLE c.marts.m2;
+
+query T
+SELECT name FROM store.acl.policy_changes WHERE version = stored_version();
+----
+marts.m2
+
+query I
+SELECT count(*) FROM memory.main.reset_log;
+----
+0
+
+# --- another node's rows, as this node applies them: the bound script runs ----------------------------------------
+
+statement ok
+INSERT INTO store.acl.policy_changes VALUES (stored_version() + 1, 'source', 'phys', 'marts.x');
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TTTT
+SELECT db, sch, tbl, lvl FROM memory.main.reset_log;
+----
+phys	marts	x	TABLE
+
+# a catalog this node does not attach has no cache: nothing runs, nothing fails
+statement ok
+DELETE FROM memory.main.reset_log;
+
+statement ok
+INSERT INTO store.acl.policy_changes VALUES (stored_version() + 1, 'source', 'nope', 'main.t');
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query I
+SELECT count(*) FROM memory.main.reset_log;
+----
+0
+
+# a name with a quote reaches the script as one literal
+statement ok
+INSERT INTO store.acl.policy_changes VALUES (stored_version() + 1, 'source', 'phys', 'marts.it''s');
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TT
+SELECT tbl, lvl FROM memory.main.reset_log;
+----
+it's	TABLE
+
+# folded: 40 tables of one schema in one batch are one reset of the schema
+statement ok
+DELETE FROM memory.main.reset_log;
+
+statement ok
+INSERT INTO store.acl.policy_changes SELECT stored_version() + 1, 'source', 'phys', 'marts.t' || range FROM range(40);
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TTT
+SELECT db, sch, lvl FROM memory.main.reset_log;
+----
+phys	marts	SCHEMA
+
+# --- refresh_source: a change outside acl - every node, this one too ------------------------------------------------
+
+statement ok
+DELETE FROM memory.main.reset_log;
+
+statement ok
+SELECT acl_refresh_source('phys');
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TT
+SELECT db, lvl FROM memory.main.reset_log;
+----
+phys	SOURCE
+
+# a principal's, by a virtual name, when granted by name - what the name stands on, never named in the answer
+statement error
+ACL ROLE "etl" SELECT refresh_source('c.marts');
+----
+in no category granted to this principal
+
+statement ok
+ACL ADMIN GRANT FUNCTION refresh_source TO ROLE etl;
+
+statement ok
+DELETE FROM memory.main.reset_log;
+
+query T
+ACL ROLE "etl" SELECT refresh_source('c.marts');
+----
+1 source(s) refreshed
+
+query T
+ACL ROLE "etl" SELECT refresh_source('c.orders');
+----
+1 source(s) refreshed
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TTTT
+SELECT db, sch, tbl, lvl FROM memory.main.reset_log ORDER BY lvl;
+----
+phys	marts	NULL	SCHEMA
+phys	main	orders	TABLE
+
+# a catalog it holds no grant on stands on nothing for it
+query T
+ACL ROLE "etl" SELECT refresh_source('nosuch');
+----
+0 source(s) refreshed
+
+# --- rows lost to pruning: a node behind the watermark resets every attached source -----------------------------------
+
+statement ok
+DELETE FROM memory.main.reset_log;
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 5 AS VARCHAR) WHERE "key" = 'changes_pruned';
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TT
+SELECT db, lvl FROM memory.main.reset_log;
+----
+phys	SOURCE
+
+# --- review: EXPLAIN runs no DDL (no row); EXPLAIN ANALYZE does (its row stays) ------------------------------------
+
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+ACL ROLE "etl" EXPLAIN CREATE TABLE c.marts.e AS SELECT 1 AS i;
+
+query I
+SELECT stored_version() = getvariable('before');
+----
+true
+
+statement ok
+ACL ROLE "etl" EXPLAIN ANALYZE CREATE TABLE c.marts.e AS SELECT 1 AS i;
+
+query TT
+SELECT kind, name FROM store.acl.policy_changes WHERE version = stored_version();
+----
+source	marts.e
+
+# an implicit PIVOT's CTAS under a live alias is admitted: the source's row rides on the note, splitting no step
+statement ok
+ACL ROLE "etl" CREATE TABLE c.marts.p AS PIVOT c.pv ON k USING sum(v);
+
+query TT
+SELECT kind, name FROM store.acl.policy_changes WHERE version = stored_version();
+----
+source	marts.p
+
+# a principal's refresh_source writes when the statement runs - an EXPLAIN of it writes nothing; never in a view
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+ACL ROLE "etl" EXPLAIN SELECT refresh_source('c.marts');
+
+query I
+SELECT stored_version() = getvariable('before');
+----
+true
+
+statement error
+ACL ROLE "etl" CREATE VIEW c.marts.rv AS SELECT refresh_source('c.marts') AS r;
+----
+refresh_source is no part of a view
+
+# a schema its grants do not reach stands on nothing for it
+statement ok
+ACL ADMIN GRANT SCHEMA c.secret TO ROLE etl CAPS '{}';
+
+query T
+ACL ROLE "etl" SELECT refresh_source('c.secret');
+----
+0 source(s) refreshed
+
+# the operator's refresh_source by an object's name reads its record
+statement ok
+DELETE FROM memory.main.reset_log;
+
+query T
+SELECT refresh_source('c.orders');
+----
+1 source(s) refreshed
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TTT
+SELECT db, tbl, lvl FROM memory.main.reset_log;
+----
+phys	orders	TABLE
+
+# a schema's row from another node: its reset runs, and acl's own entries for every name under it go (the full flush)
+statement ok
+DELETE FROM memory.main.reset_log;
+
+statement ok
+CREATE MACRO role_loads() AS (SELECT coalesce(sum(value), 0) FROM acl_metrics() WHERE name = 'acl.policy.cache_loads' AND attributes LIKE '%"role"%');
+
+statement ok
+SET VARIABLE loads = role_loads();
+
+statement ok
+INSERT INTO store.acl.policy_changes VALUES (stored_version() + 1, 'source', 'phys', 'marts');
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TT
+SELECT sch, lvl FROM memory.main.reset_log;
+----
+marts	SCHEMA
+
+query I
+SELECT role_loads() > getvariable('loads');
+----
+true
+
+# more than 1000 versions behind: the log is not read on a statement's path - every attached source resets
+statement ok
+DELETE FROM memory.main.reset_log;
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1001 AS VARCHAR) WHERE "key" = 'policy_version';
+
+query I
+ACL ROLE "etl" SELECT id FROM c.orders;
+----
+1
+
+query TT
+SELECT db, lvl FROM memory.main.reset_log;
+----
+phys	SOURCE
+
+# a node inside the schema window serves and never writes: a principal's DDL stands, and writes no row
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+UPDATE store.acl.meta SET "value" = '33' WHERE "key" = 'schema_version';
+
+statement ok
+ACL ROLE "etl" CREATE TABLE c.marts.w AS SELECT 1 AS i;
+
+query I
+SELECT stored_version() = getvariable('before');
+----
+true
+
+statement ok
+UPDATE store.acl.meta SET "value" = '32' WHERE "key" = 'schema_version';
+
+statement ok
+SELECT acl_use_db('store', 'acl', false);
+
+# --- the bindings: back to the extension type's defaults (duckdb: nothing) -----------------------------------------
+
+statement ok
+SELECT acl_drop_source_cache_reset('phys');
+
+query I
+SELECT count(*) FROM store.acl.source_cache_reset;
+----
+0
+
+statement error
+SELECT acl_set_source_cache_reset('phys', 'COLUMN', 'SELECT 1');
+----
+TABLE, SCHEMA or SOURCE

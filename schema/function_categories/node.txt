@@ -1,3 +1,4 @@
+refresh_source
 attach_lazy_sources
 currval
 nextval
