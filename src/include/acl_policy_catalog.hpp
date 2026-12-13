@@ -1193,7 +1193,8 @@ struct CatalogBackend {
 };
 
 //! spec 214: a level's script when the catalog has no binding of its own - by the extension that attached it (`mssql`,
-//! `postgres`, `mysql`); '' for a level it has none at, and for every other type
+//! `postgres` - spec 216: that attachment cleared at every level -, `mysql`); '' for a level it has none at, and for
+//! every other type
 string DefaultSourceReset(const string &type, const string &level);
 
 } // namespace acl_detail
