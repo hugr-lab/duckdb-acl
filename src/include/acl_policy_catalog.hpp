@@ -987,7 +987,7 @@ struct CatalogBackend {
 	bool GroupIsDefault(const string &group);
 	//! spec 181: the session scripts of these roles on a node of `group`, in run order (none in the driver contract),
 	//! cached per role set and group for the policy version
-	vector<SessionScript> SessionScripts(const vector<string> &roles, const string &group);
+	vector<SessionScript> SessionScripts(const vector<string> &roles, const string &group, bool call = false);
 	void LoadRoleClaims(Principal &principal);
 
 	bool SettingBool(const char *name, bool fallback);

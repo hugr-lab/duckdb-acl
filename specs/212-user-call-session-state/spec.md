@@ -1,7 +1,6 @@
 # Spec 212: a call in the user's context - the session's state, and a script of its own
 
-- **Status**: accepted (design only - the owner, 2026-12-12: "write the design, don't build it yet"; its three open
-  questions decided the same day)
+- **Status**: implemented (accepted 2026-12-12 - its three open questions decided the same day; built 2026-12-13)
 - **Date**: 2026-12-12
 - **Author**: the owner's questions on `operator_memory_limit` (2026-12-12), Claude
 
@@ -92,7 +91,7 @@ ALTER ROLE r SET | DROP USER CONTEXT SCRIPT '<sql>' [ON ERROR FAIL CALL | CONTIN
 ALTER RESOURCE GROUP g [FOR ROLE r] SET | DROP USER CONTEXT SCRIPT '<sql>' [ON ERROR FAIL CALL | CONTINUE]
 ```
 
-- **Storage** (schema v31): `call_script` and `call_on_error` beside `session_script` / `session_on_error`, on
+- **Storage** (schema v33 - v31 and v32 went to specs 213 and 214): `call_script` and `call_on_error` beside `session_script` / `session_on_error`, on
   `roles`, `resource_groups` and `role_resource_groups`. `call_on_error` is `fail` (NULL) or `continue`. `min_reader`
   stays 30, as spec 181's columns left it. A node that does not know the columns runs its calls without them: a
   missing setup, not a widened read.
@@ -140,7 +139,17 @@ they fail on "already exists" or act for everyone. The docs say so, as they shou
   nor change what is carried.
 - **The gateway's prefix is unaffected.** A call there is already refused ("needs a session").
 
-## Testing (planned)
+## As built
+
+- **A**: `CarrySessionState` in acl_user_call.cpp; the order is the design's.
+- **B**: `RunCallScripts` in acl_session_scripts.cpp; the publication of the user's session for a script's statements
+  is `AclProfileState::PublishCallScriptSession`. The writers take the kind last (`acl_set_session_script(group, role,
+  sql, on_error, 'call')`, `acl_drop_session_script(group, role, 'call')`, `kind :=` on the platform functions).
+- **Audit**: reason code `call_script` (a session script's stays `session_script`).
+- **Not built**: a `kind` on `platform.session_scripts` and `try_session_script` - they list and try session scripts
+  only. A follow-up if the console needs the resolved call scripts.
+
+## Testing
 
 - **A** (`test_acl_user_call.cpp`, the fake secrets storage and file server it already has):
   - a role's session script sets `operator_memory_limit` and a variable, and the call's text reads both

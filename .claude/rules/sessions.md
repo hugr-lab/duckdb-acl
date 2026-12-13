@@ -197,3 +197,20 @@ the first rows; errors keep their type, a LIMIT closes without one. Test `test_a
 httplib server serving one token). A Flight client without a cookie: its per-call session lives as long as the stream
 of its result (the call's scope is made as the rows are pulled; `KeepTransient` / `HoldTransient` in the door; e2e
 `c.who_calls()`).
+
+**Spec 212 — a call's connection: the session's state and a user context script**: `UserCallScope` (acl_user_call.cpp)
+opens the call's connection, then `CarrySessionState(caller, call)` (the caller's `operator_memory_limit`, the
+`PORTABLE_SETTINGS` set LOCAL on it, every `user_variables` entry - nothing else: no grammar, no USE, no other local
+setting), `HoldNodeSettingsOff`, `BindUserCall`, `RunCallScripts` (acl_session_scripts.cpp: the session's
+`SessionScriptsFor(roles, group, call=true)` - `call_script` / `call_on_error` on `roles`, `resource_groups`,
+`role_resource_groups`, schema v33, cached per role set + group + kind - the `acl_session_*` variables, each script
+under `DoorInternalScope`, `SettleTransaction`), and `HoldNodeSettingsOff` again. A FAIL CALL failure throws
+`acl_user_call: the call's script failed (<class>)`; the scope takes itself off the registry first. A call script's
+statements are undecided, so `AclProfileState::PublishCallScriptSession` publishes the binding's session with
+`user_context` for an internal statement on a call's connection. Writers: `acl_set_session_script(…, on_error, kind)`
+/ `acl_drop_session_script(group, role[, kind])`, kind `session` | `call`; grammar `SET | DROP USER CONTEXT SCRIPT
+[ON ERROR FAIL CALL | CONTINUE]` (`AclSetCallScript`, `AclDropCallScript`); a role re-define and a group re-create
+keep both kinds. Audit: `session` events `call_script_ran` / `call_script_failed` / `refused`, reason code
+`call_script` (`SessionScript::call`). Views: `call_script`, `call_on_error` on `platform.roles` /
+`resource_groups` / `role_resource_groups` (`ScriptColumnsSql`). Tests: `acl_session_scripts.test` (spec 212
+section), `test_acl_user_call.cpp` (the two spec 212 scenarios).

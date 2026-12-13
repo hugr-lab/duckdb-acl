@@ -592,6 +592,35 @@ public:
 	//! expansion), never a statement of the client's
 	std::atomic<bool> query_active {false};
 
+	//! spec 212: a user context script runs on a call's connection as the node - undecided, so no note publishes its
+	//! session. It is there to prepare what the call does as the user, so its statements see the session as the user's:
+	//! the binding's own, with `user_context` (a secrets service acting for sessions answers with the user's secrets)
+	void PublishCallScriptSession(ClientContext &context) {
+		auto binding = AclBinding::Get(context);
+		if (!binding || !binding->user_call || !binding->Internal()) {
+			return;
+		}
+		auto store = store_ref.lock();
+		if (!store) {
+			store = PolicyStore::Of(DatabaseInstance::GetDatabase(context));
+			store_ref = store;
+		}
+		PolicyStore::SessionRef ref;
+		if (!store || !store->SessionRefOf(binding->value, ref)) {
+			return;
+		}
+		AclSessionView view;
+		view.session_id = ref.id;
+		view.principal = ref.principal;
+		view.door = ref.door;
+		view.opened_at = ref.opened_at;
+		view.expires_at = ref.expires_at;
+		view.correlation_id = ref.correlation_id;
+		view.traceparent = ref.traceparent;
+		view.user_context = true;
+		published_session = PublishStatementSession(context, std::move(view));
+	}
+
 	void QueryBegin(ClientContext &context) override {
 		query_active = true;
 		aborted = false;
@@ -684,6 +713,7 @@ public:
 			published_session = PublishStatementSession(context, std::move(view));
 		}
 		if (!has_note) {
+			PublishCallScriptSession(context);
 			return; // nobody's statement: the profiler stays as the last decided one left it
 		}
 		auto locked = pipeline.lock();

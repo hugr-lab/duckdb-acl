@@ -183,9 +183,12 @@ const char *FormUsage(const string &form) {
 	    {"AclFormAlterResource",
 	     "write ALTER RESOURCE GROUP <group> SET (<limit> <value>, ...) | SET COMMENT '<text>' | SET DEFAULT | DROP "
 	     "DEFAULT | [FOR ROLE <role>] SET SESSION SCRIPT '<sql>' [ON ERROR FAIL SESSION | CONTINUE] | [FOR ROLE "
-	     "<role>] DROP SESSION SCRIPT"},
-	    {"AclFormAlterRole", "write ALTER ROLE <role> SET COMMENT '<text>' | SET CLAIMS (name = 'value', ...) | SET "
-	                         "SESSION SCRIPT '<sql>' [ON ERROR FAIL SESSION | CONTINUE] | DROP SESSION SCRIPT"},
+	     "<role>] SET USER CONTEXT SCRIPT '<sql>' [ON ERROR FAIL CALL | CONTINUE] | [FOR ROLE <role>] DROP SESSION "
+	     "SCRIPT | [FOR ROLE <role>] DROP USER CONTEXT SCRIPT"},
+	    {"AclFormAlterRole",
+	     "write ALTER ROLE <role> SET COMMENT '<text>' | SET CLAIMS (name = 'value', ...) | SET SESSION SCRIPT '<sql>' "
+	     "[ON ERROR FAIL SESSION | CONTINUE] | SET USER CONTEXT SCRIPT '<sql>' [ON ERROR FAIL CALL | CONTINUE] | DROP "
+	     "SESSION SCRIPT | DROP USER CONTEXT SCRIPT"},
 	    {"AclFormAlterUser", "write ALTER USER <login> SET ROLES (<role>, ...) | SET CLAIMS (name = 'value', ...) | "
 	                         "SET COMMENT '<text>' | SET PASSWORD '<password>' | SET VERIFIER '<verifier>'"},
 	    {"AclFormAlterIssuer", "write ALTER ISSUER <issuer> SET URL '<url>' | [CLIENT] FROM SECRET <secret> [IN "

@@ -2609,28 +2609,37 @@ arena_ptr<TransformResultValue> FinalizeAlterResourceGroup(PEGTransformer &trans
 
 // --- a session's scripts (spec 181) ------------------------------------------------------------------------------
 
-//! `AclSessionScriptChange <- AclSetSessionScript / AclDropSessionScript` for the script of `group` / `role` (a grant's
-//! when both): SET SESSION SCRIPT '<sql>' [ON ERROR FAIL SESSION | CONTINUE] - the SQL one literal, stored as written
+//! `AclSessionScriptChange <- AclSetSessionScript / AclDropSessionScript / AclSetCallScript / AclDropCallScript` for
+//! the script of `group` / `role` (a grant's when both): SET SESSION SCRIPT '<sql>' [ON ERROR FAIL SESSION | CONTINUE],
+//! or (spec 212) SET USER CONTEXT SCRIPT '<sql>' [ON ERROR FAIL CALL | CONTINUE] - the SQL one literal, stored as
+//! written; the kind the writers' last argument
 arena_ptr<TransformResultValue> SessionScriptCall(PEGTransformer &transformer, ParseResult &change_result,
                                                   const string &group, const string &role) {
 	auto &change = Strip(change_result).Cast<ListParseResult>();
-	if (change.Name() == "AclDropSessionScript") {
-		auto data = Call("acl_drop_session_script"); // AclDropSessionScript <- 'DROP' 'SESSION' 'SCRIPT'
-		data->args = {Value(group), Value(role)};
+	auto name = change.Name();
+	bool call = name == "AclSetCallScript" || name == "AclDropCallScript";
+	Value kind(call ? "call" : "session");
+	if (name == "AclDropSessionScript" || name == "AclDropCallScript") {
+		// AclDropSessionScript <- 'DROP' 'SESSION' 'SCRIPT'; AclDropCallScript <- 'DROP' 'USER' 'CONTEXT' 'SCRIPT'
+		auto data = Call("acl_drop_session_script");
+		data->args = {Value(group), Value(role), kind};
 		return MgmtResult(transformer, std::move(data));
 	}
 	// AclSetSessionScript <- 'SET' 'SESSION' 'SCRIPT' AclQuotedValue AclScriptOnError?
+	// AclSetCallScript <- 'SET' 'USER' 'CONTEXT' 'SCRIPT' AclQuotedValue AclCallOnError?
 	auto data = Call("acl_set_session_script");
-	auto sql = Quoted(transformer, change, 3, "session script", *data);
+	idx_t at = call ? 4 : 3;
+	auto sql = Quoted(transformer, change, at, call ? "user context script" : "session script", *data);
 	string on_error = "fail";
-	auto &clause = change.Child<OptionalParseResult>(4);
+	auto &clause = change.Child<OptionalParseResult>(at + 1);
 	if (clause.HasResult()) {
 		// AclScriptOnError <- 'ON' 'ERROR' AclScriptAction; AclScriptAction <- AclScriptFail / AclScriptContinue
-		// (a rule of one keyword reads as that keyword: CONTINUE, else FAIL SESSION)
+		// (AclCallAction <- AclCallFail / AclScriptContinue the same: a rule of one keyword reads as that keyword -
+		// CONTINUE, else FAIL SESSION / FAIL CALL)
 		auto &action = Strip(clause.GetResult()).Cast<ListParseResult>().GetChild(2);
 		on_error = KeywordOf(action) == "continue" ? "continue" : "fail";
 	}
-	data->args = {Value(group), Value(role), Value(sql), Value(on_error)};
+	data->args = {Value(group), Value(role), Value(sql), Value(on_error), kind};
 	return MgmtResult(transformer, std::move(data));
 }
 
@@ -3424,8 +3433,15 @@ public:
 		changes.push_back(
 		    GrammarChange::AddRule("AclSetSessionScript <- 'SET' 'SESSION' 'SCRIPT' AclQuotedValue AclScriptOnError?"));
 		changes.push_back(GrammarChange::AddRule("AclDropSessionScript <- 'DROP' 'SESSION' 'SCRIPT'"));
-		changes.push_back(
-		    GrammarChange::AddRule("AclSessionScriptChange <- AclSetSessionScript / AclDropSessionScript"));
+		// spec 212: a user context script - run on each call in the user's context, beside the session's
+		changes.push_back(GrammarChange::AddRule("AclCallFail <- 'FAIL' 'CALL'"));
+		changes.push_back(GrammarChange::AddRule("AclCallAction <- AclCallFail / AclScriptContinue"));
+		changes.push_back(GrammarChange::AddRule("AclCallOnError <- 'ON' 'ERROR' AclCallAction"));
+		changes.push_back(GrammarChange::AddRule(
+		    "AclSetCallScript <- 'SET' 'USER' 'CONTEXT' 'SCRIPT' AclQuotedValue AclCallOnError?"));
+		changes.push_back(GrammarChange::AddRule("AclDropCallScript <- 'DROP' 'USER' 'CONTEXT' 'SCRIPT'"));
+		changes.push_back(GrammarChange::AddRule("AclSessionScriptChange <- AclSetSessionScript / AclDropSessionScript "
+		                                         "/ AclSetCallScript / AclDropCallScript"));
 		changes.push_back(GrammarChange::AddRule("AclGroupForRole <- 'FOR' 'ROLE' AclName"));
 		changes.push_back(GrammarChange::AddRule(
 		    "AclAlterGroupScript <- 'ALTER' 'RESOURCE' 'GROUP' AclName AclGroupForRole? AclSessionScriptChange",

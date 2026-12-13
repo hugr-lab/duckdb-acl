@@ -3442,7 +3442,7 @@ ResourceLimits CatalogBackend::ResourceLimitsOf(const Principal &principal, cons
 	return out;
 }
 
-vector<SessionScript> CatalogBackend::SessionScripts(const vector<string> &roles, const string &group) {
+vector<SessionScript> CatalogBackend::SessionScripts(const vector<string> &roles, const string &group, bool call) {
 	if (function_mode) {
 		return {};
 	}
@@ -3454,7 +3454,10 @@ vector<SessionScript> CatalogBackend::SessionScripts(const vector<string> &roles
 	for (auto &role : sorted) {
 		key += std::to_string(role.size()) + ":" + role + ";";
 	}
-	key += "\x1f" + group;
+	key += "\x1f" + group +
+	       (call ? "\x1f"
+	               "call"
+	             : "");
 	// spec 203: an entry of the object cache (`acl_session_scripts`), per policy version
 	uint64_t read_at;
 	auto cache_key = CacheKey(key, read_at);
@@ -3463,14 +3466,17 @@ vector<SessionScript> CatalogBackend::SessionScripts(const vector<string> &roles
 	}
 	// ONE read: the group's, the roles', the roles' grants of the group - ordered here, by layer then role name
 	string role_list = sorted.empty() ? string() : LitList(sorted);
-	string sql = "SELECT 0, \"group\", NULL, \"session_script\", \"session_on_error\" FROM " + Tbl("resource_groups") +
-	             " WHERE \"session_script\" IS NOT NULL AND \"group\" = " + Lit(group);
+	// spec 212: the same three places, the call's columns beside the session's
+	string script = call ? "\"call_script\"" : "\"session_script\"";
+	string columns = script + ", " + (call ? "\"call_on_error\"" : "\"session_on_error\"");
+	string sql = "SELECT 0, \"group\", NULL, " + columns + " FROM " + Tbl("resource_groups") + " WHERE " + script +
+	             " IS NOT NULL AND \"group\" = " + Lit(group);
 	if (!sorted.empty()) {
-		sql += " UNION ALL SELECT 1, NULL, \"role\", \"session_script\", \"session_on_error\" FROM " + Tbl("roles") +
-		       " WHERE \"session_script\" IS NOT NULL AND \"role\" IN (" + role_list + ")";
-		sql += " UNION ALL SELECT 2, \"group\", \"role\", \"session_script\", \"session_on_error\" FROM " +
-		       Tbl("role_resource_groups") + " WHERE \"session_script\" IS NOT NULL AND \"group\" = " + Lit(group) +
-		       " AND \"role\" IN (" + role_list + ")";
+		sql += " UNION ALL SELECT 1, NULL, \"role\", " + columns + " FROM " + Tbl("roles") + " WHERE " + script +
+		       " IS NOT NULL AND \"role\" IN (" + role_list + ")";
+		sql += " UNION ALL SELECT 2, \"group\", \"role\", " + columns + " FROM " + Tbl("role_resource_groups") +
+		       " WHERE " + script + " IS NOT NULL AND \"group\" = " + Lit(group) + " AND \"role\" IN (" + role_list +
+		       ")";
 	}
 	vector<SessionScript> out;
 	vector<std::pair<int64_t, string>> order;
@@ -3487,6 +3493,7 @@ vector<SessionScript> CatalogBackend::SessionScripts(const vector<string> &roles
 			script.sql = rows.GetValue(3, row).ToString();
 			auto on_error = rows.GetValue(4, row);
 			script.fail_session = on_error.IsNull() || on_error.ToString() != "continue";
+			script.call = call;
 			out.push_back(std::move(script));
 		}
 		std::stable_sort(out.begin(), out.end(), [](const SessionScript &a, const SessionScript &b) {
@@ -3507,11 +3514,11 @@ vector<SessionScript> CatalogBackend::SessionScripts(const vector<string> &roles
 	return out;
 }
 
-vector<SessionScript> PolicyStore::SessionScriptsFor(const vector<string> &roles, const string &group) {
+vector<SessionScript> PolicyStore::SessionScriptsFor(const vector<string> &roles, const string &group, bool call) {
 	if (!catalog) {
 		return {}; // memory mode keeps no session scripts (their writers refuse there, as the groups' do)
 	}
-	return catalog->SessionScripts(roles, group);
+	return catalog->SessionScripts(roles, group, call);
 }
 
 string PolicyStore::SessionScriptGroup(const ResourceLimits &limits) {

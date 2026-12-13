@@ -156,6 +156,62 @@ bool RunSessionScripts(PolicyStore &store, Connection &con, const string &handle
 	}
 }
 
+bool RunCallScripts(PolicyStore &store, Connection &con, const string &handle, const string &door,
+                    string &error_class) {
+	error_class.clear();
+	PolicyStore::SessionRef ref;
+	if (!store.SessionRefOf(handle, ref)) {
+		error_class = "session ended";
+		return false;
+	}
+	vector<SessionScript> scripts;
+	try {
+		scripts = store.SessionScriptsFor(ref.principal.roles, store.SessionScriptGroup(ref.limits), true);
+	} catch (std::exception &ex) {
+		// the policy source did not answer: a call whose setup is unknown is not run as if it had none
+		error_class = ErrorClass(ErrorData(ex));
+		store.AuditSessionScript(door, handle, nullptr, error_class, "refused");
+		return false;
+	}
+	if (scripts.empty()) {
+		return true;
+	}
+	// the call's connection is bound to the session: its scripts are the node's, undecided while they run
+	DoorInternalScope internal(*con.context);
+	try {
+		auto set = con.Query(VariablesSql(ref.principal.roles, ref.limits.groups, store.SessionScriptGroup(ref.limits),
+		                                  ref.principal.subject));
+		if (set->HasError()) {
+			error_class = ErrorClass(set->GetErrorObject());
+			store.AuditSessionScript(door, handle, nullptr, error_class, "refused");
+			return false;
+		}
+		for (auto &script : scripts) {
+			auto result = con.Query(script.sql);
+			auto failed = result->HasError() ? ErrorClass(result->GetErrorObject()) : string();
+			auto settled = SettleTransaction(con);
+			if (failed.empty()) {
+				failed = settled;
+			}
+			if (failed.empty()) {
+				store.AuditSessionScript(door, handle, &script, string(), "call_script_ran");
+				continue;
+			}
+			store.AuditSessionScript(door, handle, &script, failed,
+			                         script.fail_session ? "refused" : "call_script_failed");
+			if (script.fail_session) {
+				error_class = failed;
+				return false;
+			}
+		}
+		return true;
+	} catch (std::exception &ex) {
+		error_class = ErrorClass(ErrorData(ex));
+		store.AuditSessionScript(door, handle, nullptr, error_class, "refused");
+		return false;
+	}
+}
+
 bool PrepareSession(PolicyStore &store, Connection &con, const string &handle, const string &door) {
 	vector<SessionScript> scripts;
 	if (!SessionScriptsOf(store, handle, door, scripts)) {

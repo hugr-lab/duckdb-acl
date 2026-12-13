@@ -33,6 +33,12 @@ bool RunSessionScripts(PolicyStore &store, Connection &con, const string &handle
 //! Both, for a door that already holds the connection: false = refuse the session
 bool PrepareSession(PolicyStore &store, Connection &con, const string &handle, const string &door);
 
+//! spec 212: run the user context scripts of the session `handle` on `con`, a call's connection bound to it - the
+//! variables first, then each script as the node, its statements seeing the session as the user's. False = the call
+//! fails: a script ON ERROR FAIL CALL failed, or the scripts could not be read (`error_class` says which class - the
+//! audit has the event). A CONTINUE one that failed is recorded and the rest run. Never throws.
+bool RunCallScripts(PolicyStore &store, Connection &con, const string &handle, const string &door, string &error_class);
+
 //! acl_session_scripts(role[, group]) - the listing platform.session_scripts answers; and spec 183's
 //! acl_try_session_script(group, role, sql[, on_error[, session_role[, session_group]]]) - platform.try_session_script:
 //! what such a session would run with the edited script in its place, run as the node on a connection made for the

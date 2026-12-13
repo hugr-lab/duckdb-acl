@@ -1513,9 +1513,10 @@ void AclRevokeResourceGroupFunc(DataChunk &args, ExpressionState &state, Vector 
 	BindResourceGroup(args, state, result, "acl_revoke_resource_group", true);
 }
 
-//! spec 181: acl_set_session_script(group, role, sql[, on_error]) / acl_drop_session_script(group, role) - a resource
-//! group's (role ''), a role's (group '') or a role's grant of the group (both): the SQL a session runs as the node
-//! when it opens, stored as written; on_error 'fail' (the default) or 'continue'
+//! spec 181: acl_set_session_script(group, role, sql[, on_error[, kind]]) / acl_drop_session_script(group, role[,
+//! kind]) - a resource group's (role ''), a role's (group '') or a role's grant of the group (both): the SQL a session
+//! runs as the node when it opens, stored as written; on_error 'fail' (the default) or 'continue'. Spec 212: kind
+//! 'call' is a user context script - run on a call's connection in the user's context
 void SessionScriptFunc(DataChunk &args, ExpressionState &state, Vector &result, bool remove) {
 	auto fn = remove ? "acl_drop_session_script" : "acl_set_session_script";
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -1530,7 +1531,12 @@ void SessionScriptFunc(DataChunk &args, ExpressionState &state, Vector &result, 
 				throw InvalidInputException("%s: on_error is fail or continue, got \"%s\"", fn, on_error);
 			}
 		}
-		StoreOf(state).CatalogSessionScript(group, role, sql, on_error, remove);
+		// spec 212: the kind - 'session' (the default) or 'call', a user context script
+		auto kind = StringUtil::Lower(OptionalArg(args, remove ? 2 : 4, row, "session"));
+		if (kind != "session" && kind != "call") {
+			throw InvalidInputException("%s: kind is session or call, got \"%s\"", fn, kind);
+		}
+		StoreOf(state).CatalogSessionScript(group, role, sql, on_error, remove, kind == "call");
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
@@ -2974,8 +2980,9 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	register_admin_set("acl_drop_resource_group", {{v}, {v, v}}, AclDropResourceGroupFunc);
 	register_admin("acl_grant_resource_group", {v, v}, AclGrantResourceGroupFunc);
 	register_admin("acl_revoke_resource_group", {v, v}, AclRevokeResourceGroupFunc);
-	register_admin_set("acl_set_session_script", {{v, v, v}, {v, v, v, v}}, AclSetSessionScriptFunc); // spec 181
-	register_admin("acl_drop_session_script", {v, v}, AclDropSessionScriptFunc);
+	// spec 181; spec 212: a kind last - 'session' (the default) or 'call'
+	register_admin_set("acl_set_session_script", {{v, v, v}, {v, v, v, v}, {v, v, v, v, v}}, AclSetSessionScriptFunc);
+	register_admin_set("acl_drop_session_script", {{v, v}, {v, v, v}}, AclDropSessionScriptFunc);
 	// the session contract both doors stand on (spec 040): open once, prefix every statement, close
 	auto register_session_text = [&](const string &name, vector<LogicalType> arguments, const scalar_function_t &fn) {
 		ScalarFunction function(Identifier(name), std::move(arguments), LogicalType::VARCHAR, fn);

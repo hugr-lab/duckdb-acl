@@ -4,7 +4,8 @@
 // to the reader's session and marked the user's context. A fake secrets storage stands for tresor acting for sessions:
 // it answers a lookup with the user's token only where the connection is marked the user's context. An httplib server
 // serves one file to that token only. So the file is read through the call, and refused to the same principal reading
-// it directly on the session's own connection.
+// it directly on the session's own connection. Spec 212: what the call's connection carries from the session's, and a
+// user context script run there before the call.
 #include "acl_test_util.hpp"
 #include "acl_connection.hpp"
 
@@ -288,6 +289,93 @@ int main() {
 			auto plain = under("SELECT sum(id) FROM read_parquet('" + server.Url() + "')");
 			Check(Has(plain, "401"), "granted plainly again: the node's secrets, the server's 401: " + plain);
 		});
+
+		Scenario("spec 212 A: the call's connection carries the session's state - a fixed list", [&] {
+			Exec(setup, "SELECT acl_grant_function_category('analyst', 'environment')");
+			Exec(setup,
+			     "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.state_f() RETURNS TABLE (s VARCHAR) AS SELECT * FROM "
+			     "acl_user_call('SELECT concat_ws(''|'', current_setting(''operator_memory_limit''), "
+			     "getvariable(''acl_t''), current_setting(''TimeZone''), current_setting(''acl_correlation_id''), "
+			     "current_setting(''s3_region''), current_setting(''enable_http_metadata_cache'')) AS s')");
+			Connection fresh(db);
+			auto region = One(fresh, "SELECT current_setting('s3_region')");
+			Exec(con, "SET operator_memory_limit = '123MB'");
+			Exec(con, "SET VARIABLE acl_t = 'v1'");
+			Exec(con, "SET TimeZone = 'Asia/Tokyo'");
+			Exec(con, "SET acl_correlation_id = 'corr-212'");
+			Exec(con, "SET s3_region = 'zz-session'"); // a local setting off the list: never carried
+			auto budget = One(con, "SELECT current_setting('operator_memory_limit')");
+			auto seen = under("SELECT s FROM c.state_f()");
+			Check(seen == budget + "|v1|Asia/Tokyo|corr-212|" + region + "|false",
+			      "the budget, a variable, TimeZone and the correlation id reach the call; s3_region (off the list) "
+			      "does not, and the metadata cache stays off: " +
+			          seen + " (budget " + budget + ", node region " + region + ")");
+			Check(connections() == baseline, "after the carried call");
+		});
+
+		Scenario("spec 212 B: a user context script - after the carried state, before the call, in the user's "
+		         "context",
+		         [&] {
+			         Exec(setup, "CREATE TABLE call_runs(i INTEGER)");
+			         Exec(setup,
+			              "ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SET operator_memory_limit = "
+			              "''55MB''; SET VARIABLE acl_t = ''from-script''; SET SESSION enable_http_metadata_cache "
+			              "= true; INSERT INTO memory.main.call_runs VALUES (1)'");
+			         Exec(con, "SET operator_memory_limit = '55MB'");
+			         auto budget = One(con, "SELECT current_setting('operator_memory_limit')");
+			         Exec(con, "SET operator_memory_limit = '123MB'");
+			         auto seen = under("SELECT s FROM c.state_f()");
+			         Check(Has(seen, budget + "|from-script|") && Has(seen, "|false"),
+			               "the script's budget and variable win over the carried ones; the cache it turned on is "
+			               "held off again: " +
+			                   seen);
+			         auto runs = One(setup, "SELECT count(*) FROM call_runs");
+			         Check(std::stoi(runs) >= 2, "a table call runs it at bind and at execution: " + runs);
+			         Exec(setup, "DELETE FROM call_runs");
+			         auto scalar = under("SELECT string_agg(c.up(v), ',' ORDER BY i) FROM (VALUES (1, 'a'), (2, 'b')) "
+			                             "t(i, v)");
+			         Check(scalar == "A!,B!", "a scalar call under the script: " + scalar);
+			         runs = One(setup, "SELECT count(*) FROM call_runs");
+			         Check(std::stoi(runs) >= 2, "a scalar call runs it at bind and on its worker: " + runs);
+			         Check(connections() == baseline, "after the scripted calls");
+
+			         // the script's statements see the session as the user's: the fake storage answers there only
+			         Exec(setup, "ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SELECT count(*) FROM "
+			                     "read_parquet(''" +
+			                         server.Url() + "'')'");
+			         TakeLookups();
+			         seen = under("SELECT s FROM c.state_f()");
+			         bool user = false;
+			         for (auto &lookup : TakeLookups()) {
+				         user = user || Has(lookup, "user:");
+			         }
+			         Check(!Has(seen, "ERROR") && user,
+			               "a script reading with the user's secret runs (a call that reads no file): " + seen);
+
+			         Exec(setup, "SET GLOBAL acl_audit_level = 'all'");
+			         Exec(setup, "ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SELECT error(''boom-212'')'");
+			         auto failed = under("SELECT s FROM c.state_f()");
+			         Check(Has(failed, "the call's script failed (Invalid Input)") && !Has(failed, "boom-212"),
+			               "FAIL CALL fails the statement with the class only: " + failed);
+			         Check(connections() == baseline, "after a call whose script failed");
+			         Exec(setup, "SELECT acl_audit_flush()");
+			         auto event = One(setup, "SELECT reason_code || ' ' || reason FROM acl_audit_events() WHERE kind = "
+			                                 "'session' AND detail = 'refused' ORDER BY seq DESC LIMIT 1");
+			         Check(Has(event, "call_script") && Has(event, "the user context script of role \"analyst\"") &&
+			                   !Has(event, "boom-212"),
+			               "the audit names the script's owner, never its text nor its message: " + event);
+
+			         Exec(setup, "ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SELECT error(''boom-212'')' ON "
+			                     "ERROR CONTINUE");
+			         seen = under("SELECT s FROM c.state_f()");
+			         Check(!Has(seen, "ERROR"), "CONTINUE: the call runs: " + seen);
+			         Exec(setup, "SELECT acl_audit_flush()");
+			         event = One(setup, "SELECT count(*) FROM acl_audit_events() WHERE kind = 'session' AND detail = "
+			                            "'call_script_failed'");
+			         Check(event != "0", "...and the failure is audited: " + event);
+			         Exec(setup, "ACL ADMIN ALTER ROLE analyst DROP USER CONTEXT SCRIPT");
+			         Exec(setup, "SET GLOBAL acl_audit_level = 'denied'");
+		         });
 
 		Scenario("a session that ends interrupts its running call", [&] {
 			// a long call: three billion rows hashed inside the call, nothing matching

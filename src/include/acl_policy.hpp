@@ -407,6 +407,9 @@ struct SessionScript {
 	string role;  // level role or grant
 	string sql;
 	bool fail_session = true;
+	//! spec 212: a user context script - run on a call's connection in the user's context (ON ERROR FAIL CALL fails
+	//! the call), not on the session's
+	bool call = false;
 };
 
 //! The limits a resource group states, as written (spec 085): the names a group may carry
@@ -1182,7 +1185,8 @@ struct PolicyStore {
 	//! spec 181: the scripts a session of these roles runs on a node of `group` ('' = no group layer), in their run
 	//! order - the group's, each role's by name, each grant of the group by role name; none in memory mode and in the
 	//! driver contract. Cached per role set and group for the policy version; throws when the source does not answer.
-	vector<SessionScript> SessionScriptsFor(const vector<string> &roles, const string &group);
+	//! spec 181 / 212: the session's scripts, or (call) its user context scripts
+	vector<SessionScript> SessionScriptsFor(const vector<string> &roles, const string &group, bool call = false);
 	//! spec 181: the group a session's first layer is: the node's (spec 096), else the session's charged group, else
 	//! its one group ('' when none decides)
 	string SessionScriptGroup(const ResourceLimits &limits);
@@ -1220,8 +1224,9 @@ struct PolicyStore {
 	void CatalogCommentResourceGroup(const string &name, const string &comment);
 	//! spec 181: set (or with `remove` drop) a session script - a group's (role ''), a role's (group '') or a role's
 	//! grant of a group (both); `on_error` 'fail' | 'continue'
+	//! spec 181 / 212: a session script, or (call) a user context script
 	void CatalogSessionScript(const string &group, const string &role, const string &sql, const string &on_error,
-	                          bool remove);
+	                          bool remove, bool call = false);
 	//! spec 183: the owner a session script would hang on exists (a grant: its binding), refused in the writer's words
 	void CatalogRequireScriptOwner(const string &group, const string &role, const char *fn);
 	void CatalogAlterGrant(const string &role, const string &vcat, const string &field, const string &value);
