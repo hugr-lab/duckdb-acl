@@ -243,3 +243,17 @@ again in a new transaction, `WRITE_ATTEMPTS` 8, `WritePause` 10-400 ms jittered.
 `acl.policy.write_retries{version}`. Test stand-in `acl_debug_policy_write_conflicts` (GLOBAL, 0). Tests
 `acl_policy_write_conflicts.test`, integration `acl_catalog_postgres.test` (spec 219's section: a `DO` block holds the
 row while this node writes, `concurrentforeach`).
+
+**Spec 220 — a management write says what it touched**: `PolicyChange` kinds `role` (`name` the role, `vcat` its
+catalog) and `catalog` (`vcat`) beside `object` / `source`; declared by `CatalogCreate` (catalog), `CatalogAddRelation`
+/ `CatalogAlterRelation` / `CatalogSetKey` (relation) / `CatalogSetComment` (relation, column) (object), `CatalogGrant`
+(and ALTER GRANT) / `CatalogRevoke` / `CatalogSetObjectCaps` / `CatalogRevokeObject` / `CatalogEnsureGrant` (role),
+`CatalogDropRelation` (object + the roles whose grants go; a reference: none), `CatalogDropCatalog`
+(`DroppedCatalogChanges`: objects, roles, catalog - none with a function / schema / schema_dropped / reference, or past
+`DECLARED_CHANGES_MAX` 1000); every other writer declares nothing (the full flush). `ReadChanges` accepts a `role`
+naming a role and a `catalog` naming a catalog; `EnsureFresh`: role → `role_generations[role]++` (cleared with the
+epoch), catalog → `objects_generation++`. `RoleGeneration(role)`, `RoleSetSig(sorted)` (RoleSig's: `len:role@gen;`) - in
+`acl_role_chunk`'s key, `acl_known_role`'s, and every role set's (`acl_objects`, `acl_functions`, `acl_rights`,
+`acl_callable`, `acl_description` - now RoleSig, `acl_listing_objects`). Chunk keys (`RoleChunks`, `ObjectChunks`) and
+`KnownRoles`' are taken once, before the read (a change adopted between read and `Keep` kept old data under the new
+generation). Tests `acl_policy_changes_targeted.test`, `acl_policy_changes.test`, `acl_role_union_audit.test`.

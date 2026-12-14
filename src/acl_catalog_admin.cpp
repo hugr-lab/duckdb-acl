@@ -28,6 +28,10 @@
 
 namespace duckdb {
 namespace acl {
+
+//! spec 220: how many names a write declares at most - past it, nothing (the full flush): a node reads them on a
+//! statement's path
+constexpr idx_t DECLARED_CHANGES_MAX = 1000;
 namespace acl_detail {
 
 vector<string> CatalogBackend::KeyStatements(const string &vcat, const string &vname, const string &kind,
@@ -450,8 +454,14 @@ void PolicyStore::CatalogCreate(const string &vcat, const string &comment) {
 		                      "another name",
 		                      vcat);
 	}
-	catalog->Write({"DELETE FROM " + catalog->Tbl("catalogs") + " WHERE \"vcat\" = " + Lit(vcat),
-	                "INSERT INTO " + catalog->Tbl("catalogs") + " VALUES (" + Lit(vcat) + ", " + Lit(comment) + ")"});
+	vector<string> rows = {"DELETE FROM " + catalog->Tbl("catalogs") + " WHERE \"vcat\" = " + Lit(vcat),
+	                       "INSERT INTO " + catalog->Tbl("catalogs") + " VALUES (" + Lit(vcat) + ", " + Lit(comment) +
+	                           ")"};
+	// spec 220: the catalog's own row - the names index and the listings; nobody holds a grant on it by this write
+	vector<CatalogBackend::PolicyChange> changes {{vcat, string(), "catalog"}};
+	catalog->WriteWithReads([&](const std::function<unique_ptr<QueryResult>(const string &)> &,
+	                            vector<string> &statements) { statements = rows; },
+	                        nullptr, &changes);
 }
 
 namespace {
@@ -1323,7 +1333,9 @@ void PolicyStore::CatalogAddRelation(const string &vcat, const string &vname, co
 	auto columns = columns_p;
 	auto form = form_p;
 	bool existed = false;
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the object's own rows only (RelationStatements: relations, its columns, types, keys, write values)
+	vector<CatalogBackend::PolicyChange> changes {{vcat, vname}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto existing = read("SELECT \"comment\", \"alias_types\", \"enum_types\" FROM " + catalog->Tbl("relations") +
 		                     " WHERE \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(vname));
 		existed = existing->RowCount() > 0;
@@ -1355,7 +1367,8 @@ void PolicyStore::CatalogAddRelation(const string &vcat, const string &vname, co
 		statements = RelationStatements(*catalog, vcat, vname, form, phys, view_sql, rls, columns, comment, returns,
 		                                string(), kept_pk, nullable_marks, pk_carried, alias_types, enum_types, nullptr,
 		                                on_insert, on_update);
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 	NoteDefinitionLineage(vcat, vname, existed ? "ALTER" : "CREATE");
 }
 
@@ -2782,7 +2795,15 @@ void PolicyStore::CatalogSetKey(const string &vcat, const string &vname, const s
 			}
 		}
 	}
-	catalog->Write(catalog->KeyStatements(vcat, vname, kind, pk, known, marks, &masked)); // Write bumps policy_version
+	auto key_rows = catalog->KeyStatements(vcat, vname, kind, pk, known, marks, &masked);
+	// spec 220: a relation's key is its own rows (keys, object_columns); a function's is the function model's -
+	// anything
+	vector<CatalogBackend::PolicyChange> changes;
+	if (StringUtil::CIEquals(kind, "relation")) {
+		changes.push_back({vcat, vname});
+	}
+	catalog->WriteWithReads([&](const ReadFn &, vector<string> &statements) { statements = key_rows; }, nullptr,
+	                        &changes);
 }
 
 void PolicyStore::CatalogAddFunction(const string &vcat, const string &vname, const string &kind, const string &form,
@@ -2892,7 +2913,9 @@ void PolicyStore::CatalogGrant(const string &role, const string &vcat, const str
 	acl_detail::ParseCaps(caps_json, judge_caps); // validate before persisting
 	// the verdict is read on the connection that writes it (spec 027), so what it judges the predicate
 	// against is the catalog this grant commits into
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the role's grants only - its chunk, its being known, its role sets' resolutions
+	vector<CatalogBackend::PolicyChange> changes {{vcat, role, "role"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto checked = catalog->CatalogPredicateChecked(read, vcat, rls);
 		auto where = "\"role\" = " + Lit(role) + " AND \"vcat\" = " + Lit(vcat);
 		auto kept = GrantVersionsSql(read, catalog->Tbl("role_catalogs"), where,
@@ -2905,7 +2928,8 @@ void PolicyStore::CatalogGrant(const string &role, const string &vcat, const str
 		    Lit(role) + ", " + Lit(vcat) + ", " + (is_main ? "true" : "false") + ", " + Lit(caps_json) + ", " +
 		    Lit(rls) + ", " + Lit(columns) + ", " + (rls.empty() ? "NULL" : (checked ? "true" : "false")) + ", " +
 		    kept + ")");
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 	NoteGrantLineage(vcat); // spec 107: what the role sees changed
 }
 
@@ -2927,10 +2951,12 @@ void PolicyStore::CatalogRevoke(const string &role, const string &vcat) {
 	if (!held("role_catalogs") && !held("role_object_caps")) {
 		ThrowNothingToRevoke(role, "grant on catalog \"" + vcat + "\"");
 	}
-	catalog->Write({"DELETE FROM " + catalog->Tbl("role_catalogs") + " WHERE \"role\" = " + Lit(role) +
-	                    " AND \"vcat\" = " + Lit(vcat),
-	                "DELETE FROM " + catalog->Tbl("role_object_caps") + " WHERE \"role\" = " + Lit(role) +
-	                    " AND \"vcat\" = " + Lit(vcat)});
+	vector<string> rows = {"DELETE FROM " + catalog->Tbl("role_catalogs") + " WHERE \"role\" = " + Lit(role) +
+	                           " AND \"vcat\" = " + Lit(vcat),
+	                       "DELETE FROM " + catalog->Tbl("role_object_caps") + " WHERE \"role\" = " + Lit(role) +
+	                           " AND \"vcat\" = " + Lit(vcat)};
+	vector<CatalogBackend::PolicyChange> changes {{vcat, role, "role"}}; // spec 220: the role's grants only
+	catalog->WriteWithReads([&](const ReadFn &, vector<string> &statements) { statements = rows; }, nullptr, &changes);
 	NoteGrantLineage(vcat); // spec 107
 }
 
@@ -3007,18 +3033,28 @@ void PolicyStore::CatalogDropRelation(const string &vcat, const string &vname, o
 		    }
 		    // spec 154: the same tables a record's undo reads, so neither can miss one the other has
 		    auto sources = RelationRowSources(*catalog, vcat, vname);
-		    // spec 213 C: an object's own rows only - unless a grant or a reference goes with it (a grant's change
-		    // is every role chunk's: the version is anything, the full flush)
-		    bool grants_go = false;
+		    // spec 213 C: an object's own rows - and (spec 220) the roles whose grants on it go with it; a reference
+		    // going with it is anything, the full flush
+		    bool references_go = false;
+		    std::set<string> roles_go;
 		    for (auto &source : sources) {
-			    bool shared = source.grants || StringUtil::StartsWith(source.table, "reference");
-			    if (shared && !(source.grants && same_named_function) &&
-			        read("SELECT 1 FROM " + catalog->Tbl(source.table) + source.where + " LIMIT 1")->RowCount() > 0) {
-				    grants_go = true;
+			    if (source.grants && !same_named_function) {
+				    auto roles = read("SELECT DISTINCT \"role\" FROM " + catalog->Tbl(source.table) + source.where);
+				    ResultRows role_rows(*roles);
+				    for (idx_t row = 0; row < role_rows.Count(); row++) {
+					    roles_go.insert(role_rows.GetValue(0, row).ToString());
+				    }
+			    } else if (StringUtil::StartsWith(source.table, "reference") &&
+			               read("SELECT 1 FROM " + catalog->Tbl(source.table) + source.where + " LIMIT 1")->RowCount() >
+			                   0) {
+				    references_go = true;
 			    }
 		    }
-		    if (!grants_go) {
+		    if (!references_go && roles_go.size() < DECLARED_CHANGES_MAX) {
 			    changes = {{vcat, vname}};
+			    for (auto &role : roles_go) {
+				    changes.push_back({vcat, role, "role"});
+			    }
 		    }
 		    for (auto &source : sources) {
 			    if (!source.mark && !(source.grants && same_named_function)) {
@@ -3210,7 +3246,13 @@ void PolicyStore::NoteDefinitionLineageIfChanged(const string &vcat, const strin
 void PolicyStore::CatalogSetComment(const string &vcat, const string &vname, const string &kind, const string &column,
                                     const string &comment) {
 	RequireCatalog(catalog, "acl_comment");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: a relation's comment (or its column's) is its own rows; anything else's - a schema, a function, a
+	// catalog - is anything
+	vector<CatalogBackend::PolicyChange> changes;
+	if (kind == "relation") {
+		changes.push_back({vcat, vname});
+	}
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto value = comment.empty() ? string("NULL") : Lit(comment);
 		if (!column.empty()) {
 			// spec 143: clearing a comment kept beside a relation needs no source - one whose column the source
@@ -3301,7 +3343,8 @@ void PolicyStore::CatalogSetComment(const string &vcat, const string &vname, con
 			throw BinderException("acl admin: \"%s.%s\" does not exist", vcat, vname);
 		}
 		statements.push_back("UPDATE " + catalog->Tbl(table) + " SET \"comment\" = " + value + where);
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 idx_t PolicyStore::CatalogRefreshSchema(const string &vcat, const string &vname) {
@@ -3521,9 +3564,47 @@ idx_t PolicyStore::CatalogRefreshSchema(const string &vcat, const string &vname)
 	return refreshed;
 }
 
+namespace {
+
+//! spec 220: what a dropped catalog changed, read before its rows go - its relations' names, the roles holding a
+//! grant on it (CASCADE) and its own row; none (anything) when it holds a function, a schema, a schema's dropped mark
+//! or a reference (as a relation's drop: spec 213), or more names than DECLARED_CHANGES_MAX
+vector<CatalogBackend::PolicyChange> DroppedCatalogChanges(CatalogBackend &catalog, const ReadFn &read,
+                                                           const string &vcat, bool cascade) {
+	vector<CatalogBackend::PolicyChange> changes;
+	auto in = " WHERE \"vcat\" = " + Lit(vcat);
+	for (auto table : {"functions", "schemas", "schema_dropped", "references"}) {
+		if (read("SELECT 1 FROM " + catalog.Tbl(table) + in + " LIMIT 1")->RowCount() > 0) {
+			return changes;
+		}
+	}
+	auto names = read("SELECT DISTINCT \"vname\" FROM " + catalog.Tbl("relations") + in);
+	ResultRows name_rows(*names);
+	for (idx_t row = 0; row < name_rows.Count(); row++) {
+		changes.push_back({vcat, name_rows.GetValue(0, row).ToString()});
+	}
+	if (cascade) {
+		auto roles = read("SELECT DISTINCT \"role\" FROM (SELECT \"role\" FROM " + catalog.Tbl("role_catalogs") + in +
+		                  " UNION ALL SELECT \"role\" FROM " + catalog.Tbl("role_object_caps") + in +
+		                  " UNION ALL SELECT \"role\" FROM " + catalog.Tbl("role_schemas") + in + ")");
+		ResultRows role_rows(*roles);
+		for (idx_t row = 0; row < role_rows.Count(); row++) {
+			changes.push_back({vcat, role_rows.GetValue(0, row).ToString(), "role"});
+		}
+	}
+	changes.push_back({vcat, string(), "catalog"});
+	if (changes.size() > DECLARED_CHANGES_MAX) {
+		changes.clear();
+	}
+	return changes;
+}
+
+} // namespace
+
 void PolicyStore::CatalogDropCatalog(const string &vcat, bool cascade) {
 	RequireCatalog(catalog, "acl_drop_catalog");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	vector<CatalogBackend::PolicyChange> changes;
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto exists = read("SELECT 1 FROM " + catalog->Tbl("catalogs") + " WHERE \"vcat\" = " + Lit(vcat));
 		if (exists->RowCount() == 0) {
 			throw BinderException("acl admin: catalog \"%s\" does not exist", vcat);
@@ -3551,7 +3632,11 @@ void PolicyStore::CatalogDropCatalog(const string &vcat, bool cascade) {
 			}
 		}
 		statements.push_back("DELETE FROM " + catalog->Tbl("catalogs") + " WHERE \"vcat\" = " + Lit(vcat));
-	});
+		// spec 220: a catalog of tables and views only - its objects' names, the roles whose grants go with it and its
+		// own row; a function, a schema (an alias reads names nobody lists here) or too many names: anything
+		changes = DroppedCatalogChanges(*catalog, read, vcat, cascade);
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogDropSchemaAlias(const string &vcat, const string &alias_path, bool cascade) {
@@ -3936,7 +4021,9 @@ void PolicyStore::CatalogAlterRelation(const string &vcat, const string &vname, 
 	}
 	RequirePolicyFreeExpressions(*catalog, "the relation's RLS or column list", field == "rls" ? value : string(),
 	                             columns);
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the object's own rows only (RelationStatements)
+	vector<CatalogBackend::PolicyChange> changes {{vcat, vname}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto current = read("SELECT \"form\", \"phys\", \"view_sql\", \"rls\" FROM " + catalog->Tbl("relations") +
 		                    " WHERE \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(vname));
 		if (current->RowCount() == 0) {
@@ -4062,7 +4149,8 @@ void PolicyStore::CatalogAlterRelation(const string &vcat, const string &vname, 
 		statements = RelationStatements(*catalog, vcat, vname, new_form, new_phys, new_view, new_rls, new_columns,
 		                                comment, string(), origin, kept_pk, kept_marks, true, alias_types, enum_types,
 		                                nullptr, on_insert, on_update);
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 	NoteDefinitionLineage(vcat, vname, "ALTER");
 }
 
@@ -4148,12 +4236,14 @@ void PolicyStore::CatalogCommentFunctionCategory(const string &category, const s
 void PolicyStore::CatalogRevokeObject(const string &role, const string &vcat, const string &vname) {
 	RequireCatalog(catalog, "acl_revoke_object");
 	auto where = " WHERE \"role\" = " + Lit(role) + " AND \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(vname);
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	vector<CatalogBackend::PolicyChange> changes {{vcat, role, "role"}}; // spec 220: the role's grants only
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		RequireExisting(read, "SELECT 1 FROM " + catalog->Tbl("role_object_caps") + where,
 		                "grant of \"" + vcat + "." + vname + "\" to role \"" + role + "\"");
 		// the object's own grant and its columns - the catalog's (or a schema's) grant stays and decides again
 		statements.push_back("DELETE FROM " + catalog->Tbl("role_object_caps") + where);
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 	NoteGrantLineage(vcat); // spec 107
 }
 
@@ -4716,7 +4806,9 @@ void PolicyStore::CatalogSetObjectCaps(const string &role, const string &vcat, c
 	}
 	RequirePolicyFreeExpressions(*catalog, "the grant's RLS or MASK", rls, ReadMasks(mask_text));
 	CatalogCheckObjectCaps(vcat, vname, caps_json, judge_caps);
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the role's grants only - its object grant (and, ensured, its catalog grant)
+	vector<CatalogBackend::PolicyChange> changes {{vcat, role, "role"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		if (ensure_grant) {
 			statements.push_back(EnsureGrantSql(role, vcat, false));
 		}
@@ -4731,7 +4823,8 @@ void PolicyStore::CatalogSetObjectCaps(const string &role, const string &vcat, c
 		                     Lit(rls) + ", " + Lit(plan.listed) + ", " +
 		                     (rls.empty() ? "NULL" : (plan.checked ? "true" : "false")) + ", " + kept + ", " +
 		                     (plan.masks.empty() ? string("NULL") : Lit(plan.masks)) + ")");
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 	NoteGrantLineage(vcat, vname); // spec 107
 }
 
@@ -4915,7 +5008,9 @@ string PolicyStore::EnsureGrantSql(const string &role, const string &vcat, bool 
 }
 
 void PolicyStore::CatalogEnsureGrant(const string &role, const string &vcat, bool is_main) {
-	catalog->Write({EnsureGrantSql(role, vcat, is_main)});
+	vector<string> rows = {EnsureGrantSql(role, vcat, is_main)};
+	vector<CatalogBackend::PolicyChange> changes {{vcat, role, "role"}}; // spec 220: the role's grants only
+	catalog->WriteWithReads([&](const ReadFn &, vector<string> &statements) { statements = rows; }, nullptr, &changes);
 }
 
 } // namespace acl

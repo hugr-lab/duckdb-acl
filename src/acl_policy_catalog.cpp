@@ -490,6 +490,15 @@ void CatalogBackend::EnsureFresh() {
 		if (targeted && version == adopted) {
 			bool objects = false;
 			for (auto &change : changes) {
+				if (change.kind == "role") {
+					// spec 220: a role's grants - every key they shape carries the role's generation
+					role_generations[change.vname]++;
+					continue;
+				}
+				if (change.kind == "catalog") {
+					objects = true; // spec 220: a catalog's own row - the names index and the listings
+					continue;
+				}
 				if (!change.vname.empty()) {
 					// an object's name, or a source's table: acl's own entries for the name go ("not found" too)
 					name_generations[NameLeaf(change.vname)]++;
@@ -512,6 +521,7 @@ void CatalogBackend::EnsureFresh() {
 			version = current;
 			cache_epoch = NewCacheEpoch(); // spec 189: the old version's entries are never read again
 			name_generations.clear();      // spec 213: the new epoch's keys start over
+			role_generations.clear();      // spec 220: the same
 			function_model.reset();
 			identity_model.reset();
 			fn_grants.clear();
@@ -646,8 +656,13 @@ bool CatalogBackend::ReadChanges(int64_t from, int64_t to, vector<PolicyChange> 
 		auto written = rows.GetValue(0, row).GetValue<int64_t>();
 		versions.insert(written);
 		auto kind_text = kind.IsNull() ? string() : kind.ToString();
-		if ((kind_text != "object" && kind_text != "source") || vcat.IsNull() || name.IsNull()) {
-			targetable = false; // a row of anything else: the full flush - the sources' rows still run (spec 214)
+		// spec 220: a role's grants (`name` the role, `vcat` the catalog they are on) and a catalog's own row (`vcat`)
+		// are targetable too; a row of anything else is the full flush - the sources' rows still run (spec 214)
+		bool known = kind_text == "object" || kind_text == "source" || kind_text == "role" || kind_text == "catalog";
+		if (!known || vcat.IsNull() || name.IsNull() || (kind_text == "role" && name.ToString().empty()) ||
+		    (kind_text == "catalog" && vcat.ToString().empty()) ||
+		    (kind_text == "object" && (vcat.ToString().empty() || name.ToString().empty()))) {
+			targetable = false;
 			continue;
 		}
 		PolicyChange change;
@@ -834,13 +849,31 @@ string CatalogBackend::CacheKey(const string &key, uint64_t &epoch) {
 string CatalogBackend::RoleSig(const Principal &principal) {
 	auto roles = principal.roles;
 	std::sort(roles.begin(), roles.end());
+	return RoleSetSig(roles);
+}
+
+string CatalogBackend::RoleSetSig(const vector<string> &sorted_roles) {
 	// spec 147 review: each role length-prefixed - joined by a separator, the role `a,b` and the role set {a, b}
-	// were one key, and the caches keyed by it answered one principal with the other's policy
+	// were one key, and the caches keyed by it answered one principal with the other's policy. Spec 220: each with its
+	// generation, so a version that changed one role's grants is read again by every role set holding it - and only
+	// by those
+	lock_guard<mutex> guard(lock);
 	string sig;
-	for (auto &role : roles) {
-		sig += std::to_string(role.size()) + ":" + role + ";";
+	for (auto &role : sorted_roles) {
+		sig += std::to_string(role.size()) + ":" + role;
+		auto found = role_generations.find(role);
+		if (found != role_generations.end()) {
+			sig += "@" + std::to_string(found->second);
+		}
+		sig += ";";
 	}
 	return sig;
+}
+
+uint64_t CatalogBackend::RoleGeneration(const string &role) {
+	lock_guard<mutex> guard(lock);
+	auto found = role_generations.find(role);
+	return found == role_generations.end() ? 0 : found->second;
 }
 
 bool CatalogBackend::HasSlot(const char *slot) {
@@ -2971,8 +3004,13 @@ void CatalogBackend::KnownRoles(const vector<string> &values, case_insensitive_s
 	// an entry of the object cache each (`acl_known_role`, exact: roles compare exactly)
 	vector<string> missing;
 	uint64_t read_at = 0; // an answer computed across a version change is not kept (Keep checks the epoch)
+	// spec 220: a role is known by its grants too (role_catalogs) - its key carries its generation, taken before the
+	// read, so an answer read before a change to the role's grants is never kept under the generation that followed
+	std::unordered_map<string, string> keys;
 	for (auto &value : values) {
-		if (auto kept = Kept<bool>("acl_known_role", CacheKey(value, read_at))) {
+		auto key = CacheKey(value + "\x1f" + std::to_string(RoleGeneration(value)), read_at);
+		keys[value] = key;
+		if (auto kept = Kept<bool>("acl_known_role", key)) {
 			if (*kept) {
 				known_roles.insert(value);
 			}
@@ -3002,7 +3040,8 @@ void CatalogBackend::KnownRoles(const vector<string> &values, case_insensitive_s
 	for (auto &value : missing) {
 		bool known = function_mode ? found_by_driver.count(value) > 0 : found.count(value) > 0;
 		uint64_t epoch;
-		auto key = CacheKey(value, epoch);
+		CacheKey(string(), epoch);
+		auto &key = keys[value];
 		if (epoch == read_at) {
 			Keep("acl_known_role", key, epoch, make_shared_ptr<const bool>(known), TextBytes(key) + 64);
 		}

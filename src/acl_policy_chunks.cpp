@@ -320,8 +320,18 @@ vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<stri
 		}
 		return out;
 	}
-	auto key_of = [&](const string &role) {
-		return std::to_string(scope.epoch) + "\x1f" + "role\x1f" + role;
+	// spec 220: a role's chunk carries the role's generation - a version that changed its grants drops it. Each key is
+	// taken once, before anything is read: a chunk read at the scope's version must never be kept under a generation
+	// a change adopted since gave the name (it would answer the old grants as the new ones)
+	std::unordered_map<string, string> keys;
+	auto key_of = [&](const string &role) -> const string & {
+		auto found = keys.find(role);
+		if (found == keys.end()) {
+			found = keys.emplace(role, std::to_string(scope.epoch) + "\x1f" + "role\x1f" + role + "\x1f" +
+			                               std::to_string(RoleGeneration(role)))
+			            .first;
+		}
+		return found->second;
 	};
 	std::unordered_map<string, shared_ptr<RoleChunk>> missing;
 	vector<string> wanted;
@@ -522,10 +532,20 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 		}
 		return out;
 	}
-	// spec 213 C: an object's chunk carries its name's generation - a change the log proves is this name's drops it
-	auto key_of = [&](const string &vcat, const string &vname) {
-		return std::to_string(scope.epoch) + "\x1f" + std::to_string(NameGeneration(vname)) + "\x1f" + "object\x1f" +
-		       ChunkKey(vcat, vname);
+	// spec 213 C: an object's chunk carries its name's generation - a change the log proves is this name's drops it.
+	// Spec 220: each key taken once, before anything is read - a chunk read at the scope's version is never kept under
+	// a generation a change adopted meanwhile gave the name
+	std::unordered_map<string, string> chunk_keys;
+	auto key_of = [&](const string &vcat, const string &vname) -> const string & {
+		auto object = ChunkKey(vcat, vname);
+		auto found = chunk_keys.find(object);
+		if (found == chunk_keys.end()) {
+			found = chunk_keys
+			            .emplace(object, std::to_string(scope.epoch) + "\x1f" + std::to_string(NameGeneration(vname)) +
+			                                 "\x1f" + "object\x1f" + object)
+			            .first;
+		}
+		return found->second;
 	};
 	std::set<string> missing;
 	vector<std::pair<string, string>> wanted;
@@ -1311,10 +1331,9 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::ListingObjectRows(const 
 	auto roles = SortedRoles(principal_roles);
 	// kept per version (the epoch and the objects' generation - spec 213 C), role set, scope and kind; each part
 	// length-prefixed, as RoleSig writes roles
-	auto key =
-	    std::to_string(scope.epoch) + "\x1f" + std::to_string(ObjectsGeneration()) + "\x1f" + (functions ? "f" : "r");
-	const vector<string> &sorted_roles = roles;
-	for (auto list : {&sorted_roles, &listing.catalogs, &listing.schemas, &listing.tables}) {
+	auto key = std::to_string(scope.epoch) + "\x1f" + std::to_string(ObjectsGeneration()) + "\x1f" +
+	           (functions ? "f" : "r") + "\x1f" + RoleSetSig(roles); // spec 220: each role with its generation
+	for (auto list : {&listing.catalogs, &listing.schemas, &listing.tables}) {
 		key += "\x1f";
 		for (auto &item : *list) {
 			key += std::to_string(item.size()) + ":" + item + ";";

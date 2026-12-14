@@ -111,15 +111,15 @@ SELECT role_loads() = getvariable('loads');
 ----
 true
 
-# --- a grant: no row - every cache goes, as before ------------------------------------------------------------------
+# --- a grant: the role's row (spec 220) - the role's chunk is read again --------------------------------------------
 
 statement ok
 ACL ADMIN GRANT CATALOG c TO ROLE etl WITH (select, insert) MAIN;
 
-query I
-SELECT count(*) FROM store.acl.policy_changes WHERE version = stored_version();
+query TTT
+SELECT kind, vcat, name FROM store.acl.policy_changes WHERE version = stored_version();
 ----
-0
+role	c	etl
 
 query I
 ACL ROLE "etl" SELECT id FROM c.orders;
