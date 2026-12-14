@@ -73,7 +73,9 @@ itself — the deadline belongs to the orchestrator.
 session of the client's own (`Principal::session_connection`, set by `ACL SESSION` alone): a per-statement prefix runs
 on a connection the gateway shares, where a setting would leak to the next principal. The Flight door's
 `SetSessionOptions`/`GetSessionOptions` apply the same list on the session's connection. The build carries `icu` for the
-tests.
+tests. `operator_memory_limit` is never on the list (the owner, 2026-12-13): the budget is a session script's or the
+operator's - `SET` / `RESET` / `PRAGMA` of it refused under a principal (`acl_client_settings.test`,
+`test_acl_session.cpp`).
 
 **Spec 085 - resource groups**: `CREATE RESOURCE GROUP g (window_start|window_max|batch_bytes|
 max_result_rows|queue_priority|max_sessions …)` / `GRANT RESOURCE GROUP g TO ROLE r` (unrestricted manage; schema v15

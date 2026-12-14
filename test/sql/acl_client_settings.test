@@ -47,6 +47,28 @@ ACL ROLE "r" SET threads = 1;
 ----
 <REGEX>:.*SET "threads" is not permitted under ACL.*
 
+# the memory budget is the node's (the owner, 2026-12-13): a session script or the operator sets
+# operator_memory_limit, never a principal - not to raise it, not to lower it, not to reset what a script set
+statement error
+ACL ROLE "r" SET operator_memory_limit = '1GB';
+----
+<REGEX>:.*SET "operator_memory_limit" is not permitted under ACL.*
+
+statement error
+ACL ROLE "r" SET SESSION operator_memory_limit = '16MB';
+----
+<REGEX>:.*SET "operator_memory_limit" is not permitted under ACL.*
+
+statement error
+ACL ROLE "r" RESET operator_memory_limit;
+----
+<REGEX>:.*is not permitted under ACL.*
+
+statement error
+ACL ROLE "r" PRAGMA operator_memory_limit = '1GB';
+----
+<REGEX>:.*not permitted under ACL.*
+
 statement error
 ACL ROLE "r" SET VARIABLE x = 1;
 ----

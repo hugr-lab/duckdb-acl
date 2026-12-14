@@ -263,6 +263,15 @@ int main(int argc, char *argv[]) {
 		auto other = con.Query(prefix + "SET threads = 1");
 		Check(other->HasError() && other->GetError().find("not permitted under ACL") != std::string::npos,
 		      "a setting outside the list is refused on a session too");
+		// the memory budget is the node's (the owner, 2026-12-13): a session script or the operator sets it, never
+		// the principal - its own session neither raises it, lowers it, nor resets what a script set
+		for (auto memory : {"SET operator_memory_limit = '64GB'", "SET SESSION operator_memory_limit = '1MB'",
+		                    "RESET operator_memory_limit", "PRAGMA operator_memory_limit = '64GB'"}) {
+			auto refused = con.Query(prefix + memory);
+			Check(refused->HasError() && refused->GetError().find("not permitted under ACL") != std::string::npos,
+			      std::string("the session may not set its memory budget: ") + memory +
+			          (refused->HasError() ? " - " + refused->GetError() : " - admitted"));
+		}
 		auto global = con.Query(prefix + "SET GLOBAL TimeZone = 'Asia/Tokyo'");
 		Check(global->HasError() && global->GetError().find("SET GLOBAL") != std::string::npos,
 		      "GLOBAL is refused on a session too");

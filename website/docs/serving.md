@@ -751,6 +751,10 @@ failed:
   runs on a connection the gateway shares, where a setting would leak to the next principal`;
 - the value is a constant: `SET "<name>" takes a constant value under ACL`.
 
+A setting that bounds what a statement may cost is never on the list: `operator_memory_limit` - the session's memory
+budget - is the node's, set by a session script (management-sql.md, Session scripts) or the operator, and a principal
+may neither raise it, lower it, nor `RESET` what a script set.
+
 The gateway path may never set one: a gateway shares connections between principals, and a
 per-statement `SET` is exactly how one principal's time zone becomes the next principal's wrong
 answer. A gateway that wants per-client settings gives its clients sessions.

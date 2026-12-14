@@ -1173,6 +1173,10 @@ session's first statement. It runs **as the node**: unprefixed, outside the ACL,
 put the session's variables in place, a local setting (`SET TimeZone`), or anything else the node itself may do on a
 connection.
 
+A session's memory budget is set here: `SET operator_memory_limit = '2GB'` in a group's or a role's script bounds what
+each statement of its sessions may hold. The principal cannot change it - `SET`, `RESET` and `PRAGMA
+operator_memory_limit` are refused under ACL, to raise it as much as to lower it (serving.md, Client-local settings).
+
 - **The SQL is one literal**, stored and run exactly as written. acl does not read or check it. It may hold several
   statements (`'SET VARIABLE a = 1; SET VARIABLE b = 2'`); a quote inside is doubled.
 - **Three levels**, all stored in the policy:
