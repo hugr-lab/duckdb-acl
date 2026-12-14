@@ -111,15 +111,15 @@ SELECT role_loads() = getvariable('loads');
 ----
 true
 
-# --- a grant: no row - every cache goes, as before ------------------------------------------------------------------
+# --- a grant: the role's row (spec 220) - the role's chunk is read again --------------------------------------------
 
 statement ok
 ACL ADMIN GRANT CATALOG c TO ROLE etl WITH (select, insert) MAIN;
 
-query I
-SELECT count(*) FROM store.acl.policy_changes WHERE version = stored_version();
+query TTT
+SELECT kind, vcat, name FROM store.acl.policy_changes WHERE version = stored_version();
 ----
-0
+role	c	etl
 
 query I
 ACL ROLE "etl" SELECT id FROM c.orders;
@@ -340,11 +340,12 @@ ACL ADMIN CREATE ROLE ops;
 statement ok
 ACL ADMIN GRANT ADMIN passthrough TO ROLE ops;
 
-# a management call answers (ok, message): the message is the count
+# a management call answers (ok, message): the message is the count - the role's creation and its bundle wrote one
+# row each (spec 220)
 query TT
 ACL ROLE "ops" SELECT platform.prune_policy_changes(0);
 ----
-true	1
+true	3
 
 statement error
 ACL ROLE "etl" SELECT platform.prune_policy_changes(0);

@@ -243,3 +243,26 @@ again in a new transaction, `WRITE_ATTEMPTS` 8, `WritePause` 10-400 ms jittered.
 `acl.policy.write_retries{version}`. Test stand-in `acl_debug_policy_write_conflicts` (GLOBAL, 0). Tests
 `acl_policy_write_conflicts.test`, integration `acl_catalog_postgres.test` (spec 219's section: a `DO` block holds the
 row while this node writes, `concurrentforeach`).
+
+**Spec 220 — a management write says what it touched**: `PolicyChange` kinds `object` (c, n), `role` (c or '', r),
+`catalog` (c, '' - anything in c), `function` (c, f or ''), `function_grants` ('', r or '' - the function model),
+`source` (spec 214). Declared by: `CatalogCreate` (catalog), the relation writers / key / comment /
+`CatalogRefreshSchema` for a name (object; ANALYZE + the roles it re-judged, a catalog-wide refresh: catalog),
+`CatalogDropRelation` (object + roles whose grants go), `CatalogDropCatalog` (`DroppedCatalogChanges`: catalog, function
+when it holds one, roles), catalog / object / schema grants and revokes (role; `CatalogRematerializeSchemaCaps`: the
+roles it moves, none = no write), schema writers (catalog; a drop + roles, function), role writers -
+`CatalogDefineRole`, `CatalogCommentRole`, `WriteForRole` (GRANT / REVOKE ADMIN), `CatalogWritePlatformGrant`,
+`CatalogSessionScript` (role or grant), `CatalogBindResourceGroup`, `CatalogDropRole` (role; a mapping names it: none) -
+virtual function writers (function; a drop + roles), `CatalogWriteFunctionGrant` (function_grants r or ''), category
+writers (function_grants ''). A reference going, past `DECLARED_CHANGES_MAX`, or any other writer: none (the full
+flush). `EnsureFresh`: object → `catalog_name_generations[(c, leaf)]` + objects; catalog → `catalog_generations[c]` +
+objects; role → `role_generations[r]`; function → `functions_generation` + objects; function_grants →
+`function_model.reset()` + r's generation or the functions'; source → `name_generations[leaf]` (all cleared with the
+epoch). Keys: `RoleGeneration` / `RoleSetSig` (RoleSig `len:role@gen;`) in role chunks, `acl_known_role`,
+`acl_role_claims`, `acl_session_scripts` and every role set's (`acl_objects`, `acl_functions`, `acl_rights`,
+`acl_callable`, `acl_description`, `acl_listing_objects`); `FunctionsGeneration` in `acl_functions`, `acl_callable`,
+`acl_function_chunk`; `NameGeneration(vcat, vname)` (object chunk, `acl_description`) and `NameGeneration(catalogs,
+vname)` over `ReadingCatalogs(principal, sig, vname)` (`acl_objects`: the catalogs the role set holds any grant on, kept
+per RoleSig in `held_catalogs` ≤ 4096, plus the first part; not kept past the adopted version). Chunk, known-role and
+claims keys are taken once, before the read. Tests `acl_policy_changes_targeted.test`, `acl_policy_changes.test`,
+`acl_role_union_audit.test`, `acl_source_cache_reset.test`, `test_acl_view_as.cpp`.

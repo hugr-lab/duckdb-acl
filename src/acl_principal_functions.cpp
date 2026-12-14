@@ -141,7 +141,9 @@ CallableFunctions(PolicyStore &store, acl_detail::CatalogBackend *catalog, const
 	}
 	catalog->EnsureFresh();
 	uint64_t read_at;
-	auto cache_key = catalog->CacheKey(catalog->RoleSig(principal), read_at);
+	// spec 220: the role set's roles and the functions' generation (a virtual function, the function model)
+	auto cache_key = catalog->CacheKey(
+	    catalog->RoleSig(principal) + "\x1f" + std::to_string(catalog->FunctionsGeneration()), read_at);
 	// spec 203: from the node's duckdb_functions() - an extension loaded adds some: built again past the TTL.
 	// spec 205 step 4e: one build of a role set's at a time; a listing asked meanwhile takes what it kept
 	auto callable = catalog->KeptOnce<Callable>("acl_callable", cache_key, catalog->CacheTtlMs(), [&]() {

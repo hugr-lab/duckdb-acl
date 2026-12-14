@@ -381,6 +381,18 @@ Nodes are identical and share nothing but the catalog:
   (`policy` event `write_failed`, its stage and the error's class). A long write - probes before it is written -
   holds the others meanwhile.
 
+### What a write makes the other nodes drop
+
+A node drops only what a version changed when the version's change log says so (specs 213, 220): a principal's DDL
+record names its object; a management write names the catalog, the objects, the roles or the functions it touched - a
+table's or view's create, alter, key, comment, ANALYZE and drop; a catalog's create and drop; a schema's (anything in
+its catalog); catalog, schema and object grants and their revokes; a role's creation, claims, comment, bundles, point
+grants, scripts, group bindings and drop; a virtual function's writes; function grants and categories. A role's change
+is read again only by the role sets holding that role, an object's only where its name can answer. What still clears
+every node's caches: mappings, issuers and clients, native users, a resource group's own rows and script, catalog
+comments, references. Raw SQL into the policy tables must bump `policy_version` itself (a version with no change row:
+every cache).
+
 ### The change log's size
 
 `policy_changes` (spec 213) holds what each version changed. A node reads it only for the versions it has not

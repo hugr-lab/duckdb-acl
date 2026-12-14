@@ -1328,18 +1328,6 @@ vector<vector<Value>> PolicyStore::ListingAliases(const vector<string> &roles, c
 
 namespace {
 
-//! What a listing shows depends on the roles alone (the claims narrow rows, never columns). Each role
-//! length-prefixed (as RoleSig): joined by a separator, the role `a<US>b` and the role set {a, b} were one key
-string RoleSetKey(const Principal &principal) {
-	auto roles = principal.roles;
-	std::sort(roles.begin(), roles.end());
-	string key;
-	for (auto &role : roles) {
-		key += std::to_string(role.size()) + ":" + role + ";";
-	}
-	return key;
-}
-
 //! The principal without its session: a session's temps and the platform's share are no virtual object's, so a
 //! description kept per role set holds for every session of it
 Principal Listed(const Principal &principal) {
@@ -1359,9 +1347,10 @@ shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(con
 	}
 	uint64_t read_at; // spec 189: the key carries the policy version's epoch
 	// spec 213 C: the table's name generation - a change the log proves is this name's describes it again
-	auto key = catalog->CacheKey(RoleSetKey(principal) + "\x1e" + StringUtil::Lower(catalog_name) + "\x1e" +
+	// spec 220: the role set as RoleSig writes it - each role with its generation
+	auto key = catalog->CacheKey(catalog->RoleSig(principal) + "\x1e" + StringUtil::Lower(catalog_name) + "\x1e" +
 	                                 StringUtil::Lower(schema) + "\x1e" + StringUtil::Lower(table) + "\x1e" +
-	                                 std::to_string(catalog->NameGeneration(NamePath::QuotePart(table))),
+	                                 std::to_string(catalog->NameGeneration(catalog_name, NamePath::QuotePart(table))),
 	                             read_at);
 	// spec 203: the source's comments and tags - built again past acl_policy_cache_ttl (it was a fixed ten minutes)
 	auto kept = catalog->Kept<CachedDescription>("acl_description", key, catalog->CacheTtlMs());
