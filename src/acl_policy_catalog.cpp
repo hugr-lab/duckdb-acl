@@ -2809,8 +2809,13 @@ void CatalogBackend::LoadRoleClaims(Principal &principal) {
 	std::map<string, shared_ptr<const Claims>> kept;
 	vector<string> missing;
 	uint64_t epoch = 0;
+	// spec 220: a role's claims carry its generation (CREATE ROLE, SET CLAIMS are the role's change), taken before the
+	// read - an answer read before a change is never kept under the generation that followed
+	std::map<string, string> keys;
 	for (auto &role : principal.roles) {
-		if (auto entry = Kept<Claims>("acl_role_claims", CacheKey(role, epoch))) {
+		auto &key = keys[role];
+		key = CacheKey(role + "\x1f" + std::to_string(RoleGeneration(role)), epoch);
+		if (auto entry = Kept<Claims>("acl_role_claims", key)) {
 			kept[role] = entry;
 		} else {
 			missing.push_back(role);
@@ -2852,9 +2857,10 @@ void CatalogBackend::LoadRoleClaims(Principal &principal) {
 			}
 			auto value = make_shared_ptr<const Claims>(std::move(entry.second));
 			uint64_t read_at;
-			auto key = CacheKey(entry.first, read_at);
-			if (read_at == epoch) {
-				Keep("acl_role_claims", key, read_at, value, bytes);
+			CacheKey(string(), read_at);
+			auto key = keys.find(entry.first);
+			if (read_at == epoch && key != keys.end()) {
+				Keep("acl_role_claims", key->second, read_at, value, bytes);
 			}
 			kept[entry.first] = std::move(value);
 		}
@@ -3657,10 +3663,8 @@ vector<SessionScript> CatalogBackend::SessionScripts(const vector<string> &roles
 	auto sorted = roles;
 	std::sort(sorted.begin(), sorted.end()); // roles compare exactly: name order is byte order
 	sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-	string key;
-	for (auto &role : sorted) {
-		key += std::to_string(role.size()) + ":" + role + ";";
-	}
+	// spec 220: each role with its generation - a role's script, or its grant's, is the role's change
+	string key = RoleSetSig(sorted);
 	key += "\x1f" + group +
 	       (call ? "\x1f"
 	               "call"

@@ -191,8 +191,8 @@ void Auditor(DuckDB &db, std::atomic<bool> &stop, Report &report) {
 	con.Query("SELECT acl_session_close('" + handle + "')");
 }
 
-//! The policy moves while everybody works: every write bumps policy_version and clears every cache,
-//! so resolution is re-queried under load; the sweep walks the session map while sessions are used.
+//! The policy moves while everybody works: every write bumps policy_version and changes c.orders (spec 220: its
+//! entries go), so its resolution is re-queried under load; the sweep walks the session map while sessions are used.
 void Churn(DuckDB &db, std::atomic<bool> &stop, Report &report) {
 	Connection con(db);
 	int tick = 0;

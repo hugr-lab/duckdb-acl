@@ -201,7 +201,9 @@ int main(int argc, char *argv[]) {
 		// point grant written the same way, which is offered (the control: the rows are read)
 		Exec(con, "INSERT INTO store.acl.platform_grants (\"role\", \"object\", \"kind\", \"allowed\") "
 		          "VALUES ('cadm', 'view_as', 'function', true), ('cadm', 'create_role', 'function', true)");
-		Exec(con, "ACL ADMIN CREATE ROLE bump_policy_version");
+		// raw rows bump the version themselves (a version with no change row: every node reads everything again)
+		Exec(con, "UPDATE store.acl.meta SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR) WHERE "
+		          "\"key\" = 'policy_version'");
 		auto offered = Rows(con, "ACL SESSION '" + catalog_admin +
 		                             "' SELECT list_contains(my_functions, 'view_as') || ',' || "
 		                             "list_contains(my_functions, 'create_role') FROM platform.console_info()");

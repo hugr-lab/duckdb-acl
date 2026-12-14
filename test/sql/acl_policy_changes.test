@@ -340,11 +340,12 @@ ACL ADMIN CREATE ROLE ops;
 statement ok
 ACL ADMIN GRANT ADMIN passthrough TO ROLE ops;
 
-# a management call answers (ok, message): the message is the count
+# a management call answers (ok, message): the message is the count - the role's creation and its bundle wrote one
+# row each (spec 220)
 query TT
 ACL ROLE "ops" SELECT platform.prune_policy_changes(0);
 ----
-true	1
+true	3
 
 statement error
 ACL ROLE "etl" SELECT platform.prune_policy_changes(0);

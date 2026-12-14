@@ -1232,6 +1232,8 @@ struct PolicyStore {
 	void CatalogRequireScriptOwner(const string &group, const string &role, const char *fn);
 	void CatalogAlterGrant(const string &role, const string &vcat, const string &field, const string &value);
 	void CatalogGrantAdmin(const string &role, const string &scope);
+	//! spec 220: rows of one role's, written as that role's change (`role` empty: anything)
+	void WriteForRole(const string &role, const vector<string> &rows);
 	void CatalogRevokeAdmin(const string &role, const string &scope);
 	//! spec 117: platform_grants - one row (role, object, kind) upserted, or removed
 	void CatalogWritePlatformGrant(const string &role, const string &kind, const string &object, bool allowed,

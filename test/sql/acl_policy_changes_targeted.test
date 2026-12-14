@@ -56,14 +56,14 @@ object	c	orders
 statement ok
 ACL ADMIN CREATE VIRTUAL TABLE c.audit AS phys.main.orders;
 
-# roles: their creation is the full flush (a role's existence, its claims) - no row
+# a role's creation: the role's own row - whether it is known, its claims
 statement ok
 ACL ADMIN CREATE ROLE r1;
 
-query I
-SELECT count(*) FROM last_changes();
+query TTT
+SELECT * FROM last_changes();
 ----
-0
+role	(empty)	r1
 
 statement ok
 ACL ADMIN CREATE ROLE r2;
@@ -535,3 +535,156 @@ query T
 ACL ROLE "reader" SELECT tenant FROM g.views.over;
 ----
 acme
+
+# --- roles: their own rows are the role's change ---------------------------------------------------------------------
+
+statement ok
+ACL ROLE "r1" SELECT count(*) FROM c.orders;
+
+statement ok
+SET VARIABLE loads = role_loads();
+
+# a role's creation reads nothing again of anybody's
+statement ok
+ACL ADMIN CREATE ROLE r9 CLAIMS (tenant = 'acme');
+
+query TTT
+SELECT * FROM last_changes();
+----
+role	(empty)	r9
+
+statement ok
+ACL ROLE "r1" SELECT count(*) FROM c.orders;
+
+query I
+SELECT role_loads() - getvariable('loads');
+----
+0
+
+# its claims: read at once, and again when they change
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.mine AS phys.main.orders;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r9 WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.mine TO ROLE r9 RLS (tenant = acl_claim('tenant'));
+
+query T
+ACL ROLE "r9" SELECT tenant FROM c.mine;
+----
+acme
+
+statement ok
+ACL ADMIN ALTER ROLE r9 SET CLAIMS (tenant = 'globex');
+
+query TTT
+SELECT * FROM last_changes();
+----
+role	(empty)	r9
+
+query T
+ACL ROLE "r9" SELECT tenant FROM c.mine;
+----
+globex
+
+statement ok
+ACL ADMIN ALTER ROLE r9 SET COMMENT 'a reader';
+
+query TTT
+SELECT * FROM last_changes();
+----
+role	(empty)	r9
+
+# a bundle: the role's rights, at once
+statement error
+ACL ROLE "r9" SELECT count(*) FROM platform.roles;
+----
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE r9;
+
+query TTT
+SELECT * FROM last_changes();
+----
+role	(empty)	r9
+
+query I
+ACL ROLE "r9" SELECT count(*) > 0 FROM platform.roles;
+----
+true
+
+statement ok
+ACL ADMIN REVOKE ADMIN policy FROM ROLE r9;
+
+statement error
+ACL ROLE "r9" SELECT count(*) FROM platform.roles;
+----
+
+# a role's script: the role's; a resource group's own: anything
+statement ok
+ACL ADMIN ALTER ROLE r9 SET SESSION SCRIPT 'SET VARIABLE r9 = 1';
+
+query TTT
+SELECT * FROM last_changes();
+----
+role	(empty)	r9
+
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP rg9;
+
+statement ok
+ACL ADMIN GRANT RESOURCE GROUP rg9 TO ROLE r9;
+
+query TTT
+SELECT * FROM last_changes();
+----
+role	rg9	r9
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP rg9 FOR ROLE r9 SET SESSION SCRIPT 'SET VARIABLE r9g = 1';
+
+query TTT
+SELECT * FROM last_changes();
+----
+role	rg9	r9
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP rg9 SET SESSION SCRIPT 'SET VARIABLE g9 = 1';
+
+query I
+SELECT count(*) FROM last_changes();
+----
+0
+
+# its drop: the role's - unknown at once
+statement ok
+ACL ADMIN DROP RESOURCE GROUP rg9;
+
+statement ok
+ACL ADMIN DROP ROLE r9;
+
+query TTT
+SELECT * FROM last_changes();
+----
+role	(empty)	r9
+
+statement error
+ACL ROLE "r9" SELECT count(*) FROM c.mine;
+----
+
+# a role a mapping names: its drop is the identity model's - anything
+statement ok
+ACL ADMIN CREATE ROLE r10;
+
+statement ok
+INSERT INTO store.acl.role_mappings VALUES ('client', 'some', 'claim', 'x', 'r10');
+
+statement ok
+ACL ADMIN DROP ROLE r10;
+
+query I
+SELECT count(*) FROM last_changes();
+----
+0

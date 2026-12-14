@@ -3709,10 +3709,18 @@ void PolicyStore::CatalogDropFunction(const string &vcat, const string &vname, c
 
 void PolicyStore::CatalogDropRole(const string &role) {
 	RequireCatalog(catalog, "acl_drop_role");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: everything of the role's goes with it - its grants, bundles, claims, group bindings: the role's; a
+	// mapping to it is the identity model's (every node's) - anything
+	vector<CatalogBackend::PolicyChange> changes;
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto exists = read("SELECT 1 FROM " + catalog->Tbl("roles") + " WHERE \"role\" = " + Lit(role));
 		if (exists->RowCount() == 0) {
 			throw BinderException("acl admin: role \"%s\" does not exist", role);
+		}
+		auto mapped =
+		    read("SELECT 1 FROM " + catalog->Tbl("role_mappings") + " WHERE \"role\" = " + Lit(role) + " LIMIT 1");
+		if (mapped->RowCount() == 0) {
+			changes.push_back({string(), role, "role"});
 		}
 		// everything that points at a role goes with it - nothing may dangle
 		for (auto table : {"role_claims", "role_catalogs", "role_object_caps", "role_schemas", "admins",
@@ -3720,12 +3728,15 @@ void PolicyStore::CatalogDropRole(const string &role) {
 			statements.push_back("DELETE FROM " + catalog->Tbl(table) + " WHERE \"role\" = " + Lit(role));
 		}
 		statements.push_back("DELETE FROM " + catalog->Tbl("roles") + " WHERE \"role\" = " + Lit(role));
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogDefineRole(const string &role, const case_insensitive_map_t<string> &claims) {
 	RequireCatalog(catalog, "acl_define_role");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the role's own rows (roles, role_claims) - whether it is known, its claims; nobody else's
+	vector<CatalogBackend::PolicyChange> changes {{string(), role, "role"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		// spec 120: a re-define (ALTER ROLE … SET CLAIMS) keeps the role's comment
 		// spec 181 / 212: and its session and user context scripts
 		auto was = read("SELECT \"comment\", \"session_script\", \"session_on_error\", \"call_script\", "
@@ -3754,7 +3765,8 @@ void PolicyStore::CatalogDefineRole(const string &role, const case_insensitive_m
 			statements.push_back("INSERT INTO " + catalog->Tbl("role_claims") + " VALUES (" + Lit(role) + ", " +
 			                     Lit(claim.first) + ", " + Lit(claim.second) + ")");
 		}
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 // spec 072: the function categories' writers. A key is stored lowercased throughout - function,
@@ -3932,7 +3944,9 @@ void PolicyStore::CatalogDropResourceGroup(const string &name, bool if_exists) {
 
 void PolicyStore::CatalogBindResourceGroup(const string &role, const string &group, bool remove) {
 	RequireCatalog(catalog, remove ? "acl_revoke_resource_group" : "acl_grant_resource_group");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the role's binding to a group - its role sets' scripts (placement reads the store at every open)
+	vector<CatalogBackend::PolicyChange> changes {{group, role, "role"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		if (!remove) {
 			auto group_exists =
 			    read("SELECT 1 FROM " + catalog->Tbl("resource_groups") + " WHERE \"group\" = " + Lit(group));
@@ -3957,7 +3971,8 @@ void PolicyStore::CatalogBindResourceGroup(const string &role, const string &gro
 			statements.push_back("INSERT INTO " + catalog->Tbl("role_resource_groups") +
 			                     " (\"role\", \"group\") VALUES (" + Lit(role) + ", " + Lit(group) + ")");
 		}
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogWriteFunctionGrant(const string &role, const string &category,
@@ -4214,12 +4229,14 @@ void RequireExisting(const ReadFn &read, const string &sql, const string &what) 
 
 void PolicyStore::CatalogCommentRole(const string &role, const string &comment) {
 	RequireCatalog(catalog, "acl_comment_role");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	vector<CatalogBackend::PolicyChange> changes {{string(), role, "role"}}; // spec 220: the role's row only
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		RequireExisting(read, "SELECT 1 FROM " + catalog->Tbl("roles") + " WHERE \"role\" = " + Lit(role),
 		                "role \"" + role + "\"");
 		statements.push_back("UPDATE " + catalog->Tbl("roles") + " SET \"comment\" = " + Lit(comment) +
 		                     " WHERE \"role\" = " + Lit(role));
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogCommentFunctionCategory(const string &category, const string &comment) {
@@ -4346,7 +4363,13 @@ void PolicyStore::CatalogSessionScript(const string &group, const string &role, 
 	if (!remove && sql.empty()) {
 		throw InvalidInputException("%s: the script is empty - DROP SESSION SCRIPT removes one", fn);
 	}
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: a role's script or a role's grant of a group - that role's (its role sets' scripts); a group's own
+	// script is every role set's on the group - anything
+	vector<CatalogBackend::PolicyChange> changes;
+	if (!role.empty()) {
+		changes.push_back({group, role, "role"});
+	}
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto at = RequireScriptOwner(*catalog, read, group, role, fn);
 		if (remove) {
 			auto set = read("SELECT 1 FROM " + catalog->Tbl(at.table) + at.where + " AND " + script + " IS NOT NULL");
@@ -4360,7 +4383,8 @@ void PolicyStore::CatalogSessionScript(const string &group, const string &role, 
 		statements.push_back("UPDATE " + catalog->Tbl(at.table) + " SET " + script + " = " + Lit(sql) + ", " +
 		                     on_error_column + " = " + (on_error == "continue" ? string("'continue'") : "NULL") +
 		                     at.where);
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogRequireScriptOwner(const string &group, const string &role, const char *fn) {
@@ -4451,13 +4475,24 @@ void PolicyStore::CatalogAlterGrant(const string &role, const string &vcat, cons
 	CatalogGrant(role, vcat, caps, is_main, rls, columns, field == "columns", field == "caps");
 }
 
+void PolicyStore::WriteForRole(const string &role, const vector<string> &rows) {
+	// spec 220: rows of one role's - declared as the role's change (a role named, or anything)
+	vector<CatalogBackend::PolicyChange> changes;
+	if (!role.empty()) {
+		changes.push_back({string(), role, "role"});
+	}
+	catalog->WriteWithReads([&](const ReadFn &, vector<string> &statements) { statements = rows; }, nullptr, &changes);
+}
+
 void PolicyStore::CatalogGrantAdmin(const string &role, const string &scope) {
 	RequireCatalog(catalog, "acl_grant_admin");
 	// spec 117: a role holds several bundles - the row is (role, scope, vcat), so a grant adds its bundle
 	// and keeps the others
-	catalog->Write({"DELETE FROM " + catalog->Tbl("admins") + " WHERE \"role\" = " + Lit(role) +
-	                    " AND \"scope\" = " + Lit(scope) + " AND \"vcat\" = ''",
-	                "INSERT INTO " + catalog->Tbl("admins") + " VALUES (" + Lit(role) + ", " + Lit(scope) + ", '')"});
+	vector<string> rows = {"DELETE FROM " + catalog->Tbl("admins") + " WHERE \"role\" = " + Lit(role) +
+	                           " AND \"scope\" = " + Lit(scope) + " AND \"vcat\" = ''",
+	                       "INSERT INTO " + catalog->Tbl("admins") + " VALUES (" + Lit(role) + ", " + Lit(scope) +
+	                           ", '')"};
+	WriteForRole(role, rows); // spec 220: the role's bundles - its rights
 }
 
 void PolicyStore::CatalogWritePlatformGrant(const string &role, const string &kind, const string &object, bool allowed,
@@ -4466,7 +4501,12 @@ void PolicyStore::CatalogWritePlatformGrant(const string &role, const string &ki
 	// the object and the kind in any case, as the rights read them (a source as written - `PHYS` admits `phys`)
 	auto where = " WHERE \"role\" = " + Lit(role) + " AND " + KeyFoldSql("\"object\"") + " = " +
 	             KeyFoldSql(Lit(object)) + " AND " + KeyFoldSql("\"kind\"") + " = " + KeyFoldSql(Lit(kind));
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the role's point grants on `platform` - its rights; a grant to every role ('') is anything
+	vector<CatalogBackend::PolicyChange> changes;
+	if (!role.empty()) {
+		changes.push_back({string(), role, "role"});
+	}
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		if (remove && read("SELECT 1 FROM " + catalog->Tbl("platform_grants") + where)->RowCount() == 0) {
 			ThrowNothingToRevoke(role, "grant on " + kind + " \"" + object + "\"");
 		}
@@ -4475,7 +4515,8 @@ void PolicyStore::CatalogWritePlatformGrant(const string &role, const string &ki
 			statements.push_back("INSERT INTO " + catalog->Tbl("platform_grants") + " VALUES (" + Lit(role) + ", " +
 			                     Lit(object) + ", " + Lit(kind) + ", " + (allowed ? "true" : "false") + ")");
 		}
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogRevokeAdmin(const string &role, const string &scope) {
@@ -4506,8 +4547,8 @@ void PolicyStore::CatalogRevokeAdmin(const string &role, const string &scope) {
 		if (!holds_it) {
 			throw BinderException("acl admin: role \"%s\" does not hold %s - nothing to revoke", role, scope);
 		}
-		catalog->Write({"DELETE FROM " + catalog->Tbl("admins") + " WHERE \"role\" = " + Lit(role) +
-		                " AND \"scope\" = " + Lit(scope) + " AND \"vcat\" = ''"});
+		WriteForRole(role, {"DELETE FROM " + catalog->Tbl("admins") + " WHERE \"role\" = " + Lit(role) +
+		                    " AND \"scope\" = " + Lit(scope) + " AND \"vcat\" = ''"}); // spec 220
 		return;
 	}
 	// de-privileging a role must remove ALL of its administration: the global bundles, the per-catalog
@@ -4540,7 +4581,7 @@ void PolicyStore::CatalogRevokeAdmin(const string &role, const string &scope) {
 	if (!holds) {
 		ThrowNothingToRevoke(role, "administration");
 	}
-	catalog->Write(statements);
+	WriteForRole(role, statements); // spec 220: the role's bundles, point grants and catalog grants' manage
 }
 
 void PolicyStore::CatalogAdminRights(const Principal &principal, std::set<string> &catalogs,
