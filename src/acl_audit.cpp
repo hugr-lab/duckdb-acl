@@ -1088,20 +1088,30 @@ void RegisterAclAudit(ExtensionLoader &loader, const shared_ptr<PolicyStore> &st
 	// the states the store owns, read at snapshot time (spec 069: a gauge is a state, never an event)
 	auto &gauges = pipeline->Hooks().Gauges();
 	weak_ptr<PolicyStore> weak_store = store;
+	// spec 221: a reader runs on whoever snapshots (acl-otel's metrics thread too), maybe while the instance is torn
+	// down - it never throws: a reading it cannot make is -1
 	auto with_store = [weak_store](const std::function<int64_t(PolicyStore &)> &read) {
 		return [weak_store, read]() -> int64_t {
-			auto locked = weak_store.lock();
-			return locked ? read(*locked) : -1;
+			try {
+				auto locked = weak_store.lock();
+				return locked ? read(*locked) : -1;
+			} catch (...) {
+				return -1;
+			}
 		};
 	};
 	gauges.RegisterDynamic("acl.sessions.live", "{session}", "sessions alive right now, per door", [weak_store]() {
 		vector<std::pair<vector<std::pair<string, string>>, int64_t>> out;
-		auto locked = weak_store.lock();
-		if (!locked) {
-			return out;
-		}
-		for (auto &door : locked->SessionCountsByDoor()) {
-			out.emplace_back(vector<std::pair<string, string>> {{"door", door.first}}, door.second);
+		try {
+			auto locked = weak_store.lock();
+			if (!locked) {
+				return out;
+			}
+			for (auto &door : locked->SessionCountsByDoor()) {
+				out.emplace_back(vector<std::pair<string, string>> {{"door", door.first}}, door.second);
+			}
+		} catch (...) {
+			out.clear(); // spec 221: as above - no reading, never a throw
 		}
 		return out;
 	});
@@ -1117,12 +1127,16 @@ void RegisterAclAudit(ExtensionLoader &loader, const shared_ptr<PolicyStore> &st
 	gauges.RegisterDynamic(
 	    "acl.jwks.age", "s", "seconds since an issuer's keys were last read (-1: never)", [weak_store]() {
 		    vector<std::pair<vector<std::pair<string, string>>, int64_t>> out;
-		    auto locked = weak_store.lock();
-		    if (!locked) {
-			    return out;
-		    }
-		    for (auto &age : locked->JwksAges()) {
-			    out.emplace_back(vector<std::pair<string, string>> {{"issuer", age.first}}, age.second);
+		    try {
+			    auto locked = weak_store.lock();
+			    if (!locked) {
+				    return out;
+			    }
+			    for (auto &age : locked->JwksAges()) {
+				    out.emplace_back(vector<std::pair<string, string>> {{"issuer", age.first}}, age.second);
+			    }
+		    } catch (...) {
+			    out.clear(); // spec 221: no reading, never a throw
 		    }
 		    return out;
 	    });
