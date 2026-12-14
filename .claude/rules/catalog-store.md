@@ -254,6 +254,10 @@ catalog) and `catalog` (`vcat`) beside `object` / `source`; declared by `Catalog
 naming a role and a `catalog` naming a catalog; `EnsureFresh`: role → `role_generations[role]++` (cleared with the
 epoch), catalog → `objects_generation++`. `RoleGeneration(role)`, `RoleSetSig(sorted)` (RoleSig's: `len:role@gen;`) - in
 `acl_role_chunk`'s key, `acl_known_role`'s, and every role set's (`acl_objects`, `acl_functions`, `acl_rights`,
-`acl_callable`, `acl_description` - now RoleSig, `acl_listing_objects`). Chunk keys (`RoleChunks`, `ObjectChunks`) and
-`KnownRoles`' are taken once, before the read (a change adopted between read and `Keep` kept old data under the new
+`acl_callable`, `acl_description` - now RoleSig, `acl_listing_objects`). An `object` change counts by (catalog folded,
+leaf) (`catalog_name_generations`; a `source` by the leaf, `name_generations`): `NameGeneration(vcat, vname)` for an
+object chunk and `acl_description`, `NameGeneration(catalogs, vname)` for `acl_objects` over `ReadingCatalogs(principal,
+sig, vname)` - the catalogs the role set holds any grant on (from its chunks, kept per RoleSig in `held_catalogs`, ≤
+4096) plus the name's first part; not kept when read past the adopted version. Chunk keys (`RoleChunks`, `ObjectChunks`)
+and `KnownRoles`' are taken once, before the read (a change adopted between read and `Keep` kept old data under the new
 generation). Tests `acl_policy_changes_targeted.test`, `acl_policy_changes.test`, `acl_role_union_audit.test`.

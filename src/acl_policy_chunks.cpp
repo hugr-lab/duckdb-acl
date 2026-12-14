@@ -540,10 +540,11 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 		auto object = ChunkKey(vcat, vname);
 		auto found = chunk_keys.find(object);
 		if (found == chunk_keys.end()) {
-			found = chunk_keys
-			            .emplace(object, std::to_string(scope.epoch) + "\x1f" + std::to_string(NameGeneration(vname)) +
-			                                 "\x1f" + "object\x1f" + object)
-			            .first;
+			found =
+			    chunk_keys
+			        .emplace(object, std::to_string(scope.epoch) + "\x1f" +
+			                             std::to_string(NameGeneration(vcat, vname)) + "\x1f" + "object\x1f" + object)
+			        .first;
 		}
 		return found->second;
 	};

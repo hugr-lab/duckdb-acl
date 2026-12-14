@@ -45,7 +45,8 @@ grants, catalog comments, references, source bindings.
 
 `ReadChanges` accepts `role` (a role named) and `catalog` (a catalog named); anything else unreadable is the full flush
 (an older build, which knows neither, flushes - fail closed). `EnsureFresh`: `role` → `role_generations[role]++`;
-`catalog` → `objects_generation++`; `object` as spec 213.
+`catalog` → `objects_generation++`; `object` → its name's generation **in its catalog** (below) and
+`objects_generation++`; `source` (spec 214) as before, the leaf's generation in every catalog.
 
 **A role's generation is part of every key its grants shape**: its chunk (`acl_role_chunk`), whether it is known
 (`acl_known_role`), and - through `RoleSig` / `RoleSetSig` (each role length-prefixed, `@<generation>` where it has
@@ -54,6 +55,25 @@ own copy of the role set's key, now RoleSig's) and `acl_listing_objects`. A vers
 read again by the role sets holding it, and by nobody else; the names index, the objects' chunks, the function model,
 the identity model and every other role's chunk stay. Generations only grow within an epoch; a full flush (a new epoch)
 clears them.
+
+### A name's generation is its catalog's
+
+Spec 213 counted an object's change by its folded leaf across catalogs (a written name in any catalog, schema or USE
+ends in it), so `dyn3.orders` moved every reader's `sales.orders` - in the load, the readers' busiest names. Now an
+object's change is counted by (its catalog folded, its leaf) (`catalog_name_generations`); a source's (spec 214) still
+by the leaf alone (`name_generations`: a physical table reaches every catalog over it). A key carries the leaf's
+generation plus the name's in each catalog it can answer in:
+
+- an object's chunk (`acl_object_chunk`) and a description (`acl_description`): its own catalog;
+- a written name's resolution (`acl_objects`): every catalog the role set's reading can answer in -
+  `ReadingCatalogs`: the catalogs its roles hold a catalog, schema or object grant on (a relation answers only in a
+  held catalog - `RelationRowsFromChunks`' JOIN grants - and an alias the same) and the name's first part. They come
+  from the role chunks, kept per `RoleSig` (`held_catalogs`, bounded at 4096 role sets; the key carries the roles'
+  generations, so a grant that changes them is a new entry); read past the adopted version, the answer is computed and
+  not kept.
+
+A name reached through a live schema alias answers in the alias's catalog (a held one), a principal's view reads its
+names by their canonical keys (`catalog.path`, spec 169) - both in the set.
 
 ### Keys taken before the read
 
@@ -72,7 +92,10 @@ change log is written in the write's own transaction (spec 213 C) with the versi
 
 ## Testing
 
-- `acl_policy_changes_targeted.test`: each write's rows (catalog, object, role; a role's creation and a catalog with a
+- `acl_policy_changes_targeted.test`: a name's generation is its catalog's - another catalog's `orders` (created,
+  granted to another role) reloads nothing of a reader's `orders`, its own catalog's change answers at once, a second
+  catalog granted answers at once; a relation written under a live schema alias's path answers at once; another
+  catalog's principal view over the object reads the change at once. Each write's rows (catalog, object, role; a role's creation and a catalog with a
   function: none); a grant to one role re-reads that role's chunk only (`acl.policy.cache_loads{kind=role}`); an
   object's change leaves every role chunk; grant / mask / revoke of an object grant and a catalog grant answered at once
   (reads, DESCRIBE, `information_schema.tables`); a role known only by its catalog grant known once granted, unknown once
@@ -85,16 +108,17 @@ change log is written in the write's own transaction (spec 213 C) with the versi
 
   | | role | object | names | listing | wall |
   | --- | --- | --- | --- | --- | --- |
-  | full flush (before) | 160 | 400 | 80 | 80 | 4.7 s |
-  | spec 220 | 0 | 40 | 40 | 40 | 2.8 s |
+  | full flush (before) | 160 | 400 | 80 | 80 | 5.3 s |
+  | role generations, leaf across catalogs | 0 | 40 | 40 | 40 | 2.8 s |
+  | spec 220 (a name's generation per catalog) | 0 | 0 | 40 | 40 | 2.7 s |
 
-  The objects left are the names the two catalogs share (`orders`, `customers`): a name's generation is its leaf's,
-  across catalogs (spec 213).
+  What is left is the names index and the listings - one read each per object or catalog created or dropped (both
+  span the catalogs).
 
 ## Alternatives considered
 
 - **Per domain epochs** (identity, functions, policy): a grant would still re-read every role set's chunks and objects.
-- **A generation per (catalog, leaf)**: a lookup's key would need the generations of every catalog the principal
-  reads - from its chunks, before the key. The next step if the shared leaves show in the load.
+- **The names index and the listings per catalog**: the index spans every catalog (one read); a listing's key could
+  carry its catalogs' generations as `acl_objects` does - the next step if they show in the load.
 - **Declaring schema grants per role**: they re-materialize every role's inherited caps under the schema - kept as the
   full flush.

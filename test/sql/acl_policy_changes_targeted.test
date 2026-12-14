@@ -389,3 +389,149 @@ query I
 SELECT role_loads() - getvariable('loads');
 ----
 1
+
+# --- a name's generation is its catalog's: the same leaf elsewhere leaves a reader's entries ------------------------
+
+statement ok
+CREATE MACRO object_loads() AS (SELECT coalesce(sum(value), 0) FROM acl_metrics() WHERE name = 'acl.policy.cache_loads' AND attributes LIKE '%"object"%');
+
+statement ok
+ACL ADMIN CREATE ROLE reader;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE reader WITH (select) MAIN;
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM orders;
+----
+2
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM c.orders;
+----
+2
+
+statement ok
+SET VARIABLE loads = object_loads();
+
+# another catalog's `orders`, its grant to another role: the reader holds neither - nothing of its is read again
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG f;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE f.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN GRANT TABLE f.orders TO ROLE r1 RLS (tenant = 'acme');
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM orders;
+----
+2
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM c.orders;
+----
+2
+
+query I
+SELECT object_loads() - getvariable('loads');
+----
+0
+
+statement error
+ACL ROLE "reader" SELECT count(*) FROM f.orders;
+----
+
+# the reader's own catalog's `orders` changed: read again, and answered as changed
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE c.orders SET RLS 'tenant = ''globex''';
+
+query T
+ACL ROLE "reader" SELECT tenant FROM orders;
+----
+globex
+
+query I
+SELECT object_loads() - getvariable('loads') >= 1;
+----
+true
+
+# granted the other catalog too: its `orders` answers at once, the bare name still the MAIN catalog's
+statement ok
+ACL ADMIN GRANT CATALOG f TO ROLE reader WITH (select);
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM f.orders;
+----
+2
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE f.orders SET RLS 'tenant = ''acme''';
+
+query T
+ACL ROLE "reader" SELECT tenant FROM f.orders;
+----
+acme
+
+query T
+ACL ROLE "reader" SELECT tenant FROM orders;
+----
+globex
+
+# --- a live schema alias: a relation written under its path answers at once ----------------------------------------
+
+statement ok
+CREATE SCHEMA phys.lake;
+
+statement ok
+CREATE TABLE phys.lake.events AS SELECT * FROM (VALUES (1, 'acme'), (2, 'globex')) t(id, tenant);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.lake AS phys.lake;
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM c.lake.events;
+----
+2
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.lake.events AS phys.lake.events RLS (tenant = 'acme');
+
+query T
+ACL ROLE "reader" SELECT tenant FROM c.lake.events;
+----
+acme
+
+# --- another catalog's view over it: the view reads under its reader's grants, at once -----------------------------
+
+statement ok
+CREATE SCHEMA phys.views;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG g;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA g.views AS phys.views;
+
+statement ok
+ACL ADMIN GRANT CATALOG g TO ROLE reader WITH (select);
+
+statement ok
+ACL ADMIN GRANT SCHEMA g.views TO ROLE reader WITH (select, create, drop);
+
+statement ok
+ACL ROLE "reader" CREATE VIEW g.views.over AS SELECT tenant FROM c.orders;
+
+query T
+ACL ROLE "reader" SELECT tenant FROM g.views.over;
+----
+globex
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE c.orders SET RLS 'tenant = ''acme''';
+
+query T
+ACL ROLE "reader" SELECT tenant FROM g.views.over;
+----
+acme

@@ -455,6 +455,13 @@ struct CatalogBackend {
 	uint64_t objects_generation = 0;
 	//! spec 220: see RoleGeneration (under `lock`; a full flush clears them) - by the role's name, exactly
 	std::unordered_map<string, uint64_t> role_generations;
+	//! spec 220: an object's change counted by its catalog (folded) and its leaf - `name_generations` keeps a source's
+	//! (spec 214: a physical table's change reaches every catalog over it). Under `lock`; a full flush clears it
+	std::unordered_map<string, uint64_t> catalog_name_generations;
+	//! spec 220: the catalogs a role set's reading of a name can answer in (ReadingCatalogs), by RoleSig - which
+	//! carries the roles' generations, so a grant that changes them is a new entry. Under `lock`; a full flush clears
+	//! it
+	std::unordered_map<string, shared_ptr<const vector<string>>> held_catalogs;
 	//! spec 213 D: called after a policy write committed, with the version it made - NodeTraits::policy_written, the
 	//! platform's ear (hugr-node tells the other nodes). On the writer's thread, under the write lock: it must not
 	//! block and must not write the policy
@@ -707,6 +714,15 @@ struct CatalogBackend {
 	//! proves a version changed only objects. A key a written name shapes (`acl_objects`, `acl_object_chunk`,
 	//! `acl_description`) carries its name's; the names index and the listings carry the objects'
 	uint64_t NameGeneration(const string &vname);
+	//! spec 220: a name's generation in one catalog - its leaf's (a source's change) and its own in that catalog
+	uint64_t NameGeneration(const string &vcat, const string &vname);
+	//! spec 220: a written name's generation for a role set's reading of it - its leaf's, and its own in every catalog
+	//! the reading can answer in (`catalogs`, folded)
+	uint64_t NameGeneration(const vector<string> &catalogs, const string &vname);
+	//! spec 220: the catalogs (folded) a role set's reading of `vname` can answer in - every catalog its roles hold a
+	//! grant on, and the name's first part; false when the role chunks were read past the adopted version (the answer
+	//! is then computed, never kept)
+	bool ReadingCatalogs(const Principal &principal, const string &sig, const string &vname, vector<string> &out);
 	uint64_t ObjectsGeneration();
 	//! spec 220: a role's generation - counted up when the log proves a version changed that role's grants (and the
 	//! names and objects it says, nothing else). Every key a role's grants shape carries it: the role's chunk, its

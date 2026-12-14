@@ -499,11 +499,18 @@ void CatalogBackend::EnsureFresh() {
 					objects = true; // spec 220: a catalog's own row - the names index and the listings
 					continue;
 				}
-				if (!change.vname.empty()) {
-					// an object's name, or a source's table: acl's own entries for the name go ("not found" too)
+				if (change.vname.empty()) {
+					continue;
+				}
+				if (change.kind == "object") {
+					// spec 220: an object's name in its catalog - acl's own entries for the name there go ("not found"
+					// too); a role set reading no such catalog keeps what it read
+					catalog_name_generations[KeyFold(change.vcat) + "\x1f" + NameLeaf(change.vname)]++;
+					objects = true;
+				} else {
+					// a source's table (spec 214): every catalog over it - the leaf's own generation
 					name_generations[NameLeaf(change.vname)]++;
 				}
-				objects = objects || change.kind == "object";
 			}
 			if (objects) {
 				// the names index and the listings hold a virtual catalog's objects; a source's table under a live
@@ -522,6 +529,8 @@ void CatalogBackend::EnsureFresh() {
 			cache_epoch = NewCacheEpoch(); // spec 189: the old version's entries are never read again
 			name_generations.clear();      // spec 213: the new epoch's keys start over
 			role_generations.clear();      // spec 220: the same
+			catalog_name_generations.clear();
+			held_catalogs.clear();
 			function_model.reset();
 			identity_model.reset();
 			fn_grants.clear();
@@ -549,6 +558,87 @@ uint64_t CatalogBackend::NameGeneration(const string &vname) {
 	lock_guard<mutex> guard(lock);
 	auto found = name_generations.find(leaf);
 	return found == name_generations.end() ? 0 : found->second;
+}
+
+uint64_t CatalogBackend::NameGeneration(const string &vcat, const string &vname) {
+	return NameGeneration(vector<string> {KeyFold(vcat)}, vname);
+}
+
+uint64_t CatalogBackend::NameGeneration(const vector<string> &catalogs, const string &vname) {
+	// spec 220: the sum - every part only grows within an epoch, so any change to one moves the key
+	auto leaf = NameLeaf(vname);
+	lock_guard<mutex> guard(lock);
+	auto found = name_generations.find(leaf);
+	uint64_t generation = found == name_generations.end() ? 0 : found->second;
+	if (catalog_name_generations.empty()) {
+		return generation;
+	}
+	for (auto &catalog_fold : catalogs) {
+		auto in_catalog = catalog_name_generations.find(catalog_fold + "\x1f" + leaf);
+		if (in_catalog != catalog_name_generations.end()) {
+			generation += in_catalog->second;
+		}
+	}
+	return generation;
+}
+
+bool CatalogBackend::ReadingCatalogs(const Principal &principal, const string &sig, const string &vname,
+                                     vector<string> &out) {
+	// spec 220: a relation answers only in a catalog one of the roles holds a grant on (RelationRowsFromChunks: JOIN
+	// grants), and an alias the same; the object and schema grants' catalogs and the name's first part are added - a
+	// wider set only drops more
+	string head, rest;
+	SplitName(vname, head, rest);
+	out.clear();
+	if (!head.empty() && !rest.empty()) {
+		out.push_back(KeyFold(head));
+	}
+	if (function_mode) {
+		return true; // a function driver adopts no version targeted (no change log): its generations stay 0
+	}
+	shared_ptr<const vector<string>> held;
+	{
+		lock_guard<mutex> guard(lock);
+		auto found = held_catalogs.find(sig);
+		if (found != held_catalogs.end()) {
+			held = found->second;
+		}
+	}
+	bool consistent = true;
+	if (!held) {
+		auto scope = AdoptedScope();
+		auto roles = principal.roles; // sorted and distinct, as the chunks are asked for
+		std::sort(roles.begin(), roles.end());
+		roles.erase(std::unique(roles.begin(), roles.end()), roles.end());
+		auto chunks = RoleChunks(roles, scope);
+		std::set<string> folds;
+		for (auto &chunk : chunks) {
+			for (auto &grant : chunk->catalogs) {
+				folds.insert(KeyFold(grant.vcat));
+			}
+			for (auto &schema : chunk->schemas) {
+				folds.insert(KeyFold(schema.vcat));
+			}
+			for (auto &object : chunk->objects) {
+				folds.insert(KeyFold(object.vcat));
+			}
+		}
+		held = make_shared_ptr<const vector<string>>(folds.begin(), folds.end());
+		consistent = scope.consistent;
+		if (consistent) {
+			lock_guard<mutex> guard(lock);
+			if (held_catalogs.size() >= 4096) {
+				held_catalogs.clear(); // bounded: entries of role sets whose generations moved are never read again
+			}
+			held_catalogs.emplace(sig, held);
+		}
+	}
+	for (auto &catalog_fold : *held) {
+		if (std::find(out.begin(), out.end(), catalog_fold) == out.end()) {
+			out.push_back(catalog_fold);
+		}
+	}
+	return consistent;
 }
 
 void CatalogBackend::Notice(int64_t version_told) {
@@ -1264,14 +1354,22 @@ bool CatalogBackend::ResolveTable(const Principal &principal, const string &vnam
 	EnsureFresh();
 	// spec 099: the node's type settings shape the read, so a SET GLOBAL never serves a stale one
 	auto instance = Db();
-	auto key = RoleSig(principal) + "\x1f" + StringUtil::Lower(vname) + "\x1f" +
-	           (NodeStripsAliases(*instance) ? "b" : "k") + (NodeEnumsToVarchar(*instance) ? "v" : "k") + "\x1f" +
-	           capability + "\x1f" + std::to_string(NameGeneration(vname)); // spec 213: a "not found" too
+	auto sig = RoleSig(principal);
+	// spec 220: the name's generation in every catalog the role set's reading of it can answer in - a change to the
+	// same leaf in a catalog the set does not read leaves its entries. The catalogs are this version's: read past it,
+	// the answer is computed and not kept
+	vector<string> catalogs;
+	bool keepable = ReadingCatalogs(principal, sig, vname, catalogs);
+	auto key = sig + "\x1f" + StringUtil::Lower(vname) + "\x1f" + (NodeStripsAliases(*instance) ? "b" : "k") +
+	           (NodeEnumsToVarchar(*instance) ? "v" : "k") + "\x1f" + capability + "\x1f" +
+	           std::to_string(NameGeneration(catalogs, vname)); // spec 213: a "not found" too
 	uint64_t read_at; // spec 147 review: what is computed across a version change is answered, not kept
 	auto cache_key = CacheKey(key, read_at);
-	if (auto kept = Kept<CachedPolicy>("acl_objects", cache_key)) {
-		out = kept->second;
-		return kept->first;
+	if (keepable) {
+		if (auto kept = Kept<CachedPolicy>("acl_objects", cache_key)) {
+			out = kept->second;
+			return kept->first;
+		}
 	}
 	TablePolicy policy;
 	// spec 203 / 205: the relation reading, then the alias reading (from the same chunks, no read of its own), from
@@ -1290,8 +1388,9 @@ bool CatalogBackend::ResolveTable(const Principal &principal, const string &vnam
 		found = true;
 		policy.from_schema_alias = true;
 	}
-	if (!rows.from_snapshot) { // spec 205: a snapshot's answer is a version the node has not adopted - answered,
-		                       // not kept
+	// spec 205: a snapshot's answer is a version the node has not adopted - answered, not kept (spec 220: nor one whose
+	// reading catalogs were read past it)
+	if (!rows.from_snapshot && keepable) {
 		Keep("acl_objects", cache_key, read_at, make_shared_ptr<const CachedPolicy>(found, policy),
 		     TextBytes(cache_key) + policy.EstimatedBytes());
 	}
