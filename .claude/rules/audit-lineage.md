@@ -143,3 +143,11 @@ rewriter substitutes it (`BuildLineageDefinitionsSubquery`, before the gate, lik
 over the catalogs where the principal holds the explicit `lineage` capability (`PrincipalCatalogsWithCap`; never in the
 default, on any catalog grant), filtered by its own tables / columns listings. Needs a lineage namespace, not
 `acl_lineage_level`.
+
+**Spec 221 — nothing acl answers while its instance is torn down stops the process**: between the instance's last
+`shared_ptr` and its object cache's reset the store and the audit registry live on while the instance does not -
+acl-otel's metrics thread snapshots the gauges there. `CatalogBackend::SettingInt64` / `SettingBool` / `SettingString`
+lock the instance themselves and answer the fallback when it is gone; the store's gauge readers (`with_store`,
+`acl.sessions.live`, `acl.jwks.age`) catch what their reading throws (-1 / no series); `SweepCaches` returns on a gone
+instance. A reader must never throw - it runs on whoever snapshots. Test `test_acl_instance_gone.cpp` (an object-cache
+entry's destructor snapshots in that window).

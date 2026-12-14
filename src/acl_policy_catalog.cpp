@@ -363,7 +363,7 @@ int64_t CatalogBackend::CacheTtlMs() {
 }
 
 void CatalogBackend::SweepCaches() {
-	auto db = Db();
+	auto db = this->db.lock(); // spec 221: the instance being torn down sweeps nothing (Db() throws)
 	if (!db) {
 		return;
 	}
@@ -2912,24 +2912,33 @@ void CatalogBackend::LoadRoleClaims(Principal &principal) {
 }
 
 bool CatalogBackend::SettingBool(const char *name, bool fallback) {
+	// spec 221: a setting read while the instance is torn down (a gauge on another thread) is the fallback, never a
+	// throw - nothing that reads a setting may stop the process
+	auto instance = db.lock();
 	Value value;
-	if (Db()->TryGetCurrentSetting(name, value) && !value.IsNull()) {
+	if (instance && instance->TryGetCurrentSetting(name, value) && !value.IsNull()) {
 		return value.GetValue<bool>();
 	}
 	return fallback;
 }
 
 string CatalogBackend::SettingString(const char *name, const char *fallback) {
+	// spec 221: a setting read while the instance is torn down (a gauge on another thread) is the fallback, never a
+	// throw - nothing that reads a setting may stop the process
+	auto instance = db.lock();
 	Value value;
-	if (Db()->TryGetCurrentSetting(name, value) && !value.IsNull()) {
+	if (instance && instance->TryGetCurrentSetting(name, value) && !value.IsNull()) {
 		return value.ToString();
 	}
 	return fallback;
 }
 
 int64_t CatalogBackend::SettingInt64(const char *name, int64_t fallback) {
+	// spec 221: a setting read while the instance is torn down (a gauge on another thread) is the fallback, never a
+	// throw - nothing that reads a setting may stop the process
+	auto instance = db.lock();
 	Value value;
-	if (Db()->TryGetCurrentSetting(name, value) && !value.IsNull()) {
+	if (instance && instance->TryGetCurrentSetting(name, value) && !value.IsNull()) {
 		return value.GetValue<int64_t>();
 	}
 	return fallback;
