@@ -41,7 +41,8 @@ version it made - spec 213 C); one that is unsure declares nothing, the full flu
 | `DROP VIRTUAL CATALOG c [CASCADE]` | `catalog` c, `function` c '' (when it holds one), the roles holding a grant on it (a reference: anything) |
 | `GRANT` / `REVOKE CATALOG`, `ALTER GRANT`, `GRANT` / `REVOKE TABLE`/`VIEW`/`OBJECT` | `role` r |
 | `GRANT` / `REVOKE SCHEMA` | `role` r; the inherited rows re-materialized after it: the roles they leave or reach (none: no write) |
-| `CREATE` / `ALTER` / `DROP VIRTUAL SCHEMA` (alias, expansion), `REFRESH`, a schema's comment | `catalog` c (a drop: + the roles whose grants go, `function` c '' with CASCADE; a reference: anything) |
+| `CREATE` / `ALTER` / `DROP VIRTUAL SCHEMA` (alias, expansion), `REFRESH` | `catalog` c and `function` c '' (an alias may reach functions; a drop: + the roles whose grants go; a reference: anything) |
+| a schema's comment | `catalog` c |
 | `CREATE ROLE`, `SET CLAIMS`, a role's comment, `GRANT` / `REVOKE ADMIN`, point grants on `platform`, a role's or a grant's script, `GRANT` / `REVOKE RESOURCE GROUP` | `role` r |
 | `DROP ROLE r` | `role` r - anything when a mapping names it (the identity model) |
 | a virtual function's create / alter / drop / key / comment | `function` c.f (a drop: + the roles whose grants on the name go; a reference: anything) |

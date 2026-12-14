@@ -816,6 +816,7 @@ query TTT
 SELECT * FROM last_changes();
 ----
 catalog	c	(empty)
+function	c	(empty)
 
 query I
 ACL ROLE "reader" SELECT id FROM c.archive.old;
@@ -829,6 +830,7 @@ query TTT
 SELECT * FROM last_changes();
 ----
 catalog	c	(empty)
+function	c	(empty)
 
 statement error
 ACL ROLE "reader" SELECT id FROM c.archive.old;

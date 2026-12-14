@@ -1967,8 +1967,8 @@ void PolicyStore::CatalogAddSchemaAlias(const string &vcat, const string &alias_
 	RequireNotPolicyStore(*catalog, "the schema alias", phys_path, true);
 	// a schema is one row either way (spec 014): with a physical path it is a live alias, without one
 	// it is a schema whose content is the catalog's own records. The comment survives a redefinition.
-	// spec 220: a schema - anything in its catalog (a live alias reads names nobody lists)
-	vector<CatalogBackend::PolicyChange> changes {{vcat, string(), "catalog"}};
+	// spec 220: a schema - anything in its catalog (a live alias reads names nobody lists, its functions too)
+	vector<CatalogBackend::PolicyChange> changes {{vcat, string(), "catalog"}, {vcat, string(), "function"}};
 	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto where = " WHERE \"vcat\" = " + Lit(vcat) + " AND \"path\" = " + Lit(alias_path);
 		auto current = read("SELECT \"comment\" FROM " + catalog->Tbl("schemas") + where);
@@ -2650,8 +2650,8 @@ void PolicyStore::CatalogExpandSchema(const string &vcat, const string &path, co
 	// the schema itself carries no physical path: what is visible inside it are the records below,
 	// each of which can then be altered, dropped or granted on its own
 	CatalogAddSchemaAlias(vcat, path, "", phys_path);
-	// spec 220: a schema's records - anything in its catalog
-	vector<CatalogBackend::PolicyChange> changes {{vcat, string(), "catalog"}};
+	// spec 220: a schema's records - anything in its catalog, its functions too
+	vector<CatalogBackend::PolicyChange> changes {{vcat, string(), "catalog"}, {vcat, string(), "function"}};
 	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		// spec 116: a source object whose name differs only by case from one the catalog holds (a record, a
 		// schema, a grant) is not recorded - two objects for one name would make every read of it
@@ -2698,8 +2698,8 @@ int64_t PolicyStore::CatalogRefreshSchemaObjects(const string &vcat, const strin
 	auto origin = origin_value.ToString();
 	auto names = PhysicalObjects(*catalog, origin);
 	int64_t changed = 0;
-	// spec 220: a schema's records - anything in its catalog
-	vector<CatalogBackend::PolicyChange> changes {{vcat, string(), "catalog"}};
+	// spec 220: a schema's records - anything in its catalog, its functions too
+	vector<CatalogBackend::PolicyChange> changes {{vcat, string(), "catalog"}, {vcat, string(), "function"}};
 	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		changed = 0;
 		auto stored = catalog->NamesUnder(vcat, NamePath::QuotePart(NamePath::FromKey(path).Head()));
@@ -3743,7 +3743,6 @@ void PolicyStore::CatalogDropSchemaAlias(const string &vcat, const string &alias
 			referenced = read("SELECT 1 FROM " + catalog->Tbl("references") + " WHERE \"vcat\" = " + Lit(vcat) +
 			                  " AND (" + under("from_vname") + " OR " + under("to_vname") + ") LIMIT 1")
 			                 ->RowCount() > 0;
-			changes.push_back({vcat, string(), "function"});
 			DropGrantRowsFor(*catalog, vcat, under, statements);
 			DropReferencesNaming(*catalog, vcat, under, statements);
 			statements.push_back("DELETE FROM " + catalog->Tbl("schema_dropped") + " WHERE \"vcat\" = " + Lit(vcat) +
@@ -3756,6 +3755,7 @@ void PolicyStore::CatalogDropSchemaAlias(const string &vcat, const string &alias
 		statements.push_back("DELETE FROM " + catalog->Tbl("role_schemas") + " WHERE \"vcat\" = " + Lit(vcat) +
 		                     " AND \"schema_path\" = " + Lit(alias_path));
 		changes.push_back({vcat, string(), "catalog"});
+		changes.push_back({vcat, string(), "function"}); // its functions (CASCADE), an alias's reach
 		if (referenced) {
 			changes.clear();
 		}
