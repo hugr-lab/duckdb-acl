@@ -92,6 +92,12 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "acl: versions of policy_changes a policy write keeps behind its own (0 = pruned only by "
 	                          "acl_prune_policy_changes) (spec 213)",
 	                          LogicalType::BIGINT, Value::BIGINT(1024), nullptr, SetScope::GLOBAL);
+	// spec 219: a test's stand-in for another node's commit - each policy-store write's first N tries to take its
+	// version row fail as a conflict (0: none)
+	config.AddExtensionOption("acl_debug_policy_write_conflicts",
+	                          "acl: test only - a policy-store write's first N tries of its version row fail as a "
+	                          "conflict (spec 219)",
+	                          LogicalType::BIGINT, Value::BIGINT(0), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("acl_policy_notices",
 	                          "acl: the platform tells this node of policy writes - read the policy catalog only "
 	                          "when told, at most once per acl_version_check_interval (spec 213)",

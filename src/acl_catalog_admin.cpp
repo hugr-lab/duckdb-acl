@@ -3132,8 +3132,9 @@ void UndoStatements(CatalogBackend &catalog, const ReadFn &read, const string &v
 		// a record the write dropped comes back into a store only this transaction wrote since: a cascade elsewhere
 		// (a role, a schema, a catalog dropped; a catalog grant revoked) never touches the name's rows, which the drop
 		// already took, so the comparison below cannot see it - the store's version does
-		auto current =
-		    read("SELECT CAST(\"value\" AS BIGINT) FROM " + catalog.Tbl("meta") + " WHERE \"key\" = 'policy_version'");
+		// spec 219: this write took the version row first - the row holds its own bump, the store's version is one less
+		auto current = read("SELECT CAST(\"value\" AS BIGINT) - 1 FROM " + catalog.Tbl("meta") +
+		                    " WHERE \"key\" = 'policy_version'");
 		auto at = ResultRows(*current).GetValue(0, 0).GetValue<int64_t>();
 		int64_t ours = 0;
 		for (auto mine : own) {

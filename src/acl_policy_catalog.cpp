@@ -24,10 +24,13 @@
 #include "acl_schema_sql.hpp"
 #include "acl_token.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/thread.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+
+#include <random>
 
 namespace duckdb {
 namespace acl {
@@ -52,6 +55,33 @@ namespace {
 [[noreturn]] void StoreFailed(const string &what, const ErrorData &error) {
 	throw Exception({{POLICY_STORE_CLASS, Exception::ExceptionTypeToString(error.Type())}}, ExceptionType::BINDER,
 	                "acl catalog: " + what + error.Message());
+}
+
+//! spec 219: a write the store refused because another writer committed the same row first - PostgreSQL's
+//! serialization failure (REPEATABLE READ, postgres_scanner's default; it throws PostgreSQL's text, no SQLSTATE) and
+//! deadlock, SQL Server's snapshot update conflict and deadlock victim, MySQL's deadlock, duckdb's own conflict
+bool IsWriteConflict(const ErrorData &error) {
+	auto text = StringUtil::Lower(error.Message());
+	for (auto marker :
+	     {"could not serialize access", "deadlock detected", "was deadlocked on", "due to update conflict",
+	      "deadlock found when trying to get lock", "conflict on update", "conflict on tuple"}) {
+		if (text.find(marker) != string::npos) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! spec 219: how many times a write tries to take its version row
+constexpr idx_t WRITE_ATTEMPTS = 8;
+
+//! spec 219: the pause before the next try - doubling from 10 ms to 400 ms, jittered ±50 % so two nodes that met once
+//! do not meet again
+std::chrono::milliseconds WritePause(idx_t attempt) {
+	int64_t base = std::min<int64_t>(int64_t(10) << std::min<idx_t>(attempt - 1, 6), 400);
+	std::random_device seed;
+	std::uniform_int_distribution<int64_t> spread(base / 2, base + base / 2);
+	return std::chrono::milliseconds(spread(seed));
 }
 
 //! spec 203: the backend whose reads this thread makes in one snapshot (InSnapshot), and that snapshot's connection -
@@ -137,10 +167,9 @@ int64_t CatalogBackend::WriteWithReads(
 	std::lock_guard<std::recursive_mutex> serial(write_lock); // spec 198
 	auto instance = Db();
 	Connection con(*instance);
-	auto begin = con.Query("BEGIN");
-	if (begin->HasError()) {
-		StoreFailed("", begin->GetErrorObject());
-	}
+	// spec 219: the version row first - a writer on another node waits here instead of losing at the end, and every
+	// read below sees what it committed
+	int64_t version = BeginWrite(con, version_key, true);
 	auto rollback = [&]() {
 		con.Query("ROLLBACK");
 	};
@@ -148,7 +177,7 @@ int64_t CatalogBackend::WriteWithReads(
 	auto read = [&](const string &sql) {
 		auto result = con.Query(sql);
 		if (result->HasError()) {
-			StoreFailed("query failed: ", result->GetErrorObject());
+			FailWrite("read", "query failed: ", result->GetErrorObject());
 		}
 		return result;
 	};
@@ -161,18 +190,16 @@ int64_t CatalogBackend::WriteWithReads(
 	}
 	if (statements.empty() && (!changes || changes->empty()) && string(version_key) == "policy_version") {
 		// spec 213 A: a policy write that wrote nothing (a rename of an object no record names) is no new version -
-		// nothing for any node to adopt, no cache to drop; it answers the version as it stands
-		auto now =
-		    read("SELECT CAST(\"value\" AS BIGINT) FROM " + Tbl("meta") + " WHERE \"key\" = " + Lit(version_key));
-		int64_t current = now->RowCount() == 1 ? now->Collection().GetValue(0, 0).GetValue<int64_t>() : -1;
+		// nothing for any node to adopt, no cache to drop; it answers the version as it stands (the one this
+		// transaction's bump started from)
 		rollback();
-		return current;
+		return version - 1;
 	}
 	for (auto &sql : statements) {
 		auto result = con.Query(sql);
 		if (result->HasError()) {
 			rollback();
-			StoreFailed("write failed: ", result->GetErrorObject());
+			FailWrite("write", "write failed: ", result->GetErrorObject());
 		}
 	}
 	if (after_writes) {
@@ -183,22 +210,6 @@ int64_t CatalogBackend::WriteWithReads(
 			throw;
 		}
 	}
-	auto bump = con.Query("UPDATE " + Tbl("meta") +
-	                      " SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR)"
-	                      " WHERE \"key\" = " +
-	                      Lit(version_key));
-	if (bump->HasError()) {
-		rollback();
-		StoreFailed("version bump failed: ", bump->GetErrorObject());
-	}
-	int64_t version = 0;
-	auto read_back =
-	    con.Query("SELECT CAST(\"value\" AS BIGINT) FROM " + Tbl("meta") + " WHERE \"key\" = " + Lit(version_key));
-	if (read_back->HasError() || read_back->RowCount() != 1) {
-		rollback();
-		throw BinderException("acl catalog: the catalog has no %s - migrate it (schema/migrations)", version_key);
-	}
-	version = read_back->Collection().GetValue(0, 0).GetValue<int64_t>();
 	bool policy = string(version_key) == "policy_version";
 	if (policy && changes && !changes->empty()) {
 		// spec 213 C: what this version changed, in its own transaction - no reader sees the version without its rows,
@@ -208,7 +219,7 @@ int64_t CatalogBackend::WriteWithReads(
 			auto result = con.Query(sql);
 			if (result->HasError()) {
 				rollback();
-				StoreFailed("write failed: ", result->GetErrorObject());
+				FailWrite("write", "write failed: ", result->GetErrorObject());
 			}
 		};
 		for (auto &change : *changes) {
@@ -234,7 +245,7 @@ int64_t CatalogBackend::WriteWithReads(
 	}
 	auto commit = con.Query("COMMIT");
 	if (commit->HasError()) {
-		StoreFailed("", commit->GetErrorObject());
+		FailWrite("commit", "", commit->GetErrorObject());
 	}
 	// a policy write is audited whichever writer committed it (it was Write's alone - spec 120 found the gap)
 	if (on_policy && policy) {
@@ -249,6 +260,59 @@ int64_t CatalogBackend::WriteWithReads(
 	return version;
 }
 
+int64_t CatalogBackend::BeginWrite(Connection &con, const char *version_key, bool bump) {
+	// spec 219: the transaction's first statement takes the version row - a bump, or (bump false) the row written as
+	// it stands. Nothing of the write runs before it, so a conflict here (under REPEATABLE READ: a writer that
+	// committed the row while this one waited for it) is tried again in a new transaction
+	auto take = "UPDATE " + Tbl("meta") + " SET \"value\" = " +
+	            (bump ? string("CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR)") : string("\"value\"")) +
+	            " WHERE \"key\" = " + Lit(version_key);
+	auto debug_conflicts = SettingInt64("acl_debug_policy_write_conflicts", 0);
+	for (idx_t attempt = 1;; attempt++) {
+		auto begin = con.Query("BEGIN");
+		if (begin->HasError()) {
+			FailWrite("begin", "", begin->GetErrorObject());
+		}
+		ErrorData error;
+		if (int64_t(attempt) <= debug_conflicts) {
+			// a test's stand-in for another node's commit: the text PostgreSQL answers, the class postgres_scanner
+			// gives
+			error = ErrorData(ExceptionType::INVALID, "could not serialize access due to concurrent update "
+			                                          "(acl_debug_policy_write_conflicts)");
+		} else {
+			auto taken = con.Query(take);
+			if (!taken->HasError()) {
+				auto now = con.Query("SELECT CAST(\"value\" AS BIGINT) FROM " + Tbl("meta") +
+				                     " WHERE \"key\" = " + Lit(version_key));
+				if (now->HasError() || now->RowCount() != 1) {
+					con.Query("ROLLBACK");
+					throw BinderException("acl catalog: the catalog has no %s - migrate it (schema/migrations)",
+					                      version_key);
+				}
+				return now->Collection().GetValue(0, 0).GetValue<int64_t>();
+			}
+			error = taken->GetErrorObject();
+		}
+		con.Query("ROLLBACK");
+		if (!IsWriteConflict(error) || attempt >= WRITE_ATTEMPTS) {
+			FailWrite("version", "version bump failed: ", error);
+		}
+		if (on_write_retry) {
+			on_write_retry(version_key);
+		}
+		std::this_thread::sleep_for(WritePause(attempt));
+	}
+}
+
+void CatalogBackend::FailWrite(const char *stage, const string &what, const ErrorData &error) {
+	// spec 219: every write the store refused is counted and audited - its stage and class, whether another writer's
+	// commit made it, never the store's text (it carries the SQL acl sent: policy values) - then refused as before
+	if (on_write_failed) {
+		on_write_failed(stage, Exception::ExceptionTypeToString(error.Type()), IsWriteConflict(error));
+	}
+	StoreFailed(what, error);
+}
+
 void CatalogBackend::Write(const vector<string> &statements) {
 	if (function_mode) {
 		throw BinderException("acl catalog: the function-driver policy source is read-only");
@@ -256,10 +320,7 @@ void CatalogBackend::Write(const vector<string> &statements) {
 	std::lock_guard<std::recursive_mutex> serial(write_lock); // spec 198
 	auto instance = Db();
 	Connection con(*instance);
-	auto begin = con.Query("BEGIN");
-	if (begin->HasError()) {
-		StoreFailed("", begin->GetErrorObject());
-	}
+	int64_t written_version = BeginWrite(con, "policy_version", true); // spec 219: the version row first
 	try {
 		RequireWritableSchema(con);
 	} catch (...) {
@@ -270,24 +331,12 @@ void CatalogBackend::Write(const vector<string> &statements) {
 		auto result = con.Query(sql);
 		if (result->HasError()) {
 			con.Query("ROLLBACK");
-			StoreFailed("write failed: ", result->GetErrorObject());
+			FailWrite("write", "write failed: ", result->GetErrorObject());
 		}
 	}
-	auto bump = con.Query("UPDATE " + Tbl("meta") +
-	                      " SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR)"
-	                      " WHERE \"key\" = 'policy_version'");
-	if (bump->HasError()) {
-		con.Query("ROLLBACK");
-		StoreFailed("version bump failed: ", bump->GetErrorObject());
-	}
-	auto written =
-	    con.Query("SELECT CAST(\"value\" AS BIGINT) FROM " + Tbl("meta") + " WHERE \"key\" = 'policy_version'");
-	int64_t written_version = !written->HasError() && written->RowCount() == 1
-	                              ? written->Collection().GetValue(0, 0).GetValue<int64_t>()
-	                              : -1;
 	auto commit = con.Query("COMMIT");
 	if (commit->HasError()) {
-		StoreFailed("", commit->GetErrorObject());
+		FailWrite("commit", "", commit->GetErrorObject());
 	}
 	if (on_policy) {
 		on_policy("written", string());
@@ -519,16 +568,22 @@ int64_t CatalogBackend::PruneChanges(int64_t keep) {
 	std::lock_guard<std::recursive_mutex> serial(write_lock); // spec 198: one write at a time on this node
 	auto instance = Db();
 	Connection con(*instance);
-	RequireWritableSchema(con); // a node inside the window serves and never writes (spec 094)
+	// spec 219: the version row taken as it stands (no new version) - the watermark row is the policy writers' too
+	BeginWrite(con, "policy_version", false);
 	auto run = [&](const string &sql) {
 		auto result = con.Query(sql);
 		if (result->HasError()) {
 			con.Query("ROLLBACK");
-			StoreFailed("write failed: ", result->GetErrorObject());
+			FailWrite("write", "write failed: ", result->GetErrorObject());
 		}
 		return result;
 	};
-	run("BEGIN");
+	try {
+		RequireWritableSchema(con); // a node inside the window serves and never writes (spec 094)
+	} catch (...) {
+		con.Query("ROLLBACK");
+		throw;
+	}
 	auto through = "(SELECT CAST(\"value\" AS BIGINT) FROM " + Tbl("meta") + " WHERE \"key\" = 'policy_version') - " +
 	               std::to_string(keep);
 	auto result = run("DELETE FROM " + Tbl("policy_changes") + " WHERE \"version\" <= " + through);
@@ -3251,6 +3306,12 @@ void PolicyStore::EnableCatalog(DatabaseInstance &db, const string &db_name, con
 	};
 	backend->on_cache_load = [this](const char *kind, int64_t count) {
 		CountCacheLoad(kind, count);
+	};
+	backend->on_write_retry = [this](const char *version_key) {
+		CountWriteRetry(version_key);
+	};
+	backend->on_write_failed = [this](const char *stage, const string &error_class, bool conflict) {
+		AuditWriteFailed(stage, error_class, conflict);
 	};
 	if (init) {
 		backend->InitSchema();

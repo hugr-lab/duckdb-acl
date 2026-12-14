@@ -22,13 +22,14 @@ capped, failed - with the rows that went out) or an ingest its client cancelled,
 handshake, a policy reload or source error, a source a listing could not read (`source_unreadable`, spec 136), a
 principal's roles uniting into cells none of them reads (`role_union_widens`, spec 146 - see
 [security](security.md)), a record a client's `ROLLBACK` could not take back (`record_not_undone`, spec 154 - see
-[management SQL](management-sql.md#a-record-follows-the-clients-rollback)), a keys refresh. An event carries who (subject, roles - never a claim value), where (`door`, the session's ops
+[management SQL](management-sql.md#a-record-follows-the-clients-rollback)), a write the policy store refused
+(`write_failed`, spec 219: its stage and class, `reason_code` `write_conflict` or `store_error`), a keys refresh. An event carries who (subject, roles - never a claim value), where (`door`, the session's ops
 id - never the handle), what (the statement class - never the text), the verdict, and on a refusal
 one `reason_code` from a bounded taxonomy (`no_access`, `capability`, `read_only`, `function_denied`,
 `statement_type`, `unchecked_predicate`, `setting_denied`, `parse`, `principal`,
 `mgmt_unauthorized`, `ddl_home`, `draining`, `at_capacity`, `wrong_resource_group`, `session_script` (a session
 script refused the session, or failed under `CONTINUE` - spec 181), `source_error`,
-`unavailable`, `write_policy`, `policy_error`) plus the refusal text.
+`unavailable`, `write_policy`, `policy_error`, `write_conflict`, `store_error`) plus the refusal text.
 
 - **Levels** - `SET GLOBAL acl_audit_level = 'off' | 'denied' | 'decisions' | 'all'` (default
   `decisions`): refusals only (and the warnings that refuse nothing: spec 146's `role_union_widens`, spec 154's
@@ -114,7 +115,9 @@ script refused the session, or failed under `CONTINUE` - spec 181), `source_erro
 plus `ingest_cancelled` - the stream in the other direction) and the gauge
 `acl.door.streams_open{door}` (result streams pulling right now) - spec 070,
 `acl.ingest.statements`, `acl.admin.statements{scope}`,
-`acl.policy.version/staleness/reloads/writes/source_errors`, `acl.policy.cache_loads{kind}` (the keys read from the
+`acl.policy.version/staleness/reloads/writes/source_errors`, `acl.policy.write_retries{version}` (a write that took
+its version row again after another node's commit - spec 219), `acl.policy.write_failures{stage,class,conflict}` (a
+write the store refused), `acl.policy.cache_loads{kind}` (the keys read from the
 policy store into the node's caches - `role`, `names`, `object`, `function` chunks, and the `listing` / `callable` sets
 built from them; concurrent statements asking for one key load it once), `acl.listing.sources_unreadable{class}` (a
 source schema a listing could not read, by the exception's class - spec 136), `acl.jwks.refreshes/age`,

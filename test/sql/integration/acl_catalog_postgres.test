@@ -234,3 +234,41 @@ CALL postgres_execute('src2', 'DROP TABLE public.t216');
 
 statement ok
 SET GLOBAL acl_version_check_interval = 1000;
+
+# --- spec 219: two writers on one catalog - another node commits while this one waits on the version row ------------
+# postgres_scanner's transactions are REPEATABLE READ: the writer that waited is refused ("could not serialize access")
+# - the write takes the row first and tries again, so it lands
+
+statement ok
+ATTACH '${ACL_PG_DSN}' AS other219 (TYPE postgres);
+
+# "another node": takes the version row, holds it a second, commits its bump
+statement ok
+CREATE MACRO task219_hold() AS TABLE SELECT * FROM postgres_execute('other219', 'DO $$ BEGIN UPDATE acl.meta SET "value" = CAST(CAST("value" AS BIGINT) + 1 AS TEXT) WHERE "key" = ''policy_version''; PERFORM pg_sleep(1); END $$');
+
+# this node's write, started while the row is held
+statement ok
+CREATE MACRO task219_write() AS TABLE SELECT acl_define_role('r219', '') AS ok FROM postgres_query('other219', 'SELECT 1 AS waited FROM pg_sleep(0.3)');
+
+concurrentforeach task hold write
+
+statement ok
+SELECT * FROM task219_${task}();
+
+endloop
+
+query I
+SELECT count(*) FROM pg.acl.roles WHERE role = 'r219';
+----
+1
+
+query I
+SELECT count(*) FROM acl_metrics() WHERE name = 'acl.policy.write_failures';
+----
+0
+
+statement ok
+SELECT acl_drop_role('r219');
+
+statement ok
+DETACH other219;

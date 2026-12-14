@@ -469,6 +469,10 @@ struct CatalogBackend {
 	//! when a write commits, `source_error` (with the reason) when the source did not answer. Set by
 	//! the store that owns the backend; unset = nobody listens.
 	std::function<void(const string &detail, const string &reason)> on_policy;
+	//! spec 219: a write tried its version row again after another writer's commit (the version key); a write the
+	//! store refused (its stage - begin | version | read | write | commit -, the error's class, whether a conflict)
+	std::function<void(const char *version_key)> on_write_retry;
+	std::function<void(const char *stage, const string &error_class, bool conflict)> on_write_failed;
 	//! spec 146: the principal's roles united into cells none of them reads (RoleUnionWidens) - the object, the
 	//! capability and the pairs, as an audit event the operator watches
 	std::function<void(const string &object, const string &capability, const vector<UnionWidening> &pairs)>
@@ -1178,6 +1182,11 @@ struct CatalogBackend {
 	//! spec 094: inside a write's transaction - the catalog must be exactly this build's version, or a
 	//! whole-row rewrite of an older build drops what a newer step added
 	void RequireWritableSchema(Connection &con);
+	//! spec 219: begin a write transaction on `con` holding the version row - bumped (answers the version it made) or
+	//! taken as it stands (answers it); a conflict there is tried again, WRITE_ATTEMPTS times, after a jittered pause
+	int64_t BeginWrite(Connection &con, const char *version_key, bool bump);
+	//! spec 219: a write the store refused - counted and audited (on_write_failed), then StoreFailed
+	[[noreturn]] void FailWrite(const char *stage, const string &what, const ErrorData &error);
 	//! spec 094: take this catalog forward to the build's version with the embedded steps, in one
 	//! transaction; answers what it did
 	string Migrate();
