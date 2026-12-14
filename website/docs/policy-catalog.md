@@ -383,11 +383,15 @@ Nodes are identical and share nothing but the catalog:
 
 ### What a write makes the other nodes drop
 
-A node drops only what a version changed when the version's change log says so (spec 213, 220): a principal's DDL
-record names its object; `CREATE VIRTUAL CATALOG`, a table's or view's create, alter, key or comment, a catalog or
-object grant and its revoke, a relation's drop and a catalog's drop name the catalog, the objects and the roles they
-touched. A grant is then read again only by the role sets holding that role. Every other write - roles, identity,
-resource groups, scripts, functions and categories, schemas, admin bundles - still clears every node's caches.
+A node drops only what a version changed when the version's change log says so (specs 213, 220): a principal's DDL
+record names its object; a management write names the catalog, the objects, the roles or the functions it touched - a
+table's or view's create, alter, key, comment, ANALYZE and drop; a catalog's create and drop; a schema's (anything in
+its catalog); catalog, schema and object grants and their revokes; a role's creation, claims, comment, bundles, point
+grants, scripts, group bindings and drop; a virtual function's writes; function grants and categories. A role's change
+is read again only by the role sets holding that role, an object's only where its name can answer. What still clears
+every node's caches: mappings, issuers and clients, native users, a resource group's own rows and script, catalog
+comments, references. Raw SQL into the policy tables must bump `policy_version` itself (a version with no change row:
+every cache).
 
 ### The change log's size
 

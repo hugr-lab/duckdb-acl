@@ -265,8 +265,10 @@ ACL ROLE "etl" SELECT refresh_source('nosuch');
 statement ok
 DELETE FROM memory.main.reset_log;
 
+# the watermark at the next version: this node, at the version before it, is behind (spec 220: no later version
+# count is assumed - a write that changes nothing writes no version)
 statement ok
-UPDATE store.acl.meta SET "value" = CAST(stored_version() + 5 AS VARCHAR) WHERE "key" = 'changes_pruned';
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'changes_pruned';
 
 statement ok
 UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';

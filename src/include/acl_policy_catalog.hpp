@@ -458,6 +458,12 @@ struct CatalogBackend {
 	//! spec 220: an object's change counted by its catalog (folded) and its leaf - `name_generations` keeps a source's
 	//! (spec 214: a physical table's change reaches every catalog over it). Under `lock`; a full flush clears it
 	std::unordered_map<string, uint64_t> catalog_name_generations;
+	//! spec 220: anything in a catalog (folded) - a schema, a catalog-wide refresh, the catalog's own row: every name
+	//! of it. Under `lock`; a full flush clears it
+	std::unordered_map<string, uint64_t> catalog_generations;
+	//! spec 220: the virtual functions and the function model (categories, members, grants to every role) - every
+	//! function's resolution and callable set. Under `lock`; a full flush resets it
+	uint64_t functions_generation = 0;
 	//! spec 220: the catalogs a role set's reading of a name can answer in (ReadingCatalogs), by RoleSig - which
 	//! carries the roles' generations, so a grant that changes them is a new entry. Under `lock`; a full flush clears
 	//! it
@@ -724,6 +730,8 @@ struct CatalogBackend {
 	//! is then computed, never kept)
 	bool ReadingCatalogs(const Principal &principal, const string &sig, const string &vname, vector<string> &out);
 	uint64_t ObjectsGeneration();
+	//! spec 220: see functions_generation - in `acl_functions`, `acl_callable` and `acl_function_chunk` keys
+	uint64_t FunctionsGeneration();
 	//! spec 220: a role's generation - counted up when the log proves a version changed that role's grants (and the
 	//! names and objects it says, nothing else). Every key a role's grants shape carries it: the role's chunk, its
 	//! being known (`acl_known_role`), and through RoleSig every role set's (`acl_objects`, `acl_functions`,

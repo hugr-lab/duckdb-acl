@@ -748,6 +748,27 @@ vector<string> RelationStatements(CatalogBackend &catalog, const string &vcat, c
 
 using ReadFn = std::function<unique_ptr<QueryResult>(const string &)>;
 
+namespace {
+
+//! spec 220: the roles holding rows a statement's WHERE names in one grant table, read inside the write
+void RolesIn(CatalogBackend &catalog, const ReadFn &read, const char *table, const string &where,
+             vector<CatalogBackend::PolicyChange> &changes, const string &vcat) {
+	auto roles = read("SELECT DISTINCT \"role\" FROM " + catalog.Tbl(table) + where);
+	ResultRows rows(*roles);
+	for (idx_t row = 0; row < rows.Count(); row++) {
+		auto role = rows.GetValue(0, row).ToString();
+		bool listed = false;
+		for (auto &change : changes) {
+			listed = listed || (change.kind == "role" && change.vname == role);
+		}
+		if (!listed) {
+			changes.push_back({vcat, role, "role"});
+		}
+	}
+}
+
+} // namespace
+
 //! spec 170: the physical object a live schema alias reaches under `vname` (the longest alias path that holds it, its
 //! physical path and the rest of the name), '' when no alias reaches it or the object does not bind
 string AliasObjectAt(CatalogBackend &catalog, const ReadFn &read, const string &vcat, const string &vname) {
@@ -1946,7 +1967,9 @@ void PolicyStore::CatalogAddSchemaAlias(const string &vcat, const string &alias_
 	RequireNotPolicyStore(*catalog, "the schema alias", phys_path, true);
 	// a schema is one row either way (spec 014): with a physical path it is a live alias, without one
 	// it is a schema whose content is the catalog's own records. The comment survives a redefinition.
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: a schema - anything in its catalog (a live alias reads names nobody lists)
+	vector<CatalogBackend::PolicyChange> changes {{vcat, string(), "catalog"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto where = " WHERE \"vcat\" = " + Lit(vcat) + " AND \"path\" = " + Lit(alias_path);
 		auto current = read("SELECT \"comment\" FROM " + catalog->Tbl("schemas") + where);
 		string comment = "NULL";
@@ -1960,7 +1983,8 @@ void PolicyStore::CatalogAddSchemaAlias(const string &vcat, const string &alias_
 		    "(\"vcat\", \"path\", \"phys_path\", \"comment\", \"origin\", \"created_by\", \"created_roles\") VALUES (" +
 		    Lit(vcat) + ", " + Lit(alias_path) + ", " + (phys_path.empty() ? "NULL" : Lit(phys_path)) + ", " + comment +
 		    ", " + (origin.empty() ? "NULL" : Lit(origin)) + ", " + created_by + ")");
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 	// a schema created under a granted parent inherits its capabilities at creation (spec 015)
 	CatalogRematerializeSchemaCaps(vcat, alias_path);
 }
@@ -2508,7 +2532,8 @@ void PolicyStore::CatalogGrantSchema(const string &role, const string &vcat, con
 	                     Lit(role) + ", " + Lit(vcat) + ", " + Lit(path) + ", " + Lit(caps_json) + ", false, " +
 	                     (comment.empty() ? "NULL" : Lit(comment)) + ", " + (into.empty() ? "NULL" : Lit(into)) + ", " +
 	                     (virtual_only ? "true" : "false") + ")");
-	catalog->Write(statements);
+	vector<CatalogBackend::PolicyChange> changes {{vcat, role, "role"}}; // spec 220: the role's grants
+	catalog->WriteWithReads([&](const ReadFn &, vector<string> &out) { out = statements; }, nullptr, &changes);
 	CatalogRematerializeSchemaCaps(vcat, path);
 }
 
@@ -2516,7 +2541,8 @@ void PolicyStore::CatalogRevokeSchema(const string &role, const string &vcat, co
 	RequireCatalog(catalog, "acl_revoke_schema");
 	auto where =
 	    " WHERE \"role\" = " + Lit(role) + " AND \"vcat\" = " + Lit(vcat) + " AND \"schema_path\" = " + Lit(path);
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	vector<CatalogBackend::PolicyChange> changes {{vcat, role, "role"}}; // spec 220: the role's grants
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		// a row inherited from a parent schema's grant is that grant's - the rematerialization below puts it back
 		if (read("SELECT 1 FROM " + catalog->Tbl("role_schemas") + where + " AND NOT \"inherited\"")->RowCount() == 0) {
 			bool inherits = read("SELECT 1 FROM " + catalog->Tbl("role_schemas") + where)->RowCount() > 0;
@@ -2525,7 +2551,8 @@ void PolicyStore::CatalogRevokeSchema(const string &role, const string &vcat, co
 			                         (inherits ? string(" (it inherits a parent schema's - revoke that one)") : ""));
 		}
 		statements.push_back("DELETE FROM " + catalog->Tbl("role_schemas") + where);
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 	// the subtree now inherits from whatever ancestor still states capabilities - or from nothing
 	CatalogRematerializeSchemaCaps(vcat, path);
 }
@@ -2534,7 +2561,9 @@ void PolicyStore::CatalogRematerializeSchemaCaps(const string &vcat, const strin
 	RequireCatalog(catalog, "acl_rematerialize_schema_caps");
 	// One idempotent operation, many callers: granting, revoking, schema DDL and drift repair all
 	// reduce to "rebuild this subtree from the nearest ancestor that states capabilities" (spec 015).
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the roles whose inherited rows go (read before) and the roles given new ones
+	vector<CatalogBackend::PolicyChange> changes;
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		// (spec 116: a prefix in SQL is measured in SQL - a C++ byte count is no character count)
 		auto in_subtree = [&](const string &column) {
 			return path.empty() ? string("true")
@@ -2570,6 +2599,10 @@ void PolicyStore::CatalogRematerializeSchemaCaps(const string &vcat, const strin
 			                         into.IsNull() ? string() : into.ToString(),
 			                         !only.IsNull() && only.GetValue<bool>()});
 		}
+		RolesIn(*catalog, read, "role_schemas",
+		        " WHERE \"vcat\" = " + Lit(vcat) + " AND \"inherited\" AND " + in_subtree("\"schema_path\""), changes,
+		        vcat);
+		auto none_inherited = changes.empty();
 		// drop what was inherited inside the subtree: it is about to be recomputed
 		statements.push_back("DELETE FROM " + catalog->Tbl("role_schemas") + " WHERE \"vcat\" = " + Lit(vcat) +
 		                     " AND \"inherited\" AND " + in_subtree("\"schema_path\""));
@@ -2592,11 +2625,22 @@ void PolicyStore::CatalogRematerializeSchemaCaps(const string &vcat, const strin
 					                     (grant.caps.empty() ? "NULL" : Lit(grant.caps)) + ", true, " +
 					                     (grant.into.empty() ? "NULL" : Lit(grant.into)) + ", " +
 					                     (grant.virtual_only ? "true" : "false") + ")");
+					bool listed = false;
+					for (auto &change : changes) {
+						listed = listed || change.vname == role;
+					}
+					if (!listed) {
+						changes.push_back({vcat, role, "role"});
+					}
 					break; // nearest ancestor found for this role; the next role is independent
 				}
 			}
 		}
-	});
+		if (none_inherited && changes.empty()) {
+			statements.clear(); // spec 220: no row inherited before or after - no write, no version (spec 213 A)
+		}
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogExpandSchema(const string &vcat, const string &path, const string &phys_path) {
@@ -2606,7 +2650,9 @@ void PolicyStore::CatalogExpandSchema(const string &vcat, const string &path, co
 	// the schema itself carries no physical path: what is visible inside it are the records below,
 	// each of which can then be altered, dropped or granted on its own
 	CatalogAddSchemaAlias(vcat, path, "", phys_path);
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: a schema's records - anything in its catalog
+	vector<CatalogBackend::PolicyChange> changes {{vcat, string(), "catalog"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		// spec 116: a source object whose name differs only by case from one the catalog holds (a record, a
 		// schema, a grant) is not recorded - two objects for one name would make every read of it
 		// ambiguous. acl_check_catalog reports it (`case_sibling`).
@@ -2631,7 +2677,8 @@ void PolicyStore::CatalogExpandSchema(const string &vcat, const string &path, co
 		// re-expanding forgets earlier deliberate drops: the admin asked for the source as it is now
 		statements.push_back("DELETE FROM " + catalog->Tbl("schema_dropped") + " WHERE \"vcat\" = " + Lit(vcat) +
 		                     " AND \"path\" = " + Lit(path));
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 	CatalogRematerializeSchemaCaps(vcat, path);
 }
 
@@ -2651,7 +2698,9 @@ int64_t PolicyStore::CatalogRefreshSchemaObjects(const string &vcat, const strin
 	auto origin = origin_value.ToString();
 	auto names = PhysicalObjects(*catalog, origin);
 	int64_t changed = 0;
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: a schema's records - anything in its catalog
+	vector<CatalogBackend::PolicyChange> changes {{vcat, string(), "catalog"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		changed = 0;
 		auto stored = catalog->NamesUnder(vcat, NamePath::QuotePart(NamePath::FromKey(path).Head()));
 		for (auto &name : names) {
@@ -2699,7 +2748,8 @@ int64_t PolicyStore::CatalogRefreshSchemaObjects(const string &vcat, const strin
 			                     " AND \"vname\" = " + Lit(vname) + " AND \"kind\" = 'relation'");
 			changed++;
 		}
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 	return changed;
 }
 
@@ -2801,6 +2851,8 @@ void PolicyStore::CatalogSetKey(const string &vcat, const string &vname, const s
 	vector<CatalogBackend::PolicyChange> changes;
 	if (StringUtil::CIEquals(kind, "relation")) {
 		changes.push_back({vcat, vname});
+	} else {
+		changes.push_back({vcat, vname, "function"}); // a function's key: its own rows
 	}
 	catalog->WriteWithReads([&](const ReadFn &, vector<string> &statements) { statements = key_rows; }, nullptr,
 	                        &changes);
@@ -2856,7 +2908,9 @@ void PolicyStore::CatalogAddFunction(const string &vcat, const string &vname, co
 	for (auto &statement : catalog->KeyStatements(vcat, vname, kind, pk, known, nullable_marks, nullptr, pk_carried)) {
 		statements.push_back(statement);
 	}
-	catalog->Write(statements);
+	// spec 220: the function's own rows (functions, object_columns, keys)
+	vector<CatalogBackend::PolicyChange> changes {{vcat, vname, "function"}};
+	catalog->WriteWithReads([&](const ReadFn &, vector<string> &out) { out = statements; }, nullptr, &changes);
 	if (kind == "table") {
 		NoteFunctionLineage(vcat, vname, "CREATE");
 	}
@@ -3251,6 +3305,10 @@ void PolicyStore::CatalogSetComment(const string &vcat, const string &vname, con
 	vector<CatalogBackend::PolicyChange> changes;
 	if (kind == "relation") {
 		changes.push_back({vcat, vname});
+	} else if (kind == "schema") {
+		changes.push_back({vcat, string(), "catalog"}); // a schema's: anything in its catalog
+	} else if (kind == "table" || kind == "scalar" || kind == "function") {
+		changes.push_back({vcat, vname, "function"});
 	}
 	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto value = comment.empty() ? string("NULL") : Lit(comment);
@@ -3350,7 +3408,22 @@ void PolicyStore::CatalogSetComment(const string &vcat, const string &vname, con
 idx_t PolicyStore::CatalogRefreshSchema(const string &vcat, const string &vname) {
 	RequireCatalog(catalog, "acl_refresh_schema");
 	idx_t refreshed = 0;
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the object's facts (all of the catalog's: anything in it) and the roles whose grant rows it re-judged
+	vector<CatalogBackend::PolicyChange> changes;
+	if (vname.empty()) {
+		changes.push_back({vcat, string(), "catalog"});
+	} else {
+		changes.push_back({vcat, vname});
+	}
+	auto role_changed = [&](const string &role) {
+		for (auto &change : changes) {
+			if (change.kind == "role" && change.vname == role) {
+				return;
+			}
+		}
+		changes.push_back({vcat, role, "role"});
+	};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		string name_filter = vname.empty() ? string() : " AND \"vname\" = " + Lit(vname);
 		// a declared schema is never re-derived: it is the admin's statement of fact
 		auto declared = read("SELECT \"vname\", \"kind\" FROM " + catalog->Tbl("object_columns") +
@@ -3522,6 +3595,7 @@ idx_t PolicyStore::CatalogRefreshSchema(const string &vcat, const string &vname)
 			if (!rls.empty()) {
 				bool checked = false;
 				auto error = catalog->PredicateError(source->second, rls, &checked);
+				role_changed(role);
 				statements.push_back("UPDATE " + catalog->Tbl("role_object_caps") + " SET \"rls_checked\" = " +
 				                     (checked && error.empty() ? "true" : "false") + " WHERE \"role\" = " + Lit(role) +
 				                     " AND \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(object));
@@ -3533,6 +3607,7 @@ idx_t PolicyStore::CatalogRefreshSchema(const string &vcat, const string &vname)
 					// spec 158: a mask written while its object could not be judged is cast to its column's type now
 					auto normalised = NormaliseObjectGrant(*catalog, read, vcat, object, columns, masks);
 					if (normalised.masks != masks) {
+						role_changed(role);
 						statements.push_back("UPDATE " + catalog->Tbl("role_object_caps") + " SET \"masks\" = " +
 						                     Lit(normalised.masks) + " WHERE \"role\" = " + Lit(role) +
 						                     " AND \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(object));
@@ -3554,45 +3629,39 @@ idx_t PolicyStore::CatalogRefreshSchema(const string &vcat, const string &vname)
 			for (idx_t row = 0; row < catalog_grants->RowCount(); row++) {
 				auto role = catalog_grants_rows.GetValue(0, row).ToString();
 				auto rls = catalog_grants_rows.GetValue(1, row).ToString();
+				role_changed(role);
 				statements.push_back("UPDATE " + catalog->Tbl("role_catalogs") + " SET \"rls_checked\" = " +
 				                     (catalog->CatalogPredicateChecked(read, vcat, rls) ? "true" : "false") +
 				                     " WHERE \"role\" = " + Lit(role) + " AND \"vcat\" = " + Lit(vcat));
 				refreshed++;
 			}
 		}
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 	return refreshed;
 }
 
 namespace {
 
-//! spec 220: what a dropped catalog changed, read before its rows go - its relations' names, the roles holding a
-//! grant on it (CASCADE) and its own row; none (anything) when it holds a function, a schema, a schema's dropped mark
-//! or a reference (as a relation's drop: spec 213), or more names than DECLARED_CHANGES_MAX
+//! spec 220: what a dropped catalog changed, read before its rows go - anything in it (its names, schemas, aliases:
+//! the catalog's generation), its functions when it holds one, and the roles holding a grant on it (CASCADE); none
+//! (anything) when it holds a reference (as a relation's drop: spec 213), or past DECLARED_CHANGES_MAX roles
 vector<CatalogBackend::PolicyChange> DroppedCatalogChanges(CatalogBackend &catalog, const ReadFn &read,
                                                            const string &vcat, bool cascade) {
 	vector<CatalogBackend::PolicyChange> changes;
 	auto in = " WHERE \"vcat\" = " + Lit(vcat);
-	for (auto table : {"functions", "schemas", "schema_dropped", "references"}) {
-		if (read("SELECT 1 FROM " + catalog.Tbl(table) + in + " LIMIT 1")->RowCount() > 0) {
-			return changes;
-		}
-	}
-	auto names = read("SELECT DISTINCT \"vname\" FROM " + catalog.Tbl("relations") + in);
-	ResultRows name_rows(*names);
-	for (idx_t row = 0; row < name_rows.Count(); row++) {
-		changes.push_back({vcat, name_rows.GetValue(0, row).ToString()});
-	}
-	if (cascade) {
-		auto roles = read("SELECT DISTINCT \"role\" FROM (SELECT \"role\" FROM " + catalog.Tbl("role_catalogs") + in +
-		                  " UNION ALL SELECT \"role\" FROM " + catalog.Tbl("role_object_caps") + in +
-		                  " UNION ALL SELECT \"role\" FROM " + catalog.Tbl("role_schemas") + in + ")");
-		ResultRows role_rows(*roles);
-		for (idx_t row = 0; row < role_rows.Count(); row++) {
-			changes.push_back({vcat, role_rows.GetValue(0, row).ToString(), "role"});
-		}
+	if (read("SELECT 1 FROM " + catalog.Tbl("references") + in + " LIMIT 1")->RowCount() > 0) {
+		return changes;
 	}
 	changes.push_back({vcat, string(), "catalog"});
+	if (read("SELECT 1 FROM " + catalog.Tbl("functions") + in + " LIMIT 1")->RowCount() > 0) {
+		changes.push_back({vcat, string(), "function"});
+	}
+	if (cascade) {
+		RolesIn(catalog, read, "role_catalogs", in, changes, vcat);
+		RolesIn(catalog, read, "role_object_caps", in, changes, vcat);
+		RolesIn(catalog, read, "role_schemas", in, changes, vcat);
+	}
 	if (changes.size() > DECLARED_CHANGES_MAX) {
 		changes.clear();
 	}
@@ -3641,7 +3710,11 @@ void PolicyStore::CatalogDropCatalog(const string &vcat, bool cascade) {
 
 void PolicyStore::CatalogDropSchemaAlias(const string &vcat, const string &alias_path, bool cascade) {
 	RequireCatalog(catalog, "acl_drop_schema_alias");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: anything in the catalog, the roles whose schema or object grants go with it, its functions; a
+	// reference: anything
+	vector<CatalogBackend::PolicyChange> changes;
+	bool referenced = false;
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto where = " WHERE \"vcat\" = " + Lit(vcat) + " AND \"path\" = " + Lit(alias_path);
 		auto exists = read("SELECT 1 FROM " + catalog->Tbl("schemas") + where);
 		if (exists->RowCount() == 0) {
@@ -3665,6 +3738,12 @@ void PolicyStore::CatalogDropSchemaAlias(const string &vcat, const string &alias
 				statements.push_back("DELETE FROM " + catalog->Tbl(table) + " WHERE \"vcat\" = " + Lit(vcat) + prefix);
 			}
 			auto under = PrefixName(alias_path);
+			RolesIn(*catalog, read, "role_object_caps", " WHERE \"vcat\" = " + Lit(vcat) + " AND " + under("vname"),
+			        changes, vcat);
+			referenced = read("SELECT 1 FROM " + catalog->Tbl("references") + " WHERE \"vcat\" = " + Lit(vcat) +
+			                  " AND (" + under("from_vname") + " OR " + under("to_vname") + ") LIMIT 1")
+			                 ->RowCount() > 0;
+			changes.push_back({vcat, string(), "function"});
 			DropGrantRowsFor(*catalog, vcat, under, statements);
 			DropReferencesNaming(*catalog, vcat, under, statements);
 			statements.push_back("DELETE FROM " + catalog->Tbl("schema_dropped") + " WHERE \"vcat\" = " + Lit(vcat) +
@@ -3672,14 +3751,23 @@ void PolicyStore::CatalogDropSchemaAlias(const string &vcat, const string &alias
 		}
 		statements.push_back("DELETE FROM " + catalog->Tbl("schemas") + where);
 		// the schema is gone, and so are the grants that named it - inherited or not
+		RolesIn(*catalog, read, "role_schemas",
+		        " WHERE \"vcat\" = " + Lit(vcat) + " AND \"schema_path\" = " + Lit(alias_path), changes, vcat);
 		statements.push_back("DELETE FROM " + catalog->Tbl("role_schemas") + " WHERE \"vcat\" = " + Lit(vcat) +
 		                     " AND \"schema_path\" = " + Lit(alias_path));
-	});
+		changes.push_back({vcat, string(), "catalog"});
+		if (referenced) {
+			changes.clear();
+		}
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogDropFunction(const string &vcat, const string &vname, const string &kind) {
 	RequireCatalog(catalog, "acl_drop_function");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the function's rows and the roles whose grants on its name go with it; a reference: anything
+	vector<CatalogBackend::PolicyChange> changes;
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto exists = read("SELECT 1 FROM " + catalog->Tbl("functions") + " WHERE \"vcat\" = " + Lit(vcat) +
 		                   " AND \"vname\" = " + Lit(vname) + " AND \"kind\" = " + Lit(kind));
 		if (exists->RowCount() == 0) {
@@ -3697,11 +3785,21 @@ void PolicyStore::CatalogDropFunction(const string &vcat, const string &vname, c
 		    read("SELECT 1 FROM " + catalog->Tbl("relations") + " WHERE \"vcat\" = " + Lit(vcat) +
 		         " AND \"vname\" = " + Lit(vname) + " UNION ALL SELECT 1 FROM " + catalog->Tbl("functions") +
 		         " WHERE \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(vname) + " AND \"kind\" <> " + Lit(kind));
+		auto referenced = read("SELECT 1 FROM " + catalog->Tbl("references") + " WHERE \"vcat\" = " + Lit(vcat) +
+		                       " AND (" + pred("from_vname") + " OR " + pred("to_vname") + ") LIMIT 1");
+		if (referenced->RowCount() == 0) {
+			changes.push_back({vcat, vname, "function"});
+		}
 		if (others->RowCount() == 0) {
+			if (referenced->RowCount() == 0) {
+				RolesIn(*catalog, read, "role_object_caps",
+				        " WHERE \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(vname), changes, vcat);
+			}
 			DropGrantRowsFor(*catalog, vcat, pred, statements);
 		}
 		DropReferencesNaming(*catalog, vcat, pred, statements);
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 	if (kind == "table") {
 		NoteFunctionLineage(vcat, vname, "DROP");
 	}
@@ -3789,7 +3887,9 @@ string KeyValues(const FunctionKey &key) {
 
 void PolicyStore::CatalogCreateFunctionCategory(const string &name, const string &comment) {
 	RequireCatalog(catalog, "acl_create_function_category");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the function model - read again, every role's decisions
+	vector<CatalogBackend::PolicyChange> changes {{string(), string(), "function_grants"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto exists =
 		    read("SELECT 1 FROM " + catalog->Tbl("function_categories") + " WHERE \"category\" = " + Lit(name));
 		if (exists->RowCount() > 0) {
@@ -3800,12 +3900,15 @@ void PolicyStore::CatalogCreateFunctionCategory(const string &name, const string
 		}
 		statements.push_back("INSERT INTO " + catalog->Tbl("function_categories") + " VALUES (" + Lit(name) + ", " +
 		                     Lit(comment) + ", false)");
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogDropFunctionCategory(const string &name, bool if_exists) {
 	RequireCatalog(catalog, "acl_drop_function_category");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the function model - read again, every role's decisions
+	vector<CatalogBackend::PolicyChange> changes {{string(), string(), "function_grants"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto exists =
 		    read("SELECT 1 FROM " + catalog->Tbl("function_categories") + " WHERE \"category\" = " + Lit(name));
 		if (exists->RowCount() == 0) {
@@ -3821,12 +3924,15 @@ void PolicyStore::CatalogDropFunctionCategory(const string &name, bool if_exists
 		                     " WHERE \"category\" = " + Lit(name));
 		statements.push_back("DELETE FROM " + catalog->Tbl("function_categories") +
 		                     " WHERE \"category\" = " + Lit(name));
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogFunctionCategoryMembers(const string &name, const vector<FunctionKey> &keys, bool add) {
 	RequireCatalog(catalog, add ? "acl_function_category_add" : "acl_function_category_remove");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the function model - read again, every role's decisions
+	vector<CatalogBackend::PolicyChange> changes {{string(), string(), "function_grants"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto exists =
 		    read("SELECT 1 FROM " + catalog->Tbl("function_categories") + " WHERE \"category\" = " + Lit(name));
 		if (exists->RowCount() == 0) {
@@ -3840,7 +3946,8 @@ void PolicyStore::CatalogFunctionCategoryMembers(const string &name, const vecto
 				                     Lit(name) + ", " + KeyValues(key) + ")");
 			}
 		}
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 //! spec 096: at most one group is the default - marking a second one is refused, naming the current
@@ -3988,7 +4095,9 @@ void PolicyStore::CatalogWriteFunctionGrant(const string &role, const string &ca
 		where += " \"database\" = '' AND \"schema\" = '' AND \"name\" = '' AND \"kind\" = ''";
 		values += "'', '', '', ''";
 	}
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the function model - read again; the role's decisions (or, to every role, everybody's)
+	vector<CatalogBackend::PolicyChange> changes {{string(), role, "function_grants"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		if (!category.empty() && !remove) {
 			auto exists =
 			    read("SELECT 1 FROM " + catalog->Tbl("function_categories") + " WHERE \"category\" = " + Lit(category));
@@ -4009,7 +4118,8 @@ void PolicyStore::CatalogWriteFunctionGrant(const string &role, const string &ca
 			                     values + ", " + (allowed ? "true" : "false") + ", " +
 			                     (allowed && user_context ? "'user'" : "NULL") + ")");
 		}
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 namespace {
@@ -4242,12 +4352,15 @@ void PolicyStore::CatalogCommentRole(const string &role, const string &comment) 
 void PolicyStore::CatalogCommentFunctionCategory(const string &category, const string &comment) {
 	RequireCatalog(catalog, "acl_comment_function_category");
 	auto where = " WHERE \"category\" = " + Lit(StringUtil::Lower(category));
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 220: the function model - read again, every role's decisions
+	vector<CatalogBackend::PolicyChange> changes {{string(), string(), "function_grants"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		RequireExisting(read, "SELECT 1 FROM " + catalog->Tbl("function_categories") + where,
 		                "function category \"" + category + "\"");
 		statements.push_back("UPDATE " + catalog->Tbl("function_categories") + " SET \"comment\" = " + Lit(comment) +
 		                     where);
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogRevokeObject(const string &role, const string &vcat, const string &vname) {

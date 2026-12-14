@@ -647,8 +647,11 @@ CatalogBackend::FunctionChunks(const vector<std::pair<string, string>> &keys, co
 		}
 		return out;
 	}
+	// spec 220: the functions' generation, taken once before anything is read - a chunk read before a function's
+	// change is never kept under the generation that followed
+	auto generation = std::to_string(FunctionsGeneration());
 	auto key_of = [&](const string &function) {
-		return std::to_string(scope.epoch) + "\x1f" + "function\x1f" + kind + "\x1f" + function;
+		return std::to_string(scope.epoch) + "\x1f" + generation + "\x1f" + "function\x1f" + kind + "\x1f" + function;
 	};
 	std::set<string> missing;
 	vector<std::pair<string, string>> wanted;

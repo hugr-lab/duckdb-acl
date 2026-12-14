@@ -496,7 +496,28 @@ void CatalogBackend::EnsureFresh() {
 					continue;
 				}
 				if (change.kind == "catalog") {
-					objects = true; // spec 220: a catalog's own row - the names index and the listings
+					// spec 220: anything in the catalog (its row, a schema, a refresh of all its objects): every name
+					// of it, the names index and the listings
+					catalog_generations[KeyFold(change.vcat)]++;
+					objects = true;
+					continue;
+				}
+				if (change.kind == "function") {
+					// spec 220: a virtual function (`vname` '' - any of the catalog's): every function resolution and
+					// callable set, the names index and the listings
+					functions_generation++;
+					objects = true;
+					continue;
+				}
+				if (change.kind == "function_grants") {
+					// spec 220: the function model (categories, members, grants) - read again; a role's grants move the
+					// role (its role sets' decisions), every role's (`vname` '') every function's
+					function_model.reset();
+					if (change.vname.empty()) {
+						functions_generation++;
+					} else {
+						role_generations[change.vname]++;
+					}
 					continue;
 				}
 				if (change.vname.empty()) {
@@ -530,6 +551,8 @@ void CatalogBackend::EnsureFresh() {
 			name_generations.clear();      // spec 213: the new epoch's keys start over
 			role_generations.clear();      // spec 220: the same
 			catalog_name_generations.clear();
+			catalog_generations.clear();
+			functions_generation = 0;
 			held_catalogs.clear();
 			function_model.reset();
 			identity_model.reset();
@@ -570,13 +593,14 @@ uint64_t CatalogBackend::NameGeneration(const vector<string> &catalogs, const st
 	lock_guard<mutex> guard(lock);
 	auto found = name_generations.find(leaf);
 	uint64_t generation = found == name_generations.end() ? 0 : found->second;
-	if (catalog_name_generations.empty()) {
-		return generation;
-	}
 	for (auto &catalog_fold : catalogs) {
 		auto in_catalog = catalog_name_generations.find(catalog_fold + "\x1f" + leaf);
 		if (in_catalog != catalog_name_generations.end()) {
 			generation += in_catalog->second;
+		}
+		auto whole = catalog_generations.find(catalog_fold); // anything in the catalog: every name of it
+		if (whole != catalog_generations.end()) {
+			generation += whole->second;
 		}
 	}
 	return generation;
@@ -653,6 +677,11 @@ void CatalogBackend::Notice(int64_t version_told) {
 uint64_t CatalogBackend::ObjectsGeneration() {
 	lock_guard<mutex> guard(lock);
 	return objects_generation;
+}
+
+uint64_t CatalogBackend::FunctionsGeneration() {
+	lock_guard<mutex> guard(lock);
+	return functions_generation;
 }
 
 int64_t CatalogBackend::PruneChanges(int64_t keep) {
@@ -748,9 +777,10 @@ bool CatalogBackend::ReadChanges(int64_t from, int64_t to, vector<PolicyChange> 
 		auto kind_text = kind.IsNull() ? string() : kind.ToString();
 		// spec 220: a role's grants (`name` the role, `vcat` the catalog they are on) and a catalog's own row (`vcat`)
 		// are targetable too; a row of anything else is the full flush - the sources' rows still run (spec 214)
-		bool known = kind_text == "object" || kind_text == "source" || kind_text == "role" || kind_text == "catalog";
+		bool known = kind_text == "object" || kind_text == "source" || kind_text == "role" || kind_text == "catalog" ||
+		             kind_text == "function" || kind_text == "function_grants";
 		if (!known || vcat.IsNull() || name.IsNull() || (kind_text == "role" && name.ToString().empty()) ||
-		    (kind_text == "catalog" && vcat.ToString().empty()) ||
+		    ((kind_text == "catalog" || kind_text == "function") && vcat.ToString().empty()) ||
 		    (kind_text == "object" && (vcat.ToString().empty() || name.ToString().empty()))) {
 			targetable = false;
 			continue;
@@ -2369,7 +2399,9 @@ bool CatalogBackend::ResolveFunction(const Principal &principal, const string &v
 	}
 	EnsureFresh();
 	auto kind = table_kind ? "table" : "scalar";
-	auto key = RoleSig(principal) + "\x1f" + kind + "\x1f" + StringUtil::Lower(vname);
+	// spec 220: the role set's roles and the functions' generation
+	auto key = RoleSig(principal) + "\x1f" + kind + "\x1f" + StringUtil::Lower(vname) + "\x1f" +
+	           std::to_string(FunctionsGeneration());
 	uint64_t read_at; // spec 147 review: what is computed across a version change is answered, not kept
 	auto cache_key = CacheKey(key, read_at);
 	if (auto kept = Kept<CachedPolicy>("acl_functions", cache_key)) {
@@ -2470,9 +2502,10 @@ void CatalogBackend::ResolveFunctions(const Principal &principal, const vector<V
 	}
 	EnsureFresh();
 	auto sig = RoleSig(principal);
+	auto functions = std::to_string(FunctionsGeneration()); // spec 220: as ResolveFunction keys them
 	auto cache_key = [&](const VirtualFunctionKey &key) {
 		return sig + "\x1f" + (key.table_kind ? "table" : "scalar") + "\x1f" +
-		       StringUtil::Lower(key.vcat + "." + key.vname);
+		       StringUtil::Lower(key.vcat + "." + key.vname) + "\x1f" + functions;
 	};
 	// what the cache answers already, then the rest from the policy's chunks
 	vector<idx_t> missing;

@@ -277,7 +277,6 @@ query TTT
 SELECT * FROM last_changes();
 ----
 catalog	d	(empty)
-object	d	orders
 role	d	r1
 role	d	r2
 
@@ -285,20 +284,26 @@ statement error
 ACL ROLE "r2" SELECT count(*) FROM d.orders;
 ----
 
-# a catalog holding a function: anything - no row
+# a catalog holding a function: its functions too
 statement ok
 ACL ADMIN CREATE VIRTUAL CATALOG e;
 
 statement ok
 ACL ADMIN CREATE VIRTUAL TABLE FUNCTION e.ids() AS 'SELECT 1 AS i';
 
+query TTT
+SELECT * FROM last_changes();
+----
+function	e	ids
+
 statement ok
 ACL ADMIN DROP VIRTUAL CATALOG e CASCADE;
 
-query I
-SELECT count(*) FROM last_changes();
+query TTT
+SELECT * FROM last_changes();
 ----
-0
+catalog	e	(empty)
+function	e	(empty)
 
 # --- another node's rows, as this node reads them ----------------------------------------------------------------
 
@@ -688,3 +693,230 @@ query I
 SELECT count(*) FROM last_changes();
 ----
 0
+
+# --- functions: a virtual function's rows, the function model (grants, categories) --------------------------------
+
+statement ok
+ACL ADMIN CREATE ROLE fr;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE fr WITH (select) MAIN;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.ids() AS 'SELECT 1 AS i';
+
+query TTT
+SELECT * FROM last_changes();
+----
+function	c	ids
+
+query I
+ACL ROLE "fr" SELECT i FROM c.ids();
+----
+1
+
+statement ok
+ACL ADMIN DROP VIRTUAL TABLE FUNCTION c.ids;
+
+query TTT
+SELECT * FROM last_changes();
+----
+function	c	ids
+
+statement error
+ACL ROLE "fr" SELECT i FROM c.ids();
+----
+
+# a function granted to a role: the model read again, that role's decisions - not anybody else's chunks
+statement error
+ACL ROLE "fr" SELECT getvariable('x');
+----
+<REGEX>:.*getvariable.*not allowed.*
+
+statement ok
+ACL ROLE "reader" SELECT count(*) FROM c.orders;
+
+statement ok
+ACL ADMIN GRANT FUNCTION getvariable TO ROLE fr;
+
+query TTT
+SELECT * FROM last_changes();
+----
+function_grants	(empty)	fr
+
+statement ok
+SET VARIABLE loads = role_loads();
+
+statement ok
+ACL ROLE "reader" SELECT count(*) FROM c.orders;
+
+query I
+SELECT role_loads() - getvariable('loads');
+----
+0
+
+query I
+ACL ROLE "fr" SELECT getvariable('x') IS NULL;
+----
+true
+
+statement ok
+ACL ADMIN REVOKE FUNCTION getvariable FROM ROLE fr;
+
+statement error
+ACL ROLE "fr" SELECT getvariable('x');
+----
+<REGEX>:.*getvariable.*not allowed.*
+
+# a category and its grant: every role's decisions
+statement ok
+ACL ADMIN CREATE FUNCTION CATEGORY vars;
+
+query TTT
+SELECT * FROM last_changes();
+----
+function_grants	(empty)	(empty)
+
+statement ok
+ACL ADMIN ALTER FUNCTION CATEGORY vars ADD (getvariable);
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY vars TO ROLE fr;
+
+query I
+ACL ROLE "fr" SELECT getvariable('x') IS NULL;
+----
+true
+
+statement ok
+ACL ADMIN DROP FUNCTION CATEGORY vars;
+
+query TTT
+SELECT * FROM last_changes();
+----
+function_grants	(empty)	(empty)
+
+statement error
+ACL ROLE "fr" SELECT getvariable('x');
+----
+<REGEX>:.*getvariable.*not allowed.*
+
+# --- schemas: anything in the catalog; a schema grant: the roles it gives or takes rows ----------------------------
+
+statement ok
+CREATE SCHEMA phys.archive;
+
+statement ok
+CREATE TABLE phys.archive.old AS SELECT 1 AS id;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.archive AS phys.archive;
+
+query TTT
+SELECT * FROM last_changes();
+----
+catalog	c	(empty)
+
+query I
+ACL ROLE "reader" SELECT id FROM c.archive.old;
+----
+1
+
+statement ok
+ACL ADMIN DROP VIRTUAL SCHEMA c.archive;
+
+query TTT
+SELECT * FROM last_changes();
+----
+catalog	c	(empty)
+
+statement error
+ACL ROLE "reader" SELECT id FROM c.archive.old;
+----
+
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.lake TO ROLE fr WITH (select);
+
+# the grant's row; nothing inherited below it - no second version
+query TTT
+SELECT * FROM last_changes();
+----
+role	c	fr
+
+query I
+SELECT stored_version() - getvariable('before');
+----
+1
+
+statement ok
+ACL ADMIN REVOKE SCHEMA c.lake FROM ROLE fr;
+
+query TTT
+SELECT * FROM last_changes();
+----
+role	c	fr
+
+# an ancestor's grant reaches the subtree: the grant's version, then the inherited rows' - both the role's; read at once
+statement ok
+CREATE SCHEMA phys.nested;
+
+statement ok
+CREATE TABLE phys.nested.t AS SELECT 5 AS v;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.lake.deep FROM phys.nested;
+
+statement ok
+ACL ADMIN CREATE ROLE sr;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE sr CAPS '{}';
+
+statement error
+ACL ROLE "sr" SELECT v FROM c.lake.deep.t;
+----
+
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.lake TO ROLE sr WITH (select);
+
+query ITT
+SELECT version - getvariable('before'), kind, name FROM store.acl.policy_changes WHERE version > getvariable('before') ORDER BY version, kind, name;
+----
+1	role	sr
+2	role	sr
+
+query I
+ACL ROLE "sr" SELECT v FROM c.lake.deep.t;
+----
+5
+
+statement ok
+ACL ADMIN REVOKE SCHEMA c.lake FROM ROLE sr;
+
+statement error
+ACL ROLE "sr" SELECT v FROM c.lake.deep.t;
+----
+
+# --- ANALYZE: the object's facts and the roles whose grants it judged again ----------------------------------------
+
+statement ok
+ACL ADMIN ANALYZE VIRTUAL TABLE c.orders;
+
+query TTT
+SELECT * FROM last_changes() WHERE kind = 'object';
+----
+object	c	orders
+
+statement ok
+ACL ADMIN ANALYZE VIRTUAL CATALOG c;
+
+query TTT
+SELECT * FROM last_changes() WHERE kind = 'catalog';
+----
+catalog	c	(empty)
