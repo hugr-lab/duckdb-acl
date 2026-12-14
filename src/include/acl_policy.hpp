@@ -1355,6 +1355,11 @@ struct PolicyStore {
 	//! spec 214: a source cache reset ran (acl.source.cache_resets)
 	void CountSourceReset(const string &database, const string &level, const string &outcome);
 	void CountCacheLoad(const char *kind, int64_t count);
+	//! spec 219: a policy-store write tried its version row again after another writer's commit
+	void CountWriteRetry(const char *version_key);
+	//! spec 219: a policy-store write the store refused - `acl.policy.write_failures{stage, class, conflict}` and a
+	//! `policy` event `write_failed` (stage and class, never the store's text)
+	void AuditWriteFailed(const char *stage, const string &error_class, bool conflict);
 	int64_t PolicyStalenessSeconds();
 	vector<std::pair<string, int64_t>> JwksAges();
 	//! The principal behind a handle, or false with `reason` saying which of "unknown" / "expired" it

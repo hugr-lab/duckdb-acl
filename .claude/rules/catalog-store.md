@@ -228,3 +228,18 @@ only - `postgres_clear_cache()` would clear every PG attachment, the policy stor
 substitute to one text, so `RunSourceResets`' `ran` clears an attachment once a batch. policy-catalog.md says not to
 turn the check on. Tests: integration `acl_catalog_postgres.test` (src / src2 / src3 attachments: a source row for src
 clears src only), `acl_postgres.test` (the defaults as `acl_source_cache_resets()` lists them).
+
+**Spec 219 — a policy write waits for the version row**: `CatalogBackend::BeginWrite(con, version_key, bump)` begins
+every store write by taking its version row - the bump for `WriteWithReads` / `Write` (any version key:
+`policy_version`, hugr-node's `config_version`), the row as it stands for `PruneChanges` - before anything else
+(`RequireWritableSchema` after it), so a writer on another node waits on the row and the write's reads see its commit; a
+conflict there (`IsWriteConflict`: PostgreSQL's "could not serialize access" - postgres_scanner is REPEATABLE READ by
+default - and deadlock, SQL Server's update conflict / deadlock victim, MySQL's deadlock, duckdb's conflict) is tried
+again in a new transaction, `WRITE_ATTEMPTS` 8, `WritePause` 10-400 ms jittered. A no-op policy write answers `version -
+1`; spec 154's undo reads the store's version as the row less one. `FailWrite(stage, what, error)` (`begin` / `version`
+/ `read` / `write` / `commit`) calls `on_write_failed` → `PolicyStore::AuditWriteFailed`:
+`acl.policy.write_failures{stage, class, conflict}` + a `policy` event `write_failed` (DENIED, `write_conflict` |
+`store_error`, stage and class - never the store's text) before `StoreFailed`; `on_write_retry` →
+`acl.policy.write_retries{version}`. Test stand-in `acl_debug_policy_write_conflicts` (GLOBAL, 0). Tests
+`acl_policy_write_conflicts.test`, integration `acl_catalog_postgres.test` (spec 219's section: a `DO` block holds the
+row while this node writes, `concurrentforeach`).

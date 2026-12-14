@@ -1167,6 +1167,33 @@ void PolicyStore::CountSourceReset(const string &database, const string &level, 
 	}
 }
 
+void PolicyStore::CountWriteRetry(const char *version_key) {
+	if (audit) { // spec 219: another node's commit took the version row first; this write took it again
+		audit->Hooks().Counters().Add("acl.policy.write_retries", {{"version", version_key}}, 1);
+	}
+}
+
+void PolicyStore::AuditWriteFailed(const char *stage, const string &error_class, bool conflict) {
+	if (!audit) {
+		return;
+	}
+	// spec 219: the store refused a write - counted, and an event the operator sees at `denied`: its stage and class
+	// only (the store's text carries the SQL acl sent - policy values; spec 069), what the principal was told already
+	audit->Hooks().Counters().Add("acl.policy.write_failures",
+	                              {{"stage", stage}, {"class", error_class}, {"conflict", conflict ? "true" : "false"}},
+	                              1);
+	AuditEvent event;
+	event.kind = "policy";
+	event.detail = "write_failed";
+	event.allowed = false;
+	event.reason_code = conflict ? "write_conflict" : "store_error";
+	event.reason = string("the policy store refused a write at ") + stage + " (" + error_class + ")" +
+	               (conflict ? " - another writer committed first, past every retry" : "");
+	event.level = AuditLevel::DENIED;
+	event.recorded = audit->Records(event.level, -1);
+	audit->Emit(std::move(event));
+}
+
 void PolicyStore::CountCacheLoad(const char *kind, int64_t count) {
 	if (audit) {
 		audit->Hooks().Counters().Add("acl.policy.cache_loads", {{"kind", kind}}, count);

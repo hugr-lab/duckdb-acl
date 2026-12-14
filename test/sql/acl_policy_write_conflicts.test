@@ -1,0 +1,135 @@
+# name: test/sql/acl_policy_write_conflicts.test
+# description: spec 219 - a policy-store write takes its version row first, so a writer on another node waits on it
+#   instead of losing at its end; a conflict there (another node's commit - here acl_debug_policy_write_conflicts stands
+#   in for it) is tried again, up to 8 times; a write the store refused is counted and audited (its stage and class,
+#   never the store's text). The real conflict, two writers on one PostgreSQL catalog: integration/acl_catalog_postgres.test
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.t AS SELECT 1 AS id;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+SET GLOBAL acl_audit_level = 'all';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.t AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE ROLE pol;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE pol;
+
+statement ok
+CREATE MACRO stored_version() AS (SELECT CAST("value" AS BIGINT) FROM store.acl.meta WHERE "key" = 'policy_version');
+
+statement ok
+CREATE MACRO metric(n, a) AS (SELECT coalesce(sum(value), 0)::INTEGER FROM acl_metrics() WHERE name = n AND attributes LIKE a);
+
+# --- three conflicts, then the version row: the write lands, one version, three retries counted ---------------------
+
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+SET GLOBAL acl_debug_policy_write_conflicts = 3;
+
+statement ok
+ACL ADMIN CREATE ROLE r1;
+
+query II
+SELECT stored_version() - getvariable('before'), metric('acl.policy.write_retries', '%"policy_version"%');
+----
+1	3
+
+query T
+SELECT role FROM store.acl.roles WHERE role = 'r1';
+----
+r1
+
+# the legacy writer (a key declaration) and the change log's prune (no new version) take the row the same way
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE c.t SET PRIMARY KEY (id);
+
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+SELECT acl_prune_policy_changes(0);
+
+query II
+SELECT stored_version() - getvariable('before'), metric('acl.policy.write_retries', '%"policy_version"%');
+----
+0	9
+
+# --- past every try: refused, nothing written, counted and audited without the store's text --------------------------
+
+statement ok
+SET GLOBAL acl_debug_policy_write_conflicts = 8;
+
+statement ok
+SET VARIABLE before = stored_version();
+
+statement error
+ACL ADMIN CREATE ROLE r2;
+----
+could not serialize access due to concurrent update
+
+query II
+SELECT stored_version() - getvariable('before'), count(*) FROM store.acl.roles WHERE role = 'r2';
+----
+0	0
+
+# a principal is told the class only (spec 211)
+statement error
+ACL ROLE "pol" CREATE ROLE r3;
+----
+acl: the policy store failed (Invalid) - the statement is refused
+
+query I
+SELECT metric('acl.policy.write_failures', '%"stage":"version"%"class":"Invalid"%"conflict":"true"%');
+----
+2
+
+statement ok
+SELECT acl_audit_flush();
+
+query TTT
+SELECT verdict, reason_code, reason FROM acl_audit_events() WHERE detail = 'write_failed' ORDER BY seq DESC LIMIT 1;
+----
+denied	write_conflict	the policy store refused a write at version (Invalid) - another writer committed first, past every retry
+
+query I
+SELECT count(*) FROM acl_audit_events() WHERE detail = 'write_failed' AND (reason LIKE '%UPDATE%' OR reason LIKE '%meta%');
+----
+0
+
+# --- back to none: writes land again ----------------------------------------------------------------------------------
+
+statement ok
+SET GLOBAL acl_debug_policy_write_conflicts = 0;
+
+statement ok
+ACL ROLE "pol" CREATE ROLE r3;
+
+query T
+SELECT role FROM store.acl.roles WHERE role IN ('r2', 'r3') ORDER BY 1;
+----
+r3

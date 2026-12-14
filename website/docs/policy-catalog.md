@@ -374,8 +374,12 @@ Nodes are identical and share nothing but the catalog:
   with `connect` judge the same session differently.
 - A read-only replica of the catalog database serves a node that never writes; administration goes
   to a node attached to the primary.
-- Two nodes writing at once are ordered by nothing beyond the database's own isolation: each write is one
-  transaction ending in the version bump.
+- Two nodes writing at once are ordered by the version row: each write is one transaction that takes it first (its
+  bump), so a write from another node waits for it, then reads what it committed (spec 219). Under PostgreSQL's
+  REPEATABLE READ - postgres_scanner's default - the one that waited is refused once; nothing of it ran yet, so it is
+  tried again, up to 8 times. A write the store still refuses is counted (`acl.policy.write_failures`) and audited
+  (`policy` event `write_failed`, its stage and the error's class). A long write - probes before it is written -
+  holds the others meanwhile.
 
 ### The change log's size
 
