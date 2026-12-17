@@ -918,6 +918,59 @@ arena_ptr<TransformResultValue> FinalizeResetViewAs(PEGTransformer &transformer,
 	return MgmtResult(transformer, std::move(data));
 }
 
+//! spec 222: `AclTraceTarget <- 'TRACE' / AclQuotedValue 'TRACE'` - the caller's own session (CURRENT), or another open
+//! one by its ops id
+void TraceTargetInto(PEGTransformer &transformer, ParseResult &result, MgmtParseData &data) {
+	auto &target = Strip(result);
+	if (target.type != ParseResultType::LIST) { // the keyword alone: `'<id>' TRACE` is a list of two
+
+		data.current_session = true;
+		data.args.emplace_back(string());
+		return;
+	}
+	data.args.emplace_back(Quoted(transformer, target.Cast<ListParseResult>(), 0, "a session id", data));
+}
+
+// AclSessionTrace <- 'SET' 'SESSION' AclTraceTarget AclTraceFor? (spec 222): a session traced - its statements recorded
+// for its principal to read - for FOR <n> MINUTES, the node's default without; AclTraceFor <- 'FOR' AclSignedNumber
+// ('MINUTES' / 'MINUTE')
+arena_ptr<TransformResultValue> FinalizeSessionTrace(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto data = Call("acl_session_trace");
+	TraceTargetInto(transformer, list.GetChild(2), *data);
+	int64_t minutes = -1; // the node's default
+	auto &length = list.Child<OptionalParseResult>(3);
+	if (length.HasResult()) {
+		auto &clause = Strip(length.GetResult()).Cast<ListParseResult>();
+		auto text = ValueTextOf(transformer, clause.GetChild(1), "a number of minutes", *data);
+		minutes = 0;
+		bool digits = !text.empty() && text.size() <= 9;
+		for (auto c : text) {
+			digits = digits && c >= '0' && c <= '9';
+		}
+		if (digits) {
+			minutes = std::stoll(text);
+		}
+		if (!digits || minutes <= 0) {
+			throw BinderException("acl admin: SET SESSION TRACE FOR <n> MINUTES takes a whole number of minutes above "
+			                      "zero, not \"%s\"",
+			                      text);
+		}
+	}
+	data->args.emplace_back(Value::BIGINT(minutes));
+	return MgmtResult(transformer, std::move(data));
+}
+
+// AclResetSessionTrace <- 'RESET' 'SESSION' AclTraceTarget (spec 222): the session no longer traced; what it recorded
+// stays readable
+arena_ptr<TransformResultValue> FinalizeResetSessionTrace(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto data = Call("acl_session_trace");
+	TraceTargetInto(transformer, list.GetChild(2), *data);
+	data->args.emplace_back(Value::BIGINT(0));
+	return MgmtResult(transformer, std::move(data));
+}
+
 // --- the virtual catalog's objects (specs 008, 010, 013, 022, 048) -------------------------------------------------
 
 //! The clauses of a repetition at part `index`, each the clause's own result (its keyword says which)
@@ -3084,6 +3137,14 @@ public:
 		                                         Start<FinalizeViewAs>));
 		changes.push_back(
 		    GrammarChange::AddRule("AclResetViewAs <- 'RESET' 'SESSION' 'VIEW' 'AS'", Start<FinalizeResetViewAs>));
+		// spec 222: a session traced - its own (TRACE) or another's ('<id>' TRACE); `TRACE` is the prefix's marker
+		// word, so it never heads a statement
+		changes.push_back(GrammarChange::AddRule("AclTraceTarget <- 'TRACE' / AclQuotedValue 'TRACE'"));
+		changes.push_back(GrammarChange::AddRule("AclTraceFor <- 'FOR' AclSignedNumber ('MINUTES' / 'MINUTE')"));
+		changes.push_back(GrammarChange::AddRule("AclSessionTrace <- 'SET' 'SESSION' AclTraceTarget AclTraceFor?",
+		                                         Start<FinalizeSessionTrace>));
+		changes.push_back(GrammarChange::AddRule("AclResetSessionTrace <- 'RESET' 'SESSION' AclTraceTarget",
+		                                         Start<FinalizeResetSessionTrace>));
 		// the virtual catalog's objects: paths, lists and bodies as the compiler's Path / List / Body read them
 		changes.push_back(GrammarChange::AddRule("AclPath <- AclPathToken"));
 		changes.push_back(GrammarChange::AddRule("AclPathName <- StringLiteral / AclPathToken"));
@@ -3568,7 +3629,8 @@ public:
 		    "AclMigrateCatalog / AclCreateRole / AclAlterRoleComment / AclAlterRoleClaims / AclAlterRoleScript / "
 		    "AclDropRole / "
 		    "AclGrantAdmin / AclRevokeAdmin / AclRevokeAdminScope / AclMapRole / AclDropMap / AclViewAs / "
-		    "AclResetViewAs / AclCreateCatalog / AclCreateReference / AclCreateSchema / AclCreateView / "
+		    "AclResetViewAs / AclSessionTrace / AclResetSessionTrace / AclCreateCatalog / AclCreateReference / "
+		    "AclCreateSchema / AclCreateView / "
 		    "AclCreateFunction / AclCreateTable / AclAddView / AclAddSchema / AclAddFunction / AclAddTable / "
 		    "AclAlterReference / AclAlterCatalog / AclAlterView / AclAlterFunction / AclAlterTable / AclAlterSchema / "
 		    "AclCommentReference / AclCommentFunction / AclCommentObject / AclCheckCatalog / AclRepairTable / "
@@ -4622,12 +4684,14 @@ public:
 		changes.push_back(GrammarChange::AddRule(
 		    "AclRouteDrop <- 'DROP' (AclRouteNoun / 'RELATION' / 'MAP' / 'REFERENCE' / AclRouteDropCategory)"));
 		// SET SESSION '<id>' AUDIT LEVEL (spec 118: duckdb's SET SESSION names a setting, never a string), SET / RESET
-		// SESSION VIEW AS (spec 120.3); ANALYZE VIRTUAL <name> (duckdb's ANALYZE of a table named virtual has none);
+		// SESSION VIEW AS (spec 120.3), SET / RESET SESSION [ '<id>' ] TRACE (spec 222: duckdb has no setting by that
+		// name); ANALYZE VIRTUAL <name> (duckdb's ANALYZE of a table named virtual has none);
 		// COMMENT [ON] VIRTUAL (duckdb owns COMMENT ON <object>)
 		changes.push_back(GrammarChange::AddRule(
 		    "AclRouteWords <- 'ADD' / 'GRANT' / 'REVOKE' / 'MAP' / 'DENY' ('FUNCTION' / 'VIEW') / ('CHECK' / "
 		    "'REPAIR') 'VIRTUAL' / ('PROFILE' / 'KILL') 'SESSION' / ('DRAIN' / 'RESUME') 'NODE' / 'MIGRATE' 'POLICY' "
-		    "/ 'SET' 'SESSION' (StringLiteral / 'VIEW' 'AS') / 'RESET' 'SESSION' 'VIEW' 'AS' / 'ANALYZE' 'VIRTUAL' "
+		    "/ 'SET' 'SESSION' (StringLiteral / 'VIEW' 'AS' / 'TRACE') / 'RESET' 'SESSION' ('VIEW' 'AS' / 'TRACE' / "
+		    "StringLiteral 'TRACE') / 'ANALYZE' 'VIRTUAL' "
 		    "AclRouteNamed / 'COMMENT' 'ON'? 'VIRTUAL' / 'REFRESH' 'SOURCE'"));
 		// a linked module's statements are headed by its keyword (hugr-node's CLUSTER - duckdb has no such statement)
 		string modules;

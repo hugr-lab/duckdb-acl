@@ -505,6 +505,7 @@ bounded, is in [Observability](observability.md#what-the-audit-guarantees).
 | `create`, `drop` | schema (or catalog) grant | **no** | `CREATE TABLE|VIEW` into the granted physical home; `DROP`; `CREATE OR REPLACE` = both (specs 016/051) |
 | `temp` | MAIN catalog grant | **no** | `CREATE TEMP TABLE` and temp-name resolution on a session connection (spec 050) |
 | `explain` | MAIN catalog grant | **no** | `EXPLAIN [ANALYZE]` - "a plan names the physical objects a query resolves to" (spec 052) |
+| `trace` | MAIN catalog grant | **no** | `SET SESSION TRACE` on the principal's own session and its own records in `platform.traces`; the plan and the rows scanned in them need `explain` too (spec 222) |
 | bundle `policy` (global; spec 009's `manage` = `policy` + `observe`) | `acl.admins` via `acl_grant_admin` | - | the management grammar and the platform functions over every catalog plus catalog-less statements; the policy views (spec 117); session scripts (spec 181), which run as the node - so this bundle is given as `passthrough` is |
 | bundle `passthrough` | `acl.admins` via `acl_grant_admin` | - | everything, including `ACL NATIVE`; the only scope that grants bundles and grants on `platform` |
 | bundle `observe` | `acl.admins` via `acl_grant_admin` | - | the node views, the load report and `/metrics` (spec 097); administers nothing - implied by `passthrough` and a global `manage` |

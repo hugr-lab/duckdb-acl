@@ -16,6 +16,7 @@
 #include "acl_session_hooks.hpp"
 #include "acl_user_call.hpp"
 #include "acl_stream_budget.hpp"
+#include "acl_trace.hpp"
 #include "acl_stream_pool.hpp"
 #include "acl_pool_bytes.hpp"
 #include "acl_pool_cache.hpp"
@@ -642,6 +643,9 @@ struct PolicyStore {
 		uint64_t drain_text_hash = 0;
 		//! spec 085: what its resource groups allow, resolved at open
 		ResourceLimits limits;
+		//! spec 222: traced until (unix microseconds; 0 = not traced) - set by `SET SESSION TRACE`, only for a
+		//! principal holding the trace capability
+		int64_t trace_until_us = 0;
 	};
 	unordered_map<string, Session> sessions;
 	//! The audit pipeline of this instance (spec 069); set at load, before anything serves
@@ -1418,8 +1422,21 @@ struct PolicyStore {
 		int64_t expires_at = 0;
 		//! spec 085: its resource groups' limits
 		ResourceLimits limits;
+		//! spec 222: traced until (unix microseconds; 0 = not traced)
+		int64_t trace_until_us = 0;
 	};
 	bool SessionRefOf(const string &handle, SessionRef &out);
+	//! spec 222: a session by its ops id - its principal, door and trace deadline; false when there is none
+	bool SessionTraceOf(const string &id, Principal &principal, string &door, int64_t &until_us);
+	//! spec 222: its trace deadline (0 = no longer traced); false when there is no such session
+	bool SetSessionTrace(const string &id, int64_t until_us);
+	//! spec 222: the traced sessions' records - the instance's, in its buffer pool
+	TraceRegistry traces;
+	//! spec 222: keep a traced statement's record - until its trace's end + acl_trace_keep_minutes, within the node's
+	//! acl_trace_max_records / acl_trace_max_bytes; never throws (a record is never worth a statement)
+	void RecordTrace(TraceRecord record, int64_t trace_until_us);
+	//! A GLOBAL setting of the instance, the fallback when it is unset or the instance is gone - never throws
+	int64_t InstanceInt64(const char *name, int64_t fallback);
 	//! spec 207: the handle of a live session by its ops id, for acl's own call connection bound to it - never handed
 	//! to SQL. False (and `why`) for an unknown session or one in view-as (a view-as session reads metadata only)
 	bool SessionHandleForCall(const string &id, string &handle, string &door, string &why);
@@ -1614,6 +1631,8 @@ struct PolicyStore {
 	void AuditSessionRefused(const string &door, const string &handle, const char *reason_code, const string &reason);
 	//! spec 135: a session a door seated for a client whose session this node did not know - `moved` (its context
 	//! restored: `what` names the items, never their values) or `move_refused` (`what` is what was lost)
+	//! spec 222: a `session` event `trace_on` / `trace_off` - that a session is traced, never what it ran
+	void AuditSessionTrace(const Principal &principal, const string &door, const string &id, const string &detail);
 	void AuditSessionMove(const string &door, const string &handle, bool refused, const char *reason_code,
 	                      const string &what);
 	void SessionMarkDeclaredViewAs(const string &handle);
@@ -1640,6 +1659,8 @@ struct PolicyStore {
 		//! spec 085: the resource groups its roles are in, and the one it is charged to
 		vector<string> groups;
 		string charged_group;
+		//! spec 222: traced until (unix microseconds; 0 = not traced)
+		int64_t trace_until_us = 0;
 	};
 	//! A snapshot of the live sessions - admin-only (the door's, not a principal's).
 	vector<SessionInfo> SessionList();

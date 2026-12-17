@@ -99,7 +99,7 @@ ACL ROLE "root" SELECT column_name, data_type, ordinal_position FROM information
 role	VARCHAR	1
 catalog	VARCHAR	2
 is_main	BOOLEAN	3
-caps	STRUCT("select" BOOLEAN, "insert" BOOLEAN, "update" BOOLEAN, "delete" BOOLEAN, "merge" BOOLEAN, "create" BOOLEAN, "drop" BOOLEAN, "temp" BOOLEAN, "explain" BOOLEAN, secrets BOOLEAN, lineage BOOLEAN, ingest BOOLEAN, manage BOOLEAN)	4
+caps	STRUCT("select" BOOLEAN, "insert" BOOLEAN, "update" BOOLEAN, "delete" BOOLEAN, "merge" BOOLEAN, "create" BOOLEAN, "drop" BOOLEAN, "temp" BOOLEAN, "explain" BOOLEAN, secrets BOOLEAN, lineage BOOLEAN, ingest BOOLEAN, trace BOOLEAN, manage BOOLEAN)	4
 rls	VARCHAR	5
 rls_checked	BOOLEAN	6
 columns	VARCHAR[]	7
@@ -112,7 +112,7 @@ ACL ROLE "root" SELECT column_name, column_type FROM (DESCRIBE platform.grants);
 role	VARCHAR
 catalog	VARCHAR
 is_main	BOOLEAN
-caps	STRUCT("select" BOOLEAN, "insert" BOOLEAN, "update" BOOLEAN, "delete" BOOLEAN, "merge" BOOLEAN, "create" BOOLEAN, "drop" BOOLEAN, "temp" BOOLEAN, "explain" BOOLEAN, secrets BOOLEAN, lineage BOOLEAN, ingest BOOLEAN, manage BOOLEAN)
+caps	STRUCT("select" BOOLEAN, "insert" BOOLEAN, "update" BOOLEAN, "delete" BOOLEAN, "merge" BOOLEAN, "create" BOOLEAN, "drop" BOOLEAN, "temp" BOOLEAN, "explain" BOOLEAN, secrets BOOLEAN, lineage BOOLEAN, ingest BOOLEAN, trace BOOLEAN, manage BOOLEAN)
 rls	VARCHAR
 rls_checked	BOOLEAN
 columns	VARCHAR[]
@@ -123,7 +123,7 @@ versions	VARCHAR
 query I
 ACL ROLE "root" SELECT count(*) FROM information_schema.columns WHERE table_catalog = 'platform' AND table_schema = 'main' AND table_name NOT IN ('cluster_items', 'cluster_effective', 'drift');
 ----
-279
+303
 
 foreach view catalogs relations relation_columns schemas functions function_columns references reference_columns keys roles role_claims grants schema_grants object_grants admins platform_grants issuers clients role_mappings jwks_cache function_categories function_category_members function_grants function_status resource_groups role_resource_groups users catalog_schema sessions node_load node_doors node_streams drain lineage_status audit_events
 
@@ -266,7 +266,7 @@ ACL ROLE "obs" SELECT count(*) FROM platform.node_streams WHERE budget_bytes > 0
 query I
 ACL ROLE "root" SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'platform' AND table_schema = 'main' AND table_name NOT IN ('cluster_items', 'cluster_effective', 'drift');
 ----
-37
+38
 
 # policy: the policy views, all rows - never the node's, nor the cluster profile's (spec 118's cluster
 # bundle); the physical tree under attached is spec 118.3's (platform_attached.test)
@@ -339,7 +339,7 @@ ACL ROLE "cat" SELECT * FROM platform.admins;
 query T
 ACL ROLE "obs" SELECT list(table_name ORDER BY table_name) FROM information_schema.tables WHERE table_catalog = 'platform';
 ----
-[audit_events, drain, lineage_status, node_doors, node_load, node_streams, sessions]
+[audit_events, drain, lineage_status, node_doors, node_load, node_streams, sessions, traces]
 
 statement error
 ACL ROLE "obs" SELECT * FROM platform.catalogs;
@@ -383,7 +383,7 @@ platform	the system catalog of administration (spec 117)
 query TTTTTT
 ACL ROLE "cat" SELECT audit_contract, connection_contract, schema_catalog, bundles, admin_catalogs, len(list_filter(views, lambda v: v NOT IN ('cluster_items', 'cluster_effective', 'drift'))) FROM platform.console_info();
 ----
-4	4	33	[]	[sales]	37
+4	4	33	[]	[sales]	38
 
 query T
 ACL ROLE "cat" SELECT list_contains(my_views, 'grants') AND NOT list_contains(my_views, 'issuers') AND list_contains(my_functions, 'add_relation') AND NOT list_contains(my_functions, 'grant_catalog') FROM platform.console_info();

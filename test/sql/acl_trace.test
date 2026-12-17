@@ -1,0 +1,284 @@
+# name: test/sql/acl_trace.test
+# description: spec 222 - a client traces its own statements. A session whose principal holds the explicit trace
+#   capability (MAIN grant) is traced by SET SESSION TRACE; each statement leaves a record - the client's text, the
+#   outcome and the error it was told, the virtual objects, the timings, the rows; with explain too the plan and the
+#   per-object profile in virtual names. platform.traces reads them: a principal its own, observe every one with
+#   literals as ?. Never an audit event: the audit sees that a session is traced, not what it ran.
+# group: [sql]
+
+require acl
+
+statement ok
+SET GLOBAL acl_jwks_locations = 'test/idp/';
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.orders(id INTEGER, tenant VARCHAR, amount INTEGER);
+
+statement ok
+INSERT INTO phys.main.orders SELECT i, CASE WHEN i % 2 = 0 THEN 'acme' ELSE 'globex' END, i * 10 FROM range(100) t(i);
+
+statement ok
+CREATE TABLE phys.main.tenants(name VARCHAR);
+
+statement ok
+INSERT INTO phys.main.tenants VALUES ('acme');
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE ROLE plain;
+
+statement ok
+ACL ADMIN CREATE ROLE tracer;
+
+statement ok
+ACL ADMIN CREATE ROLE explainer;
+
+statement ok
+ACL ADMIN CREATE ROLE watcher;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE plain WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE tracer WITH (select, trace) MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE explainer WITH (select, trace, explain) MAIN;
+
+# a row policy that reads a table the client never names
+statement ok
+ACL ADMIN GRANT TABLE c.orders TO ROLE explainer WITH (select) RLS 'tenant IN (SELECT name FROM phys.main.tenants)';
+
+statement ok
+ACL ADMIN GRANT ADMIN observe TO ROLE watcher;
+
+statement ok
+ACL ADMIN CREATE ISSUER 'test/idp/s' AUDIENCES ('api://acl-test') ROLE CLAIM 'roles';
+
+statement ok
+SET VARIABLE ha = (SELECT acl_session_open('eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9zIiwiYXVkIjoiYXBpOi8vYWNsLXRlc3QiLCJleHAiOjQxMDI0NDQ4MDAsInN1YiI6ImFubiIsInJvbGVzIjpbInBsYWluIl19.AXcDSdjwjsrYNsN8890m20d_hdKle3KV6Hhku9vwdQfqHkibql7P6h7COUujwS20R2_4O5ZpNq6lRrqjC9NlzmzoU5KEajYw6t_YvTkYRl3kU6myJTHTGgoE1MZvxCPMCT4Kmc7-8nYNt-ZHHx-1jAoVJqlYVaoKXXwu5RQJjlc9UEDQEfJCKycDpa1JkG3W5XfPx4H8xvXzrMd5ccsGcpaSIgxKGvjbzL0Aw_QrKk9FOaZhnzMhw1hUmaQ7anXyS9zgngh317eSPPYzFClkJyBel3Og16rG0l0qFk2RtjWcnfeCz5GDcg8doEWEV2Fz4z3ukRioQntxX0ElxjWT8g'));
+
+statement ok
+SET VARIABLE hb = (SELECT acl_session_open('eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9zIiwiYXVkIjoiYXBpOi8vYWNsLXRlc3QiLCJleHAiOjQxMDI0NDQ4MDAsInN1YiI6ImJvYiIsInJvbGVzIjpbInRyYWNlciJdfQ.QjTzKbHmGKlRipaquTF5aiK_eu_teHutPXGd5WAcieCsi3XrVJz9h8JSqsIWwOh680At_4TeLxRSZXo_8eWhnuWJT8-7WFqaYy4oIZtB7mMQlV3X4kBGavdolngkRhaBVBY1JdQ5LuipW-4kghhySHz76zWmd6rZetIvLikbTGSw93aDZvX3NVl4qlDDDATlTihlftsLk--NylKOOU6DFxMxCvR6fzMlnlofIxPRsRC-MXMpQAoP3GHR-imt-Yx-wg1-2ZqgkU3aLkeZP-Az34jdec7yu7cUP-ChFsA5S-AJAd0HoowOLI-G9hufOANAvL_bV2Zqjdwu8VtJLpHG9A'));
+
+statement ok
+SET VARIABLE hd = (SELECT acl_session_open('eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9zIiwiYXVkIjoiYXBpOi8vYWNsLXRlc3QiLCJleHAiOjQxMDI0NDQ4MDAsInN1YiI6ImRhbiIsInJvbGVzIjpbInRyYWNlciJdfQ.hV3hupUzsToZD3LqbKxLB6GtYMy9CDSPL7Wde6ehCebCuHwn5g-nCdymgLp7SuAUF3j2jkKhqkIdsumMUJH3lJnFyRRIfL60wOpghwFtZZv2G2ZTJxfzoJ5TTHRItniZrDEp0-tvQGNADinlzBtrboMrXXgg3y6VC1XOfjqpTeK9KIoheMlHVxXHsZA7qvI3C-iUAWLFrSY7elUPLsRmTnu8fVnJaZxsXk-qzy_tfP0BLAUhWjfCmZa1gQlYk_3pJaPQfpCqdWRH0sy1KzZayLrSj4HspE6jPRqXW52YARYu1YyX8U_dyspJr2RfW5TJ60Hpr5Apf7X3FH3GztG5lw'));
+
+statement ok
+SET VARIABLE he = (SELECT acl_session_open('eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9zIiwiYXVkIjoiYXBpOi8vYWNsLXRlc3QiLCJleHAiOjQxMDI0NDQ4MDAsInN1YiI6ImV2ZSIsInJvbGVzIjpbImV4cGxhaW5lciJdfQ.ZHVFBjjb_J1tBIobufsqYmOLlYFu-Jqah46hDHl5vOQKpPaJtlGQtiWWbqYCQhYnlzuvxF5lJmUZXcGoP_k78m1nJl_6jCNO2zTzuismeBbmWrxRF71HQHL4keCr6lopvYaB1T2wkTkBYjPMteb_TUAmp3r_ppU9BRiNtH11tELL_M4U1yJ-TjCUEPCT2lRWytOa9FG1jLXCFTG1JVQHEpc3N-oRlxyDVIM6kRv_2AtZXCJ_TGjZH76ukfSv_bGcJzn0LtE-eTEyIDZ_6UOlihlepbP_ep43bvjSNwUW1jkuS7fZ_m7DKJtYpU1R2gai5NQCCmK-lmdMuJhW3ZzasA'));
+
+# --- without trace: refused, and nothing to read --------------------------------------------------------------------
+
+statement error
+SELECT * FROM query(acl_session_sql(getvariable('ha'), 'SET SESSION TRACE'));
+----
+<REGEX>:.*tracing needs the trace capability.*
+
+statement error
+SELECT * FROM query(acl_session_sql(getvariable('ha'), 'SELECT count(*) FROM platform.traces'));
+----
+<REGEX>:.*no access to object.*
+
+# the operator's table function is never a principal's
+statement error
+SELECT * FROM query(acl_session_sql(getvariable('hb'), 'SELECT count(*) FROM acl_traces()'));
+----
+
+# --- bob traces his session -----------------------------------------------------------------------------------------
+
+query II
+SELECT ok, message LIKE 'the session is traced until %' FROM query(acl_session_sql(getvariable('hb'), 'SET SESSION TRACE FOR 5 MINUTES'));
+----
+true	true
+
+# the operator sees that the session is traced
+query I
+SELECT acl_sessions() LIKE '%"subject":"bob"%"trace_until_us":1%';
+----
+true
+
+# a refusal is a record (made where it is decided - it never runs): a physical name is no object of his
+statement error
+SELECT * FROM query(acl_session_sql(getvariable('hb'), 'SELECT * FROM phys.main.orders WHERE tenant = ''acme'''));
+----
+
+query IIII
+SELECT outcome, statement, text, error FROM query(acl_session_sql(getvariable('hb'), 'SELECT * FROM platform.traces'));
+----
+denied	select	SELECT * FROM phys.main.orders WHERE tenant = 'acme'	acl_rewrite: no access to object "phys.main.orders"
+
+# the read of the records is none of them
+query I
+SELECT count(*) FROM query(acl_session_sql(getvariable('hb'), 'SELECT * FROM platform.traces'));
+----
+1
+
+# a credential is never kept, even for its writer: the statement's literals go
+statement error
+SELECT * FROM query(acl_session_sql(getvariable('hb'), 'ACL CREATE USER zed PASSWORD ''topsecret'' ROLES (plain)'));
+----
+
+query II
+SELECT outcome, text FROM query(acl_session_sql(getvariable('hb'), 'SELECT * FROM platform.traces')) WHERE text LIKE '%zed%';
+----
+denied	ACL CREATE USER zed PASSWORD ? ROLES (plain)
+
+query I
+SELECT count(*) FROM query(acl_session_sql(getvariable('hb'), 'SELECT * FROM platform.traces')) WHERE text LIKE '%topsecret%';
+----
+0
+
+# a connection string too
+statement error
+SELECT * FROM query(acl_session_sql(getvariable('hb'), 'ATTACH ''host=db password=hunter2'' AS x (TYPE postgres)'));
+----
+
+query I
+SELECT text FROM query(acl_session_sql(getvariable('hb'), 'SELECT * FROM platform.traces')) WHERE text LIKE 'ATTACH%';
+----
+ATTACH ? AS x (TYPE postgres)
+
+# --- another principal reads none of them ---------------------------------------------------------------------------
+
+query I
+SELECT count(*) FROM query(acl_session_sql(getvariable('hd'), 'SELECT * FROM platform.traces'));
+----
+0
+
+# --- observe: every principal's records, literals as ?, an error by its class ----------------------------------------
+
+query III
+SELECT subject, text, error FROM query('ACL ROLE "watcher" SELECT * FROM platform.traces') WHERE subject = 'bob' ORDER BY seq;
+----
+bob	SELECT * FROM phys.main.orders WHERE tenant = ?	no_access
+bob	ACL CREATE USER zed PASSWORD ? ROLES (plain)	mgmt_unauthorized
+bob	ATTACH ? AS x (TYPE postgres)	statement_type
+
+# --- the session's limit: its oldest go first -----------------------------------------------------------------------
+
+statement ok
+SET GLOBAL acl_trace_max_records = 2;
+
+statement error
+SELECT * FROM query(acl_session_sql(getvariable('hb'), 'SELECT 1 FROM phys.main.tenants'));
+----
+
+query I
+SELECT text FROM query(acl_session_sql(getvariable('hb'), 'SELECT * FROM platform.traces')) ORDER BY seq;
+----
+ATTACH ? AS x (TYPE postgres)
+SELECT 1 FROM phys.main.tenants
+
+statement ok
+RESET GLOBAL acl_trace_max_records;
+
+# --- RESET: no longer traced, the records stay ----------------------------------------------------------------------
+
+query II
+SELECT ok, message FROM query(acl_session_sql(getvariable('hb'), 'RESET SESSION TRACE'));
+----
+true	the session is no longer traced - 2 statement(s) recorded
+
+statement error
+SELECT * FROM query(acl_session_sql(getvariable('hb'), 'SELECT 2 FROM phys.main.tenants'));
+----
+
+query I
+SELECT count(*) FROM query(acl_session_sql(getvariable('hb'), 'SELECT * FROM platform.traces'));
+----
+2
+
+query I
+SELECT message FROM query(acl_session_sql(getvariable('hb'), 'RESET SESSION TRACE'));
+----
+the session was not traced
+
+# --- the operator's form: another session, and only a principal holding trace ----------------------------------------
+
+statement ok
+SET VARIABLE sid_ann = (SELECT unnest(regexp_extract_all(acl_sessions(), '"id":"([^"]+)","subject":"ann"', 1)));
+
+statement ok
+SET VARIABLE sid_dan = (SELECT unnest(regexp_extract_all(acl_sessions(), '"id":"([^"]+)","subject":"dan"', 1)));
+
+statement error
+SELECT * FROM query('ACL ADMIN SET SESSION ''' || getvariable('sid_ann') || ''' TRACE');
+----
+<REGEX>:.*tracing needs the trace capability.*
+
+query I
+SELECT ok FROM query('ACL ADMIN SET SESSION ''' || getvariable('sid_dan') || ''' TRACE FOR 1 MINUTE');
+----
+true
+
+statement error
+SELECT * FROM query(acl_session_sql(getvariable('hd'), 'SELECT * FROM phys.main.orders'));
+----
+
+query I
+SELECT count(*) FROM query(acl_session_sql(getvariable('hd'), 'SELECT * FROM platform.traces'));
+----
+1
+
+# a length past the node's cap is the cap
+statement ok
+SET GLOBAL acl_trace_max_minutes = 2;
+
+query I
+SELECT message LIKE '%(acl_trace_max_minutes)' FROM query('ACL ADMIN SET SESSION ''' || getvariable('sid_dan') || ''' TRACE FOR 30 MINUTES');
+----
+true
+
+statement ok
+RESET GLOBAL acl_trace_max_minutes;
+
+query I
+SELECT ok FROM query('ACL ADMIN RESET SESSION ''' || getvariable('sid_dan') || ''' TRACE');
+----
+true
+
+statement error
+SELECT * FROM query(acl_session_sql(getvariable('hb'), 'SET SESSION TRACE FOR 0 MINUTES'));
+----
+<REGEX>:.*whole number of minutes above zero.*
+
+# SET SESSION TRACE goes in a batch of its own - its right is not an administration scope's
+statement error
+SELECT * FROM query('ACL SESSION ''' || getvariable('hb') || ''' SET SESSION TRACE; SELECT 1');
+----
+
+# the prefix's own TRACE marker still reads as the marker
+statement ok
+ACL ROLE "plain" TRACE 'cid-222' SELECT count(*) FROM c.orders;
+
+# --- the audit: that a session is traced, never what it ran ---------------------------------------------------------
+
+statement ok
+SELECT acl_audit_flush();
+
+query I
+SELECT count(*) >= 2 FROM acl_audit_events() WHERE kind = 'session' AND detail = 'trace_on';
+----
+true
+
+query I
+SELECT count(*) FROM acl_audit_events() WHERE coalesce(reason, '') || coalesce(detail, '') LIKE '%topsecret%';
+----
+0

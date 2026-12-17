@@ -59,8 +59,9 @@ capabilities.
 - **Explicit only.** The capabilities outside the default are held only when they are named, and are
   never inherited:
   - `create` / `drop` on a schema;
-  - `temp` (session temp tables), `explain`, and `secrets` (the node's secrets service) on the main
-    catalog grant;
+  - `temp` (session temp tables), `explain`, `secrets` (the node's secrets service) and `trace` (a client
+    tracing its own session, [observability](observability.md#tracing-your-own-statements)) on the main catalog
+    grant;
   - `lineage` (the catalog's definition lineage, `acl_lineage_definitions`) on a catalog grant;
   - `ingest` (a door's bulk load - Flight `DoPut` ingest, a quack client's streamed insert) on what the load
     writes, on top of the operation's own capability;

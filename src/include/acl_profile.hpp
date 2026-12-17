@@ -84,6 +84,14 @@ struct ProfileNote {
 	vector<RecordCall> records;
 	//! spec 143: the origin of each result column (a Flight session's top-level SELECT only; empty otherwise)
 	vector<ResultOrigin> origins;
+	//! spec 222: a session's statement - its trace deadline when decided (unix microseconds, 0 none; a door refreshes
+	//! it before an execution), the statement as the client wrote it, the decision's own time, and each physical name
+	//! the rewrite resolved with the virtual one it stands for (a traced plan names its scans by them)
+	int64_t trace_until_us = 0;
+	string client_text;
+	int64_t rewrite_us = -1;
+	int64_t params = -1;
+	vector<std::pair<string, string>> physical_virtual;
 };
 
 //! spec 107, the pre-optimize hook: whether the running statement was decided under a principal's
@@ -184,8 +192,9 @@ void SetConnectionProfileNote(ClientContext &context, ProfileNote note);
 //! ProfileLevelFor) and the caller's trace context whether the statement is profiled, and sets the
 //! connection's profiler accordingly - never over a client's own `enable_profiling`, in either
 //! direction. `session_override` is the operator's level on the session (-1 none).
+//! `traced` (spec 222): the session is traced - its statements are profiled for their records whatever the level
 void ProfileConnectionFor(ClientContext &context, const shared_ptr<AuditPipeline> &pipeline, const Principal &principal,
-                          const string &door, const string &traceparent, int8_t session_override);
+                          const string &door, const string &traceparent, int8_t session_override, bool traced = false);
 
 //! The level in force for a statement (spec 074 slice 3), first answer wins: the operator's
 //! override on the session (`acl_session_profile`), the registered policy's rule for this principal

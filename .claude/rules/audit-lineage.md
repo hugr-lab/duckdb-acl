@@ -4,6 +4,8 @@ paths:
   - "src/acl_profile.cpp"
   - "src/acl_lineage*.cpp"
   - "src/acl_session_hooks.cpp"
+  - "src/acl_trace.cpp"
+  - "src/include/acl_trace.hpp"
   - "src/include/acl_audit_pipeline.hpp"
   - "src/include/acl_profile.hpp"
   - "src/include/acl_lineage*.hpp"
@@ -13,15 +15,18 @@ paths:
   - "test/sql/**/acl_audit.test"
   - "test/sql/**/acl_profile.test"
   - "test/sql/**/acl_lineage*.test"
+  - "test/sql/**/acl_trace.test"
+  - "test/cpp/test_acl_trace.cpp"
   - "test/cpp/test_acl_audit_*.cpp"
   - "test/cpp/test_acl_lineage_walker.cpp"
   - "test/cpp/test_acl_session_hooks.cpp"
 ---
 
-# Audit, the execution profile, lineage
+# Audit, the execution profile, lineage, a client's trace
 
 Every decision an event (the audit contract in duckdb-ext-common, the pipeline, sinks, metrics), the execution profile
-per statement, the acl_connection contract, OpenLineage events and definition lineage.
+per statement, the acl_connection contract, OpenLineage events and definition lineage, a client's trace of its own
+session (spec 222).
 
 **Spec 069 — audit and metrics, layered**: every decision is an event (`AuditEvent`, header-only contract in
 `acl_audit.hpp` - since spec 076 in `duckdb-ext-common/contracts/`, with `Principal` beside it in `acl_principal.hpp`):
@@ -151,3 +156,25 @@ lock the instance themselves and answer the fallback when it is gone; the store'
 `acl.sessions.live`, `acl.jwks.age`) catch what their reading throws (-1 / no series); `SweepCaches` returns on a gone
 instance. A reader must never throw - it runs on whoever snapshots. Test `test_acl_instance_gone.cpp` (an object-cache
 entry's destructor snapshots in that window).
+
+**Spec 222 — a client traces its own statements**: the explicit `trace` capability (MAIN grant; `PrincipalMainCap`,
+`CAPABILITIES`) lets a principal trace its own session - `SET | RESET SESSION [ '<id>' ] TRACE [FOR <n> MINUTE[S]]`
+(`AclSessionTrace` / `AclResetSessionTrace`, `AclTraceTarget`, routing `'SET' 'SESSION' 'TRACE'` /
+`'RESET' 'SESSION' (… 'TRACE')`) compiled to `acl_session_trace(id, minutes)` (acl_trace.cpp; -1 default 15, 0 off,
+capped by `acl_trace_max_minutes`; refuses a session whose principal lacks `trace`, whoever calls; `''` = the calling
+session); the own-session form is `Kind::TRACE` in the override (judged by the capability, a batch of its own), another
+session's `platform.session_trace` (OPERATE). `Session::trace_until_us` (SessionRef, `acl_sessions().trace_until_us`,
+`platform.sessions.trace_until`; not in spec 135's state). A traced statement's record (`TraceRecord`, `TraceRegistry`
+on the store - pool-held, `acl_trace_keep_minutes` / `_max_records` per session / `_max_bytes`): an execution's in
+`AclProfileState::RecordTrace` after the scrub (the note carries `client_text`, `trace_until_us`, `rewrite_us`,
+`params`, `physical_virtual` from `NotePhysical(…, canonical)`; Flight refreshes the deadline), a refusal's in
+`StatementAudit::RecordRefusal`; with `explain` the plan / objects profile by `TraceWalk` (a scan named by its virtual
+object, else `policy`); a credential statement's literals replaced (`CarriesCredential`, `RedactLiterals` on
+`SqlTokens`); the read of `platform.main.traces` none. Read by `platform.traces` (`PlatformTracesSql`, the rewriter's
+`BuildPlatformView`): observe (never on quack) every record redacted, a principal holding `trace` its own by
+`TraceIdentity` (`<iss>|<sub>`; none = its session), through `acl_traces('<key>')` (`NoteScope`); `acl_traces()` is the
+operator's unredacted read. A traced session's statements are profiled whatever the level (`ProfileConnectionFor(…,
+traced)`; `QueryBegin` now switches every non-Flight, non-quack door - a gateway's `ACL SESSION` statements were never
+profiled). Audit: `session` `trace_on` / `trace_off` (DECISIONS), `acl.trace.switched{door,to}`, gauges
+`acl.trace.held_bytes|records|dropped`. Tests `acl_trace.test` (refusals, readers, limits, operator form),
+`test_acl_trace.cpp` (executions, prepared, explain's plan, observe).

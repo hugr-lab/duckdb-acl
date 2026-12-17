@@ -88,6 +88,20 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	// versions told meanwhile apply together
 	// spec 213: how many versions behind its own a policy writer keeps in policy_changes (0 = the writer never prunes:
 	// the platform calls acl_prune_policy_changes - when it is ready, or on a schedule)
+	// spec 222: a client traces its own statements - how long a trace may run, how long its records stay after it, and
+	// what the node keeps
+	config.AddExtensionOption("acl_trace_max_minutes", "acl: the longest a session's trace runs, in minutes (spec 222)",
+	                          LogicalType::BIGINT, Value::BIGINT(acl::TRACE_MAX_MINUTES), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("acl_trace_keep_minutes",
+	                          "acl: how long a traced statement's record stays after its trace ends, in minutes "
+	                          "(spec 222)",
+	                          LogicalType::BIGINT, Value::BIGINT(acl::TRACE_KEEP_MINUTES), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("acl_trace_max_records",
+	                          "acl: a traced session's records kept, its oldest dropped past it (spec 222)",
+	                          LogicalType::BIGINT, Value::BIGINT(acl::TRACE_MAX_RECORDS), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("acl_trace_max_bytes",
+	                          "acl: the bytes the node's traced records hold, the oldest dropped past it (spec 222)",
+	                          LogicalType::BIGINT, Value::BIGINT(acl::TRACE_MAX_BYTES), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("acl_policy_changes_kept",
 	                          "acl: versions of policy_changes a policy write keeps behind its own (0 = pruned only by "
 	                          "acl_prune_policy_changes) (spec 213)",
@@ -563,6 +577,28 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 			                                    ? locked->principal_texts.pool.Held() + locked->write_guards.pool.Held()
 			                                    : 0;
 		                         });
+		// spec 222: the traced sessions' records in the pool (a reader never throws: spec 221)
+		hooks->Gauges().Register("acl.trace.held_bytes", {}, "By",
+		                         "bytes the traced sessions' records hold in the buffer pool (spec 222)",
+		                         [weak_store]() -> int64_t {
+			                         auto locked = weak_store.lock();
+			                         return locked ? locked->traces.pool.Held() : 0;
+		                         });
+		hooks->Gauges().Register("acl.trace.records", {}, "{statement}", "traced statements' records kept (spec 222)",
+		                         [weak_store]() -> int64_t {
+			                         try {
+				                         auto locked = weak_store.lock();
+				                         return locked ? locked->traces.HeldRecords() : 0;
+			                         } catch (...) {
+				                         return -1;
+			                         }
+		                         });
+		hooks->Gauges().Register("acl.trace.dropped", {}, "{statement}",
+		                         "traced statements' records dropped past the node's limits (spec 222)",
+		                         [weak_store]() -> int64_t {
+			                         auto locked = weak_store.lock();
+			                         return locked ? locked->traces.Dropped() : 0;
+		                         });
 		hooks->Gauges().Register("acl.sessions.observer_slow", {}, "{call}",
 		                         "session observer calls slower than 100 ms (a client's connect waits on an open)",
 		                         read(&acl::SessionNotifier::Slow));
@@ -574,6 +610,7 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	acl::RegisterAclWaitTerm(loader);                 // spec 199: PRAGMA acl_wait_term, a node's file's last line
 	acl::RegisterAclUserCall(loader);                 // spec 207: a call in the user's context
 	acl::RegisterAclPlatform(loader, store);          // spec 117: the platform catalog's node views, conversions
+	acl::RegisterAclTrace(loader, store);             // spec 222: a client traces its own statements
 	// the node's own gauges (spec 069): how long it has been up, and which build it is
 	{
 		string version;

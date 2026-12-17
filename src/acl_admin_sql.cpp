@@ -107,9 +107,9 @@ const char *FormUsage(const string &form) {
 	static const std::unordered_map<string, const char *> USAGE = {
 	    {"AclFormProfile", "write PROFILE SESSION CURRENT | '<id>' ON | ALL | SAMPLED | OFF"},
 	    {"AclFormKill", "write KILL SESSION '<id>'"},
-	    {"AclFormSet", "write SET SESSION '<id>' AUDIT LEVEL OFF | DENIED | DECISIONS | ALL | DEFAULT, or SET SESSION "
-	                   "VIEW AS ROLE <role>"},
-	    {"AclFormReset", "write RESET SESSION VIEW AS"},
+	    {"AclFormSet", "write SET SESSION '<id>' AUDIT LEVEL OFF | DENIED | DECISIONS | ALL | DEFAULT, SET SESSION "
+	                   "VIEW AS ROLE <role>, or SET SESSION [ '<id>' ] TRACE [ FOR <n> MINUTES ]"},
+	    {"AclFormReset", "write RESET SESSION VIEW AS, or RESET SESSION [ '<id>' ] TRACE"},
 	    {"AclFormNode", "write DRAIN NODE / RESUME NODE"},
 	    {"AclFormMigrate",
 	     "write MIGRATE POLICY CATALOG <database>[.<schema>] - a name that is an SQL keyword in double quotes"},
@@ -300,8 +300,9 @@ unique_ptr<SQLStatement> CompileMgmtStatement(MgmtParsed entry, const string &cu
 	}
 	if (entry.current_session) {
 		if (current_session.empty()) {
-			throw BinderException("acl admin: PROFILE SESSION CURRENT needs a session - the statement runs under no "
-			                      "ACL SESSION prefix");
+			throw BinderException("acl admin: %s needs a session - the statement runs under no ACL SESSION prefix",
+			                      entry.function == "acl_session_trace" ? "SET SESSION TRACE"
+			                                                            : "PROFILE SESSION CURRENT");
 		}
 		entry.args[0] = Value(current_session);
 	}

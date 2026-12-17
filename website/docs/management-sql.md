@@ -718,8 +718,9 @@ an object grant that states none takes the catalog grant's, and `ALTER GRANT` ke
   `manage`; `CAPS '{}'` holds none. The capabilities outside that default are explicit-only and never
   implied: `manage` (administer this catalog, see below), `create`/`drop` (reserved - a principal never creates
   a schema, spec 113),
-  `temp` (session temp tables on the Flight door), `explain` (EXPLAIN) and `secrets` (the node's
-  secrets service, see below) on the main catalog grant, and `lineage` (the catalog's definition lineage,
+  `temp` (session temp tables on the Flight door), `explain` (EXPLAIN), `secrets` (the node's
+  secrets service, see below) and `trace` (a client tracing its own session, see
+  [tracing a session](#tracing-a-session)) on the main catalog grant, and `lineage` (the catalog's definition lineage,
   `acl_lineage_definitions` - [lineage](lineage.md#a-catalogs-definitions-on-demand)) on any catalog grant,
   and `ingest` (a door's bulk load, [serving](serving.md)) on what the load writes - beside `insert` / `merge` /
   `delete` on the object, `create` on the home schema, `temp` on the main catalog grant - each held only when named.
@@ -1469,6 +1470,42 @@ ACL ADMIN PROFILE SESSION '62F31C2A7615' OFF;
 ```
 
 Function: `acl_session_profile(id, level)` (`''` clears).
+
+## Tracing a session
+
+```
+SET SESSION [ '<ops id>' ] TRACE [ FOR <n> MINUTE[S] ]
+RESET SESSION [ '<ops id>' ] TRACE
+```
+
+A traced session's statements are recorded for its principal to read back (spec 222): the text as the client wrote
+it, the outcome and the error it was told, the virtual objects, the timings and the rows - and, when the principal
+also holds `explain`, the plan in virtual names. The records are read through
+[`platform.traces`](platform-catalog.md#the-views); [observability](observability.md#tracing-your-own-statements)
+says what a record holds and what it never does.
+
+- **Your own session** (no id): needs the `trace` capability on your MAIN catalog grant, granted by name
+  (`GRANT CATALOG c TO ROLE r WITH (select, trace) MAIN`) - no administration scope. It goes in a batch of its own.
+  From a quack client (dbt's `on-run-start`): `FROM quack_query_by_name('<alias>', 'SET SESSION TRACE FOR 30
+  MINUTES')`.
+- **Another session**, by its ops id from `acl_sessions()`: the `operate` bundle, as `KILL SESSION`. It traces only a
+  session whose principal holds `trace` - the right is the role's, whoever switches it.
+- `FOR <n> MINUTES`: a whole number above zero; without it 15 minutes. `acl_trace_max_minutes` (GLOBAL, 60) caps it, and
+  the answer says when it did. A trace ends by itself; `SET SESSION TRACE` again starts its clock again.
+- It answers `(ok, message)`: until when the session is traced, or for `RESET` how many statements its trace left
+  (`the session was not traced` when it was not). `acl_sessions()` shows `trace_until_us`, `platform.sessions`
+  `trace_until`.
+- The trace is the session's and the node's: a quack `ATTACH` is one session, a new `ATTACH` starts untraced, and a
+  session that moves to another node is untraced there.
+
+```sql
+ACL SESSION 'h…' SET SESSION TRACE FOR 30 MINUTES;
+ACL ADMIN SET SESSION '62F31C2A7615' TRACE FOR 10 MINUTES;
+ACL ADMIN RESET SESSION '62F31C2A7615' TRACE;
+```
+
+Function: `acl_session_trace(id, minutes)` (`''` = the session the statement runs under - a session script's; `-1` the
+default; `0` no longer traced) - `platform.session_trace(session, minutes)`.
 
 ## Operating the node
 

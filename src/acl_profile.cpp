@@ -146,6 +146,19 @@ int64_t CountProjections(const string &projections) {
 	return lines > 1 ? lines : CountItems(projections, ",");
 }
 
+//! Whether a scan's `Table` (extra_info) is the physical name `key`: the name itself, its leaf, or its tail after a dot
+bool ScanReads(const string &key, const string &table, NamePath &phys) {
+	// spec 116: a physical name is a stored key - its parts, whatever they hold
+	string error;
+	if (!NamePath::TryFromKey(key, phys, error)) {
+		return false;
+	}
+	auto joined = StringUtil::Join(phys.Parts(), ".");
+	return StringUtil::CIEquals(joined, table) || StringUtil::CIEquals(phys.Leaf(), table) ||
+	       (joined.size() > table.size() + 1 && joined[joined.size() - table.size() - 1] == '.' &&
+	        StringUtil::CIEquals(joined.substr(joined.size() - table.size()), table));
+}
+
 //! `Table` from a scan's extra_info against the physical names the rewrite resolved: the database
 //! of the first that is the table or ends in `.<table>`; a fully qualified duckdb name
 //! (`memory.main.t`) names its own database when nothing resolved to it.
@@ -155,16 +168,8 @@ string SourceOf(const string &table, const vector<string> &physical) {
 		return dot == string::npos ? string() : qualified.substr(0, dot);
 	};
 	for (auto &key : physical) {
-		// spec 116: a physical name is a stored key - its parts, whatever they hold
 		NamePath phys;
-		string error;
-		if (!NamePath::TryFromKey(key, phys, error)) {
-			continue;
-		}
-		auto joined = StringUtil::Join(phys.Parts(), ".");
-		if (StringUtil::CIEquals(joined, table) || StringUtil::CIEquals(phys.Leaf(), table) ||
-		    (joined.size() > table.size() + 1 && joined[joined.size() - table.size() - 1] == '.' &&
-		     StringUtil::CIEquals(joined.substr(joined.size() - table.size()), table))) {
+		if (ScanReads(key, table, phys)) {
 			return phys.Size() > 1 ? phys.Head() : string();
 		}
 	}
@@ -247,6 +252,84 @@ struct ProfileWalk {
 			source.projections += entry.projections;
 			source.dynamic_filters = source.dynamic_filters || entry.dynamic_filters;
 			rows_scanned += entry.rows_scanned;
+		}
+		auto id = entry.id;
+		if (plan.size() < MAX_PLAN_NODES && node.depth <= MAX_PLAN_DEPTH) {
+			plan.push_back(std::move(entry));
+		} else {
+			truncated = true;
+		}
+		for (auto &child : node.children) {
+			if (child) {
+				Visit(*child, id);
+			}
+		}
+	}
+};
+
+//! spec 222: a traced statement's tree in virtual names - each scan named by the virtual object whose physical name it
+//! reads, `policy` when it reads one the client did not name (a row policy's lookup, a guard's read); the limits and
+//! the counts are spec 074's, never a text of the plan's
+struct TraceWalk {
+	explicit TraceWalk(const vector<std::pair<string, string>> &physical_virtual) : physical_virtual(physical_virtual) {
+	}
+	const vector<std::pair<string, string>> &physical_virtual;
+	vector<TracePlanNode> plan;
+	vector<TraceObjectProfile> objects;
+	bool truncated = false;
+	int64_t next_id = 0;
+
+	string ObjectOf(const string &table) {
+		if (table.empty()) {
+			return "policy";
+		}
+		for (auto &pair : physical_virtual) {
+			NamePath phys;
+			if (ScanReads(pair.first, table, phys)) {
+				return pair.second;
+			}
+		}
+		return "policy";
+	}
+
+	void Visit(const ProfilingNode &node, int64_t parent) {
+		auto &metrics = node.GetOperatorMetrics();
+		TracePlanNode entry;
+		entry.id = next_id++;
+		entry.parent = parent;
+		entry.depth = NumericCast<int64_t>(node.depth);
+		entry.type = Bounded(PhysicalOperatorToString(metrics.operator_type));
+		entry.rows = NumericCast<int64_t>(metrics.elements_returned);
+		entry.rows_scanned = NumericCast<int64_t>(metrics.rows_scanned);
+		entry.timing_us = static_cast<int64_t>(metrics.time * 1e6);
+		if (metrics.operator_type == PhysicalOperatorType::TABLE_SCAN) {
+			auto &info = metrics.GetExtraInfo();
+			auto lookup = [&](const char *key) -> string {
+				auto it = info.find(key);
+				return it == info.end() ? string() : it->second;
+			};
+			entry.object = ObjectOf(lookup("Table"));
+			entry.filters = CountConjuncts(lookup("Filters"));
+			entry.projections = CountProjections(lookup("Projections"));
+			entry.dynamic_filters = info.find("Dynamic Filters") != info.end();
+			TraceObjectProfile *rollup = nullptr;
+			for (auto &object : objects) {
+				if (object.object == entry.object) {
+					rollup = &object;
+				}
+			}
+			if (!rollup) {
+				objects.emplace_back();
+				objects.back().object = entry.object;
+				rollup = &objects.back();
+			}
+			rollup->scans++;
+			rollup->rows += entry.rows;
+			rollup->rows_scanned += entry.rows_scanned;
+			rollup->timing_us += entry.timing_us;
+			rollup->filters += entry.filters;
+			rollup->projections += entry.projections;
+			rollup->dynamic_filters = rollup->dynamic_filters || entry.dynamic_filters;
 		}
 		auto id = entry.id;
 		if (plan.size() < MAX_PLAN_NODES && node.depth <= MAX_PLAN_DEPTH) {
@@ -730,15 +813,20 @@ public:
 		if (!locked) {
 			return;
 		}
-		if (!note.proto.door.empty() && note.proto.door != "gateway") {
+		if (note.proto.door == "flight" || note.proto.door == "quack") {
 			return; // a door decided for this statement before running it (ProfileConnectionFor)
 		}
+		// spec 222: a gateway's `ACL SESSION` statement (a session acl_session_open opened: door `session`) and the
+		// anonymous `ACL ADMIN` run on the gateway's connection too - no door switched anything for them
 		// the gateway path: the profiler starts at plan, after this, so the level decides here -
 		// per statement, from the note's own trace when the level samples
 		auto level =
 		    ProfileLevelFor(context, *locked, note.proto.principal, note.proto.door, note.session_profile_override);
 		bool wanted =
 		    level == ProfileLevel::ALL || (level == ProfileLevel::SAMPLED && TraceSampled(note.proto.traceparent));
+		// spec 222: a traced session's statement is profiled for its record, whatever the level (the level alone
+		// decides the profile event)
+		wanted = wanted || (!note.proto.session.empty() && note.trace_until_us > NowMicros());
 		if (wanted) {
 			Enable(context);
 		} else {
@@ -748,6 +836,7 @@ public:
 
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		query_active = false;
+		bool was_preparing = preparing || door_preparing > 0; // spec 222: a PREPARE is no execution to record
 		// spec 200 stage 4b: an ordinary connection reads the ACL prefix with our grammar whatever its owner set (a
 		// RESET of active_grammar_extensions clears every extension) - switched on again for its next statement
 		try {
@@ -793,6 +882,10 @@ public:
 					*error = ErrorData(error->Type(), "acl: the statement failed");
 				}
 			}
+		}
+		try {
+			RecordTrace(context, error, was_preparing); // spec 222: after the scrub - the error the client reads
+		} catch (...) {                                 // NOLINT: a record is never worth the statement
 		}
 		principal_statement = false;
 		query_text = string(); // a big statement's text is not held between statements
@@ -983,6 +1076,78 @@ public:
 	}
 
 private:
+	//! spec 222: a traced session's execution leaves its record - what the client wrote, what came of it, how long it
+	//! took; with `explain` its tree in virtual names. A PREPARE is not an execution: its executions are
+	void RecordTrace(ClientContext &context, optional_ptr<ErrorData> error, bool was_preparing) {
+		if (!has_note || note.proto.session.empty() || note.trace_until_us <= 0 || was_preparing) {
+			return;
+		}
+		auto now = NowMicros();
+		if (note.trace_until_us <= began_us) {
+			return; // traced is what began while the trace ran - one that ends after it too
+		}
+		for (auto &object : note.objects) {
+			if (object.name == "platform.main.traces") {
+				return; // the read of the records is none of them
+			}
+		}
+		auto store = store_ref.lock();
+		if (!store) {
+			store = PolicyStore::Of(DatabaseInstance::GetDatabase(context));
+			store_ref = store;
+		}
+		if (!store) {
+			return;
+		}
+		auto &profiler = QueryProfiler::Get(context);
+		RootCollector collector;
+		bool measured = profiler.IsEnabled() && profiler.HasRoot();
+		if (measured) {
+			NullSink sink;
+			profiler.RenderProfilingNodeTree(collector, sink);
+			if (collector.root && collector.root->GetOperatorMetrics().operator_type == PhysicalOperatorType::PREPARE) {
+				return;
+			}
+		}
+		bool failed = error && error->HasError();
+		TraceRecord record;
+		record.ts_us = now;
+		record.identity = TraceIdentity(note.proto.principal);
+		record.session = note.proto.session;
+		record.door = note.proto.door;
+		record.subject = note.proto.principal.subject;
+		record.roles = note.proto.principal.roles;
+		record.statement = note.statement;
+		record.outcome = failed ? "error" : "ok";
+		if (failed) {
+			record.error = error->RawMessage();
+			record.error_class = Exception::ExceptionTypeToString(error->Type());
+		}
+		record.text = note.client_text;
+		record.objects = note.objects;
+		record.decide_us = note.rewrite_us;
+		record.exec_us = now - began_us;
+		record.params = note.params;
+		record.explained = store->PrincipalMainCap(note.proto.principal, "explain");
+		if (collector.root) {
+			ProfileWalk totals(note.physical);
+			totals.Visit(*collector.root, -1);
+			record.rows_out = totals.rows_out;
+			if (record.explained) {
+				auto &query = profiler.GetQueryMetrics();
+				record.rows_scanned = totals.rows_scanned;
+				record.bytes_read = NumericCast<int64_t>(query.bytes_read.load());
+				record.peak_memory = NumericCast<int64_t>(query.system_peak_buffer_memory);
+				TraceWalk walk(note.physical_virtual);
+				walk.Visit(*collector.root, -1);
+				record.plan = std::move(walk.plan);
+				record.objects_profile = std::move(walk.objects);
+				record.plan_truncated = walk.truncated;
+			}
+		}
+		store->RecordTrace(std::move(record), note.trace_until_us);
+	}
+
 	void Emit(ClientContext &context, optional_ptr<ErrorData> error) {
 		if (!has_note) {
 			return; // a statement nobody decided is nobody's profile (spec 074)
@@ -1505,12 +1670,13 @@ ProfileLevel ProfileLevelFor(ClientContext &context, AuditPipeline &pipeline, co
 }
 
 void ProfileConnectionFor(ClientContext &context, const shared_ptr<AuditPipeline> &pipeline, const Principal &principal,
-                          const string &door, const string &traceparent, int8_t session_override) {
+                          const string &door, const string &traceparent, int8_t session_override, bool traced) {
 	if (!pipeline) {
 		return;
 	}
 	auto level = ProfileLevelFor(context, *pipeline, principal, door, session_override);
 	bool wanted = level == ProfileLevel::ALL || (level == ProfileLevel::SAMPLED && TraceSampled(traceparent));
+	wanted = wanted || traced; // spec 222: a traced session's statements are profiled for their records
 	auto state = context.registered_state->GetOrCreate<AclProfileState>(STATE_KEY, weak_ptr<AuditPipeline>(pipeline));
 	if (state->pipeline.expired()) {
 		// a connection opened before this module registered still profiles, through the pipeline

@@ -2539,14 +2539,17 @@ void AclSessionsFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 		json += (i ? "," : "");
 		// JsonQuote (acl_door_common), not a local escaper: a subject or role comes from a token, and
 		// a control byte in it emitted raw made this an invalid document (the 2026-09-03 review)
-		json += "{\"id\":" + JsonQuote(session.id) + ",\"subject\":" + JsonQuote(session.subject) +
-		        ",\"roles\":" + roles + ",\"idle_seconds\":" + std::to_string(session.idle_seconds) +
-		        ",\"expires_at\":" + std::to_string(session.expires_at) + ",\"door\":" + JsonQuote(session.door) +
-		        ",\"level\":" + JsonQuote(session.level) + ",\"level_source\":" + JsonQuote(session.level_source) +
-		        ",\"profile_level\":" + JsonQuote(session.profile_level) +
-		        ",\"profile_source\":" + JsonQuote(session.profile_source) + ",\"groups\":[" + groups +
-		        "],\"charged_group\":" +
-		        (session.charged_group.empty() ? string("null") : JsonQuote(session.charged_group)) + "}";
+		json +=
+		    "{\"id\":" + JsonQuote(session.id) + ",\"subject\":" + JsonQuote(session.subject) + ",\"roles\":" + roles +
+		    ",\"idle_seconds\":" + std::to_string(session.idle_seconds) +
+		    ",\"expires_at\":" + std::to_string(session.expires_at) + ",\"door\":" + JsonQuote(session.door) +
+		    ",\"level\":" + JsonQuote(session.level) + ",\"level_source\":" + JsonQuote(session.level_source) +
+		    ",\"profile_level\":" + JsonQuote(session.profile_level) +
+		    ",\"profile_source\":" + JsonQuote(session.profile_source) + ",\"groups\":[" + groups +
+		    "],\"charged_group\":" +
+		    (session.charged_group.empty() ? string("null") : JsonQuote(session.charged_group)) +
+		    ",\"trace_until_us\":" + (session.trace_until_us > 0 ? std::to_string(session.trace_until_us) : "null") +
+		    "}";
 	}
 	json += "]";
 	result.Reference(Value(json), count_t(args.size()));
