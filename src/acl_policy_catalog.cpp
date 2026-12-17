@@ -3850,6 +3850,25 @@ static bool InstanceSetting(const weak_ptr<DatabaseInstance> &instance, const ch
 	return db && db->TryGetCurrentSetting(name, out) && !out.IsNull();
 }
 
+int64_t PolicyStore::InstanceInt64(const char *name, int64_t fallback) {
+	try {
+		Value value;
+		return InstanceSetting(instance, name, value) ? value.GetValue<int64_t>() : fallback;
+	} catch (...) {
+		return fallback;
+	}
+}
+
+void PolicyStore::RecordTrace(TraceRecord record, int64_t trace_until_us) {
+	try {
+		auto keep = MaxValue<int64_t>(0, InstanceInt64("acl_trace_keep_minutes", TRACE_KEEP_MINUTES));
+		record.expires_us = trace_until_us + keep * 60LL * 1000000LL;
+		traces.Add(std::move(record), InstanceInt64("acl_trace_max_records", TRACE_MAX_RECORDS),
+		           InstanceInt64("acl_trace_max_bytes", TRACE_MAX_BYTES));
+	} catch (...) { // NOLINT: a record is never worth the statement
+	}
+}
+
 int64_t PolicyStore::JwtClockSkew() {
 	if (catalog) {
 		return catalog->SettingInt64("acl_jwt_clock_skew", 60);

@@ -102,7 +102,7 @@ constexpr const char *GROUPS = "GROUPS";
 constexpr const char *OBJECTS = "OBJECTS";
 
 const char *const CAPABILITIES[] = {"select", "insert",  "update",  "delete",  "merge",  "create", "drop",
-                                    "temp",   "explain", "secrets", "lineage", "ingest", "manage"};
+                                    "temp",   "explain", "secrets", "lineage", "ingest", "trace",  "manage"};
 
 LogicalType CapsType() {
 	child_list_t<LogicalType> children;
@@ -452,7 +452,8 @@ vector<PlatformView> BuildViews() {
 	      {"profile_level", V},
 	      {"profile_source", V},
 	      {"groups", LV},
-	      {"charged_group", V}},
+	      {"charged_group", V},
+	      {"trace_until", TSZ}},
 	     "the live sessions of this node (never a handle)"},
 	    {"node_load",
 	     PV::NODE,
@@ -507,6 +508,33 @@ vector<PlatformView> BuildViews() {
 	      {"objects", OBJECTS}, {"verdict", V},      {"reason_code", V}, {"reason", V},      {"correlation_id", V},
 	      {"traceparent", V},   {"trace_minted", B}, {"rows", I},        {"duration_us", I}, {"detail", V}},
 	     "the node's recent audit events - its ring (spec 069; the history is the sinks')"},
+	    {"traces",
+	     PV::NODE,
+	     {{"ts", TSZ},
+	      {"seq", I},
+	      {"session", V},
+	      {"door", V},
+	      {"subject", V},
+	      {"roles", LV},
+	      {"statement", V},
+	      {"outcome", V},
+	      {"error", V},
+	      {"text", V},
+	      {"text_truncated", B},
+	      {"objects", OBJECTS},
+	      {"decide_us", I},
+	      {"exec_us", I},
+	      {"rows_out", I},
+	      {"params", I},
+	      {"explained", B},
+	      {"rows_scanned", I},
+	      {"bytes_read", I},
+	      {"peak_memory", I},
+	      {"objects_profile", V},
+	      {"plan", V},
+	      {"plan_truncated", B}},
+	     "traced sessions' statements (spec 222): a principal holding trace reads its own, observe every one with "
+	     "literals as ?"},
 	};
 }
 
@@ -986,6 +1014,16 @@ vector<PlatformFunction> BuildFunctions() {
 	     false,
 	     B,
 	     "the operator's profile level on a session (spec 074)"},
+	    {"session_trace",
+	     "acl_session_trace",
+	     {A("session"), P("minutes", I, "-1")},
+	     {2},
+	     -1,
+	     PR::OPERATE,
+	     false,
+	     V,
+	     "trace a session for its principal to read (spec 222; minutes -1 = the default, 0 = no longer) - only a "
+	     "principal holding the trace capability"},
 	    {"view_as",
 	     "acl_session_view_as",
 	     {A("role")},
@@ -2949,6 +2987,9 @@ string FunctionBody(const string &view) {
 	if (view == "drain") {
 		return "SELECT acl_drain_status() = 'draining' AS \"draining\", acl_session_count() AS \"sessions\"";
 	}
+	if (view == "traces") {
+		return "SELECT * FROM acl_traces('')"; // read through PlatformTracesSql, which names its reader's scope
+	}
 	if (view == "lineage_status") {
 		return "SELECT acl_lineage_status() AS \"status\", acl_lineage_status() = 'on' AS \"sending\","
 		       " current_setting('acl_lineage_level') AS \"level\", current_setting('acl_lineage_namespace') AS "
@@ -2984,6 +3025,33 @@ bool PlatformViewSql(PolicyStore &store, const PolicyStore::AdminRights &rights,
 		body = TableBody(*store.catalog, view->name, scoped, rights.catalogs, rights.Policy());
 	}
 	sql = Typed(*view, body);
+	return true;
+}
+
+bool PlatformTracesSql(PolicyStore &store, const PolicyStore::AdminRights &rights, const Principal &principal,
+                       bool quack, string &sql) {
+	auto view = FindPlatformView("traces");
+	if (!view) {
+		return false;
+	}
+	PlatformAccess access;
+	access.rights = &rights;
+	bool scoped = false;
+	TraceReadScope scope;
+	if (!quack && access.ReadsView(*view, scoped)) {
+		// the node's reader: every principal's statements, never a literal of theirs nor more of an error than its
+		// class
+		scope.all = true;
+		scope.redact = true;
+	} else if (store.PrincipalMainCap(principal, "trace")) {
+		// its own: by its identity, or - a role a gateway asserts, which is no person - by the session it reads from
+		scope.identity = TraceIdentity(principal);
+		scope.session = principal.session;
+	} else {
+		return false;
+	}
+	auto key = store.traces.NoteScope(std::move(scope));
+	sql = Typed(*view, "SELECT * FROM acl_traces('" + key + "')");
 	return true;
 }
 
@@ -3346,7 +3414,9 @@ vector<vector<Value>> NodeRows(ClientContext &context, PolicyStore &store, const
 			                                       : Value(LogicalType::TIMESTAMP),
 			                text(session.level), text(session.level_source), text(session.profile_level),
 			                text(session.profile_source), Value::LIST(LogicalType::VARCHAR, groups),
-			                text(session.charged_group)});
+			                text(session.charged_group),
+			                session.trace_until_us > 0 ? Value::TIMESTAMPTZ(timestamp_tz_t(session.trace_until_us))
+			                                           : Value(LogicalType::TIMESTAMP_TZ)});
 		}
 		return rows;
 	}

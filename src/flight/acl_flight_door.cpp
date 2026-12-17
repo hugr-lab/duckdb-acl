@@ -16,6 +16,7 @@
 #include "acl_lineage.hpp"
 #include "acl_flight_catalog.hpp"
 #include "acl_result_rows.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/query_node/list.hpp"
@@ -2774,6 +2775,7 @@ public:
 			if (known) {
 				// the note was written at Prepare: the execution is judged by the switch as it is now
 				reservation->profile.session_profile_override = ref.profile_override;
+				reservation->profile.trace_until_us = ref.trace_until_us; // spec 222: and the trace
 				// ...and it runs under the session of the call that executes it (spec 066's addendum): a
 				// cookie-less client's GetFlightInfo session ended with that call, and the statement its
 				// DoGet runs - on the workers, the handle submitted - names the DoGet's own session, the live
@@ -2793,7 +2795,8 @@ public:
 		if (!known) {
 			return;
 		}
-		acl::ProfileConnectionFor(context, state->store->audit, ref.principal, "flight", trace, ref.profile_override);
+		acl::ProfileConnectionFor(context, state->store->audit, ref.principal, "flight", trace, ref.profile_override,
+		                          ref.trace_until_us > Timestamp::GetCurrentTimestamp().value);
 	}
 
 	//! spec 153: run a client's DDL (acl::ClientTextIsDdl) as text, through Query on `conn` - the caller holds its

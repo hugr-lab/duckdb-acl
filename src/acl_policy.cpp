@@ -14,6 +14,7 @@
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -601,6 +602,21 @@ void PolicyStore::AuditSessionScript(const string &door, const string &handle, c
 	audit->Emit(std::move(event));
 }
 
+void PolicyStore::AuditSessionTrace(const Principal &principal, const string &door, const string &id,
+                                    const string &detail) {
+	int8_t level = -1;
+	{
+		lock_guard<mutex> guard(lock);
+		for (auto &entry : sessions) {
+			if (entry.second.id == id) {
+				level = entry.second.audit_level;
+				break;
+			}
+		}
+	}
+	SessionEvent(audit.get(), principal, door, id, level, detail, "", "", -1, true);
+}
+
 void PolicyStore::AuditSessionMove(const string &door, const string &handle, bool refused, const char *reason_code,
                                    const string &what) {
 	Principal principal;
@@ -861,6 +877,7 @@ vector<PolicyStore::SessionInfo> PolicyStore::SessionList() {
 	};
 	vector<ProfileAsk> asks;
 	vector<SessionInfo> out;
+	auto now_us = Timestamp::GetCurrentTimestamp().value; // spec 222: a trace past its end is no trace
 	{
 		lock_guard<mutex> guard(lock);
 		out.reserve(sessions.size());
@@ -879,6 +896,7 @@ vector<PolicyStore::SessionInfo> PolicyStore::SessionList() {
 			info.subject = entry.second.principal.subject;
 			info.groups = entry.second.limits.groups;
 			info.charged_group = entry.second.limits.charged;
+			info.trace_until_us = entry.second.trace_until_us > now_us ? entry.second.trace_until_us : 0;
 			info.roles = entry.second.principal.roles;
 			info.expires_at = entry.second.expires_at;
 			info.idle_seconds = now - entry.second.last_used;
@@ -1024,7 +1042,32 @@ bool PolicyStore::SessionRefOf(const string &handle, SessionRef &out) {
 	out.opened_at = entry->second.opened_at;
 	out.expires_at = entry->second.expires_at;
 	out.limits = entry->second.limits;
+	out.trace_until_us = entry->second.trace_until_us;
 	return true;
+}
+
+bool PolicyStore::SessionTraceOf(const string &id, Principal &principal, string &door, int64_t &until_us) {
+	lock_guard<mutex> guard(lock);
+	for (auto &entry : sessions) {
+		if (entry.second.id == id) {
+			principal = entry.second.principal;
+			door = entry.second.door;
+			until_us = entry.second.trace_until_us;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool PolicyStore::SetSessionTrace(const string &id, int64_t until_us) {
+	lock_guard<mutex> guard(lock);
+	for (auto &entry : sessions) {
+		if (entry.second.id == id) {
+			entry.second.trace_until_us = until_us;
+			return true;
+		}
+	}
+	return false;
 }
 
 bool PolicyStore::SessionHandleForCall(const string &id, string &handle, string &door, string &why) {

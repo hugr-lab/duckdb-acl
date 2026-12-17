@@ -14,6 +14,7 @@
 #include "acl_admin_functions.hpp"
 #include "acl_placement.hpp"
 #include "acl_pool_bytes.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer/buffer_pool.hpp"
@@ -839,7 +840,7 @@ void AclQuackStatementStarting(Connection &connection, const string &connection_
 			return;
 		}
 		ProfileConnectionFor(*connection.context, store->audit, ref.principal, ref.door, ref.traceparent,
-		                     ref.profile_override);
+		                     ref.profile_override, ref.trace_until_us > Timestamp::GetCurrentTimestamp().value);
 		ApplySessionLimits(*connection.context, ref.limits);
 	} catch (...) {
 		// a profile is never worth the statement

@@ -13,6 +13,7 @@
 #include "acl_rewriter.hpp"
 #include "acl_scan_util.hpp"
 #include "acl_session_hooks.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/query_location.hpp"
@@ -240,6 +241,11 @@ struct StatementAudit {
 	Reason phase = Reason::PARSE;
 	//! spec 117: the class a refusal names when it came before any statement was compiled (`manage`)
 	string refused_statement;
+	//! spec 222: the session's store and trace deadline (unix microseconds, 0 none), and the statement as the client
+	//! wrote it - what a traced statement's record says, refused or run
+	PolicyStore *session_store = nullptr;
+	int64_t session_trace_until = 0;
+	string client_text;
 
 	//! The batch runs under a session: its door, its ops id and its own level name the events
 	void OnSession(PolicyStore &store, const string &handle) {
@@ -252,6 +258,8 @@ struct StatementAudit {
 			session_profile = ref.profile_override;
 			session_opened_at = ref.opened_at;
 			session_expires_at = ref.expires_at;
+			session_store = &store;
+			session_trace_until = ref.trace_until_us;
 		}
 	}
 
@@ -314,6 +322,16 @@ struct StatementAudit {
 			note.lazy_sources = stmt.lazy_sources;
 			note.origins = stmt.origins;
 			note.records = stmt.records; // spec 200 stage 3
+			if (!proto.session.empty()) {
+				// spec 222: what a traced execution records - the session may be traced from its next execution on (a
+				// prepared statement), so a session's statement carries its text whether or not it is traced now
+				note.trace_until_us = session_trace_until;
+				// the text a record keeps, and one byte past it to say it was cut (TraceRegistry::Add)
+				note.client_text = client_text.substr(0, TRACE_MAX_TEXT + 1);
+				note.rewrite_us = stmt.rewrite_us;
+				note.params = stmt.params;
+				note.physical_virtual = stmt.physical_virtual;
+			}
 			if (stmt.lineage) {
 				stmt.lineage->decision_seq = seq; // spec 107: the run names its decision
 				note.lineage = stmt.lineage;
@@ -349,6 +367,38 @@ struct StatementAudit {
 		}
 		ErrorData error(ex);
 		Decided(last, false, code, AuditReasonText(code, error.RawMessage()));
+		RecordRefusal(last, code, error);
+	}
+
+	//! spec 222: a refusal of a traced session's statement is its record - it never reaches an execution
+	void RecordRefusal(const AuditTrail::Statement &last, const string &code, const ErrorData &error) {
+		if (!session_store || proto.session.empty() || session_trace_until <= 0) {
+			return;
+		}
+		try {
+			auto now = Timestamp::GetCurrentTimestamp().value;
+			if (session_trace_until <= now) {
+				return;
+			}
+			TraceRecord record;
+			record.ts_us = now;
+			record.identity = TraceIdentity(proto.principal);
+			record.session = proto.session;
+			record.door = proto.door;
+			record.subject = proto.principal.subject;
+			record.roles = proto.principal.roles;
+			record.statement = last.statement;
+			record.outcome = "denied";
+			// what the client is told: a store's failure by its class alone (spec 211), any other refusal as raised
+			auto shown = PolicyStoreRefusal(error);
+			record.error = shown.empty() ? error.RawMessage() : shown;
+			record.error_class = code;
+			record.text = client_text;
+			record.objects = last.objects;
+			record.decide_us = last.rewrite_us;
+			session_store->RecordTrace(std::move(record), session_trace_until);
+		} catch (...) { // NOLINT: a record is never worth the refusal
+		}
 	}
 };
 
@@ -669,13 +719,16 @@ ParserOverrideResult Decide(PolicyStore &store, const AclPrefix &prefix, vector<
 	// `ACL ADMIN`: the trusted gateway's own anonymous hatch - native unless a management statement
 	bool anonymous = prefix.kind == AclPrefix::Kind::ADMIN;
 	audit.phase = Reason::PARSE;
-	enum class Kind : uint8_t { QUERY, NATIVE, MANAGE, PLATFORM, SECRETS };
+	//! TRACE (spec 222): `SET | RESET SESSION TRACE` on the caller's own session - its right is the trace capability,
+	//! not an administration scope (another session's, by its id, is MANAGE: the operate bundle's)
+	enum class Kind : uint8_t { QUERY, NATIVE, MANAGE, PLATFORM, SECRETS, TRACE };
 	vector<Kind> kinds;
 	vector<unique_ptr<SQLStatement>> compiled(statements.size());
 	idx_t queries = 0;
 	idx_t natives = 0;
 	idx_t manages = 0;
 	idx_t secrets = 0;
+	idx_t traces = 0;
 	for (idx_t i = 0; i < statements.size(); i++) {
 		auto &statement = statements[i];
 		if (IsPrincipalPrefixStatement(*statement)) {
@@ -702,6 +755,10 @@ ParserOverrideResult Decide(PolicyStore &store, const AclPrefix &prefix, vector<
 				// compiled once the capability is judged: the service is looked up only for a principal holding it
 				kinds.push_back(Kind::SECRETS);
 				secrets++;
+			} else if (management->function == "acl_session_trace" && management->current_session) {
+				compiled[i] = CompileMgmtStatement(*management, audit.proto.session);
+				kinds.push_back(Kind::TRACE);
+				traces++;
 			} else {
 				compiled[i] = CompileMgmtStatement(*management, audit.proto.session);
 				kinds.push_back(Kind::MANAGE);
@@ -743,7 +800,12 @@ ParserOverrideResult Decide(PolicyStore &store, const AclPrefix &prefix, vector<
 	}
 	if (queries == 0 && !statements.empty()) {
 		audit.proto.kind = "admin";
-		audit.refused_statement = secrets > 0 ? "secrets" : manages > 0 ? "manage" : "native";
+		audit.refused_statement = secrets > 0 ? "secrets" : manages > 0 || traces > 0 ? "manage" : "native";
+	}
+	if (traces > 0 && traces != statements.size()) {
+		NoteDenyReason(Reason::STATEMENT_TYPE);
+		throw BinderException("acl: SET | RESET SESSION TRACE goes in a batch of its own - its right is the trace "
+		                      "capability, not an administration scope");
 	}
 	if (secrets > 0 && secrets != statements.size()) {
 		NoteDenyReason(Reason::STATEMENT_TYPE);
@@ -765,7 +827,7 @@ ParserOverrideResult Decide(PolicyStore &store, const AclPrefix &prefix, vector<
 	// spec 120.3: a session viewed as a role reads that role's metadata - judged on the session's own principal
 	string lost;
 	auto viewing = ViewAsOf(store, prefix, lost);
-	if (!viewing.empty() && (secrets > 0 || natives > 0 || ingest)) {
+	if (!viewing.empty() && (secrets > 0 || natives > 0 || traces > 0 || ingest)) {
 		RefuseInViewAs();
 	}
 	audit.phase = Reason::PRINCIPAL;
@@ -807,6 +869,16 @@ ParserOverrideResult Decide(PolicyStore &store, const AclPrefix &prefix, vector<
 			}
 		}
 	}
+	if (traces > 0) {
+		// spec 222: the session's own principal holds the trace capability - checked again when the call runs, on the
+		// session the call names (an operator's, a script's), so the right stays the role's
+		audit.proto.detail = "trace";
+		if (!anonymous && !store.PrincipalMainCap(principal, "trace")) {
+			NoteDenyReason(Reason::CAPABILITY);
+			throw BinderException("acl: tracing needs the trace capability - granted by name on the principal's MAIN "
+			                      "catalog grant, never implied");
+		}
+	}
 	if (anonymous) {
 		rights.passthrough = true; // the anonymous hatch is god mode by definition
 		rights.unrestricted_manage = true;
@@ -836,6 +908,14 @@ ParserOverrideResult Decide(PolicyStore &store, const AclPrefix &prefix, vector<
 			if (kinds[i] == Kind::MANAGE || kinds[i] == Kind::PLATFORM) {
 				NoteManagementStatement(*compiled[i], audit);
 				managed.push_back(std::move(compiled[i]));
+			} else if (kinds[i] == Kind::TRACE) {
+				// spec 222: judged by the capability above; it answers as every management statement does (spec 179)
+				NoteManagementStatement(*compiled[i], audit);
+				audit.trail.statements.back().objects.back().capability = "trace";
+				vector<unique_ptr<SQLStatement>> own;
+				own.push_back(std::move(compiled[i]));
+				AnswerManagement(own);
+				compiled[i] = std::move(own[0]);
 			} else if (kinds[i] == Kind::SECRETS) {
 				// the execution must find its decision (spec 074 / 078): what puts the session on the connection while
 				// the service's call runs
@@ -868,7 +948,7 @@ ParserOverrideResult Decide(PolicyStore &store, const AclPrefix &prefix, vector<
 		for (idx_t i = 0; i < statements.size(); i++) {
 			if (kinds[i] == Kind::MANAGE || kinds[i] == Kind::PLATFORM) {
 				result.push_back(std::move(managed[next++]));
-			} else if (kinds[i] == Kind::SECRETS) {
+			} else if (kinds[i] == Kind::SECRETS || kinds[i] == Kind::TRACE) {
 				result.push_back(std::move(compiled[i]));
 			} else {
 				result.push_back(std::move(statements[i]));
@@ -1089,6 +1169,7 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 	}
 	AclParseGuard guard;
 	StatementAudit audit(store->audit.get(), store->principal_texts);
+	audit.client_text = text; // spec 222: a bound connection's statement is the client's text as it is
 	try {
 		statement = RouteManagement(*store, options, std::move(statement), text, false);
 		if (NativeByMode(*binding, *statement)) {
@@ -1271,6 +1352,8 @@ unique_ptr<SQLStatement> DecidePrefixedStatement(ParserOptions &options, Prefixe
 			audit.proto.traceparent = BoundTrace(set_tp);
 		}
 		MintTraceWhenMissing(*store, audit.proto);
+		// spec 222: the statement past the prefix's head - never a token or a handle
+		audit.client_text = read.text.substr(MinValue<idx_t>(read.rest_offset, read.text.size()));
 		if (prefix.kind == AclPrefix::Kind::SESSION) {
 			audit.OnSession(*store, prefix.value); // known before anything is judged: a refusal names it too
 		} else if (on_native) {

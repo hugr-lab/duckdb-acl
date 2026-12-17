@@ -178,6 +178,11 @@ bool IsPlatformFunctionName(const vector<string> &parts);
 //! The SQL that answers one view for this principal, or false when the principal may not read it (the
 //! object then does not exist for it). Throws when the view needs a policy catalog the store lacks.
 bool PlatformViewSql(PolicyStore &store, const PolicyStore::AdminRights &rights, const string &view, string &sql);
+//! spec 222: `platform.traces` for this principal - every record (literals as `?`) for a reader of the view (observe,
+//! a point grant; never on the quack door), else its own for a principal holding the trace capability; false when
+//! neither. The reader's scope is kept under a key the SQL carries
+bool PlatformTracesSql(PolicyStore &store, const PolicyStore::AdminRights &rights, const Principal &principal,
+                       bool quack, string &sql);
 //! `FROM platform.check_catalog([vcat])` / `platform.console_info()`: the read functions, compiled; the
 //! arguments are constants. False when the principal may not call it.
 bool PlatformReadFunctionSql(PolicyStore &store, const Principal &principal, const PolicyStore::AdminRights &rights,

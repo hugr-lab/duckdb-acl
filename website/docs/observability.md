@@ -257,6 +257,81 @@ A statement nobody decided - the operator's own reads, a door's `BEGIN` - is nev
   across a fleet, so read the per-source numbers beside the node (`node` on every event; the
   resource in OTLP).
 
+## Tracing your own statements
+
+The audit and the execution profile are the operator's. A client that wants to see its own statements - which of the
+statements dbt generated was slow or refused, and where the time went - traces its session (spec 222):
+
+```sql
+-- the role holds the trace capability (and explain, for the plans)
+ACL ADMIN GRANT CATALOG mart TO ROLE etl WITH (select, insert, update, delete, trace, explain) MAIN;
+
+-- the client, on its own session (Flight, a gateway's ACL SESSION; quack: through quack_query_by_name)
+SET SESSION TRACE FOR 30 MINUTES;
+-- ... its statements ...
+SELECT ts, outcome, exec_us, rows_out, text, error FROM platform.traces ORDER BY seq;
+```
+
+dbt over quack switches it in `on-run-start` and reads the records afterwards the same way:
+
+```yaml
+on-run-start:
+  - "FROM quack_query_by_name('hugr', 'SET SESSION TRACE FOR 30 MINUTES')"
+```
+
+```sql
+FROM quack_query_by_name('hugr', 'SELECT seq, outcome, exec_us, text FROM platform.traces ORDER BY seq');
+```
+
+What a record holds:
+
+- `text`: the statement as the client wrote it. Under a prefix, only the text after the head - never a token or a
+  session handle. Cut at 256 KiB.
+- `outcome` and `error`:
+  - `ok`;
+  - `error`: duckdb's error, as the client got it;
+  - `denied`: acl's refusal, as raised.
+- `objects`: the virtual objects it named, each with the capability it needed.
+- `decide_us`: acl's decision.
+- `exec_us`: the execution from its start to its end, including a stream's fetches.
+- `rows_out`: the rows the client received.
+- `params`: how many parameters the statement takes - never their values.
+- **With `explain` as well** (`explained`): `rows_scanned`, `bytes_read`, `peak_memory`, then:
+  - `objects_profile`: per object read, its scans, rows, rows scanned, time and pushdown counts;
+  - `plan`: the operator tree as JSON, with the limits and meanings of the [execution profile](#the-execution-profile).
+
+  A scan is named by its virtual object. A scan of a table you did not name (a row policy's lookup) is `policy`, with
+  no name. These need `explain` because rows scanned against rows returned counts rows you may not read - the same
+  thing `EXPLAIN ANALYZE` shows.
+
+What a record never holds: the rewritten SQL, a physical name, a policy's predicate or mask, a claim value, a
+parameter's value. A statement that carries a credential is kept with its literals as `?`, even for its writer:
+`CREATE SECRET`, `CREATE` / `ALTER USER … PASSWORD`, `ATTACH`, a `SET` of a setting named like a secret, password,
+token or key, a call of `create_user` / `reset_user_password`.
+
+**Who reads what.**
+- A principal reads its own records: those of its identity (issuer and subject), from any of its sessions on the node.
+- A role a gateway asserts (no subject) reads only the session it reads from.
+- `observe` reads everyone's, with string and number literals as `?` and an error by its class.
+- Reading the records is not recorded.
+
+**Where they live.** In the node's memory, counted in its buffer pool, and nowhere else: not the audit, not the sinks,
+not acl-otel. The audit sees only that a session was traced: a `session` event `trace_on` / `trace_off`, and
+`acl.trace.switched{door,to}`. The records are bounded by:
+
+| setting (GLOBAL) | default | what |
+| --- | --- | --- |
+| `acl_trace_max_minutes` | 60 | the longest a trace runs |
+| `acl_trace_keep_minutes` | 60 | how long a record stays after its trace ends |
+| `acl_trace_max_records` | 10000 | a session's records; its oldest go first |
+| `acl_trace_max_bytes` | 64 MiB | the node's records; the oldest go first |
+
+The gauges `acl.trace.records`, `acl.trace.held_bytes` and `acl.trace.dropped` show what they hold. A restart drops
+the records.
+
+**Per node.** A trace and its records are the node's. quack is sticky to its node, so dbt reads its own. A Flight
+session that moved to another node is untraced there until it is switched on again.
+
 ## Examples
 
 ```sql

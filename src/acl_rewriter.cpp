@@ -541,7 +541,13 @@ public:
 	unique_ptr<TableRef> BuildPlatformView(const string &leaf, const string &key, const Identifier &alias,
 	                                       vector<Identifier> column_alias) {
 		string sql;
-		if (PlatformHidden() || !PlatformViewSql(store, AdminRights(), leaf, sql)) {
+		if (StringUtil::CIEquals(leaf, "traces")) {
+			// spec 222: a principal's own records, on every door (quack's client reads them through its query) - the
+			// node's readers every one
+			if (!PlatformTracesSql(store, AdminRights(), principal, PlatformHidden(), sql)) {
+				Deny(Reason::NO_ACCESS, "no access to object " + Shown(key));
+			}
+		} else if (PlatformHidden() || !PlatformViewSql(store, AdminRights(), leaf, sql)) {
 			Deny(Reason::NO_ACCESS, "no access to object " + Shown(key));
 		}
 		Note("platform.main." + StringUtil::Lower(leaf), "select");
@@ -2945,7 +2951,7 @@ private:
 				// Keep the virtual name as an alias so qualified references (vname.col) still resolve.
 				auto virtual_name = base.Table();
 				base.SetQualifiedName(ParsePhysName(policy.phys));
-				NotePhysical(policy.phys, NamePath::ChildKey("", virtual_name.GetIdentifierName()));
+				NotePhysical(policy.phys, NamePath::ChildKey("", virtual_name.GetIdentifierName()), policy.canonical);
 				if (base.alias.empty()) {
 					base.alias = virtual_name;
 				}
@@ -3737,7 +3743,7 @@ private:
 	//! as `(SELECT <projection> FROM <phys> [WHERE <rls>]) AS <alias>`. Claim values are baked in.
 	unique_ptr<TableRef> BuildTableSubquery(const string &vname, const TablePolicy &policy, BaseTableRef &original) {
 		auto sql = TableReadSql(vname, policy);
-		NotePhysical(policy.phys, vname);
+		NotePhysical(policy.phys, vname, policy.canonical);
 		auto select_stmt = store.InstantiateSelect(sql, template_options);
 		BakeMarkersInNode(*select_stmt->node, nullptr);
 		auto at = original.at_clause ? original.at_clause->Copy() : nullptr;
@@ -3812,7 +3818,7 @@ private:
 		auto items =
 		    policy.renames.empty() ? string("*") : "* RENAME (" + StringUtil::Join(RenameItems(policy), ", ") + ")";
 		auto sql = "SELECT " + items + policy.ReadFrom();
-		NotePhysical(policy.phys, vname);
+		NotePhysical(policy.phys, vname, policy.canonical);
 		auto select_stmt = store.InstantiateSelect(sql, template_options);
 		SourceAt(*select_stmt->node, std::move(original.at_clause), vname);
 		return ReadRef(std::move(select_stmt), vname, original);
@@ -5145,7 +5151,7 @@ private:
 			dml_read_policy = VerbReadScope(key, capability, policy, restricted);
 		}
 		auto phys = ParsePhysName(policy.phys);
-		NotePhysical(policy.phys, key);
+		NotePhysical(policy.phys, key, policy.canonical);
 		if (target_ref && target_ref->type == TableReferenceType::BASE_TABLE) {
 			// Keep the virtual name as an alias, exactly as the read path does: a statement that
 			// qualifies its own columns still resolves after the swap, and MERGE's ON clause has no
@@ -5971,7 +5977,9 @@ public:
 	}
 	//! spec 074: the physical name a relation resolved to, for the profile's attribution of scans; spec 155: with the
 	//! virtual name it stands for, when their leaves differ - a principal's error says the virtual one
-	void NotePhysical(const string &phys, const string &vname) {
+	//! spec 222: `canonical` - the virtual object as the audit names it (`vcat.vname`), what a traced plan names its
+	//! scan by
+	void NotePhysical(const string &phys, const string &vname, const string &canonical = string()) {
 		if (phys.empty()) {
 			return;
 		}
@@ -5998,6 +6006,13 @@ public:
 			auto pair = std::make_pair(phys_leaf, virtual_leaf);
 			if (std::find(trail->renamed.begin(), trail->renamed.end(), pair) == trail->renamed.end()) {
 				trail->renamed.push_back(std::move(pair));
+			}
+		}
+		if (!vname.empty() || !canonical.empty()) {
+			auto pair = std::make_pair(phys, canonical.empty() ? vname : canonical);
+			if (std::find(trail->physical_virtual.begin(), trail->physical_virtual.end(), pair) ==
+			    trail->physical_virtual.end()) {
+				trail->physical_virtual.push_back(std::move(pair));
 			}
 		}
 		for (auto &known : trail->physical) {
@@ -6251,6 +6266,7 @@ void RewriteStatements(vector<unique_ptr<SQLStatement>> &statements, const Princ
 		if (trail) {
 			trail->statements.emplace_back();
 			trail->statements.back().statement = StringUtil::Lower(StatementTypeToString(stmt->type));
+			trail->statements.back().params = NumericCast<int64_t>(stmt->named_param_map.size()); // spec 222
 			rewriter.trail = &trail->statements.back();
 			rewriter.NoteUseInForce(trail->statements.back());
 		}

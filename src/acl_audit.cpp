@@ -367,6 +367,8 @@ void AuditPipeline::Count(const AuditEvent &event) {
 			counters.Add("acl.sessions.moved", {{"door", event.door}}); // spec 135
 		} else if (event.detail == "move_refused") {
 			counters.Add("acl.sessions.move_refused", {{"door", event.door}, {"reason_code", event.reason_code}});
+		} else if (event.detail == "trace_on" || event.detail == "trace_off") {
+			counters.Add("acl.trace.switched", {{"door", event.door}, {"to", event.detail.substr(6)}}); // spec 222
 		} else {
 			counters.Add("acl.sessions.closed", {{"door", event.door}, {"how", event.detail}});
 		}
