@@ -20,6 +20,18 @@ duckdb-acl node alike.
 DBeaver finds the plugin's updates at the same address (**Help → Check for Updates**). It needs DBeaver CE 26.2 or
 later; a DBeaver installed in a write-protected folder cannot install plugins.
 
+**Without the update site** (a machine with no internet access, a proxy that blocks github.io, or a release
+candidate, which is published only as a zip):
+
+1. Download `acl-dbeaver-<version>.zip` and `acl-dbeaver-<version>.zip.sha256` from the
+   [acl-clients releases](https://github.com/hugr-lab/acl-clients/releases), and check the zip:
+   `shasum -a 256 -c acl-dbeaver-<version>.zip.sha256` (Linux: `sha256sum -c`).
+2. **Help → Install New Software…** → **Add…** → **Archive…** → the zip → **Add**. Select **Hugr Platform for
+   DBeaver** and go on as above: the license, the PGP key, the restart.
+
+A plugin installed from a zip is updated the same way, from the next release's zip: **Check for Updates** looks only
+at the archive it came from.
+
 **Connect**: **New Database Connection → Hugr Platform**, the host and port of the node's Flight SQL door (the
 template's 32010 is the platform's front; a standalone node's port is its operator's choice).
 
