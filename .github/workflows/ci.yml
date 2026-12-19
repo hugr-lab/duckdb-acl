@@ -44,7 +44,7 @@ jobs:
       - name: thread_local is trivially destructible
         run: python3 scripts/ci/check_thread_local.py
       # a forward declaration repeats its definition's class-key: MSVC mangles with the first it sees, and
-      # `class PolicyStore;` for a struct fails to link on windows_amd64 only, after the merge (spec 222)
+      # `class PolicyStore;` for a struct fails to link on Windows (MSVC) only, after the merge (spec 222)
       - name: forward declarations keep their class-key
         run: |
           git submodule update --init --depth 1 duckdb duckdb-ext-common
