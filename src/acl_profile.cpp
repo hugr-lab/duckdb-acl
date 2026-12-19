@@ -705,6 +705,7 @@ public:
 		view.correlation_id = correlation_id.empty() ? ref.correlation_id : correlation_id;
 		view.traceparent = traceparent.empty() ? ref.traceparent : traceparent;
 		view.user_context = true;
+		view.statement = binding->user_call_statement; // spec 023: the caller's statement the call is part of
 		if (!view.correlation_id.empty() || WellFormedTraceparent(view.traceparent)) {
 			AclStatementTrace trace;
 			trace.traceparent = WellFormedTraceparent(view.traceparent) ? view.traceparent : string();
@@ -803,6 +804,10 @@ public:
 			view.traceparent = note.proto.traceparent;
 			// spec 207: whose secrets read it - the user's only on acl's call connection
 			view.user_context = IsUserCallConnection(context);
+			// duckdb-ext-common spec 023: the statement - on a call's connection the caller's it is part of
+			auto binding = view.user_context ? AclBinding::Get(context) : nullptr;
+			view.statement =
+			    binding && binding->user_call_statement > 0 ? binding->user_call_statement : note.statement_id;
 			published_session = PublishStatementSession(context, std::move(view));
 		}
 		if (!has_note) {

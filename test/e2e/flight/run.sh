@@ -928,6 +928,113 @@ else
 	echo "note: no DuckLake in this build - the tags leg is skipped"
 fi
 
+# --- spec 223: a service's pool runs a statement as its user ------------------------------------------------
+# The pool (role mcp) holds no data grant, only temp, and a session script of its own; it may act for analyst and
+# helper - and helper is made to administer after the right was written, so it is refused at use.
+cat >&3 <<'SQL'
+SET GLOBAL acl_allow_anonymous_admin=true;
+ACL ADMIN CREATE ROLE mcp;
+ACL ADMIN GRANT CATALOG c TO ROLE mcp WITH (temp) MAIN;
+ACL ADMIN CREATE ROLE outsider;
+ACL ADMIN CREATE ROLE helper;
+ACL ADMIN ALTER ROLE mcp SET ACT FOR ROLES (analyst, helper);
+ACL ADMIN ALTER ROLE mcp SET SESSION SCRIPT 'SET VARIABLE e2e_region = ''pool''';
+ACL ADMIN GRANT ADMIN observe TO ROLE helper;
+SET GLOBAL acl_allow_anonymous_admin=false;
+SELECT 'actforready' AS s;
+SQL
+ready=""
+for _ in $(seq 1 40); do grep -q "actforready" "$TMP/server.log" && { ready=1; break; }; sleep 0.25; done
+[ -n "$ready" ] || fail "act_as: the server did not take the pool's right"
+mint() { python3 "$ROOT/test/scripts/idp_fixtures.py" mint "$1"; }
+claims() { echo "{\"iss\": \"test/idp/s\", \"aud\": \"api://acl-test\", \"exp\": ${3:-4102444800}, \"sub\": \"$1\", \"roles\": $2, \"tid\": \"${4:-acme}\"}"; }
+POOL="$(mint "$(claims svc-mcp '["mcp"]')")"
+USER_B="$(mint "$(claims u-globex '["analyst"]' 4102444800 globex)")"
+CUT="$(mint "$(claims u-cut '["analyst", "outsider"]')")"
+NONE="$(mint "$(claims u-none '["outsider"]')")"
+ADMIN="$(mint "$(claims u-admin '["helper"]')")"
+EXPIRED="$(mint "$(claims u-expired '["analyst"]' 1000000000)")"
+got="$(python3 "$HERE/act_as_client.py" "$URI" "$POOL" "$TOKEN" "$USER_B" "$CUT" "$NONE" "$ADMIN" "$EXPIRED" 2>&1 || true)"
+echo "$got" | grep -q "^pool_after:" || fail "act_as: the client stopped: $got
+--- server: $(grep -n "actforready" -B12 "$TMP/server.log" | tail -14)"
+expect() { echo "$got" | grep -Eq "^$1: $2" || fail "act_as $1 - expected $2: $(echo "$got" | grep "^$1:")"; }
+expect warm "\[1\]"
+expect pool_own "refused"
+expect a_tenant "\['acme'\]"
+expect b_tenant "\['globex'\]"
+expect a_again "\['acme'\]"
+expect a_listing "\['customers', 'orders'\]"
+expect a_getvariable "refused: .*act_as.*getvariable"
+expect pool_temp "\[1\]"
+expect pool_temp_own "\[7\]"
+expect a_pool_temp "refused"
+expect a_pool_temp_qualified "refused"
+expect a_create_temp "refused"
+expect a_use "refused"
+expect a_set "refused"
+expect a_trace "refused: .*act_as"
+expect a_insert "\[1\]"
+expect a_sees_900 "\[1\]"
+expect b_sees_900 "\[0\]"
+expect a_delete "\[1\]"
+expect prep_a "\['acme'\]"
+expect prep_b "refused"
+expect prep_pool "refused"
+expect ticket_b "refused"
+expect ticket_pool "refused"
+expect ticket_a "\['acme'\]"
+expect a_in_pool_txn "refused: .*act_as"
+expect begin_rpc "refused: .*act_as"
+expect cut_reads "\['acme'\]"
+expect none "refused: .*act_as"
+expect admin_kept "refused: .*act_as"
+expect expired "refused: .*act_as"
+expect with_view_as "refused: .*act_as"
+expect with_native "refused: .*act_as"
+expect two_users "refused: .*act_as"
+expect per_call "refused: .*act_as"
+expect pool_after "\[7\]"
+# the node's record of it: a record per user with the pool's session, the statements' events naming the pool, the
+# refusals as act_as events
+records="$(server_says actrec "SELECT count(*) FROM (SELECT unnest(regexp_extract_all(acl_sessions(), '\"actor_session\":\"[^\"]+\"')))")"
+[ "${records:-0}" -ge 2 ] || fail "act_as: the users' records are not listed with their pool: $records"
+server_says actflush "SELECT acl_audit_flush()::VARCHAR" >/dev/null
+acted="$(server_says actaud "SELECT count(*) FROM acl_audit_events() WHERE kind = 'statement' AND actor_subject = 'svc-mcp' AND subject = 'u-acme'")"
+[ "${acted:-0}" -ge 1 ] || fail "act_as: no statement event names the pool: $acted"
+refusals="$(server_says actref "SELECT count(*) FROM acl_audit_events() WHERE reason_code = 'act_as'")"
+[ "${refusals:-0}" -ge 3 ] || fail "act_as: the refusals are not act_as events: $refusals"
+# the records' lives: a cap of one record per pool (the pool's own oldest idle ends), a record that ends at its token's
+# exp (the next token opens the next one), and a pool session whose end ends its records
+cat >&3 <<'SQL'
+SET GLOBAL acl_max_acting_records = 1;
+SET GLOBAL acl_jwt_clock_skew = 0;
+SET GLOBAL acl_audit_level = 'all';
+SELECT 'actlifeready' AS s;
+SQL
+for _ in $(seq 1 40); do grep -q "actlifeready" "$TMP/server.log" && break; sleep 0.25; done
+SHORT="$(mint "$(claims u-short '["analyst"]' "$(( $(date +%s) + 2 ))")")"
+FRESH="$(mint "$(claims u-short '["analyst"]')")"
+got="$(python3 "$HERE/act_as_client.py" "$URI" "$POOL" "$TOKEN" "$USER_B" "$CUT" "$NONE" "$ADMIN" "$EXPIRED" lifecycle "$SHORT" "$FRESH" 2>&1 || true)"
+echo "$got" | grep -q "^lifecycle_done:" || fail "act_as lifecycle: the client stopped: $got"
+expect cap_a "\['acme'\]"
+expect cap_b "\['globex'\]"
+expect cap_a_again "\['acme'\]"
+expect short "\['acme'\]"
+expect short_lapsed "refused: .*act_as"
+expect fresh "\['acme'\]"
+server_says lifeflush "SELECT acl_audit_flush()::VARCHAR" >/dev/null
+evicted="$(server_says actcap "SELECT count(*) FROM acl_audit_events() WHERE kind = 'session' AND reason LIKE '%acl_max_acting_records%'")"
+[ "${evicted:-0}" -ge 1 ] || fail "act_as: a pool at its cap did not end its own oldest record: $evicted"
+lapsed="$(server_says actexp "SELECT count(*) FROM acl_audit_events() WHERE kind = 'session' AND subject = 'u-short' AND detail = 'expired'")"
+[ "${lapsed:-0}" -ge 1 ] || fail "act_as: a record whose token expired did not end: $lapsed"
+echo "SET GLOBAL acl_max_acting_records = 256; SET GLOBAL acl_jwt_clock_skew = 60; RESET GLOBAL acl_audit_level; SELECT 'actlifedone' AS s;" >&3
+# the pool's sessions end - and their records with them
+killed="$(server_says actkill "SELECT count(*) FROM (SELECT acl_session_kill(id) AS k FROM (SELECT unnest(regexp_extract_all(acl_sessions(), '\"id\":\"([^\"]+)\",\"subject\":\"svc-mcp\"', 1)) AS id)) WHERE k")"
+[ "${killed:-0}" -ge 1 ] || fail "act_as: no pool session to end: $killed"
+records="$(server_says actgone "SELECT count(*) FROM (SELECT unnest(regexp_extract_all(acl_sessions(), '\"actor_session\":\"[^\"]+\"')))")"
+[ "${records:-1}" -eq 0 ] || fail "act_as: a pool's records outlived its session: $records"
+echo "ok: a pool acted for its users one statement at a time - their slices, writes, prepared statements and tickets; the pool's variables, temps, USE, settings and transaction never reached them; roles cut to ACT FOR; every other way refused"
+
 # --- and the door closes ------------------------------------------------------------------------------
 echo "SELECT acl_flight_stop('$URI');" >&3
 stopped=""

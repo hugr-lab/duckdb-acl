@@ -36,6 +36,7 @@ Byte values are written as the node shows them, with the size in parentheses.
 | `acl_session_idle_timeout` | BIGINT | `900` | global | cluster | seconds a session may go unused before it is dead, whatever its token's `exp` says; `0` disables the rule, refused while the binding is `connect` | [Authentication: sessions](authentication.md#sessions-and-token-binding) |
 | `acl_session_token_binding` | VARCHAR | `connect` | global only | — | when a token's `exp` is judged: `connect` at the session's establishment only, `every_use` on every use; entering `connect` with the idle timeout at `0` is refused | [Authentication: sessions](authentication.md#sessions-and-token-binding) |
 | `acl_max_sessions` | BIGINT | `1000` | global | cluster | sessions that may live at once; at the cap a new one is refused, never an old one evicted; `0` = unlimited | [Authentication: sessions](authentication.md#sessions-and-token-binding) |
+| `acl_max_acting_records` | BIGINT | `256` | global | cluster | users one pool session may act for at once (spec 223); at the cap the pool's own oldest idle record ends; `0` = unlimited; no seat of `acl_max_sessions` | [Serving: a pool acts for its users](serving.md#a-pool-acts-for-its-users) |
 
 ## Tokens and keys
 

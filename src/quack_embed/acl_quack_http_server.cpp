@@ -490,6 +490,17 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 				res.set_header("Set-Cookie", cookie);
 			}
 		}
+		if (req.has_header("x-acl-act-as")) {
+			// spec 223: acting for a user is the Flight door's - a quack client sends one header set per connection,
+			// and a pool needs one user per call. Refused before anything is read
+			if (auto owner = db_ptr.lock()) {
+				acl::AclQuackActAsRefused(*owner);
+			}
+			res.status = 403;
+			res.set_content("acl: act_as is the Flight door's - a quack client sends one header set per connection",
+			                "text/plain");
+			return;
+		}
 		MemoryStream stream;
 		content_reader([&](const char *data, size_t data_length) {
 			stream.WriteData((data_ptr_t)data, data_length);

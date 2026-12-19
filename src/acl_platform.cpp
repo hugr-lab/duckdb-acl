@@ -454,8 +454,9 @@ vector<PlatformView> BuildViews() {
 	      {"profile_source", V},
 	      {"groups", LV},
 	      {"charged_group", V},
-	      {"trace_until", TSZ}},
-	     "the live sessions of this node (never a handle)"},
+	      {"trace_until", TSZ},
+	      {"actor_session", V}},
+	     "the live sessions of this node (never a handle); a pool's record of a user names its pool's (spec 223)"},
 	    {"node_load",
 	     PV::NODE,
 	     {{"draining", B},
@@ -507,8 +508,10 @@ vector<PlatformView> BuildViews() {
 	     {{"ts", TSZ},          {"seq", I},          {"kind", V},        {"level", V},       {"door", V},
 	      {"session", V},       {"subject", V},      {"issuer", V},      {"roles", LV},      {"statement", V},
 	      {"objects", OBJECTS}, {"verdict", V},      {"reason_code", V}, {"reason", V},      {"correlation_id", V},
-	      {"traceparent", V},   {"trace_minted", B}, {"rows", I},        {"duration_us", I}, {"detail", V}},
-	     "the node's recent audit events - its ring (spec 069; the history is the sinks')"},
+	      {"traceparent", V},   {"trace_minted", B}, {"rows", I},        {"duration_us", I}, {"detail", V},
+	      {"actor_subject", V}, {"actor_session", V}},
+	     "the node's recent audit events - its ring (spec 069; the history is the sinks'); a pool that acted for the "
+	     "principal by its subject and session (spec 223)"},
 	    {"traces",
 	     PV::NODE,
 	     {{"ts", TSZ},
@@ -3008,7 +3011,8 @@ string FunctionBody(const string &view) {
 	if (view == "audit_events") {
 		return "SELECT \"ts\", \"seq\", \"kind\", \"level\", \"door\", \"session\", \"subject\", \"issuer\","
 		       " \"roles\", \"statement\", \"objects\", \"verdict\", \"reason_code\", \"reason\", \"correlation_id\","
-		       " \"traceparent\", \"trace_minted\", \"rows\", \"duration_us\", \"detail\" FROM acl_audit_events()";
+		       " \"traceparent\", \"trace_minted\", \"rows\", \"duration_us\", \"detail\", \"actor_subject\","
+		       " \"actor_session\" FROM acl_audit_events()";
 	}
 	if (view == "drain") {
 		return "SELECT acl_drain_status() = 'draining' AS \"draining\", acl_session_count() AS \"sessions\"";
@@ -3442,7 +3446,8 @@ vector<vector<Value>> NodeRows(ClientContext &context, PolicyStore &store, const
 			                text(session.profile_source), Value::LIST(LogicalType::VARCHAR, groups),
 			                text(session.charged_group),
 			                session.trace_until_us > 0 ? Value::TIMESTAMPTZ(timestamp_tz_t(session.trace_until_us))
-			                                           : Value(LogicalType::TIMESTAMP_TZ)});
+			                                           : Value(LogicalType::TIMESTAMP_TZ),
+			                text(session.actor_session)});
 		}
 		return rows;
 	}

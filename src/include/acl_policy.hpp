@@ -646,8 +646,15 @@ struct PolicyStore {
 		//! spec 222: traced until (unix microseconds; 0 = not traced) - set by `SET SESSION TRACE`, only for a
 		//! principal holding the trace capability
 		int64_t trace_until_us = 0;
+		//! spec 223: a pool's record of one of its users (an acting session) - the pool session's handle; empty for
+		//! every other session. It has no connection of its own: the pool's runs the user's statement
+		string acting_for;
+		//! spec 223: a pool session's records of its users, by "<issuer>\x1f<subject>" - their handles
+		unordered_map<string, string> acting;
 	};
 	unordered_map<string, Session> sessions;
+	//! spec 223: how many of `sessions` are records of a pool's users - they hold no seat (acl_max_sessions)
+	idx_t acting_records = 0;
 	//! The audit pipeline of this instance (spec 069); set at load, before anything serves
 	shared_ptr<AuditPipeline> audit;
 	//! spec 107: the lineage worker - what a decided statement read and wrote, off its path
@@ -1346,6 +1353,20 @@ struct PolicyStore {
 	string SessionOpen(const string &token, const string &door = "session", const string &replacing = string(),
 	                   string *placement = nullptr, vector<string> *placement_groups = nullptr,
 	                   bool despite_drain = false, bool per_call = false);
+	//! spec 223: the record of a pool's user for a call that declares `x-acl-act-as` - found, or opened (no placement:
+	//! the pool session's node, group and limits; the observers told with the user's token). `token` is verified as a
+	//! door verifies a bearer, every call; the user's roles are cut to the pool's ACT FOR set, a role's default claims
+	//! loaded after the cut. A record ends at its token's `exp`, on a changed principal (the new one first), idle,
+	//! with its pool session. `pool_client`: the client the pool's token was issued to, for the actor. Answers the
+	//! record's handle, or "" with `why` - the client's words, never a role the user holds
+	string SessionActing(const string &pool_handle, const string &token, const string &pool_client, string &why);
+	//! spec 223: the pool session a record acts in ("" - not a record)
+	string SessionActingFor(const string &handle);
+	//! spec 223: how many records of pools' users live (the gauge acl.sessions.acting)
+	int64_t ActingRecordCount() {
+		lock_guard<mutex> guard(lock);
+		return NumericCast<int64_t>(acting_records);
+	}
 	//! The operator's per-session audit level (spec 069), by the ops id; -1 inherits. False = no such session.
 	bool SetSessionAuditLevel(const string &id, int8_t level);
 	//! A session's own level by handle, -1 when it inherits or the handle is unknown.
@@ -1666,6 +1687,8 @@ struct PolicyStore {
 		string charged_group;
 		//! spec 222: traced until (unix microseconds; 0 = not traced)
 		int64_t trace_until_us = 0;
+		//! spec 223: a pool's record of a user - the pool session's ops id ("" for every other session)
+		string actor_session;
 	};
 	//! A snapshot of the live sessions - admin-only (the door's, not a principal's).
 	vector<SessionInfo> SessionList();
@@ -1719,6 +1742,8 @@ struct PolicyStore {
 	//! spec 174: seconds a Flight ingest may wait for its next batch before the load rolls back (0 = no limit)
 	int64_t FlightIngestIdleSeconds();
 	int64_t MaxSessions();
+	//! spec 223: acl_max_acting_records - the users one pool session may act for at once (0 = unlimited)
+	int64_t MaxActingRecords();
 
 	//! Is an ACL door serving on this instance (spec 043)? Set by `acl_quack_serve`, cleared when the
 	//! last door stops. It gates the one thing we do to statements nobody prefixed: refusing a drained
@@ -1841,6 +1866,18 @@ private:
 	string SessionOpenBody(const string &token, const string &door, Principal &principal, SessionOpenInfo &opened,
 	                       const string &replacing, string *placement, vector<string> *placement_groups,
 	                       bool despite_drain, bool per_call);
+	//! A session's token verified as SessionOpenBody verifies it (spec 223 shares it): a native ticket, an IdP's JWT,
+	//! the dev stub. "" = verified (`principal`, `expires_at`, `issuer` filled); else the refusal's code, `reason` its
+	//! text. `role_claims`: the roles' default claims merged (an acting record merges them after its cut)
+	string VerifySessionToken(const string &token, Principal &principal, int64_t &expires_at, string &issuer,
+	                          bool role_claims, string &reason);
+	//! Whether a session's `exp` is judged: on every use when acl_session_token_binding says so, and always for a
+	//! pool's record (spec 223 - its token is the one a pool's call carried, and tresor's grant ends with it)
+	//! spec 223: a record in use keeps its pool's session alive (caller holds the lock)
+	void TouchPoolLocked(const Session &session, int64_t now);
+	static bool ExpJudged(const Session &session, bool exp_binds) {
+		return (exp_binds || !session.acting_for.empty()) && session.expires_at > 0;
+	}
 
 	bool Resolve(const case_insensitive_map_t<case_insensitive_map_t<TablePolicy>> &space, const Principal &principal,
 	             const string &vname, TablePolicy &out);

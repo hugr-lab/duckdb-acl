@@ -2596,7 +2596,8 @@ void AclSessionsFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 		    "],\"charged_group\":" +
 		    (session.charged_group.empty() ? string("null") : JsonQuote(session.charged_group)) +
 		    ",\"trace_until_us\":" + (session.trace_until_us > 0 ? std::to_string(session.trace_until_us) : "null") +
-		    "}";
+		    ",\"actor_session\":" +
+		    (session.actor_session.empty() ? string("null") : JsonQuote(session.actor_session)) + "}";
 	}
 	json += "]";
 	result.Reference(Value(json), count_t(args.size()));

@@ -1,6 +1,6 @@
 # Spec 223: a service's pool runs a statement as its user
 
-- **Status**: accepted (2026-12-19, after two independent reviews against the code)
+- **Status**: implemented (accepted 2026-12-19, after two independent reviews against the code; see *As built*)
 - **Date**: 2026-12-19
 - **Author**: hugr lab (the owner's request of 2026-12-18; decisions below)
 - **Related**: duckdb-ext-common spec 023 (`Principal::actor`, `AclSessionView::statement`; ACLA 5 / ACLC 5 / TRSA 2);
@@ -211,6 +211,19 @@ A pool's connection goes through the front (hugr-platform spec 002) like any Fli
 - e2e `test/e2e/flight/run.sh`: an ADBC pool acting for two users; a prepared statement then its DoGet with the header
   (ADBC's Python driver wraps the Go one - one code path); through `test/front/run.sh`-style routing where available.
 - quack: a request with the header refused.
+
+## As built
+
+- The right, the records, the door and the refusals as designed; the schema step is v34 with min_reader 34.
+- `RefuseConnectionReads` lets one call through: acl's own `current_setting('acl_metadata_max_rows')`, the bound the
+  listings it generates read (spec 115) - a node setting, never a principal's text.
+- The door is proven end to end by a third-party client (`test/e2e/flight/act_as_client.py`, pyarrow, every RPC of a
+  statement with the header): two users alternating on one pool connection, the pool's temps / variables / transaction
+  unreachable, writes, a prepared statement and a ticket per user, the cut, every refusal, the records' cap, a token's
+  expiry opening the next record, and a pool's end taking its records. Each regression check was seen failing without
+  its fix (the temp capability: the user read the pool's temp table).
+- Whether ADBC's drivers send a statement's headers on its DoGet is the clients' spec (acl-clients), the next step.
+- duckdb-ext-common is pinned to its spec 023 branch until the tag v0.20.0 (the owner's word).
 
 ## Alternatives considered
 

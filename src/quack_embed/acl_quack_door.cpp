@@ -717,6 +717,16 @@ bool AclQuackAdmit(DatabaseInstance &db, idx_t seated, string &refusal) {
 	}
 }
 
+void AclQuackActAsRefused(DatabaseInstance &db) {
+	try {
+		if (auto store = PolicyStore::Of(db)) {
+			store->AuditSessionRefused("quack", "act_as",
+			                           "act_as: the quack door acts for nobody - the Flight door does");
+		}
+	} catch (...) { // NOLINT: an event that cannot be made never turns a refusal into something else
+	}
+}
+
 void AclQuackNoteRequestLineage(DatabaseInstance &db, const string &connection_id, const string &parent,
                                 const string &root_parent, const string &job) {
 	auto store = PolicyStore::Of(db);

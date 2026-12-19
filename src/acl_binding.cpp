@@ -12,9 +12,10 @@ namespace duckdb {
 namespace acl {
 
 AclBinding::AclBinding(Kind kind_p, string value_p, string door_p, case_insensitive_map_t<string> claims_p,
-                       string door_connection_p, bool user_call_p)
+                       string door_connection_p, bool user_call_p, int64_t user_call_statement_p)
     : kind(kind_p), value(std::move(value_p)), door(std::move(door_p)), claims(std::move(claims_p)),
-      door_connection(std::move(door_connection_p)), user_call(user_call_p) {
+      door_connection(std::move(door_connection_p)), user_call(user_call_p),
+      user_call_statement(user_call_statement_p) {
 }
 
 BoundCall AclBinding::Call() const {
@@ -31,8 +32,17 @@ shared_ptr<AclBinding> AclBinding::Get(ClientContext &context) {
 	return context.registered_state->Get<AclBinding>(KEY);
 }
 
-void AclBinding::NoteDecided(uint64_t text_hash) {
+//! spec 223: a text decided for a user a pool acts for is decided for that user alone on the pool's connection
+static uint64_t DecidedKey(uint64_t text_hash, const BoundCall &call) {
+	if (call.acting_key.empty()) {
+		return text_hash;
+	}
+	return text_hash ^ (std::hash<string>()(call.acting_key) * 0x9E3779B97F4A7C15ULL + 0x7F4A7C15ULL);
+}
+
+void AclBinding::NoteDecided(uint64_t text_hash_p) {
 	lock_guard<mutex> guard(lock);
+	auto text_hash = DecidedKey(text_hash_p, call);
 	if (!decided.insert(text_hash).second) {
 		return;
 	}
@@ -45,7 +55,7 @@ void AclBinding::NoteDecided(uint64_t text_hash) {
 
 bool AclBinding::Decided(uint64_t text_hash) const {
 	lock_guard<mutex> guard(lock);
-	return decided.count(text_hash) > 0;
+	return decided.count(DecidedKey(text_hash, call)) > 0;
 }
 
 namespace {
@@ -99,9 +109,9 @@ void BindSession(ClientContext &context, const string &handle, const string &doo
 	                                          door_connection));
 }
 
-void BindUserCall(ClientContext &context, const string &handle, const string &door) {
+void BindUserCall(ClientContext &context, const string &handle, const string &door, int64_t statement) {
 	Bind(context, make_shared_ptr<AclBinding>(AclBinding::Kind::SESSION, handle, door, case_insensitive_map_t<string>(),
-	                                          string(), true));
+	                                          string(), true, statement));
 }
 
 bool IsUserCallConnection(const ClientContext &context) {

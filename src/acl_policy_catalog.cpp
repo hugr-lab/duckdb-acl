@@ -3958,6 +3958,13 @@ int64_t PolicyStore::FlightIngestIdleSeconds() {
 	return 300;
 }
 
+int64_t PolicyStore::MaxActingRecords() {
+	if (catalog) {
+		return catalog->SettingInt64("acl_max_acting_records", 256); // the registered default (spec 223)
+	}
+	return 256;
+}
+
 int64_t PolicyStore::MaxSessions() {
 	if (catalog) {
 		return catalog->SettingInt64("acl_max_sessions", 1000); // the registered default (spec 044)

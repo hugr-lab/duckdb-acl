@@ -115,6 +115,8 @@ const char *ReasonCode(Reason reason) {
 		return "write_policy";
 	case Reason::POLICY_ERROR:
 		return "policy_error";
+	case Reason::ACT_AS:
+		return "act_as";
 	}
 	return "policy_error";
 }
@@ -760,6 +762,11 @@ private:
 	bool TempAllowed() {
 		if (metadata_only) {
 			return false; // spec 120.3: the session's temps are the viewer's, never the viewed role's
+		}
+		if (!principal.actor.Empty()) {
+			// spec 223: a statement a pool runs for a user is on the pool's connection - its temps are the pool's, and
+			// the user has none there (the fallback below says yes when no seam is set: this is what says no)
+			return false;
 		}
 		if (temp_cap_state < 0) {
 			temp_cap_state = store.PrincipalMainCap(principal, "temp") ? 1 : 0;

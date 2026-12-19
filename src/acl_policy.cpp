@@ -377,6 +377,54 @@ string PolicyStore::SessionOpen(const string &token, const string &door, const s
 	}
 }
 
+string PolicyStore::VerifySessionToken(const string &token, Principal &principal, int64_t &expires_at, string &issuer,
+                                       bool role_claims, string &reason) {
+	if (LooksLikeTicket(token)) {
+		// spec 192: a native user's ticket, refused as a token is (the door learns nothing, the audit why)
+		TakeDenyReason();
+		try {
+			VerifyTicketPrincipal(token, principal, false, &expires_at);
+		} catch (std::exception &ex) {
+			auto code = TakeDenyReason();
+			reason = ErrorData(ex).RawMessage();
+			return code.empty() ? "principal" : code;
+		}
+		if (catalog && role_claims) {
+			CatalogLoadRoleClaims(principal);
+		}
+	} else if (LooksLikeJwt(token, issuer)) {
+		// the real path: whatever refuses a token in the prefix refuses it here, and for the same
+		// reason - a session must never be a way to get in with something a prefix would reject
+		TakeDenyReason(); // a note a refusal nobody audited left on this thread must not name this one
+		// the source's own failure is the door's source_error (SessionOpen's guard), so the model is
+		// read before the try below; inside it everything is the token's or its keys'
+		Identity();
+		try {
+			VerifyJwtPrincipal(token, issuer, principal, false, &expires_at);
+		} catch (std::exception &ex) {
+			// the door refuses; it does not learn why. The audit does: the keys' source, when that is
+			// what failed (a note the read left), else the principal - as far as it was verified
+			CountJwt(audit.get(), "failed");
+			auto code = TakeDenyReason();
+			reason = ErrorData(ex).RawMessage();
+			return code.empty() ? "principal" : code;
+		}
+		CountJwt(audit.get(), "ok");
+		// The role-default claims, exactly as the ACL TOKEN path merges them (VerifyPrincipal): a
+		// session is what `ACL SESSION` replays verbatim, so a claim the prefix path would carry and
+		// the session lacked made the SAME token answer differently through a door than through a
+		// gateway - an RLS predicate on a role default baked NULL and returned nothing (the 2026-09-03
+		// review). Explicit token claims win, both here and there; the memory side is merged inside.
+		if (catalog && role_claims) {
+			CatalogLoadRoleClaims(principal);
+		}
+	} else if (!VerifyPrincipal(true, token, principal)) {
+		reason = "acl_rewrite: token verification failed";
+		return "stub"; // the dev stub: refused naming nobody
+	}
+	return string();
+}
+
 string PolicyStore::SessionOpenBody(const string &token, const string &door, Principal &principal,
                                     SessionOpenInfo &opened, const string &replacing, string *placement,
                                     vector<string> *placement_groups, bool despite_drain, bool per_call) {
@@ -400,45 +448,10 @@ string PolicyStore::SessionOpenBody(const string &token, const string &door, Pri
 	}
 	int64_t expires_at = 0;
 	string issuer;
-	if (LooksLikeTicket(token)) {
-		// spec 192: a native user's ticket, refused as a token is (the door learns nothing, the audit why)
-		TakeDenyReason();
-		try {
-			VerifyTicketPrincipal(token, principal, false, &expires_at);
-		} catch (std::exception &ex) {
-			auto code = TakeDenyReason();
-			return refused(principal, code.empty() ? "principal" : code.c_str(), ErrorData(ex).RawMessage());
-		}
-		if (catalog) {
-			CatalogLoadRoleClaims(principal);
-		}
-	} else if (LooksLikeJwt(token, issuer)) {
-		// the real path: whatever refuses a token in the prefix refuses it here, and for the same
-		// reason - a session must never be a way to get in with something a prefix would reject
-		TakeDenyReason(); // a note a refusal nobody audited left on this thread must not name this one
-		// the source's own failure is the door's source_error (SessionOpen's guard), so the model is
-		// read before the try below; inside it everything is the token's or its keys'
-		Identity();
-		try {
-			VerifyJwtPrincipal(token, issuer, principal, false, &expires_at);
-		} catch (std::exception &ex) {
-			// the door refuses; it does not learn why. The audit does: the keys' source, when that is
-			// what failed (a note the read left), else the principal - as far as it was verified
-			CountJwt(audit.get(), "failed");
-			auto code = TakeDenyReason();
-			return refused(principal, code.empty() ? "principal" : code.c_str(), ErrorData(ex).RawMessage());
-		}
-		CountJwt(audit.get(), "ok");
-		// The role-default claims, exactly as the ACL TOKEN path merges them (VerifyPrincipal): a
-		// session is what `ACL SESSION` replays verbatim, so a claim the prefix path would carry and
-		// the session lacked made the SAME token answer differently through a door than through a
-		// gateway - an RLS predicate on a role default baked NULL and returned nothing (the 2026-09-03
-		// review). Explicit token claims win, both here and there; the memory side is merged inside.
-		if (catalog) {
-			CatalogLoadRoleClaims(principal);
-		}
-	} else if (!VerifyPrincipal(true, token, principal)) {
-		return refused(Principal(), "principal", "acl_rewrite: token verification failed"); // the dev stub
+	string reason;
+	auto code = VerifySessionToken(token, principal, expires_at, issuer, true, reason);
+	if (!code.empty()) {
+		return refused(code == "stub" ? Principal() : principal, code == "stub" ? "principal" : code.c_str(), reason);
 	}
 	if (draining_now && !MayOperateNode(principal)) {
 		return drain_refusal(principal);
@@ -475,11 +488,13 @@ string PolicyStore::SessionOpenBody(const string &token, const string &door, Pri
 	lock_guard<mutex> guard(lock);
 	// Sweep before making room rather than after running out: at most once a minute on a quiet door,
 	// and always when the map is at its cap, so the cost lands on arrivals and never on a reader.
-	if (now - last_sweep >= SWEEP_INTERVAL_SECONDS || (cap > 0 && sessions.size() >= static_cast<idx_t>(cap))) {
+	// spec 223: a pool's records of its users hold no seat - the pool's session does
+	if (now - last_sweep >= SWEEP_INTERVAL_SECONDS ||
+	    (cap > 0 && sessions.size() - acting_records >= static_cast<idx_t>(cap))) {
 		SweepLocked(now, skew, idle_timeout, exp_binds);
 	}
 	// the session this open replaces (a door's re-authentication) ends with it: it holds no seat
-	idx_t occupied = sessions.size() - (!replacing.empty() && sessions.count(replacing) ? 1 : 0);
+	idx_t occupied = sessions.size() - acting_records - (!replacing.empty() && sessions.count(replacing) ? 1 : 0);
 	if (cap > 0 && occupied >= static_cast<idx_t>(cap)) {
 		// Refusing rather than evicting: making room by ending somebody else's session would let an
 		// arriving stranger disconnect a working client, which is the worse of the two failures
@@ -648,7 +663,222 @@ bool PolicyStore::SessionDeclaredViewAs(const string &id) {
 
 //! The close event of a session being removed (spec 069): how it ended, and for how long it lived.
 //! Caller holds the lock; the event itself takes nothing of the store's.
+//! spec 223: who a pool's record stands for - the user within its issuer, the roles it kept, its claims: a record is
+//! used again while this is the same, and a new one opens when it is not
+static string ActingIdentity(const Principal &principal) {
+	auto roles = principal.roles;
+	std::sort(roles.begin(), roles.end());
+	vector<string> claims;
+	for (auto &entry : principal.claims) {
+		claims.push_back(entry.first + "\x1e" + entry.second);
+	}
+	std::sort(claims.begin(), claims.end());
+	string out = principal.issuer + "\x1d" + principal.subject + "\x1d";
+	for (auto &role : roles) {
+		out += role + "\x1f";
+	}
+	out += "\x1d";
+	for (auto &claim : claims) {
+		out += claim + "\x1f";
+	}
+	return out;
+}
+
+void PolicyStore::TouchPoolLocked(const Session &session, int64_t now) {
+	if (session.acting_for.empty()) {
+		return;
+	}
+	auto pool = sessions.find(session.acting_for);
+	if (pool != sessions.end()) {
+		pool->second.last_used = now;
+	}
+}
+
+string PolicyStore::SessionActingFor(const string &handle) {
+	lock_guard<mutex> guard(lock);
+	auto entry = sessions.find(handle);
+	return entry == sessions.end() ? string() : entry->second.acting_for;
+}
+
+string PolicyStore::SessionActing(const string &pool_handle, const string &token, const string &pool_client,
+                                  string &why) {
+	DeliverSessionNotices deliver(session_notices); // spec 078: after the lock below is released
+	why = "act_as: the user's token is refused";
+	Principal pool;
+	string pool_reason;
+	if (!SessionPrincipal(pool_handle, pool, pool_reason)) {
+		why = "acl: this session is no longer usable - reconnect";
+		return string();
+	}
+	SessionRef pool_ref;
+	if (!SessionRefOf(pool_handle, pool_ref)) {
+		why = "acl: this session is no longer usable - reconnect";
+		return string();
+	}
+	// the user, verified as a door verifies a bearer - every call: an expired token is refused, the pool refreshes it
+	Principal user;
+	int64_t expires_at = 0;
+	string issuer, reason;
+	auto code = VerifySessionToken(token, user, expires_at, issuer, false, reason);
+	if (!code.empty()) {
+		SessionEvent(audit.get(), code == "stub" ? Principal() : user, "flight", "", -1, "refused", "act_as",
+		             "act_as: " + reason, -1);
+		return string();
+	}
+	// the user's roles cut to what the pool's roles may act for; a role that administers never crosses
+	auto targets = ActForTargets(pool.roles);
+	vector<string> kept;
+	for (auto &role : user.roles) {
+		if (std::binary_search(targets.begin(), targets.end(), role)) {
+			kept.push_back(role);
+		}
+	}
+	auto refuse = [&](const string &text) {
+		SessionEvent(audit.get(), user, "flight", "", -1, "refused", "act_as", "act_as: " + text, -1);
+		why = "act_as: " + text;
+		return string();
+	};
+	if (kept.empty()) {
+		return refuse("this pool may act for none of the user's roles");
+	}
+	for (auto &role : kept) {
+		if (RolePrivileged(role)) {
+			return refuse("a role the user holds administers - no pool acts for it");
+		}
+	}
+	user.roles = std::move(kept);
+	if (catalog) {
+		CatalogLoadRoleClaims(user); // the kept roles' defaults - a cut role's never stay
+	}
+	user.actor.subject = pool.subject;
+	user.actor.issuer = pool.issuer;
+	user.actor.client = pool_client;
+	user.actor.roles = pool.roles;
+	user.actor.session = pool_ref.id;
+	int8_t level = -1;
+	AuditLevel chosen;
+	if (audit && audit->LevelForSession(user, "flight", chosen)) {
+		level = static_cast<int8_t>(chosen);
+	}
+	auto now = NowSeconds();
+	auto skew = JwtClockSkew();
+	auto idle = SessionIdleTimeout();
+	auto cap = MaxActingRecords();
+	auto fingerprint = ActingIdentity(user);
+	auto key = user.issuer + "\x1f" + user.subject;
+	auto handle = MintHandle();
+	auto id = MintHandle().substr(0, 12);
+	SessionOpenInfo opened;
+	{
+		lock_guard<mutex> guard(lock);
+		auto pool_entry = sessions.find(pool_handle);
+		if (pool_entry == sessions.end()) {
+			why = "acl: this session is no longer usable - reconnect";
+			return string();
+		}
+		if (pool_entry->second.per_call || !pool_entry->second.view_as.empty() ||
+		    !pool_entry->second.acting_for.empty()) {
+			return refuse("a pool acts from a session of its own, in no other mode"); // the door refuses first
+		}
+		auto held = pool_entry->second.acting.find(key);
+		if (held != pool_entry->second.acting.end()) {
+			auto record = sessions.find(held->second);
+			if (record != sessions.end()) {
+				bool expired = record->second.expires_at > 0 && record->second.expires_at + skew < now;
+				bool stale = idle > 0 && record->second.last_used + idle < now;
+				if (!expired && !stale && ActingIdentity(record->second.principal) == fingerprint) {
+					record->second.last_used = now;
+					pool_entry->second.last_used = now;
+					why.clear();
+					return held->second;
+				}
+				// its token lapsed, its principal changed, or it idled: a new record now, then the old one ends
+				// (expired / client) - tresor revokes its grant and makes a new one for the new record
+				auto old = record->second;
+				auto old_handle = held->second;
+				SessionClosed(old, expired ? "expired" : stale ? "idle" : "client", now);
+				sessions.erase(old_handle);
+				pool_entry = sessions.find(pool_handle);
+				if (pool_entry == sessions.end()) {
+					why = "acl: this session is no longer usable - reconnect";
+					return string();
+				}
+			} else {
+				pool_entry->second.acting.erase(held);
+			}
+		}
+		if (draining.load(std::memory_order_relaxed)) {
+			return refuse("node is draining - not accepting new sessions");
+		}
+		// a pool holds at most acl_max_acting_records: at the cap its own oldest idle record ends - the pool's own,
+		// never another's session
+		if (cap > 0 && pool_entry->second.acting.size() >= static_cast<idx_t>(cap)) {
+			string oldest;
+			int64_t oldest_used = 0;
+			for (auto &record : pool_entry->second.acting) {
+				auto found = sessions.find(record.second);
+				if (found != sessions.end() && (oldest.empty() || found->second.last_used < oldest_used)) {
+					oldest = record.second;
+					oldest_used = found->second.last_used;
+				}
+			}
+			auto found = sessions.find(oldest);
+			if (found != sessions.end()) {
+				auto evicted = found->second;
+				SessionClosed(evicted, "idle", now, "act_as: the pool is at acl_max_acting_records");
+				sessions.erase(oldest);
+				pool_entry = sessions.find(pool_handle);
+			}
+		}
+		SessionEvent(audit.get(), user, "flight", id, level, "opened", "", "act_as", -1);
+		session_notices.BeginOpen(id);
+		opened.session_id = id;
+		opened.principal = user;
+		opened.door = "flight";
+		opened.token_issuer = issuer;
+		opened.opened_at = now;
+		opened.expires_at = expires_at;
+		Session record {std::move(user), id, expires_at, now};
+		record.door = "flight";
+		record.opened_at = now;
+		record.audit_level = level;
+		record.limits = pool_entry->second.limits;
+		record.limits.charged.clear(); // spec 085: the pool's seat is the one charged to its group
+		record.limits.charged_max = 0;
+		record.acting_for = pool_handle;
+		pool_entry->second.acting[key] = handle;
+		pool_entry->second.last_used = now;
+		sessions[handle] = std::move(record);
+		acting_records++;
+	}
+	// spec 078: the observers, before the handle is anyone's - the user's token, for tresor's delegation
+	session_notices.Opened(opened, token);
+	why.clear();
+	return handle;
+}
+
 void PolicyStore::SessionClosed(const Session &session, const char *how, int64_t now, const string &note) {
+	// spec 223: a pool session's records of its users end with it, first; a record leaves its pool's list. Only
+	// OTHER entries are erased here - every caller erases this one itself after the call
+	if (!session.acting.empty()) {
+		auto records = session.acting;
+		for (auto &record : records) {
+			auto found = sessions.find(record.second);
+			if (found != sessions.end() && found->second.acting_for.empty() == false) {
+				SessionClosed(found->second, how, now, "act_as: the pool session ended");
+				sessions.erase(found);
+			}
+		}
+	}
+	if (!session.acting_for.empty()) {
+		if (acting_records > 0) {
+			acting_records--;
+		}
+		auto pool = sessions.find(session.acting_for);
+		if (pool != sessions.end()) {
+			pool->second.acting.erase(session.principal.issuer + "\x1f" + session.principal.subject);
+		}
+	}
 	session_notices.QueueClose(session.id, how); // spec 078: delivered once the lock is released
 	user_calls.InterruptSession(session.id);     // spec 207: a session that ends ends its calls
 	// spec 175: every removal passes here - the end of a session is the node's last activity until another. A record
@@ -689,7 +919,7 @@ bool PolicyStore::SessionPrincipal(const string &handle, Principal &out, string 
 		reason = "unknown";
 		return false;
 	}
-	if (exp_binds && entry->second.expires_at > 0 && entry->second.expires_at + skew < now) {
+	if (ExpJudged(entry->second, exp_binds) && entry->second.expires_at + skew < now) {
 		SessionClosed(entry->second, "expired", now);
 		sessions.erase(entry); // it can never come back, so do not keep it around
 		reason = "expired";
@@ -702,6 +932,7 @@ bool PolicyStore::SessionPrincipal(const string &handle, Principal &out, string 
 		return false;
 	}
 	entry->second.last_used = now;
+	TouchPoolLocked(entry->second, now); // spec 223: a record in use keeps its pool's session alive
 	out = entry->second.principal;
 	return true;
 }
@@ -719,7 +950,7 @@ bool PolicyStore::SessionAlive(const string &handle) {
 	if (entry == sessions.end()) {
 		return false;
 	}
-	if (exp_binds && entry->second.expires_at > 0 && entry->second.expires_at + skew < now) {
+	if (ExpJudged(entry->second, exp_binds) && entry->second.expires_at + skew < now) {
 		return false;
 	}
 	if (idle > 0 && entry->second.last_used + idle < now) {
@@ -740,13 +971,14 @@ bool PolicyStore::SessionTouch(const string &handle) {
 	if (entry == sessions.end()) {
 		return false;
 	}
-	if (exp_binds && entry->second.expires_at > 0 && entry->second.expires_at + skew < now) {
+	if (ExpJudged(entry->second, exp_binds) && entry->second.expires_at + skew < now) {
 		return false;
 	}
 	if (idle > 0 && entry->second.last_used + idle < now) {
 		return false;
 	}
 	entry->second.last_used = now;
+	TouchPoolLocked(entry->second, now); // spec 223: a record in use keeps its pool's session alive
 	return true;
 }
 
@@ -762,7 +994,7 @@ string PolicyStore::SessionReason(const string &handle) {
 	if (entry == sessions.end()) {
 		return "unknown";
 	}
-	if (exp_binds && entry->second.expires_at > 0 && entry->second.expires_at + skew < now) {
+	if (ExpJudged(entry->second, exp_binds) && entry->second.expires_at + skew < now) {
 		return "expired";
 	}
 	if (idle > 0 && entry->second.last_used + idle < now) {
@@ -778,7 +1010,7 @@ string PolicyStore::SessionReason(const string &handle) {
 idx_t PolicyStore::SweepLocked(int64_t now, int64_t skew, int64_t idle, bool exp_binds) {
 	idx_t removed = 0;
 	for (auto entry = sessions.begin(); entry != sessions.end();) {
-		bool expired = exp_binds && entry->second.expires_at > 0 && entry->second.expires_at + skew < now;
+		bool expired = ExpJudged(entry->second, exp_binds) && entry->second.expires_at + skew < now;
 		// No `last_used > 0` guard: a session without a timestamp is a bug, and letting one live forever
 		// is the wrong way to be wrong about it. Every session gets its stamp at SessionOpen.
 		bool stale = idle > 0 && entry->second.last_used + idle < now;
@@ -842,7 +1074,10 @@ PolicyStore::SessionTally PolicyStore::Tally(const string &besides, bool judge_l
 			if (!besides.empty() && session.per_call && session.id == besides) {
 				continue;
 			}
-			bool expired = exp_binds && session.expires_at > 0 && session.expires_at + skew < now;
+			if (!session.acting_for.empty()) {
+				continue; // spec 223: a pool's record of a user holds nothing of its own - its pool's session does
+			}
+			bool expired = ExpJudged(session, exp_binds) && session.expires_at + skew < now;
 			bool stale = idle > 0 && session.last_used + idle < now;
 			if (judge_live && !expired && !stale) {
 				tally.live++;
@@ -897,6 +1132,7 @@ vector<PolicyStore::SessionInfo> PolicyStore::SessionList() {
 			info.groups = entry.second.limits.groups;
 			info.charged_group = entry.second.limits.charged;
 			info.trace_until_us = entry.second.trace_until_us > now_us ? entry.second.trace_until_us : 0;
+			info.actor_session = entry.second.principal.actor.session;
 			info.roles = entry.second.principal.roles;
 			info.expires_at = entry.second.expires_at;
 			info.idle_seconds = now - entry.second.last_used;
@@ -1547,13 +1783,14 @@ bool PolicyStore::SessionUse(const string &handle, SessionContext *context) {
 	if (entry == sessions.end()) {
 		return false;
 	}
-	if (exp_binds && entry->second.expires_at > 0 && entry->second.expires_at + skew < now) {
+	if (ExpJudged(entry->second, exp_binds) && entry->second.expires_at + skew < now) {
 		return false;
 	}
 	if (idle > 0 && entry->second.last_used + idle < now) {
 		return false;
 	}
 	entry->second.last_used = now;
+	TouchPoolLocked(entry->second, now); // spec 223: a record in use keeps its pool's session alive
 	if (context) {
 		context->correlation_id = entry->second.correlation_id;
 		context->traceparent = entry->second.traceparent;
