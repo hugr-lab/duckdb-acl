@@ -1,0 +1,139 @@
+# Spec 224: a listing costs its page
+
+- **Status**: draft
+- **Date**: 2026-12-19
+- **Author**: the owner's ask (a service walks a user's catalog of 200,000 objects with ordinary statements: "the LIMIT
+  must cut where it can"), Claude
+- **Builds on**: specs 119 (metadata at scale: `ListingScope`, the per-source readers), 121 (a tool's tree within
+  budget: 250-500 ms an expansion), 147 (a big virtual catalog), 203 / 205 (the chunks; a listing judges by the
+  resolver's rule), 223 (a service's pool acting for its users - the reason the walks now come from agents);
+  acl-clients spec 018
+
+## Summary
+
+A service (the MCP server for agents) walks a user's catalog with ordinary statements, one level at a time: the
+schemas of a catalog, the tables of a schema, with `ORDER BY name LIMIT 100` and a name bound for the next page. Today
+the node computes the whole narrowed scope and cuts the page off at the end, so a level costs what the scope holds,
+not what the page holds; and a scope that names only a catalog costs more than no scope at all. This spec makes a
+level cost its page: A - a scope that names no tables reads its sources by schema; B - a simple level statement's
+LIMIT, ORDER BY name and name bound reach the producers, each part of the listing giving its own first rows.
+
+## Problem
+
+Measured 2026-12-19 on 83ba6e2 (`test/bench/limit_scale*.py`, warm median, one CLI process, ms):
+
+| a live alias schema over N tables (one source, 1 role) | 1,000 | 10,000 | 50,000 |
+| --- | --- | --- | --- |
+| the schema's tables, whole | 32 | 30 | 101 |
+| the same, `ORDER BY table_name LIMIT 100` | 33 | 30 | 96 |
+
+| 20,000 virtual tables in 10 schemas, 100 roles in the policy | 1 role | 100 roles |
+| --- | --- | --- |
+| `information_schema.tables`, no WHERE | 58 | 57 |
+| the same, `ORDER BY table_name LIMIT 100` | 49 | 52 |
+| `WHERE table_catalog = 'c' LIMIT 100` | **220** | **222** |
+| `… AND table_name LIKE '%123%' LIMIT 100` | **210** | **221** |
+| one schema (2,000) | 74 | 65 |
+| the same, `ORDER BY table_name LIMIT 100` | 75 | 62 |
+| a table's columns / the catalog's schemas | 41 / 39 | 38 / 37 |
+
+(200,000: see As built.)
+
+1. **A LIMIT saves nothing.** The producers (`acl_principal_objects`, `acl_principal_aliases`, the physical readers)
+   emit the scope whole and unordered - `acl_principal_objects` walks every name of the policy (an `unordered_map`)
+   even when narrowed - and the generated SQL joins, filters and unions it before the statement's own ORDER BY / LIMIT
+   run on top. Linear past 10,000: a schema of 20,000 or a catalog of 200,000 is over spec 121's budget.
+2. **A catalog scope costs four times no scope.** With ANY scope a relation's physical object is read by its own key
+   (`MetadataListingSql`: `add_key(narrowed ? parts : {db, schema})`), and the keys are spliced into the SQL as a
+   list of literals - 20,000 of them, for a scope that names only the catalog, in the sources list and again in the
+   unread list. Without a scope a relation's schema is read once.
+
+## Design
+
+### A. A scope that names no tables reads its sources by schema
+
+A relation's physical object is read by its own key only when the scope names tables (`scope.tables` non-empty) - the
+handful of rows spec 119 meant -, else by its schema, as the unscoped listing does; and a schema with more than 256
+relations in the scope is read by schema whatever the scope (a schema read is one `Scan`, a key a `GetEntry`; 256
+literals are the bound on the SQL the keys make). Nothing else changes: the same rows, the same unread marks.
+
+### B. A simple level statement's page reaches the producers
+
+**Which statements.** The rewriter sees the enclosing SELECT's modifiers where it sees its WHERE
+(`RewriteSelectNode`: `listing_where`). A page is pushed only into a statement of exactly this shape - anything else
+keeps today's path, so a page is only ever an optimisation of an answer that stays the same:
+
+- one surface in FROM - `information_schema.schemata` / `.tables`, `duckdb_schemas()`, `duckdb_tables()`,
+  `duckdb_views()` (the columns surfaces multiply rows per table; `duckdb_functions()` has no scope - both later);
+- a WHERE of conjuncts the scope consumes exactly (catalog / schema / name `=` or `IN`), plus at most one name bound
+  (`table_name > '<constant>'`) and one name prefix (`starts_with(table_name, '<constant>')` / `LIKE '<constant>%'`);
+- no GROUP BY, HAVING, aggregate, window, QUALIFY, DISTINCT; no set operation around it;
+- an ORDER BY that is absent or exactly the surface's name order, ascending (catalog, schema, name - the names as
+  displayed, byte order, the order duckdb's own ORDER BY gives them);
+- a constant LIMIT (and OFFSET), at most `acl_listing_page_max` (10,000) rows.
+
+**What a part gives.** The listing is a union of parts (the tables surface: relations, views, live aliases' tables,
+the platform's objects, the session's temps). Each part gives its first `limit + offset` rows after the bound, in the
+name order, with every row it would drop ALREADY dropped - so its top is exact:
+
+- `acl_principal_objects` / `acl_principal_aliases` take a bound and a count: the scope's names are visited in order
+  (the names chunk sorted once per version and kept), each judged as today (`SchemaCaps`, `CapsJudge`), visible rows
+  counted until the count is reached;
+- a relation whose physical object is missing (the listing drops it unless its source is unread) is checked as it is
+  visited (`LookupPhysical`, one `GetEntry`), not after;
+- a live alias's tables: the source schema's names, sorted, filtered as `alias_rows` and the relation-shadowing rule
+  filter them today (in C++, from the same chunks), the first `count` kept - the source's `Scan` is the source's (a
+  scanner may load its catalog whole), what is saved is acl's work per table after it;
+- the session's temps and the platform's objects are few; they are sorted and cut the same way.
+
+The SQL above the parts keeps the statement's own ORDER BY and LIMIT, so the result is the same rows in the same
+order as today's: a part's exact top can only remove rows that could never be in the page.
+
+**Caching.** The parts' sorted, judged lists are kept per version, role set and scope as `acl_listing_objects` is now
+(spec 203: weighed, evicted by the pool); a page slices them. The bound and the count are never part of a cache key and
+never in the SQL text the template cache keeps: the page reaches the producer as arguments (the SQL keeps them as
+literals only in the instance the statement runs).
+
+**Guard.** `acl_metadata_max_rows` keeps wrapping the result; a page under it never trips it, which is also what the
+regression test leans on.
+
+## Enforcement & security
+
+A page changes which rows are computed, never which rows are visible: every row a part gives is judged by the same
+rule as today's listing, and the outer SQL still applies the statement's whole WHERE. A statement outside the shape
+takes today's path. The bound and the prefix are constants the grammar read (never a parameter: a `$1` keeps the old
+path); nothing is added to the client's parameters.
+
+## Testing
+
+- **Parity** (`test/sql/acl_listing_page.test`): for each surface of the shape, every page (`LIMIT` 1, 7, 100;
+  bounds at the first, middle, last name; prefixes; names with a dot, a quote, mixed case, a nested schema) equals the
+  same rows cut from today's whole listing - over virtual relations, views, a live alias, temps, an object whose
+  physical table was dropped, an unread source, a role that sees part of a schema.
+- **The page is what is computed** (B's regression test - it fails without the change): with
+  `acl_metadata_max_rows = 1000` and a schema of 5,000 tables, `… ORDER BY table_name LIMIT 100` is refused today (the
+  guard counts the scope, not the page) and answers after B.
+- **A catalog scope reads by schema** (A's regression test, C++ on `MetadataListingSql`): a scope naming only the
+  catalog over 1,000 relations of one physical schema names that schema's key, not 1,000 object keys; a scope naming a
+  table still names that table's key.
+- **Shapes that keep the old path**: a join, a GROUP BY, an OR, a `$1` limit, an ORDER BY on another column - same
+  rows as before, and refused under the small `acl_metadata_max_rows` exactly as before.
+- **Bench**: `test/bench/limit_scale.py` / `limit_scale_virtual.py` (in the repo with this spec) at 20,000 and 200,000,
+  before and after, recorded in As built; Flight, under `x-acl-act-as`, as acl-clients' pool sends it.
+
+## Alternatives considered
+
+- **A cap inside the producers without moving the drops**: a page could come back short while more rows exist - a
+  client paging by "fewer than asked means the end" stops early. Wrong answers, refused.
+- **Streaming the listing SQL** so duckdb's LIMIT stops pulling: the listing's MATERIALIZED CTEs, hash joins, DISTINCT
+  and unions are blocking; reshaping it all for streaming is a larger change for the same effect.
+- **An API of our own for navigation** (functions answering a page): the owner preferred ordinary statements - every
+  tool already speaks them, and the node keeps one listing rule.
+
+## Open questions
+
+- `acl_listing_page_max` (10,000): the largest page pushed; larger keeps the old path.
+- The columns surfaces: a page of whole tables (their columns all) under `ORDER BY table_name, ordinal_position` - a
+  later step, if a measurement asks.
+- `duckdb_functions()` (no scope reaches it): its cost is the callable set, built per role set and cached; a schema
+  scope for it is a separate step.
