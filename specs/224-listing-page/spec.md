@@ -38,7 +38,20 @@ Measured 2026-12-19 on 83ba6e2 (`test/bench/limit_scale*.py`, warm median, one C
 | the same, `ORDER BY table_name LIMIT 100` | 75 | 62 |
 | a table's columns / the catalog's schemas | 41 / 39 | 38 / 37 |
 
-(200,000: see As built.)
+| 200,000 virtual tables in 10 schemas (20,000 each), 100 roles in the policy | 1 role | 100 roles (first) |
+| --- | --- | --- |
+| `information_schema.tables`, no WHERE | 408 | 359 (1,399) |
+| the same, `ORDER BY table_name LIMIT 100` | 343 | 333 (1,399) |
+| `WHERE table_catalog = 'c' LIMIT 100` | **2,423** (RSS +2.5 GiB) | **2,239** (2,685) |
+| `… AND table_name LIKE '%123%' LIMIT 100` | **2,233** | **2,132** (2,664) |
+| one schema (20,000) | 317 | 336 (528) |
+| the same, `ORDER BY table_name LIMIT 100` | 351 | 315 (521) |
+| a table's columns | 81 | 81 (269) |
+| the catalog's 10 schemas (`schemata`) | 219 | 217 (1,336) |
+
+Spec 121's budget is 250-500 ms an expansion: at 200,000 a catalog scope is five times over it and holds 2.5 GiB more,
+a schema of 20,000 sits at its edge whatever the LIMIT, and ten schema names cost 0.2 s (1.3 s cold) because the
+schemata surface is the DISTINCT of every object's schema.
 
 1. **A LIMIT saves nothing.** The producers (`acl_principal_objects`, `acl_principal_aliases`, the physical readers)
    emit the scope whole and unordered - `acl_principal_objects` walks every name of the policy (an `unordered_map`)
