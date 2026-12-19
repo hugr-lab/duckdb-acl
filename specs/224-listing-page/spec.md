@@ -112,6 +112,11 @@ else keeps today's path, so B is only ever an optimisation of an answer that sta
 - an ORDER BY that is absent or exactly the surface's name order, ascending;
 - a LIMIT (and OFFSET) that is a constant.
 
+**Schemas walk schemas.** `schemata` / `duckdb_schemas()` are today the DISTINCT of every visible object's schema (and
+its ancestors): ten schema names over 200,000 objects cost 0.2 s. The lazy producer walks the schemas themselves in
+name order - a schema is shown when the scope's chunks give it a live alias, a function, or ONE visible object under
+it (the walk of a schema stops at the first) - so a schema level costs its schemas, not their objects.
+
 **How it walks.** The scope's names come from the names chunk (spec 203), sorted once per version and kept beside it
 (weighed in the pool, as every listing cache is); a live alias's from its source's catalog (`Scan` - a scanner may load
 its catalog whole; what is saved is acl's work per table after it), sorted per statement. A chunk is duckdb's (2,048
