@@ -286,7 +286,8 @@ vector<PlatformView> BuildViews() {
 	      {"session_script", V},
 	      {"session_on_error", V},
 	      {"call_script", V},
-	      {"call_on_error", V}},
+	      {"call_on_error", V},
+	      {"act_for", LV}},
 	     "the roles"},
 	    {"role_claims", PV::POLICY, {{"role", V}, {"claim", V}, {"value", V}}, "the default claims of each role"},
 	    {"grants",
@@ -1146,6 +1147,26 @@ vector<PlatformFunction> BuildFunctions() {
 	     false,
 	     B,
 	     "drop a resource group"},
+	    // spec 223: the roles a pool's role may act for - the policy bundle's alone (PolicyBundleOnly)
+	    {"set_act_for",
+	     "acl_set_act_for",
+	     {role, A("roles")},
+	     {2},
+	     -1,
+	     PR::POLICY,
+	     false,
+	     B,
+	     "let a service's pool (its role) run a statement as a user whose token it carries, for these roles - a JSON "
+	     "array of role names (spec 223)"},
+	    {"drop_act_for",
+	     "acl_drop_act_for",
+	     {role},
+	     {1},
+	     -1,
+	     PR::POLICY,
+	     false,
+	     B,
+	     "take away a pool's right to act for roles (spec 223)"},
 	    {"grant_resource_group",
 	     "acl_grant_resource_group",
 	     {role, A("group_name")},
@@ -1414,7 +1435,8 @@ optional_ptr<const PlatformFunction> PlatformFunctionByTarget(const string &targ
 bool PolicyBundleOnly(const string &target) {
 	static const char *ONLY[] = {"acl_session_view_as", "acl_set_session_script",  "acl_drop_session_script",
 	                             "acl_session_scripts", "acl_try_session_script",  "acl_create_user",
-	                             "acl_alter_user",      "acl_reset_user_password", "acl_drop_user"};
+	                             "acl_alter_user",      "acl_reset_user_password", "acl_drop_user",
+	                             "acl_set_act_for",     "acl_drop_act_for"};
 	for (auto name : ONLY) {
 		if (StringUtil::CIEquals(target, name)) {
 			return true;
@@ -2876,11 +2898,15 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 		if (scoped) {
 			// a catalog admin sees the NAMES of the roles holding its catalogs, nothing about them
 			return "SELECT DISTINCT \"role\", NULL AS \"comment\", NULL AS \"session_script\", NULL AS "
-			       "\"session_on_error\", NULL AS \"call_script\", NULL AS \"call_on_error\" FROM " +
+			       "\"session_on_error\", NULL AS \"call_script\", NULL AS \"call_on_error\", NULL::VARCHAR[] AS "
+			       "\"act_for\" FROM " +
 			       table("role_catalogs") + where("\"vcat\"");
 		}
-		// spec 181: ON ERROR as written - FAIL SESSION is the default, stored as NULL
-		return "SELECT \"role\", \"comment\", " + ScriptColumnsSql(scripts_shown) + " FROM " + table("roles");
+		// spec 181: ON ERROR as written - FAIL SESSION is the default, stored as NULL. Spec 223: the roles it may act
+		// for, by name
+		return "SELECT \"role\", \"comment\", " + ScriptColumnsSql(scripts_shown) +
+		       ", (SELECT list(a.\"target\" ORDER BY a.\"target\") FROM " + table("role_act_for") +
+		       " a WHERE a.\"role\" = r.\"role\") AS \"act_for\" FROM " + table("roles") + " r";
 	}
 	if (view == "role_claims") {
 		return "SELECT \"role\", \"claim\", \"value\" FROM " + table("role_claims");

@@ -138,6 +138,11 @@ CREATE TABLE IF NOT EXISTS <resource_groups>("group" ACL_KEY_TEXT PRIMARY KEY, "
 
 CREATE TABLE IF NOT EXISTS <role_resource_groups>("role" ACL_KEY_TEXT, "group" ACL_KEY_TEXT, "session_script" VARCHAR, "session_on_error" VARCHAR, "call_script" VARCHAR, "call_on_error" VARCHAR, PRIMARY KEY ("role", "group"));
 
+-- spec 223 (schema v34): the roles a role may act for - a service's pool (its role) runs a statement as a user whose
+-- token it carries, with the user's roles cut to the targets of the pool's roles. A target that holds administration
+-- is refused where written and never taken at use.
+CREATE TABLE IF NOT EXISTS <role_act_for>("role" ACL_KEY_TEXT, "target" ACL_KEY_TEXT, PRIMARY KEY ("role", "target"));
+
 -- spec 093 (schema v16): the cluster profile - the shared part of every node's bootstrap, as desired
 -- state only (no history: who changed what is the audit's, the previous state the orchestrator's).
 -- `scope` '' is the whole cluster, otherwise a resource group; `spec` is JSON and never a credential;
@@ -157,7 +162,7 @@ CREATE TABLE IF NOT EXISTS <cluster_deps>("scope" ACL_KEY_TEXT, "name" ACL_KEY_T
 -- @seed function_categories
 
 -- @section schema
-INSERT INTO <meta> SELECT 'schema_version', '33' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'schema_version');
+INSERT INTO <meta> SELECT 'schema_version', '34' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'schema_version');
 
 
 INSERT INTO <meta> SELECT 'policy_version', '1' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'policy_version');
@@ -167,4 +172,4 @@ INSERT INTO <meta> SELECT 'changes_pruned', '0' WHERE NOT EXISTS (SELECT 1 FROM 
 INSERT INTO <meta> SELECT 'config_version', '0' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'config_version');
 -- spec 094: the oldest build that may read this catalog (it then serves, and never writes). Equal to the
 -- min_reader the latest step in schema/migrations/ declares; gen_schema checks the two agree.
-INSERT INTO <meta> SELECT 'min_reader_version', '30' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'min_reader_version');
+INSERT INTO <meta> SELECT 'min_reader_version', '34' WHERE NOT EXISTS (SELECT 1 FROM <meta> WHERE "key" = 'min_reader_version');

@@ -1071,6 +1071,11 @@ struct PolicyStore {
 	void CatalogSetDefaultResourceGroup(const string &name, bool is_default);
 	void CatalogDropResourceGroup(const string &name, bool if_exists);
 	void CatalogBindResourceGroup(const string &role, const string &group, bool remove);
+	//! spec 223: ALTER ROLE r SET ACT FOR ROLES (…) / DROP ACT FOR - the roles r (a pool's) may act for, the set as
+	//! written replacing the one held; a target holding administration refused
+	void CatalogSetActFor(const string &role, const vector<string> &targets, bool remove);
+	//! spec 223: the roles a principal of these roles may act for - the union of their ACT FOR sets (empty: none)
+	vector<string> ActForTargets(const vector<string> &roles);
 	//! spec 093: the cluster profile. Each change checks, writes the item and bumps config_version in
 	//! one catalog transaction, and applies a `hot` change on this node before the commit - a failure
 	//! there rolls the write back. `scope` "" is the whole cluster, otherwise a resource group.

@@ -3767,6 +3767,40 @@ vector<SessionScript> CatalogBackend::SessionScripts(const vector<string> &roles
 	return out;
 }
 
+vector<string> CatalogBackend::ActForTargets(const vector<string> &roles) {
+	if (function_mode || roles.empty()) {
+		return {};
+	}
+	EnsureFresh();
+	auto sorted = roles;
+	std::sort(sorted.begin(), sorted.end()); // roles compare exactly: name order is byte order
+	sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+	// spec 220: each role with its generation - a role's ACT FOR set is the role's change
+	uint64_t read_at;
+	auto cache_key = CacheKey(RoleSetSig(sorted), read_at);
+	if (auto kept = Kept<vector<string>>("acl_act_for", cache_key)) {
+		return *kept;
+	}
+	auto result = Query("SELECT DISTINCT \"target\" FROM " + Tbl("role_act_for") + " WHERE \"role\" IN (" +
+	                    LitList(sorted) + ") ORDER BY 1");
+	ResultRows rows(*result);
+	vector<string> out;
+	idx_t bytes = sizeof(vector<string>) + TextBytes(cache_key);
+	for (idx_t row = 0; row < rows.Count(); row++) {
+		out.push_back(rows.GetValue(0, row).ToString());
+		bytes += TextBytes(out.back());
+	}
+	Keep("acl_act_for", cache_key, read_at, make_shared_ptr<const vector<string>>(out), bytes);
+	return out;
+}
+
+vector<string> PolicyStore::ActForTargets(const vector<string> &roles) {
+	if (!catalog) {
+		return {}; // memory mode keeps no ACT FOR (its writer refuses there)
+	}
+	return catalog->ActForTargets(roles);
+}
+
 vector<SessionScript> PolicyStore::SessionScriptsFor(const vector<string> &roles, const string &group, bool call) {
 	if (!catalog) {
 		return {}; // memory mode keeps no session scripts (their writers refuse there, as the groups' do)

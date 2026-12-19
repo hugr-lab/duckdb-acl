@@ -1121,6 +1121,7 @@ const char *const POLICY_TABLES[] = {"meta",
                                      "keys",
                                      "resource_groups",
                                      "role_resource_groups",
+                                     "role_act_for",
                                      "cluster_items",
                                      "cluster_deps"};
 
@@ -3822,9 +3823,20 @@ void PolicyStore::CatalogDropRole(const string &role) {
 		}
 		// everything that points at a role goes with it - nothing may dangle
 		for (auto table : {"role_claims", "role_catalogs", "role_object_caps", "role_schemas", "admins",
-		                   "role_mappings", "role_resource_groups"}) {
+		                   "role_mappings", "role_resource_groups", "role_act_for"}) {
 			statements.push_back("DELETE FROM " + catalog->Tbl(table) + " WHERE \"role\" = " + Lit(role));
 		}
+		// spec 223: a pool's right to act for the role goes too - each such pool's role is a change (none declared when
+		// a mapping names the role: that is the full flush already)
+		if (!changes.empty()) {
+			auto acting = read("SELECT DISTINCT \"role\" FROM " + catalog->Tbl("role_act_for") +
+			                   " WHERE \"target\" = " + Lit(role));
+			ResultRows pools(*acting);
+			for (idx_t row = 0; row < pools.Count(); row++) {
+				changes.push_back({string(), pools.GetValue(0, row).ToString(), "role"});
+			}
+		}
+		statements.push_back("DELETE FROM " + catalog->Tbl("role_act_for") + " WHERE \"target\" = " + Lit(role));
 		statements.push_back("DELETE FROM " + catalog->Tbl("roles") + " WHERE \"role\" = " + Lit(role));
 	};
 	catalog->WriteWithReads(write, nullptr, &changes);
@@ -4047,6 +4059,51 @@ void PolicyStore::CatalogDropResourceGroup(const string &name, bool if_exists) {
 		statements.push_back("DELETE FROM " + catalog->Tbl("role_resource_groups") + " WHERE \"group\" = " + Lit(name));
 		statements.push_back("DELETE FROM " + catalog->Tbl("resource_groups") + " WHERE \"group\" = " + Lit(name));
 	});
+}
+
+void PolicyStore::CatalogSetActFor(const string &role, const vector<string> &targets, bool remove) {
+	auto fn = remove ? "acl_drop_act_for" : "acl_set_act_for";
+	RequireCatalog(catalog, fn);
+	// spec 223: the roles a pool's role may act for - the pool's role is what changes (spec 220)
+	vector<CatalogBackend::PolicyChange> changes {{string(), role, "role"}};
+	vector<string> wanted = targets;
+	std::sort(wanted.begin(), wanted.end()); // roles compare exactly (spec 152)
+	wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+	if (!remove && wanted.empty()) {
+		throw InvalidInputException("%s: name at least one role (DROP ACT FOR takes the right away)", fn);
+	}
+	for (auto &target : wanted) {
+		if (target.empty()) {
+			throw InvalidInputException("%s: a role's name is empty", fn);
+		}
+		// a role that administers never crosses a pool: its rights are no user's to lend (spec 223)
+		if (RolePrivileged(target)) {
+			throw InvalidInputException("%s: role \"%s\" holds administration - no pool acts for it", fn, target);
+		}
+	}
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
+		auto role_exists = read("SELECT 1 FROM " + catalog->Tbl("roles") + " WHERE \"role\" = " + Lit(role));
+		if (role_exists->RowCount() == 0) {
+			throw BinderException("acl admin: role \"%s\" does not exist", role);
+		}
+		auto held = read("SELECT 1 FROM " + catalog->Tbl("role_act_for") + " WHERE \"role\" = " + Lit(role));
+		if (remove && held->RowCount() == 0) {
+			ThrowNothingToRevoke(role, "the right to act for roles");
+		}
+		for (auto &target : wanted) {
+			auto exists = read("SELECT 1 FROM " + catalog->Tbl("roles") + " WHERE \"role\" = " + Lit(target));
+			if (exists->RowCount() == 0) {
+				throw BinderException("acl admin: role \"%s\" does not exist", target);
+			}
+		}
+		// the set as written replaces the one held
+		statements.push_back("DELETE FROM " + catalog->Tbl("role_act_for") + " WHERE \"role\" = " + Lit(role));
+		for (auto &target : wanted) {
+			statements.push_back("INSERT INTO " + catalog->Tbl("role_act_for") + " (\"role\", \"target\") VALUES (" +
+			                     Lit(role) + ", " + Lit(target) + ")");
+		}
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogBindResourceGroup(const string &role, const string &group, bool remove) {

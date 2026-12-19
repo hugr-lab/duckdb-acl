@@ -1028,6 +1028,8 @@ struct CatalogBackend {
 	//! spec 181: the session scripts of these roles on a node of `group`, in run order (none in the driver contract),
 	//! cached per role set and group for the policy version
 	vector<SessionScript> SessionScripts(const vector<string> &roles, const string &group, bool call = false);
+	//! spec 223: the roles these roles may act for (role_act_for), sorted - per role set and policy version
+	vector<string> ActForTargets(const vector<string> &roles);
 	void LoadRoleClaims(Principal &principal);
 
 	bool SettingBool(const char *name, bool fallback);

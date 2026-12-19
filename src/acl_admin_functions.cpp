@@ -1547,6 +1547,53 @@ void AclDropSessionScriptFunc(DataChunk &args, ExpressionState &state, Vector &r
 	SessionScriptFunc(args, state, result, true);
 }
 
+//! spec 223: acl_set_act_for(role, roles) / acl_drop_act_for(role) - the roles a pool's role may act for: `roles` a
+//! JSON array of role names (ALTER ROLE r SET ACT FOR ROLES (a, b) compiles to '["a","b"]'), the set as written
+//! replacing the one held
+vector<string> ActForRolesArg(const string &json, const char *fn) {
+	using namespace duckdb_yyjson; // NOLINT: yyjson_arr_foreach names the library's own
+	auto fail = [&]() {
+		throw InvalidInputException("%s: roles is a JSON array of role names, e.g. '[\"analyst\"]'", fn);
+	};
+	auto doc = yyjson_read(json.c_str(), json.size(), 0);
+	if (!doc) {
+		fail();
+	}
+	vector<string> out;
+	auto root = yyjson_doc_get_root(doc);
+	bool ok = yyjson_is_arr(root);
+	if (ok) {
+		size_t i, n;
+		yyjson_val *role;
+		yyjson_arr_foreach(root, i, n, role) {
+			if (!yyjson_is_str(role) || !*yyjson_get_str(role)) {
+				ok = false;
+				break;
+			}
+			out.emplace_back(yyjson_get_str(role));
+		}
+	}
+	yyjson_doc_free(doc);
+	if (!ok) {
+		fail();
+	}
+	return out;
+}
+void AclSetActForFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto role = RequiredArg(args, 0, row, "acl_set_act_for", "role");
+		auto roles = ActForRolesArg(RequiredArg(args, 1, row, "acl_set_act_for", "roles"), "acl_set_act_for");
+		StoreOf(state).CatalogSetActFor(role, roles, false);
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+void AclDropActForFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		StoreOf(state).CatalogSetActFor(RequiredArg(args, 0, row, "acl_drop_act_for", "role"), {}, true);
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+
 //! acl_deny_function(fname) / acl_allow_function(fname) - the legacy pair, kept as wrappers: a grant
 //! by name to every role, denied or allowed, for both kinds (the old gate never knew the kind)
 void SetFunctionGate(DataChunk &args, ExpressionState &state, Vector &result, const char *what, bool allowed) {
@@ -2999,6 +3046,9 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	// spec 181; spec 212: a kind last - 'session' (the default) or 'call'
 	register_admin_set("acl_set_session_script", {{v, v, v}, {v, v, v, v}, {v, v, v, v, v}}, AclSetSessionScriptFunc);
 	register_admin_set("acl_drop_session_script", {{v, v}, {v, v, v}}, AclDropSessionScriptFunc);
+	// spec 223: the roles a pool's role may act for
+	register_admin("acl_set_act_for", {v, v}, AclSetActForFunc);
+	register_admin("acl_drop_act_for", {v}, AclDropActForFunc);
 	// the session contract both doors stand on (spec 040): open once, prefix every statement, close
 	auto register_session_text = [&](const string &name, vector<LogicalType> arguments, const scalar_function_t &fn) {
 		ScalarFunction function(Identifier(name), std::move(arguments), LogicalType::VARCHAR, fn);

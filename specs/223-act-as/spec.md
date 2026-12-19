@@ -1,6 +1,6 @@
 # Spec 223: a service's pool runs a statement as its user
 
-- **Status**: draft (reviewed 2026-12-19: two independent reviews against the code, findings folded in)
+- **Status**: accepted (2026-12-19, after two independent reviews against the code)
 - **Date**: 2026-12-19
 - **Author**: hugr lab (the owner's request of 2026-12-18; decisions below)
 - **Related**: duckdb-ext-common spec 023 (`Principal::actor`, `AclSessionView::statement`; ACLA 5 / ACLC 5 / TRSA 2);
