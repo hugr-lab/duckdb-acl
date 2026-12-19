@@ -1,4 +1,5 @@
 #include "acl_parser_override.hpp"
+#include "acl_list_items.hpp"
 
 #include "acl_admin_sql.hpp"
 #include "acl_mgmt_answer.hpp"
@@ -75,6 +76,9 @@ struct AclPrefix {
 	LineageContext lineage;
 	//! spec 200: ROLE - the claims that replace the role's default claims of the same name (a role binding's)
 	case_insensitive_map_t<string> claims;
+	//! spec 223: SESSION - `value` is a pool's record of a user (a call that acts for the user): the statement is the
+	//! user's on the pool's connection, never a session of the user's own
+	bool acting = false;
 };
 
 //! spec 150 / 200: the prefix a head stands for, held to the prefix's rules - each marker once, a lineage parent a run
@@ -178,6 +182,31 @@ bool ErrorsAsJson(const ParserOptions &options) {
 	return options.context && Settings::Get<ErrorsAsJSONSetting>(*options.context);
 }
 
+//! spec 223: a statement a pool runs for a user reads nothing of the pool's connection - its variables (a session
+//! script's, `acl_session_*`) and settings are the pool's. `getvariable` / `current_setting` anywhere in the statement
+//! as rewritten (the principal's own call, or a policy body's, expanded) refuse it - read on duckdb's tokens of the
+//! statement as duckdb prints it
+void RefuseConnectionReads(SQLStatement &statement) {
+	auto tokens = SqlTokens(statement.ToString());
+	for (idx_t i = 0; i + 1 < tokens.size(); i++) {
+		auto name = tokens[i].text;
+		if (name.size() >= 2 && name.front() == '"' && name.back() == '"') {
+			name = name.substr(1, name.size() - 2);
+		}
+		bool setting = StringUtil::CIEquals(name, "current_setting");
+		if (setting && i + 3 < tokens.size() && tokens[i + 2].text == "'acl_metadata_max_rows'" &&
+		    tokens[i + 3].text == ")") {
+			continue; // acl's own listing bound (spec 115), a node setting - never a principal's text
+		}
+		if (tokens[i + 1].text == "(" && (StringUtil::CIEquals(name, "getvariable") || setting)) {
+			NoteDenyReason(Reason::ACT_AS);
+			throw BinderException("acl: act_as - a statement run for a user reads no variable or setting of the "
+			                      "pool's connection (%s)",
+			                      StringUtil::Lower(name));
+		}
+	}
+}
+
 //! spec 120.3: the one refusal of a view-as session outside the rewriter
 [[noreturn]] void RefuseInViewAs() {
 	NoteDenyReason(Reason::STATEMENT_TYPE);
@@ -195,8 +224,9 @@ void ResolvePrincipal(PolicyStore &store, const AclPrefix &prefix, Principal &ou
 			throw BinderException("acl_rewrite: session %s", reason);
 		}
 		// a session is a connection of the client's own (spec 050), so a setting may live on it
-		// (spec 068); the ingest prefix carries the door's composed INSERT and sets nothing
-		out.session_connection = prefix.kind == AclPrefix::Kind::SESSION;
+		// (spec 068); the ingest prefix carries the door's composed INSERT and sets nothing. Spec 223: a pool's record
+		// of a user is no connection of the user's - the pool's is shared by every user it acts for
+		out.session_connection = prefix.kind == AclPrefix::Kind::SESSION && !prefix.acting;
 		PolicyStore::SessionRef ref;
 		if (store.SessionRefOf(prefix.value, ref)) {
 			out.session = ref.id; // the ops id, for what the statement records about its session
@@ -310,6 +340,7 @@ struct StatementAudit {
 			// spec 074: what the execution's profile needs to name this decision and its sources
 			ProfileNote note;
 			note.decision_seq = seq;
+			note.statement_id = audit->NextStatementId();
 			note.text_hash = stmt.text_hash;
 			note.session_profile_override = session_profile;
 			note.session_opened_at = session_opened_at;
@@ -684,6 +715,16 @@ void BoundContext(PolicyStore &store, const AclBinding &binding, ClientContext &
 			fill(lj, noted->second[2]);
 		}
 	}
+	if (!call.acting.empty()) {
+		// spec 223: a pool's call acting for a user takes its trace and lineage from its own headers - never what the
+		// pool's connection or the pool's session set
+		prefix.correlation_id = cid;
+		prefix.traceparent = tp;
+		prefix.lineage.parent = BoundLineage(lp);
+		prefix.lineage.root_parent = BoundLineage(lr);
+		prefix.lineage.job = BoundLineage(lj);
+		return;
+	}
 	string set_cid, set_tp, set_lp, set_lr, set_lj;
 	TraceFromContext(context, set_cid, set_tp);
 	LineageFromContext(context, set_lp, set_lr, set_lj);
@@ -750,7 +791,20 @@ ParserOverrideResult Decide(PolicyStore &store, const AclPrefix &prefix, vector<
 			natives++;
 			continue;
 		}
+		if (prefix.acting && statement->type == StatementType::TRANSACTION_STATEMENT) {
+			// spec 223: a transaction is the pool session's - a user's statement runs in none of its own
+			NoteDenyReason(Reason::ACT_AS);
+			throw BinderException("acl: act_as - a statement run for a user is one statement: BEGIN / COMMIT / "
+			                      "ROLLBACK are the pool session's");
+		}
 		if (auto management = ManagementStatementOf(*statement)) {
+			if (prefix.acting &&
+			    (management->function == "acl_session_trace" || management->function == "acl_session_view_as")) {
+				// spec 223: a mode is a session's - the user has none here
+				NoteDenyReason(Reason::ACT_AS);
+				throw BinderException("acl: act_as - SET SESSION TRACE / VIEW AS is a session's, and a statement run "
+				                      "for a user has none");
+			}
 			if (management->secrets) {
 				// compiled once the capability is judged: the service is looked up only for a principal holding it
 				kinds.push_back(Kind::SECRETS);
@@ -1006,6 +1060,11 @@ ParserOverrideResult Decide(PolicyStore &store, const AclPrefix &prefix, vector<
 		auto before = audit.trail.statements.size();
 		audit.phase = Reason::POLICY_ERROR;
 		RewriteStatements(run, principal, options, store, &audit.trail, !viewing.empty());
+		if (prefix.acting) {
+			for (auto &statement : run) {
+				RefuseConnectionReads(*statement);
+			}
+		}
 		for (idx_t j = 0; before + j < audit.trail.statements.size() && j < lineage_jobs.size(); j++) {
 			auto &entry = audit.trail.statements[before + j];
 			entry.lineage = lineage_jobs[j];
@@ -1039,17 +1098,31 @@ ParserOverrideResult Decide(PolicyStore &store, const AclPrefix &prefix, vector<
 ParserOverrideResult Bound(PolicyStore &store, AclBinding &binding, vector<unique_ptr<SQLStatement>> statements,
                            const string &query, ParserOptions &options, StatementAudit &audit) {
 	bool session = binding.kind == AclBinding::Kind::SESSION;
-	bool ingest = session && binding.Call().ingest;
+	auto call = binding.Call();
+	bool ingest = session && call.ingest;
 	AclPrefix prefix;
 	prefix.kind = !session ? AclPrefix::Kind::ROLE : ingest ? AclPrefix::Kind::INGEST : AclPrefix::Kind::SESSION;
 	prefix.value = binding.value;
 	prefix.claims = binding.claims;
+	if (session && !call.acting.empty()) {
+		// spec 223: the pool's call acts for a user - the statement is the user's, by the pool session's record of the
+		// user the door set for this call (under the connection's exec)
+		prefix.value = call.acting;
+		prefix.acting = true;
+		if (options.context && !options.context->transaction.IsAutoCommit()) {
+			// one transaction, one principal: the pool session's open transaction is the pool's
+			NoteDenyReason(Reason::ACT_AS);
+			audit.OnSession(store, prefix.value);
+			throw BinderException("acl: act_as - the pool session has a transaction open; a statement run for a user "
+			                      "runs in none");
+		}
+	}
 	BoundContext(store, binding, *options.context, prefix);
 	audit.proto.correlation_id = prefix.correlation_id;
 	audit.proto.traceparent = prefix.traceparent;
 	MintTraceWhenMissing(store, audit.proto);
 	if (session) {
-		audit.OnSession(store, binding.value);
+		audit.OnSession(store, prefix.value);
 	}
 	if (audit.proto.door == "gateway" || !session) {
 		audit.proto.door = binding.door;

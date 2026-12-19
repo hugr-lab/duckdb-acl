@@ -662,6 +662,48 @@ report success and change nothing); the session, token and key settings are
 | `acl_flight_stream_idle` | 30 | seconds a Flight result stream may sit unpulled (since its last pull returned) before the session's next statement ends it and runs; a stream being pulled is never ended - the statement waits; `0` = never - the statement waits for the stream's own end (spec 070) |
 | `acl_allow_anonymous_admin` | false | a bare `ACL ADMIN` with no principal; must be off to serve |
 
+## A pool acts for its users
+
+A service connected to the node - an MCP server for agents, a GraphQL interface - keeps a pool of Flight connections
+of its own and runs its users' statements over them (spec 223). The pool's principal holds the right to act for named
+roles (`ALTER ROLE <pool> SET ACT FOR ROLES (…)`, [management SQL](management-sql.md#roles)); each call that runs for
+a user carries that user's token:
+
+```
+x-acl-act-as: <the user's token>
+```
+
+- **The user is proven by the token**, verified on every call as a bearer is (its issuer, client, audience, `exp`; a
+  native user's ticket too). Nothing the service asserts names a user.
+- **The user's roles are cut** to those the pool's roles may act for, their default claims loaded after the cut; none
+  left, or a kept role that administers, refuses the call.
+- **It is one statement, not a session**: decided as the user's - grants, RLS, masks, claims, the function gate, the
+  catalog listings, writes, ingest, lineage, calls in the user's context - and run on the pool's connection, in the
+  pool's resource group, with the pool session's limits. USE, SET, temporary tables, transactions, `SET SESSION TRACE`
+  and view-as are the pool session's and refused under the header; the statement reads no temporary table of the
+  pool's, none of its variables or settings (`getvariable`, `current_setting` refused), and never runs inside the
+  pool's transaction.
+- **A record per user**: the pool's session keeps, per user, a record in the node's session list - no connection, no
+  state - that holds the user's delegation in the secrets service and what a call in the user's context binds to.
+  It ends at its token's `exp` (the pool's next call brings a fresh token and the next record), when the user's roles
+  or claims change, idle, with its pool's session, or by `acl_session_kill`. A pool session holds at most
+  `acl_max_acting_records` (256) of them - at the cap its own oldest idle one ends; records take no seat of
+  `acl_max_sessions`. `acl_sessions()` / `platform.sessions` show a record's pool as `actor_session`.
+- **Every RPC of a statement carries the header** - GetFlightInfo and its DoGet, a prepared statement's calls. A
+  ticket or a prepared statement made for a user is redeemed only by a call acting for the same user on the same
+  pool session. The pool's own calls carry none and run as the pool, whose role should hold no data grants.
+- **Refused**: the header on a call with no session cookie (a pool acts from a session of its own), with
+  `x-acl-view-as` or `x-acl-statement-mode`, twice with two users, and on the session RPCs (transactions, session
+  options, `CloseSession`). The quack door refuses a request carrying it: a quack client sends one header set per
+  connection.
+- **Audit**: every event of an acting statement names the pool (`actor_subject`, `actor_session` in
+  `acl_audit_events()` / `platform.audit_events`, `actor_*` fields in the file); a refusal's `reason_code` is `act_as`.
+
+Through a front the pool's connections behave as any client's: a warm-up call gets the cookie and the pool's
+session on a node of its group; a ticket or a prepared handle (`<label>.<hex>`) goes to its holder, which judges the
+header again; a node that drains refuses a new record `UNAVAILABLE` "draining" before any work, and the front seats
+the pool elsewhere.
+
 ## Graceful shutdown
 
 A serving node can be put into **drain** (spec 066): it stops seating new clients while every established session

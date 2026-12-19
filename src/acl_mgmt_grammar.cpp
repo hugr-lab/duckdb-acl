@@ -2871,6 +2871,24 @@ arena_ptr<TransformResultValue> FinalizeDropUser(PEGTransformer &transformer, Pa
 }
 
 // AclDropResourceGroup <- 'DROP' 'RESOURCE' 'GROUP' AclIfExists? AclName - its role bindings go too
+// --- a pool acts for its users (spec 223) --------------------------------------------------------------------------
+
+// AclAlterRoleActFor <- 'ALTER' 'ROLE' AclName AclActForChange; AclActForChange <- AclSetActFor / AclDropActFor;
+// AclSetActFor <- 'SET' 'ACT' 'FOR' 'ROLES' AclNameList; AclDropActFor <- 'DROP' 'ACT' 'FOR'
+arena_ptr<TransformResultValue> FinalizeAlterRoleActFor(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto role = NameOf(list.GetChild(2), "a role name");
+	auto &change = Strip(list.GetChild(3)).Cast<ListParseResult>();
+	if (change.Name() == "AclDropActFor") {
+		auto data = Call("acl_drop_act_for");
+		data->args = {Value(role)};
+		return MgmtResult(transformer, std::move(data));
+	}
+	auto data = Call("acl_set_act_for");
+	data->args = {Value(role), Value(UserRolesJson(change.GetChild(4)))};
+	return MgmtResult(transformer, std::move(data));
+}
+
 arena_ptr<TransformResultValue> FinalizeDropResourceGroup(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
 	auto data = Call("acl_drop_resource_group");
@@ -3582,6 +3600,12 @@ public:
 		                                         "AclUserRoles? AclUserClaims? AclComment? AclUserIn?",
 		                                         Start<FinalizeCreateUser>));
 		changes.push_back(GrammarChange::AddRule("AclAlterUserRoles <- 'SET' 'ROLES' AclNameList"));
+		// spec 223: the roles a pool's role may act for
+		changes.push_back(GrammarChange::AddRule("AclSetActFor <- 'SET' 'ACT' 'FOR' 'ROLES' AclNameList"));
+		changes.push_back(GrammarChange::AddRule("AclDropActFor <- 'DROP' 'ACT' 'FOR'"));
+		changes.push_back(GrammarChange::AddRule("AclActForChange <- AclSetActFor / AclDropActFor"));
+		changes.push_back(GrammarChange::AddRule("AclAlterRoleActFor <- 'ALTER' 'ROLE' AclName AclActForChange",
+		                                         Start<FinalizeAlterRoleActFor>));
 		changes.push_back(GrammarChange::AddRule("AclAlterUserClaims <- 'SET' 'CLAIMS' AclClaimItems"));
 		changes.push_back(GrammarChange::AddRule("AclAlterUserComment <- 'SET' AclComment"));
 		changes.push_back(GrammarChange::AddRule("AclAlterUserSecret <- 'SET' AclUserSecret"));
@@ -3627,6 +3651,7 @@ public:
 		changes.push_back(GrammarChange::AddRule(
 		    "AclMgmtStatement <- AclKillSession / AclSessionAuditLevel / AclProfileSession / AclNodeOperation / "
 		    "AclMigrateCatalog / AclCreateRole / AclAlterRoleComment / AclAlterRoleClaims / AclAlterRoleScript / "
+		    "AclAlterRoleActFor / "
 		    "AclDropRole / "
 		    "AclGrantAdmin / AclRevokeAdmin / AclRevokeAdminScope / AclMapRole / AclDropMap / AclViewAs / "
 		    "AclResetViewAs / AclSessionTrace / AclResetSessionTrace / AclCreateCatalog / AclCreateReference / "

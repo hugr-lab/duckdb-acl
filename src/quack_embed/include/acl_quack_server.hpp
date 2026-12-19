@@ -93,6 +93,8 @@ struct AclQuackDoorLoad {
 };
 vector<AclQuackDoorLoad> AclQuackDoorLoads(const DatabaseInstance &db);
 
+//! spec 223: a quack request that declared `x-acl-act-as` was refused - its `session` event (act_as)
+void AclQuackActAsRefused(DatabaseInstance &db);
 //! spec 107: the lineage context a quack request carried in its headers (`x-openlineage-parent` /
 //! `-root-parent` / `-job`, sent by a client through an http secret's EXTRA_HTTP_HEADERS), noted by
 //! the request's quack connection id for the authorization callback - which runs inside a query, on

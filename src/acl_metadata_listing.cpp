@@ -1196,6 +1196,7 @@ IntrospectionRows PolicyStore::Introspect(const string &listing) {
 	     "SELECT \"group\", \"window_start\", \"window_max\", \"batch_bytes\", "
 	     "\"max_result_rows\", \"queue_priority\", \"max_sessions\", \"comment\", \"is_default\" FROM %s"},
 	    {"role_resource_groups", "SELECT \"role\", \"group\" FROM %s"},
+	    {"role_act_for", "SELECT \"role\", \"target\" FROM %s"},
 	};
 	static const case_insensitive_map_t<string> TABLES = {
 	    {"catalogs", "catalogs"},
@@ -1221,6 +1222,7 @@ IntrospectionRows PolicyStore::Introspect(const string &listing) {
 	    {"function_grants", "function_grants"},
 	    {"resource_groups", "resource_groups"},
 	    {"role_resource_groups", "role_resource_groups"},
+	    {"role_act_for", "role_act_for"},
 	};
 	IntrospectionRows out;
 	if (StringUtil::CIEquals(listing, "status")) {

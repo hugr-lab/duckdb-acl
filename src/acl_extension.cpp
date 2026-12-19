@@ -412,6 +412,11 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "session holds a duckdb connection (spec 050), so this bounds held "
 	                          "connections too - 1000 is a deliberately conservative default",
 	                          LogicalType::BIGINT, Value::BIGINT(1000), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("acl_max_acting_records",
+	                          "acl: how many users one pool session may act for at once (spec 223) - at the cap the "
+	                          "pool's own oldest idle record ends; 0 means unlimited. A record holds no connection "
+	                          "and no seat of acl_max_sessions",
+	                          LogicalType::BIGINT, Value::BIGINT(256), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("acl_max_ingest_rows",
 	                          "acl: maximum rows one Flight ingest may stream (0 = unlimited, spec 049)",
 	                          LogicalType::BIGINT, Value::BIGINT(0), nullptr, SetScope::GLOBAL);

@@ -60,6 +60,9 @@ struct ResultOrigin {
 //! statement's class and objects, and the physical names its relations resolved to.
 struct ProfileNote {
 	int64_t decision_seq = -1;
+	//! duckdb-ext-common spec 023: acl's id of the decided statement - what its connection publishes
+	//! (`AclSessionView::statement`), and a user call's connection carries
+	int64_t statement_id = 0;
 	//! StatementTextHash of the text the executing statement carries (`SQLStatement::query`, what
 	//! duckdb reports as the current query while it runs - the same for a PREPARE and each of its
 	//! executions): the note is taken by the execution whose text it is, and by nothing else.

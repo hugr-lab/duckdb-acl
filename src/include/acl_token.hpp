@@ -27,6 +27,10 @@ bool LooksLikeJwt(const string &token, string &issuer_out);
 //! to decide whether a key set needs re-reading before the token is judged (spec 023).
 string JwtKid(const string &token);
 
+//! spec 223: the client a token was issued to - its `azp`, else its `client_id` - read from a token already verified
+//! (a pool's bearer, for the actor it names); empty when it names none or is no JWT. Never a verification
+string JwtClient(const string &token);
+
 //! Whether a JWKS document contains a key with this id. A JWKS that is a bare PEM, or a token with no
 //! kid, answers true: there is nothing to look up, so nothing is missing.
 bool JwksHasKid(const string &keys_json, const string &kid);

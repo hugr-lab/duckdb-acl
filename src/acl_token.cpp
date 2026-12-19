@@ -285,6 +285,19 @@ string JwtKid(const string &token) {
 	return JsonString(duckdb_yyjson::yyjson_obj_get(header.Root(), "kid"));
 }
 
+string JwtClient(const string &token) {
+	ParsedJwt jwt;
+	if (!SplitJwt(token, jwt)) {
+		return string();
+	}
+	JsonDoc payload(jwt.payload_json);
+	if (!payload.Root()) {
+		return string();
+	}
+	auto azp = JsonString(duckdb_yyjson::yyjson_obj_get(payload.Root(), "azp"));
+	return azp.empty() ? JsonString(duckdb_yyjson::yyjson_obj_get(payload.Root(), "client_id")) : azp;
+}
+
 bool JwksHasKid(const string &keys_json, const string &kid) {
 	if (kid.empty()) {
 		return true;

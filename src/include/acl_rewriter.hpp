@@ -35,7 +35,8 @@ enum class Reason : uint8_t {
 	SOURCE_ERROR,
 	UNAVAILABLE,
 	WRITE_POLICY,
-	POLICY_ERROR
+	POLICY_ERROR,
+	ACT_AS // spec 223: a pool's call acting for a user that cannot be run as the user
 };
 const char *ReasonCode(Reason reason);
 
