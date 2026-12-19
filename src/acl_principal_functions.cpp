@@ -233,8 +233,26 @@ Value ListOf(const vector<string> &items) {
 //! spec 147: the rows of (b) - the virtual functions a call reaches and the platform's - as values: answered by a
 //! table function a chunk at a time, never written into the listing's SQL (ten thousand UNION branches planned for
 //! minutes, one VALUES of ten thousand rows took 8 s and 3 GiB to parse and bind)
+//! spec 224 A2: whether a function's displayed catalog / schema / name is inside a listing's scope (lowercased, as
+//! ScopeOf took it); a schema takes its descendants, a superset the WHERE above cuts
+bool InScope(const ListingScope &scope, const string &catalog, const string &schema, const string &name) {
+	auto in = [](const vector<string> &list, const string &value, bool descendants) {
+		if (list.empty()) {
+			return true;
+		}
+		auto lower = StringUtil::Lower(value);
+		for (auto &item : list) {
+			if (lower == item || (descendants && StringUtil::StartsWith(lower, item + "."))) {
+				return true;
+			}
+		}
+		return false;
+	};
+	return in(scope.catalogs, catalog, false) && in(scope.schemas, schema, true) && in(scope.tables, name, false);
+}
+
 vector<vector<Value>> FunctionRows(PolicyStore &store, acl_detail::CatalogBackend *catalog, const Principal &principal,
-                                   bool quack_door) {
+                                   bool quack_door, const ListingScope &scope) {
 	vector<vector<Value>> rows;
 	auto empty_map = Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, vector<Value>(), vector<Value>());
 	auto no_items = Value::LIST(LogicalType::VARCHAR, vector<Value>());
@@ -243,6 +261,9 @@ vector<vector<Value>> FunctionRows(PolicyStore &store, acl_detail::CatalogBacken
 		string parent, leaf;
 		NamePath::SplitLeaf(function.vname, parent, leaf);
 		auto schema = parent.empty() ? string("main") : NamePath::Display(parent);
+		if (!InScope(scope, NamePath::Unquote(function.vcat), schema, leaf)) {
+			continue;
+		}
 		vector<string> names;
 		vector<string> types;
 		for (auto &parameter : function.parameters) { // spec 194: read as duckdb reads a macro's, once
@@ -284,6 +305,9 @@ vector<vector<Value>> FunctionRows(PolicyStore &store, acl_detail::CatalogBacken
 	}
 	// spec 117: the platform catalog's functions this principal may call - absent on the quack door
 	for (auto &function : PlatformRowsFor(store, principal, quack_door)) {
+		if (!InScope(scope, "platform", "main", function.name)) {
+			continue;
+		}
 		rows.push_back({Value("platform"),
 		                Value(std::to_string(OidValue("database", "platform"))),
 		                Value("main"),
@@ -435,7 +459,23 @@ unique_ptr<FunctionData> FunctionRowsBindFn(ClientContext &, TableFunctionBindIn
 	column("examples", list);
 	column("stability", text);
 	column("categories", list);
-	bind->rows = FunctionRows(store, store.catalog.get(), principal, quack_door);
+	// spec 224 A2: (…, catalogs, schemas, names) - the listing's scope, rows outside it never built
+	ListingScope scope;
+	if (input.inputs.size() == 6) {
+		auto list = [&](idx_t at, vector<string> &out) {
+			if (!input.inputs[at].IsNull()) {
+				for (auto &value : ListValue::GetChildren(input.inputs[at])) {
+					if (!value.IsNull()) {
+						out.push_back(value.ToString());
+					}
+				}
+			}
+		};
+		list(3, scope.catalogs);
+		list(4, scope.schemas);
+		list(5, scope.tables);
+	}
+	bind->rows = FunctionRows(store, store.catalog.get(), principal, quack_door, scope);
 	return std::move(bind);
 }
 
@@ -457,13 +497,21 @@ void FunctionRowsScan(ClientContext &, TableFunctionInput &input, DataChunk &out
 }
 
 //! the roles and door as constants of the listing's SQL (the golden rule: no parameter added)
-string FunctionRowsCall(PolicyStore &store, const Principal &principal, bool columns) {
-	vector<string> roles;
-	for (auto &role : principal.roles) {
-		roles.push_back(Quote(role));
+string FunctionRowsCall(PolicyStore &store, const Principal &principal, bool columns,
+                        const ListingScope &scope = ListingScope()) {
+	auto list = [](const vector<string> &values) {
+		vector<string> items;
+		for (auto &value : values) {
+			items.push_back(Quote(value));
+		}
+		return "[" + StringUtil::Join(items, ", ") + "]::VARCHAR[]";
+	};
+	auto head = "acl_principal_function_rows(" + list(principal.roles) + ", " +
+	            (QuackDoor(store, principal) ? "true" : "false") + ", " + (columns ? "true" : "false");
+	if (scope.catalogs.empty() && scope.schemas.empty() && scope.tables.empty()) {
+		return head + ")";
 	}
-	return "acl_principal_function_rows([" + StringUtil::Join(roles, ", ") + "]::VARCHAR[], " +
-	       (QuackDoor(store, principal) ? "true" : "false") + ", " + (columns ? "true" : "false") + ")";
+	return head + ", " + list(scope.catalogs) + ", " + list(scope.schemas) + ", " + list(scope.tables) + ")";
 }
 
 } // namespace
@@ -481,7 +529,7 @@ string PolicyStore::PrincipalFunctionColumnsSql(const Principal &principal) {
 	return "SELECT * FROM " + FunctionRowsCall(*this, principal, true);
 }
 
-string PolicyStore::PrincipalFunctionsSql(const Principal &principal) {
+string PolicyStore::PrincipalFunctionsSql(const Principal &principal, const ListingScope &scope) {
 	// (b) first: the virtual functions a call of this principal reaches, each resolved the way a call
 	// is. A virtual function also takes the bare call of every engine function of its name and kind
 	// (the rewriter resolves virtual functions first, by bare name), so those leave (a). Its rows come from
@@ -503,6 +551,10 @@ string PolicyStore::PrincipalFunctionsSql(const Principal &principal) {
 	for (auto &key : FunctionModel()->AdmittedKeys(principal.roles)) {
 		auto kind = string(FunctionKindName(key.kind));
 		if (shadowed.count(kind + "\x1f" + StringUtil::Lower(key.name))) {
+			continue;
+		}
+		// spec 224 A2: a scope naming a virtual catalog reads no builtin; a schema / a name narrows the rest
+		if (!InScope(scope, key.database, key.schema, key.name)) {
 			continue;
 		}
 		keys.push_back(Quote(StringUtil::Lower(key.database) + "\x1f" + StringUtil::Lower(key.schema) + "\x1f" +
@@ -532,15 +584,20 @@ string PolicyStore::PrincipalFunctionsSql(const Principal &principal) {
 	if (!any) {
 		return engine;
 	}
-	return "SELECT * FROM (" + engine + ") UNION ALL SELECT * FROM " + FunctionRowsCall(*this, principal, false);
+	return "SELECT * FROM (" + engine + ") UNION ALL SELECT * FROM " + FunctionRowsCall(*this, principal, false, scope);
 }
 
 void RegisterAclPrincipalFunctionRows(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {
-	TableFunction rows(Identifier("acl_principal_function_rows"),
-	                   {LogicalType::LIST(LogicalType::VARCHAR), LogicalType::BOOLEAN, LogicalType::BOOLEAN},
-	                   FunctionRowsScan, FunctionRowsBindFn, FunctionRowsInit);
-	rows.function_info = make_shared_ptr<FunctionRowsInfo>(store);
-	loader.RegisterFunction(rows);
+	auto list = LogicalType::LIST(LogicalType::VARCHAR);
+	TableFunctionSet set((Identifier("acl_principal_function_rows")));
+	for (auto &arguments : {vector<LogicalType> {list, LogicalType::BOOLEAN, LogicalType::BOOLEAN},
+	                        vector<LogicalType> {list, LogicalType::BOOLEAN, LogicalType::BOOLEAN, list, list, list}}) {
+		TableFunction rows(Identifier("acl_principal_function_rows"), arguments, FunctionRowsScan, FunctionRowsBindFn,
+		                   FunctionRowsInit);
+		rows.function_info = make_shared_ptr<FunctionRowsInfo>(store);
+		set.AddFunction(rows);
+	}
+	loader.RegisterFunction(set);
 }
 
 } // namespace acl

@@ -3954,14 +3954,20 @@ private:
 		string kind = surface;
 		bool info = kind == "tables" || kind == "columns";
 		bool duck = kind == "duckdb_tables" || kind == "duckdb_columns" || kind == "duckdb_views";
-		const char *catalog_column = info                                                      ? "table_catalog"
-		                             : kind == "schemata"                                      ? "catalog_name"
-		                             : duck || kind == "duckdb_schemas" || kind == "databases" ? "database_name"
-		                                                                                       : nullptr;
+		// spec 224 A2: duckdb_functions() narrows by its database, schema (a path, as displayed) and name too
+		bool functions = kind == "duckdb_functions";
+		const char *catalog_column = info                 ? "table_catalog"
+		                             : kind == "schemata" ? "catalog_name"
+		                             : duck || functions || kind == "duckdb_schemas" || kind == "databases"
+		                                 ? "database_name"
+		                                 : nullptr;
 		// duckdb_schemas names a nested schema by its leaf (`eu` of `raw.eu`), no path: its schema_name narrows nothing
-		const char *schema_column = info ? "table_schema" : kind == "schemata" || duck ? "schema_name" : nullptr;
+		const char *schema_column = info                                      ? "table_schema"
+		                            : kind == "schemata" || duck || functions ? "schema_name"
+		                                                                      : nullptr;
 		const char *name_column = info || kind == "duckdb_tables" || kind == "duckdb_columns" ? "table_name"
 		                          : kind == "duckdb_views"                                    ? "view_name"
+		                          : functions                                                 ? "function_name"
 		                                                                                      : nullptr;
 		// spec 121: acl_keys() / acl_references() name a catalog and objects by key
 		bool keyed = kind == "keys" || kind == "references";

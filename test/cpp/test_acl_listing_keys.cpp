@@ -1,0 +1,85 @@
+// Spec 224 A: a listing's physical keys are never literals of its SQL. A scope that names only a catalog used to put
+// one key per relation into the listing's text (sources and unread alike) - 200,000 literals cost seconds and
+// gigabytes to parse. The SQL now names the scope and the readers ask the backend for the keys (kept per version and
+// scope); the rows are the same.
+
+#include "acl_policy.hpp"
+#include "acl_policy_catalog.hpp"
+#include "acl_test_util.hpp"
+#include "duckdb/main/database.hpp"
+
+using namespace duckdb;
+using acl_test::Check;
+using acl_test::Exec;
+using acl_test::Scenario;
+
+namespace {
+
+string Count(Connection &con, const string &sql) {
+	auto result = con.Query(sql);
+	if (result->HasError()) {
+		return "ERROR: " + result->GetError();
+	}
+	return result->Collection().GetValue(0, 0).ToString();
+}
+
+} // namespace
+
+int main() {
+	return acl_test::RunMain("test_acl_listing_keys", []() {
+		DuckDB db(nullptr);
+		Connection con(db);
+		Exec(con, "LOAD acl");
+		Exec(con, "ATTACH ':memory:' AS phys");
+		Exec(con, "ATTACH ':memory:' AS store");
+		Exec(con, "SELECT acl_use_db('store','acl',true)");
+		Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
+		Exec(con, "ACL ADMIN CREATE VIRTUAL CATALOG c");
+		const int tables = 300;
+		for (int i = 0; i < tables; i++) {
+			auto name = "t" + std::to_string(1000 + i);
+			Exec(con, "CREATE TABLE phys.main." + name + " (id INTEGER)");
+			Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE c." + name + " AS phys.main." + name);
+		}
+		Exec(con, "ACL ADMIN CREATE ROLE analyst");
+		Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN");
+		auto store = acl::PolicyStore::Of(*db.instance);
+		acl::Principal principal;
+		principal.roles = {"analyst"};
+
+		Scenario("a catalog scope's listing SQL names the scope, not each relation's key", [&]() {
+			acl::ListingScope scope;
+			scope.catalogs = {"c"};
+			auto sql = store->catalog->MetadataListingSql(principal, "tables", string(), string(), scope);
+			Check(sql.find("phys.main.t1150") == string::npos && sql.find("t1150") == string::npos,
+			      "no relation's key in the SQL of a catalog scope");
+			auto keys = store->catalog->ListingSourceKeys(scope);
+			Check(keys->sources.size() == tables,
+			      "the backend gives the readers every relation's key (" + std::to_string(keys->sources.size()) + ")");
+		});
+
+		Scenario("a scope naming a table reads that table", [&]() {
+			acl::ListingScope scope;
+			scope.catalogs = {"c"};
+			scope.tables = {"t1150"};
+			auto keys = store->catalog->ListingSourceKeys(scope);
+			Check(keys->sources.size() == 1 && keys->sources[0] == "phys.main.t1150",
+			      "one key, the table's: " + (keys->sources.empty() ? string() : keys->sources[0]));
+		});
+
+		Scenario("the rows are the listing's: scoped, unscoped, by schema, by table", [&]() {
+			Check(Count(con, "ACL ROLE \"analyst\" SELECT count(*) FROM information_schema.tables") ==
+			          std::to_string(tables),
+			      "no scope");
+			Check(Count(con, "ACL ROLE \"analyst\" SELECT count(*) FROM information_schema.tables WHERE "
+			                 "table_catalog = 'c'") == std::to_string(tables),
+			      "a catalog scope");
+			Check(Count(con, "ACL ROLE \"analyst\" SELECT count(*) FROM information_schema.tables WHERE "
+			                 "table_catalog = 'c' AND table_name = 't1150'") == "1",
+			      "a table scope");
+			Check(Count(con, "ACL ROLE \"analyst\" SELECT count(*) FROM information_schema.columns WHERE "
+			                 "table_catalog = 'c' AND table_name = 't1150'") == "1",
+			      "a table's columns");
+		});
+	});
+}

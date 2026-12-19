@@ -15,7 +15,7 @@ A service (the MCP server for agents) walks a user's catalog with ordinary state
 schemas of a catalog, the tables of a schema, with `ORDER BY name LIMIT 100` and a name bound for the next page. Today
 the node computes the whole narrowed scope and cuts the page off at the end, so a level costs what the scope holds,
 not what the page holds; and a scope that names only a catalog costs more than no scope at all. This spec makes a
-level cost its page: A - a scope that names no tables reads its sources by schema, and `duckdb_functions()` takes a
+level cost its page: A - no physical key is a literal of the listing's SQL any more, and `duckdb_functions()` takes a
 scope at all; B - a simple level statement is answered by a lazy producer in name order, which its LIMIT stops (duckdb
 pulls a table function a chunk at a time).
 
@@ -64,22 +64,31 @@ schemata surface is the DISTINCT of every object's schema.
 
 ## Design
 
-### A. A scope that names no tables reads its sources by schema
+### A. No physical key is a literal of the listing's SQL
 
-A relation's physical object is read by its own key only when the scope names tables (`scope.tables` non-empty) - the
-handful of rows spec 119 meant -, else by its schema, as the unscoped listing does; and a schema with more than 256
-relations in the scope is read by schema whatever the scope (a schema read is one `Scan`, a key a `GetEntry`; 256
-literals are the bound on the SQL the keys make). Nothing else changes: the same rows, the same unread marks.
+The keys stay what spec 119 §2 makes them - a relation's object when the scope narrows, else its schema; a live
+alias's schema, or the tables the scope names - but the SQL no longer carries them. `CatalogBackend::ListingSourceKeys
+(scope)` computes them (the same policy reads `MetadataListingSql` made) and keeps them in the object cache per version
+and scope (`acl_listing_keys`); the listing's SQL calls the readers with the scope and a part -
+`acl_physical_tables / _columns / _unread(catalogs, schemas, tables, 'sources' | 'aliases' | 'declared')`, an overload
+beside the keys form - and each reader's bind asks the backend. The scope is a handful of names; the keys can be
+200,000. Reading a narrowed schema by its objects stays (a virtual schema of 300 relations over a physical schema of
+200,000 tables reads 300); what goes is the text: parsed and bound once per statement, 200,000 literals were the
+seconds and the gigabytes. The alias schemas' tags (`acl_physical_schemas`) keep their literal list - one key a live
+alias.
 
 ### A2. `duckdb_functions()` takes a scope
 
-No scope reaches the functions listing today (`ScopeOf` maps no column for it): a principal's `duckdb_functions()` is
-(a) duckdb's own rows filtered by the keys the gate admits - every builtin the roles may call - and (b) every virtual
-function a call of the principal reaches (`VisibleFunctions`, each confirmed by `Resolve*Function`), whatever the WHERE
-asks. Its `database_name` / `schema_name` / `function_name` narrow it as they narrow the relations: (a) is read only
-when the scope admits `system` (a scope naming a virtual catalog reads no builtin), (b) only for the scope's catalogs,
-schemas (a prefix with its descendants, as spec 205's) and names. The callable set per role set stays cached as it is
-(spec 147); what a level walk pays is its schema's functions.
+No scope reached the functions listing (`ScopeOf` mapped no column for it): a principal's `duckdb_functions()` was
+(a) duckdb's own rows filtered by every key the gate admits and (b) every virtual function a call of the principal
+reaches, built as rows on each listing whatever the WHERE asked - so `acl_metadata_max_rows` refused a schema's
+functions in a big catalog. Now its `database_name` / `schema_name` (a path, as displayed) / `function_name` narrow it as
+they narrow the relations (`ScopeOf`, the first constant `=` / `IN` / exact LIKE each): (a)'s keys outside the scope are
+left out of the listing's key list (a scope naming a virtual catalog keeps none), and (b)'s rows are built only inside
+it - `acl_principal_function_rows(roles, quack, columns, catalogs, schemas, names)`, an overload beside the unscoped
+form, judged by `InScope` (a schema takes its descendants, a superset the WHERE above cuts). The callable set itself is
+still built whole once per role set and version (spec 147's `acl_callable`, its TTL): a warm listing costs the scope, a
+role set's first costs the catalog - a scoped build of it is B's.
 
 ### B. A simple level statement is answered by a lazy producer, and its LIMIT stops it
 
@@ -144,12 +153,13 @@ path); nothing is added to the client's parameters.
 - **The page is what is computed** (B's regression test - it fails without the change): with
   `acl_metadata_max_rows = 3000` and a schema of 10,000 tables, `… ORDER BY table_name LIMIT 100` is refused today (the
   guard counts the scope) and answers after B (one chunk of 2,048 computed); the same for a schema's functions.
-- **The functions' scope** (A2's regression test): a catalog of 5,000 virtual functions in 50 schemas, `acl_metadata_
-  max_rows = 1000`: `duckdb_functions() WHERE database_name = 'c' AND schema_name = 's01'` (100 rows) is refused today
-  (the whole callable set is the surface) and answers after A2; a scope naming a virtual catalog lists no builtin.
-- **A catalog scope reads by schema** (A's regression test, C++ on `MetadataListingSql`): a scope naming only the
-  catalog over 1,000 relations of one physical schema names that schema's key, not 1,000 object keys; a scope naming a
-  table still names that table's key.
+- **The functions' scope** (A2's regression test, `test/sql/acl_listing_functions_scope.test`): 80 virtual functions
+  in two schemas, `acl_metadata_max_rows = 50`: a schema's 40 answer (refused without A2 - every admitted builtin and all
+  80 were counted), a function by name, a builtin by name; the catalog's 80 and the unscoped listing still refused; the
+  scoped rows equal the unscoped ones.
+- **No key in the SQL** (A's regression test, `test/cpp/test_acl_listing_keys.cpp`): a catalog scope over 300
+  relations - its listing's SQL names no relation's key, the backend gives the readers all 300; a table scope reads that
+  table; the rows of every scope are the listing's. It fails with the keys spliced back.
 - **Shapes that keep the old path**: a join, a GROUP BY, an OR, a `$1` limit, an ORDER BY on another column - same
   rows as before, and refused under the small `acl_metadata_max_rows` exactly as before.
 - **Bench**: `test/bench/limit_scale.py` / `limit_scale_virtual.py` (in the repo with this spec) at 20,000 and 200,000,
