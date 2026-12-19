@@ -97,6 +97,159 @@ vector<CatalogBackend::VisibleFunction> CatalogBackend::VisibleFunctions(const P
 	return out;
 }
 
+//! spec 224 A: past this many relations of one physical schema in a scope, the schema is read whole
+static constexpr idx_t LISTING_OBJECT_KEYS_MAX = 50000;
+
+idx_t CatalogBackend::ListingKeys::Bytes() const {
+	idx_t bytes = sizeof(ListingKeys);
+	for (auto list : {&sources, &aliases, &declared}) {
+		for (auto &key : *list) {
+			bytes += sizeof(string) + key.capacity();
+		}
+	}
+	return bytes;
+}
+
+shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(const ListingScope &scope) {
+	if (function_mode) {
+		throw BinderException("acl: this policy source does not expose enumeration");
+	}
+	// the scope as a key: each list and each value length-prefixed (a value may hold any byte)
+	string sig;
+	for (auto list : {&scope.catalogs, &scope.schemas, &scope.tables}) {
+		sig += std::to_string(list->size()) + "[";
+		for (auto &value : *list) {
+			sig += std::to_string(value.size()) + ":" + value;
+		}
+		sig += "]";
+	}
+	// spec 213 C / 220: a targeted object or catalog write keeps the epoch and moves the objects' generation - the
+	// keys are the relations' and aliases' (a role's write never changes them), so that generation is in the key
+	sig += "\x1f" + std::to_string(ObjectsGeneration());
+	uint64_t epoch;
+	auto cache_key = CacheKey(sig, epoch);
+	if (auto kept = Kept<ListingKeys>("acl_listing_keys", cache_key)) {
+		return kept;
+	}
+	auto keys = make_shared_ptr<ListingKeys>();
+	// spec 119 §2: what the query asks about narrows which physical sources are read - the keys of the
+	// shown names (a catalog / a table is one part; a schema as shown, a key when it is a path)
+	auto in_list = [&](const vector<string> &values, const string &expr, bool schema) {
+		vector<string> keys;
+		for (auto &value : values) {
+			keys.push_back(Lit(StringUtil::Lower(schema ? NamePath::FromDisplay(value) : NamePath::QuotePart(value))));
+		}
+		return " AND " + KeyFoldSql(expr) + " IN (" + StringUtil::Join(keys, ", ") + ")";
+	};
+	// the relations' scope over their columns as `qualifier` names them (spec 196: built for each query, never
+	// rewritten after - a literal may hold a column's name)
+	auto relation_scope_of = [&](const string &qualifier) {
+		string out;
+		auto vcat = qualifier + "\"vcat\"";
+		auto vname = qualifier + "\"vname\"";
+		if (!scope.catalogs.empty()) {
+			out += in_list(scope.catalogs, vcat, false);
+		}
+		if (!scope.schemas.empty()) {
+			out += in_list(scope.schemas, "coalesce(nullif(" + KeyParentSql(vname) + ", ''), 'main')", true);
+		}
+		if (!scope.tables.empty()) {
+			out += in_list(scope.tables, KeyLeafSql(vname), false);
+		}
+		return out;
+	};
+	auto relation_scope = relation_scope_of("");
+	string alias_scope;
+	if (!scope.catalogs.empty()) {
+		alias_scope += in_list(scope.catalogs, "\"vcat\"", false);
+	}
+	if (!scope.schemas.empty()) {
+		alias_scope += in_list(scope.schemas, "\"path\"", true);
+	}
+	bool narrowed = !scope.Empty();
+	std::set<string> seen;
+	std::set<string> alias_seen;
+	auto add_key = [&](const vector<string> &parts, bool alias) {
+		auto key = NamePath(parts).ToKey();
+		if (seen.insert(StringUtil::Lower(key)).second) {
+			keys->sources.push_back(key);
+		}
+		if (alias && alias_seen.insert(StringUtil::Lower(key)).second) {
+			keys->aliases.push_back(key);
+		}
+	};
+	// a relation: its physical object when the query narrows (a handful of rows), else its schema
+	auto rows =
+	    Query("SELECT DISTINCT \"phys\" FROM " + Tbl("relations") + " WHERE \"phys\" IS NOT NULL" + relation_scope);
+	ResultRows phys_rows(*rows);
+	// spec 224 A: a physical schema that more than LISTING_OBJECT_KEYS_MAX relations of the scope read is read as a
+	// schema (one Scan) - one lookup a relation costs about three times a scanned entry; fewer are read by object (a
+	// virtual schema of 300 over a physical schema of 200,000 reads 300)
+	vector<string> schema_order;
+	std::unordered_map<string, vector<vector<string>>> by_schema;
+	for (idx_t i = 0; i < phys_rows.Count(); i++) {
+		NamePath path;
+		string error;
+		if (!NamePath::TryFromKey(phys_rows.GetValue(0, i).ToString(), path, error) || path.Parts().size() < 2) {
+			continue;
+		}
+		auto parts = path.Parts();
+		if (parts.size() == 2) {
+			parts.insert(parts.begin() + 1, "main"); // <db>.<table>: the database's main
+		}
+		if (!narrowed) {
+			add_key({parts[0], parts[1]}, false);
+			continue;
+		}
+		auto schema_key = StringUtil::Lower(NamePath({parts[0], parts[1]}).ToKey());
+		auto &group = by_schema[schema_key];
+		if (group.empty()) {
+			schema_order.push_back(schema_key);
+		}
+		group.push_back(std::move(parts));
+	}
+	for (auto &schema_key : schema_order) {
+		auto &group = by_schema[schema_key];
+		if (group.size() > LISTING_OBJECT_KEYS_MAX) {
+			add_key({group[0][0], group[0][1]}, false);
+			continue;
+		}
+		for (auto &parts : group) {
+			add_key(parts, false);
+		}
+	}
+	// a schema alias: its physical schema - or, when the query names tables, those tables of it
+	auto aliases_rows = Query("SELECT DISTINCT \"phys_path\" FROM " + Tbl("schemas") +
+	                          " WHERE \"phys_path\" IS NOT NULL AND \"phys_path\" <> ''" + alias_scope);
+	ResultRows alias_rows(*aliases_rows);
+	for (idx_t i = 0; i < alias_rows.Count(); i++) {
+		NamePath path;
+		string error;
+		if (!NamePath::TryFromKey(alias_rows.GetValue(0, i).ToString(), path, error) || path.Parts().size() != 2) {
+			continue;
+		}
+		if (scope.tables.empty()) {
+			add_key(path.Parts(), true);
+			continue;
+		}
+		for (auto &table : scope.tables) {
+			add_key({path.Parts()[0], path.Parts()[1], table}, true);
+		}
+	}
+	auto declared_rows =
+	    Query("SELECT DISTINCT r.\"phys\" FROM " + Tbl("relations") + " r JOIN " + Tbl("relation_columns") +
+	          " dc ON dc.\"vcat\" = r.\"vcat\" AND dc.\"vname\" = r.\"vname\" WHERE r.\"form\" IN ('alias',"
+	          " 'subquery') AND r.\"phys\" IS NOT NULL" +
+	          relation_scope_of("r."));
+	ResultRows declared_phys_rows(*declared_rows);
+	for (idx_t i = 0; i < declared_phys_rows.Count(); i++) {
+		keys->declared.push_back(declared_phys_rows.GetValue(0, i).ToString());
+	}
+	shared_ptr<const ListingKeys> answer = keys;
+	Keep<ListingKeys>("acl_listing_keys", cache_key, epoch, answer, keys->Bytes());
+	return answer;
+}
+
 string CatalogBackend::MetadataListingSql(const Principal &principal, const string &surface,
                                           const string &platform_objects, const string &platform_columns,
                                           const ListingScope &asked) {
@@ -181,125 +334,38 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// spec 119: the physical facts are read per source - the schemas the policy's objects and aliases name,
 	// each read directly (acl_physical_tables / _columns) - never duckdb's information_schema, which walks
 	// every attached database; the broken-list mark only over the relations that declare a list
-	vector<string> source_keys, declared_phys, alias_keys;
-	{
-		// spec 119 §2: what the query asks about narrows which physical sources are read - the keys of the
-		// shown names (a catalog / a table is one part; a schema as shown, a key when it is a path)
-		auto in_list = [&](const vector<string> &values, const string &expr, bool schema) {
-			vector<string> keys;
-			for (auto &value : values) {
-				keys.push_back(
-				    Lit(StringUtil::Lower(schema ? NamePath::FromDisplay(value) : NamePath::QuotePart(value))));
-			}
-			return " AND " + KeyFoldSql(expr) + " IN (" + StringUtil::Join(keys, ", ") + ")";
-		};
-		// the relations' scope over their columns as `qualifier` names them (spec 196: built for each query, never
-		// rewritten after - a literal may hold a column's name)
-		auto relation_scope_of = [&](const string &qualifier) {
-			string out;
-			auto vcat = qualifier + "\"vcat\"";
-			auto vname = qualifier + "\"vname\"";
-			if (!scope.catalogs.empty()) {
-				out += in_list(scope.catalogs, vcat, false);
-			}
-			if (!scope.schemas.empty()) {
-				out += in_list(scope.schemas, "coalesce(nullif(" + KeyParentSql(vname) + ", ''), 'main')", true);
-			}
-			if (!scope.tables.empty()) {
-				out += in_list(scope.tables, KeyLeafSql(vname), false);
-			}
-			return out;
-		};
-		auto relation_scope = relation_scope_of("");
-		string alias_scope;
-		if (!scope.catalogs.empty()) {
-			alias_scope += in_list(scope.catalogs, "\"vcat\"", false);
-		}
-		if (!scope.schemas.empty()) {
-			alias_scope += in_list(scope.schemas, "\"path\"", true);
-		}
-		bool narrowed = !scope.Empty();
-		std::set<string> seen;
-		std::set<string> alias_seen;
-		auto add_key = [&](const vector<string> &parts, bool alias) {
-			auto key = NamePath(parts).ToKey();
-			if (seen.insert(StringUtil::Lower(key)).second) {
-				source_keys.push_back(Lit(key));
-			}
-			if (alias && alias_seen.insert(StringUtil::Lower(key)).second) {
-				alias_keys.push_back(Lit(key));
-			}
-		};
-		// a relation: its physical object when the query narrows (a handful of rows), else its schema
-		auto rows =
-		    Query("SELECT DISTINCT \"phys\" FROM " + Tbl("relations") + " WHERE \"phys\" IS NOT NULL" + relation_scope);
-		ResultRows phys_rows(*rows);
-		for (idx_t i = 0; i < phys_rows.Count(); i++) {
-			NamePath path;
-			string error;
-			if (!NamePath::TryFromKey(phys_rows.GetValue(0, i).ToString(), path, error) || path.Parts().size() < 2) {
-				continue;
-			}
-			auto parts = path.Parts();
-			if (parts.size() == 2) {
-				parts.insert(parts.begin() + 1, "main"); // <db>.<table>: the database's main
-			}
-			add_key(narrowed ? parts : vector<string> {parts[0], parts[1]}, false);
-		}
-		// a schema alias: its physical schema - or, when the query names tables, those tables of it
-		auto aliases_rows = Query("SELECT DISTINCT \"phys_path\" FROM " + Tbl("schemas") +
-		                          " WHERE \"phys_path\" IS NOT NULL AND \"phys_path\" <> ''" + alias_scope);
-		ResultRows alias_rows(*aliases_rows);
-		for (idx_t i = 0; i < alias_rows.Count(); i++) {
-			NamePath path;
-			string error;
-			if (!NamePath::TryFromKey(alias_rows.GetValue(0, i).ToString(), path, error) || path.Parts().size() != 2) {
-				continue;
-			}
-			if (scope.tables.empty()) {
-				add_key(path.Parts(), true);
-				continue;
-			}
-			for (auto &table : scope.tables) {
-				add_key({path.Parts()[0], path.Parts()[1], table}, true);
-			}
-		}
-		auto declared_rows =
-		    Query("SELECT DISTINCT r.\"phys\" FROM " + Tbl("relations") + " r JOIN " + Tbl("relation_columns") +
-		          " dc ON dc.\"vcat\" = r.\"vcat\" AND dc.\"vname\" = r.\"vname\" WHERE r.\"form\" IN ('alias',"
-		          " 'subquery') AND r.\"phys\" IS NOT NULL" +
-		          relation_scope_of("r."));
-		ResultRows declared_phys_rows(*declared_rows);
-		for (idx_t i = 0; i < declared_phys_rows.Count(); i++) {
-			declared_phys.push_back(Lit(declared_phys_rows.GetValue(0, i).ToString()));
-		}
-	}
-	auto keys_list = [](const vector<string> &keys) {
-		return "[" + StringUtil::Join(keys, ", ") + "]::VARCHAR[]";
+	// spec 224 A: the keys are the backend's (kept per version and scope); the SQL names the scope and each reader
+	// asks for its part - 200,000 keys as literals cost seconds and gigabytes to parse
+	auto keys = ListingSourceKeys(scope);
+	auto scope_args = lit_list(scope.catalogs) + ", " + lit_list(scope.schemas) + ", " + lit_list(scope.tables);
+	auto reader = [&](const char *part) {
+		return scope_args + ", '" + part + "'";
 	};
+	// spec 143: the alias schemas' tags are read by key (acl_physical_schemas) - one a live alias, never a table's
+	string alias_list = lit_list(keys->aliases);
 	string physcols =
-	    declared_phys.empty()
+	    keys->declared.empty()
 	        ? string("physcols AS (SELECT NULL::VARCHAR AS table_catalog, NULL::VARCHAR AS table_schema, NULL::VARCHAR"
 	                 " AS table_name, NULL::VARCHAR[] AS cols WHERE false)")
 	        : "physcols AS (SELECT database_name AS table_catalog, schema_name AS table_schema, table_name, list(" +
-	              KeyFoldSql("column_name") + ") AS cols FROM acl_physical_columns(" + keys_list(declared_phys) +
+	              KeyFoldSql("column_name") + ") AS cols FROM acl_physical_columns(" + reader("declared") +
 	              ") GROUP BY 1, 2, 3)";
 	// duckdb's own information_schema.tables / .columns views, over the per-source reader
-	auto sources = keys_list(source_keys);
+	auto sources = reader("sources");
 	// spec 136: the source schemas the readers could not read in this statement - each read once, whichever
 	// reader came first (their per-statement cache) - and the exception's class, never its text. Only the
 	// surfaces that show the mark ask: the tables surfaces over every source they read, duckdb_schemas over the
 	// alias schemas it marks; any other (databases, schemata, columns, keys) reads no source it did not before
 	bool tables_mark =
 	    surface == "tables" || surface == "show_tables" || surface == "duckdb_tables" || surface == "duckdb_views";
-	auto unread_keys = tables_mark ? source_keys : (surface == "duckdb_schemas" ? alias_keys : vector<string>());
-	string unread = unread_keys.empty()
-	                    ? string("unread AS (SELECT NULL::VARCHAR AS db, NULL::VARCHAR AS fdb, NULL::VARCHAR AS fsch,"
-	                             " NULL::VARCHAR AS cls WHERE false)")
-	                    : "unread AS (SELECT min(database_name) AS db, " + KeyFoldSql("database_name") + " AS fdb, " +
-	                          KeyFoldSql("schema_name") +
-	                          " AS fsch, min(error_class) AS cls FROM acl_physical_unread(" + keys_list(unread_keys) +
-	                          ") GROUP BY 2, 3)";
+	const char *unread_part = tables_mark ? "sources" : surface == "duckdb_schemas" ? "aliases" : nullptr;
+	bool unread_none = !unread_part || (tables_mark ? keys->sources.empty() : keys->aliases.empty());
+	string unread =
+	    unread_none ? string("unread AS (SELECT NULL::VARCHAR AS db, NULL::VARCHAR AS fdb, NULL::VARCHAR AS fsch,"
+	                         " NULL::VARCHAR AS cls WHERE false)")
+	                : "unread AS (SELECT min(database_name) AS db, " + KeyFoldSql("database_name") + " AS fdb, " +
+	                      KeyFoldSql("schema_name") + " AS fsch, min(error_class) AS cls FROM acl_physical_unread(" +
+	                      reader(unread_part) + ") GROUP BY 2, 3)";
 	// inlined where they are joined, as duckdb's own views are - a CTE referenced from correlated
 	// subqueries is materialized, and decorrelating over it blew the planner up (measured: minutes)
 	string itables =
@@ -652,13 +718,13 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		                 schema_comment + ", '') END";
 		// spec 143: a live alias schema carries its physical schema's tags (its comment stays the virtual one)
 		string alias_tags =
-		    alias_keys.empty()
+		    keys->aliases.empty()
 		        ? string("(SELECT NULL::VARCHAR AS tvcat, NULL::VARCHAR AS tpath, ") + empty_map +
 		              " AS tags WHERE false)"
 		        : "(SELECT a.vcat AS tvcat, a.path AS tpath, ps.tags FROM aliases a JOIN acl_physical_schemas(" +
-		              keys_list(alias_keys) + ") ps ON " + KeyFoldSql("ps.database_name") + " = " +
-		              KeyFoldSql("a.parts[1]") + " AND " + KeyFoldSql("ps.schema_name") + " = " +
-		              KeyFoldSql("a.parts[2]") + " WHERE len(a.parts) = 2)";
+		              alias_list + ") ps ON " + KeyFoldSql("ps.database_name") + " = " + KeyFoldSql("a.parts[1]") +
+		              " AND " + KeyFoldSql("ps.schema_name") + " = " + KeyFoldSql("a.parts[2]") +
+		              " WHERE len(a.parts) = 2)";
 		return prelude +
 		       named("SELECT " + schema_oid("vcat", "path") + " AS oid, vcat AS database_name, " +
 		                 database_oid("vcat") + " AS database_oid, " + KeyUnquoteSql(KeyLeafSql("path")) +
@@ -1284,7 +1350,7 @@ IntrospectionRows PolicyStore::Introspect(const string &listing) {
 bool PolicyStore::MetadataListing(const Principal &principal, const string &surface, string &sql,
                                   const ListingScope &scope) {
 	if (surface == "duckdb_functions") {
-		sql = PrincipalFunctionsSql(principal); // spec 098: every mode answers the engine's half
+		sql = PrincipalFunctionsSql(principal, scope); // spec 098: every mode answers the engine's half
 		return true;
 	}
 	if (surface == "duckdb_types") {

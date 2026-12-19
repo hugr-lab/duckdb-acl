@@ -923,7 +923,8 @@ struct PolicyStore {
 	//! functions of its catalogs, in duckdb's shape. Works in every mode; the catalog adds (b).
 	//! spec 115: a function by name, then `<vcat>.main.<f>` as the catalog's root (as ResolveTable does)
 	bool ResolveFunctionNamed(const Principal &principal, const string &vname, bool table_kind, TablePolicy &out);
-	string PrincipalFunctionsSql(const Principal &principal);
+	//! spec 224 A2: `scope` (a WHERE's constant database / schema / name) narrows both halves
+	string PrincipalFunctionsSql(const Principal &principal, const ListingScope &scope = ListingScope());
 	//! spec 115: `acl_function_columns()` under a principal - parameters and result columns of the
 	//! functions it can call (constants, never a parameter)
 	string PrincipalFunctionColumnsSql(const Principal &principal);

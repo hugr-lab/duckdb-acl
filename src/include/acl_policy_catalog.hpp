@@ -1014,6 +1014,15 @@ struct CatalogBackend {
 	string MetadataListingSql(const Principal &principal, const string &surface,
 	                          const string &platform_objects = string(), const string &platform_columns = string(),
 	                          const ListingScope &scope = ListingScope());
+	//! spec 224 A: the physical keys a listing of `scope` reads (spec 119 §2) - the sources (a relation's object when
+	//! the scope narrows, else its schema; a live alias's schema, or the tables the scope names), the alias schemas,
+	//! the relations that declare a column list. Kept per version and scope in the object cache: the listing's SQL
+	//! names the scope and the readers (`acl_physical_*`) ask here, so no key is ever a literal of the SQL text
+	struct ListingKeys {
+		vector<string> sources, aliases, declared;
+		idx_t Bytes() const;
+	};
+	shared_ptr<const ListingKeys> ListingSourceKeys(const ListingScope &scope);
 
 	//! Targeted gate lookup: only the rows for this name and these roles leave the database ('' as
 	//! role means a global row - NULL cannot be part of the primary key). Role-specific rows beat

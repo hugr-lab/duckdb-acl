@@ -14,6 +14,7 @@ paths:
   - "test/sql/**/acl_physical_tags_ducklake.test"
   - "test/sql/**/acl_introspection.test"
   - "test/cpp/test_acl_physical_tags.cpp"
+  - "test/cpp/test_acl_listing_keys.cpp"
   - "test/bench/metadata_scale.py"
   - "test/bench/catalog_scale.py"
 ---
@@ -111,3 +112,15 @@ SCHEMAS` / `SHOW TABLES` take `MainCatalog` (two MAIN catalogs: none current, no
 `catalog_lists` / `alias_object_lists` from the same chunks. The renumbering window is the columns surfaces' only;
 duckdb_tables / _views count and describe columns by one aggregation (`tcols`). Test `acl_listing_one_rule.test`; bench
 `door_catalog.py` (numbers in the spec).
+
+**Spec 224 — a listing costs its page** (A and A2 built; B, a lazy producer the LIMIT stops, to come): no physical key
+is a literal of a listing's SQL - `CatalogBackend::ListingSourceKeys(scope)` computes spec 119's keys (an object's when
+the scope narrows, else its schema; an alias's schema or the scope's tables; the declared lists) and keeps them per
+version, objects' generation (a targeted object / catalog write, spec 220) and scope (`acl_listing_keys`); the SQL calls `acl_physical_tables / _columns / _unread(catalogs, schemas,
+tables, 'sources' | 'aliases' | 'declared')` (an overload beside the keys form; `acl_physical_schemas` keeps its literal
+list, one key an alias) - 200,000 literals were 2.4 s and 2.5 GiB a catalog-scoped listing; a physical schema more than
+`LISTING_OBJECT_KEYS_MAX` (50,000) relations of the scope read is read as a schema (a lookup costs ~3 scanned entries). `duckdb_functions()` takes
+a scope (`ScopeOf`: `database_name` / `schema_name` / `function_name`): the admitted builtins' keys outside it are left
+out (`InScope`, acl_principal_functions.cpp), the virtual rows built only inside it
+(`acl_principal_function_rows(…, catalogs, schemas, names)`); the callable set is still built whole per role set
+(`acl_callable`). Tests `test_acl_listing_keys.cpp`, `acl_listing_functions_scope.test`; bench `test/bench/limit_scale*.py`.

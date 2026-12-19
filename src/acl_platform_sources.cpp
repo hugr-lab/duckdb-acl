@@ -350,7 +350,37 @@ unique_ptr<FunctionData> PhysicalBindFn(ClientContext &, TableFunctionBindInput 
 	bind->columns = info.kind == PhysicalKind::COLUMNS;
 	bind->unread = info.kind == PhysicalKind::UNREAD;
 	bind->schemas = info.kind == PhysicalKind::SCHEMAS;
-	if (!input.inputs.empty() && !input.inputs[0].IsNull()) {
+	if (input.inputs.size() == 4) {
+		// spec 224 A: a listing's reader names the scope and its part - the keys are the backend's, kept per version
+		// and scope, never literals of the listing's SQL
+		ListingScope scope;
+		auto list = [&](idx_t at, vector<string> &out) {
+			if (!input.inputs[at].IsNull()) {
+				for (auto &value : ListValue::GetChildren(input.inputs[at])) {
+					if (!value.IsNull()) {
+						out.push_back(value.ToString());
+					}
+				}
+			}
+		};
+		list(0, scope.catalogs);
+		list(1, scope.schemas);
+		list(2, scope.tables);
+		auto part = input.inputs[3].IsNull() ? string() : input.inputs[3].ToString();
+		if (!info.store->catalog) {
+			throw BinderException("acl: a listing's reader needs the policy catalog");
+		}
+		auto keys = info.store->catalog->ListingSourceKeys(scope);
+		if (part == "sources") {
+			bind->keys = keys->sources;
+		} else if (part == "aliases") {
+			bind->keys = keys->aliases;
+		} else if (part == "declared") {
+			bind->keys = keys->declared;
+		} else {
+			throw BinderException("acl: a listing's reader part is sources, aliases or declared");
+		}
+	} else if (!input.inputs.empty() && !input.inputs[0].IsNull()) {
 		for (auto &value : ListValue::GetChildren(input.inputs[0])) {
 			if (!value.IsNull()) {
 				bind->keys.push_back(value.ToString());
@@ -994,10 +1024,19 @@ void RegisterAclPlatformSources(ExtensionLoader &loader, const shared_ptr<Policy
 		            : kind == PhysicalKind::UNREAD  ? "acl_physical_unread"
 		            : kind == PhysicalKind::SCHEMAS ? "acl_physical_schemas"
 		                                            : "acl_physical_tables";
-		TableFunction physical(Identifier(name), {LogicalType::LIST(LogicalType::VARCHAR)}, SourcesScan, PhysicalBindFn,
-		                       PhysicalInit);
+		TableFunctionSet set((Identifier(name)));
+		auto list = LogicalType::LIST(LogicalType::VARCHAR);
+		TableFunction physical(Identifier(name), {list}, SourcesScan, PhysicalBindFn, PhysicalInit);
 		physical.function_info = make_shared_ptr<PhysicalInfo>(store, kind);
-		loader.RegisterFunction(physical);
+		set.AddFunction(physical);
+		if (kind != PhysicalKind::SCHEMAS) {
+			// spec 224 A: (catalogs, schemas, tables, part) - a listing's scope, its keys the backend's
+			TableFunction scoped(Identifier(name), {list, list, list, LogicalType::VARCHAR}, SourcesScan,
+			                     PhysicalBindFn, PhysicalInit);
+			scoped.function_info = make_shared_ptr<PhysicalInfo>(store, kind);
+			set.AddFunction(scoped);
+		}
+		loader.RegisterFunction(set);
 	}
 	{
 		auto list = LogicalType::LIST(LogicalType::VARCHAR);

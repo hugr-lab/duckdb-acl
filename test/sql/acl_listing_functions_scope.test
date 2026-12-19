@@ -1,0 +1,88 @@
+# name: test/sql/acl_listing_functions_scope.test
+# description: spec 224 A2 - duckdb_functions() takes a scope: its database, schema and name in the WHERE narrow both
+#   halves (the builtins the gate admits, the virtual functions a call reaches) before a row is built, so a schema's
+#   functions cost the schema's - and fit under acl_metadata_max_rows, which counts what the listing computes.
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.t(c0 INTEGER, c1 VARCHAR);
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+loop i 0 40
+
+statement ok
+ACL ADMIN ADD TABLE FUNCTION c.s1.f{i} MACRO 'SELECT * FROM phys.main.t WHERE c0 >= acl_arg(1)';
+
+statement ok
+ACL ADMIN ADD TABLE FUNCTION c.s2.g{i} MACRO 'SELECT * FROM phys.main.t WHERE c0 >= acl_arg(1)';
+
+endloop
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN;
+
+statement ok
+SET GLOBAL acl_metadata_max_rows = 50;
+
+# a schema's functions: 40 rows - the builtins and the other schema never computed (refused before: the guard counted
+# every builtin the gate admits and all 80 virtual functions)
+query I
+ACL ROLE "analyst" SELECT count(*) FROM duckdb_functions() WHERE database_name = 'c' AND schema_name = 's1';
+----
+40
+
+query TTT
+ACL ROLE "analyst" SELECT database_name, schema_name, function_name FROM duckdb_functions() WHERE database_name = 'c' AND schema_name = 's2' AND function_name = 'g7';
+----
+c	s2	g7
+
+# the catalog's 80 are still more than 50: refused, never cut
+statement error
+ACL ROLE "analyst" SELECT count(*) FROM duckdb_functions() WHERE database_name = 'c';
+----
+<REGEX>:.*acl: more than 50 rows of duckdb_functions - narrow by catalog, schema or name.*
+
+# a builtin by its name: the engine's half narrowed to it
+query I
+ACL ROLE "analyst" SELECT count(*) > 0 FROM duckdb_functions() WHERE database_name = 'system' AND function_name = 'lower';
+----
+true
+
+# no scope: the whole listing, refused over the bound as before
+statement error
+ACL ROLE "analyst" SELECT count(*) FROM duckdb_functions();
+----
+<REGEX>:.*acl: more than 50 rows of duckdb_functions.*
+
+statement ok
+SET GLOBAL acl_metadata_max_rows = 0;
+
+# the same rows with and without the scope
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT function_name FROM duckdb_functions() WHERE database_name = 'c' AND schema_name = 's1' EXCEPT SELECT function_name FROM (SELECT * FROM duckdb_functions() WHERE database_name || '' = 'c' AND schema_name || '' = 's1'));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM duckdb_functions() WHERE database_name || '' = 'c' AND schema_name || '' = 's1');
+----
+40
