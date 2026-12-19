@@ -118,7 +118,8 @@ is a literal of a listing's SQL - `CatalogBackend::ListingSourceKeys(scope)` com
 the scope narrows, else its schema; an alias's schema or the scope's tables; the declared lists) and keeps them per
 version and scope (`acl_listing_keys`); the SQL calls `acl_physical_tables / _columns / _unread(catalogs, schemas,
 tables, 'sources' | 'aliases' | 'declared')` (an overload beside the keys form; `acl_physical_schemas` keeps its literal
-list, one key an alias) - 200,000 literals were 2.4 s and 2.5 GiB a catalog-scoped listing. `duckdb_functions()` takes
+list, one key an alias) - 200,000 literals were 2.4 s and 2.5 GiB a catalog-scoped listing; a physical schema more than
+`LISTING_OBJECT_KEYS_MAX` (50,000) relations of the scope read is read as a schema (a lookup costs ~3 scanned entries). `duckdb_functions()` takes
 a scope (`ScopeOf`: `database_name` / `schema_name` / `function_name`): the admitted builtins' keys outside it are left
 out (`InScope`, acl_principal_functions.cpp), the virtual rows built only inside it
 (`acl_principal_function_rows(…, catalogs, schemas, names)`); the callable set is still built whole per role set

@@ -97,6 +97,9 @@ vector<CatalogBackend::VisibleFunction> CatalogBackend::VisibleFunctions(const P
 	return out;
 }
 
+//! spec 224 A: past this many relations of one physical schema in a scope, the schema is read whole
+static constexpr idx_t LISTING_OBJECT_KEYS_MAX = 50000;
+
 idx_t CatalogBackend::ListingKeys::Bytes() const {
 	idx_t bytes = sizeof(ListingKeys);
 	for (auto list : {&sources, &aliases, &declared}) {
@@ -176,6 +179,11 @@ shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(
 	auto rows =
 	    Query("SELECT DISTINCT \"phys\" FROM " + Tbl("relations") + " WHERE \"phys\" IS NOT NULL" + relation_scope);
 	ResultRows phys_rows(*rows);
+	// spec 224 A: a physical schema that more than LISTING_OBJECT_KEYS_MAX relations of the scope read is read as a
+	// schema (one Scan) - one lookup a relation costs about three times a scanned entry; fewer are read by object (a
+	// virtual schema of 300 over a physical schema of 200,000 reads 300)
+	vector<string> schema_order;
+	std::unordered_map<string, vector<vector<string>>> by_schema;
 	for (idx_t i = 0; i < phys_rows.Count(); i++) {
 		NamePath path;
 		string error;
@@ -186,7 +194,26 @@ shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(
 		if (parts.size() == 2) {
 			parts.insert(parts.begin() + 1, "main"); // <db>.<table>: the database's main
 		}
-		add_key(narrowed ? parts : vector<string> {parts[0], parts[1]}, false);
+		if (!narrowed) {
+			add_key({parts[0], parts[1]}, false);
+			continue;
+		}
+		auto schema_key = StringUtil::Lower(NamePath({parts[0], parts[1]}).ToKey());
+		auto &group = by_schema[schema_key];
+		if (group.empty()) {
+			schema_order.push_back(schema_key);
+		}
+		group.push_back(std::move(parts));
+	}
+	for (auto &schema_key : schema_order) {
+		auto &group = by_schema[schema_key];
+		if (group.size() > LISTING_OBJECT_KEYS_MAX) {
+			add_key({group[0][0], group[0][1]}, false);
+			continue;
+		}
+		for (auto &parts : group) {
+			add_key(parts, false);
+		}
 	}
 	// a schema alias: its physical schema - or, when the query names tables, those tables of it
 	auto aliases_rows = Query("SELECT DISTINCT \"phys_path\" FROM " + Tbl("schemas") +
