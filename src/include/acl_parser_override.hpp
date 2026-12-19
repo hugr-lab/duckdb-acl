@@ -10,7 +10,7 @@
 #include "acl_policy.hpp"
 
 namespace duckdb {
-class DBConfig;
+struct DBConfig;
 class ExtensionLoader;
 class SQLStatement;
 struct ParserOptions;

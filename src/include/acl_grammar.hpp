@@ -14,7 +14,7 @@
 #include "duckdb/parser/parser_options.hpp"
 
 namespace duckdb {
-class CompiledGrammar;
+struct CompiledGrammar;
 class GrammarExtension;
 class GrammarChange;
 

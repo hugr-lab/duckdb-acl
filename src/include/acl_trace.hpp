@@ -26,7 +26,7 @@ namespace duckdb {
 class ExtensionLoader;
 namespace acl {
 
-class PolicyStore;
+struct PolicyStore;
 
 //! The node's defaults and limits (the GLOBAL settings' own defaults)
 constexpr int64_t TRACE_DEFAULT_MINUTES = 15;
