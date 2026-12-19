@@ -461,6 +461,11 @@ struct CatalogBackend {
 	//! spec 220: anything in a catalog (folded) - a schema, a catalog-wide refresh, the catalog's own row: every name
 	//! of it. Under `lock`; a full flush clears it
 	std::unordered_map<string, uint64_t> catalog_generations;
+	//! spec 224 B: an object's change counted by its catalog (folded) and its schema (the folded key of its name's
+	//! parent, `main` for a flat name) - the order of that schema's names (`acl_name_order`); and by its catalog alone
+	//! - which schemas the catalog holds (`acl_schema_order`). Under `lock`; a full flush clears them
+	std::unordered_map<string, uint64_t> schema_generations;
+	std::unordered_map<string, uint64_t> catalog_object_generations;
 	//! spec 220: the virtual functions and the function model (categories, members, grants to every role) - every
 	//! function's resolution and callable set. Under `lock`; a full flush resets it
 	uint64_t functions_generation = 0;
@@ -730,6 +735,10 @@ struct CatalogBackend {
 	//! is then computed, never kept)
 	bool ReadingCatalogs(const Principal &principal, const string &sig, const string &vname, vector<string> &out);
 	uint64_t ObjectsGeneration();
+	//! spec 224 B: a schema's generation in a catalog (both folded keys) - the catalog's and the schema's own, summed
+	//! (each only grows within an epoch); and the catalog's objects' (its own and every object change in it)
+	uint64_t SchemaGeneration(const string &catalog_fold, const string &schema_fold);
+	uint64_t CatalogObjectsGeneration(const string &catalog_fold);
 	//! spec 220: see functions_generation - in `acl_functions`, `acl_callable` and `acl_function_chunk` keys
 	uint64_t FunctionsGeneration();
 	//! spec 220: a role's generation - counted up when the log proves a version changed that role's grants (and the
@@ -939,6 +948,20 @@ struct CatalogBackend {
 	shared_ptr<const vector<vector<Value>>> BuildListingObjectRows(const vector<string> &roles,
 	                                                               const ListingScope &listing, ChunkScope &scope,
 	                                                               const string &key, bool functions);
+	//! spec 224 B: the names of a level statement's page (ListingPage) - the relations of the catalog (and schema) in
+	//! the order the tables listing shows them, from the page's start, each judged as ListingObjectRows judges it and
+	//! dropped as the listing drops it, until `count` are listed (`names`: the tables as shown; a name the listing may
+	//! drop is taken but not counted). False when the page cannot be walked (a live alias in the scope, more names than
+	//! a page holds): the listing is built whole. Nothing is kept per role set: the role chunks judge, the names' order
+	//! is kept per schema (`acl_name_order`, `acl_schema_order`)
+	bool ListingPageNames(const vector<string> &roles, const ListingPage &page, vector<string> &names);
+	//! ListingPageNames over `scope`'s chunks (its `consistent` says whether they were one version's)
+	bool WalkListingPage(const vector<string> &roles, const ListingPage &page, ChunkScope &scope, PhysicalProbe &probe,
+	                     vector<string> &names);
+	//! spec 224 B: one schema's relations of a catalog in the listing's order, and the schemas a catalog holds - kept
+	//! per epoch and the catalog's / schema's generations (both folded keys)
+	shared_ptr<const NameOrder> NameOrderOf(const string &catalog_fold, const string &schema_fold, ChunkScope &scope);
+	shared_ptr<const SchemaOrder> SchemaOrderOf(const string &catalog_fold, ChunkScope &scope);
 	//! spec 205 step 4: the live schema aliases a listing shows and the chains of the tables under them
 	//! (`acl_principal_aliases`) - rows (kind 'alias' | 'object', vcat, path, phys_path, fvname - an object's folded
 	//! name, role, cat_columns, obj_columns, shown, reads, inserts): an alias row per (alias, role row), an

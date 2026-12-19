@@ -14,13 +14,108 @@
 #include "acl_policy_catalog.hpp"
 #include "acl_rewriter.hpp"
 #include "acl_name_path.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/printer.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
 
 #include <cstdlib>
 #include <unordered_set>
 
 namespace duckdb {
 namespace acl {
+
+//! spec 224 B: whether the tables listing lists a relation by its physical row - what its reader (acl_physical_tables,
+//! a key of three parts: the database, the schema and the object looked up) answers, joined on the parts exactly as the
+//! catalog spells them; a source that could not be read lists the object too (marked), a database not attached as well
+//! (an unread source to the reader), a hidden one not. Looked up in duckdb's catalog on a connection of its own, one
+//! transaction a batch, as the reader does in its statement - a database whose read failed before it answered anything
+//! is not tried again, a schema that failed neither. Kept for one walk (its attempts)
+class PhysicalProbe {
+public:
+	explicit PhysicalProbe(shared_ptr<DatabaseInstance> db_p) : db(std::move(db_p)) {
+	}
+	//! the parts of each (three each) not probed yet, probed
+	void Probe(const vector<std::reference_wrapper<const vector<string>>> &batch) {
+		vector<std::reference_wrapper<const vector<string>>> asked;
+		for (auto &parts : batch) {
+			if (!listed.count(NamePath(parts.get()).ToKey())) {
+				asked.push_back(parts);
+			}
+		}
+		if (asked.empty() || !db) {
+			return; // no instance: nothing is known - every one stays unconfirmed (taken, never counted)
+		}
+		if (!connection) {
+			connection = make_uniq<Connection>(*db);
+		}
+		auto &context = *connection->context;
+		try {
+			context.RunFunctionInTransaction([&]() {
+				auto &manager = DatabaseManager::Get(context);
+				for (auto &parts_ref : asked) {
+					auto &parts = parts_ref.get();
+					auto key = NamePath(parts).ToKey();
+					if (listed.count(key)) {
+						continue; // asked twice in the batch
+					}
+					auto db_key = StringUtil::Lower(parts[0]);
+					auto group = StringUtil::Lower(NamePath({parts[0], parts[1]}).ToKey());
+					if (failed_database.count(db_key) || failed_schema.count(group)) {
+						listed[key] = true; // the reader skips it as failed: listed, marked
+						continue;
+					}
+					auto fail = [&]() {
+						failed_schema.insert(group);
+						if (!answered.count(db_key)) {
+							failed_database.insert(db_key);
+						}
+						listed[key] = true;
+					};
+					try {
+						auto attached = manager.GetDatabase(context, Identifier(parts[0]));
+						if (!attached) {
+							fail(); // not attached: an unread source to the reader
+							continue;
+						}
+						if (attached->GetVisibility() == AttachVisibility::HIDDEN) {
+							listed[key] = false;
+							continue;
+						}
+						auto entry =
+						    attached->GetCatalog().GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(parts[1]),
+						                                    Identifier(parts[2]), OnEntryNotFound::RETURN_NULL);
+						answered.insert(db_key);
+						// the listing joins its physical row on the parts as stored: the catalog spells them so
+						listed[key] = entry && attached->GetName().GetIdentifierName() == parts[0] &&
+						              entry->ParentSchema().name.GetIdentifierName() == parts[1] &&
+						              entry->name.GetIdentifierName() == parts[2];
+					} catch (std::exception &) { // NOLINT: a source that cannot answer is listed by the reader, marked
+						fail();
+					}
+				}
+			});
+		} catch (std::exception &) { // NOLINT: the transaction itself failed - what it did not answer stays unconfirmed
+		}
+	}
+	//! probed and listed - unprobed or not listed: false
+	bool Listed(const vector<string> &parts) const {
+		auto found = listed.find(NamePath(parts).ToKey());
+		return found != listed.end() && found->second;
+	}
+
+private:
+	shared_ptr<DatabaseInstance> db;
+	unique_ptr<Connection> connection;
+	std::unordered_map<string, bool> listed; // by the parts' key, exact
+	std::set<string> failed_database;        // lowered
+	std::set<string> failed_schema;          // `<db>.<schema>` lowered
+	std::set<string> answered;               // lowered: a database that answered a lookup
+};
+
 namespace acl_detail {
 
 namespace {
@@ -213,6 +308,101 @@ GrantsByCatalog(const vector<shared_ptr<const RoleChunk>> &chunks) {
 	}
 	return out;
 }
+
+//! spec 205 / 224 B: how a role set sees one name of a listing - the rule BuildListingObjectRows applies to every name
+//! of its scope and the page walk to every name it visits, one code so the two cannot drift. Per role holding the
+//! catalog, each catalog grant x object grant row whose caps chain (RowCaps: the object grant's, else the longest
+//! schema grant's, else the catalog grant's) is not the explicit nothing '{}' (spec 012) is a visible row
+class ListingJudge {
+public:
+	struct Visible {
+		std::reference_wrapper<const Value> cat_columns;
+		std::reference_wrapper<const Value> obj_columns;
+		bool reads;
+	};
+	explicit ListingJudge(const vector<shared_ptr<const RoleChunk>> &chunks_p)
+	    : chunks(chunks_p), grants_of(GrantsByCatalog(chunks_p)), unique_main(UniqueMain(chunks_p)),
+	      no_columns(LogicalType::VARCHAR) {
+	}
+	//! (vcat, vname) judged: `rows` the visible rows, whether one reads / inserts, a function's bare reading (a flat
+	//! name of the one MAIN catalog - VisibleFunctions' `bare`); false when no row shows it
+	bool Judge(const string &vcat, const string &vname) {
+		// a key with no '.' is one part; one with a '.' is parsed (a quoted part may hold one) - only when asked
+		int flat = vname.find('.') == string::npos ? 1 : -1;
+		bare = false;
+		any_reads = false;
+		any_inserts = false;
+		rows.clear();
+		string object_key; // once an object, when a role holds object grants
+		for (idx_t r = 0; r < chunks.size(); r++) {
+			auto held_grants = grants_of[r].find(vcat);
+			if (held_grants == grants_of[r].end()) {
+				continue;
+			}
+			auto &chunk = *chunks[r];
+			// the role's object grant rows on the name (exact), else none
+			objects.clear();
+			if (!chunk.objects_by_name.empty()) {
+				if (object_key.empty()) {
+					object_key = RoleChunk::ObjectKey(vcat, vname);
+				}
+				auto range = chunk.objects_by_name.equal_range(object_key);
+				for (auto it = range.first; it != range.second; ++it) {
+					if (chunk.objects[it->second].vname == vname) {
+						objects.push_back(&chunk.objects[it->second]);
+					}
+				}
+			}
+			if (objects.empty()) {
+				objects.push_back(nullptr);
+			}
+			// the longest schema grant's caps, read only when an object grant leaves it to them
+			bool schema_read = false;
+			Value schema_caps;
+			for (auto &grant_ref : held_grants->second) {
+				auto &grant = grant_ref.get();
+				for (auto &oc : objects) {
+					bool own = oc && !oc->caps.IsNull();
+					if (!own && !schema_read) {
+						schema_caps = SchemaCaps(chunk, vcat, vname);
+						schema_read = true;
+					}
+					// RowCaps: the object grant's caps, else the longest schema grant's, else the catalog grant's
+					auto &judgment = judge.Of(own ? oc->caps : (schema_caps.IsNull() ? grant.caps : schema_caps));
+					if (!judgment.shown) {
+						continue; // the explicit nothing '{}': not shown (spec 012)
+					}
+					any_reads = any_reads || judgment.reads;
+					any_inserts = any_inserts || judgment.inserts;
+					if (!bare && grant.is_main && unique_main) {
+						if (flat < 0) {
+							flat = NamePath::KeySize(vname) <= 1 ? 1 : 0;
+						}
+						bare = flat == 1;
+					}
+					auto &obj_columns = oc && !oc->ocols.IsNull() && oc->ocols.type().id() == LogicalTypeId::STRUCT
+					                        ? StructValue::GetChildren(oc->ocols)[0]
+					                        : no_columns;
+					rows.push_back(Visible {std::cref(grant.columns), std::cref(obj_columns), judgment.reads});
+				}
+			}
+		}
+		return !rows.empty();
+	}
+
+	vector<Visible> rows;
+	bool any_reads = false;
+	bool any_inserts = false;
+	bool bare = false;
+
+private:
+	const vector<shared_ptr<const RoleChunk>> &chunks;
+	vector<std::unordered_map<string, vector<std::reference_wrapper<const RoleChunk::Catalog>>>> grants_of;
+	bool unique_main;
+	Value no_columns;
+	CapsJudge judge;
+	vector<optional_ptr<const RoleChunk::Object>> objects; // a role's object grant rows on one name, reused
+};
 
 struct BuiltRow {
 	int64_t prio;
@@ -1414,22 +1604,11 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::BuildListingObjectRows(c
 		}
 		return true;
 	};
-	CapsJudge judge;
 	auto text_of = [](const Value &value) {
 		return value.IsNull() ? string("\x01") : StringValue::Get(value);
 	};
-	auto grants_of = GrantsByCatalog(chunks);
-	Value no_columns(LogicalType::VARCHAR);
-	struct Visible {
-		std::reference_wrapper<const Value> cat_columns;
-		std::reference_wrapper<const Value> obj_columns;
-		bool reads;
-	};
-	vector<Visible> rows;
-	vector<optional_ptr<const RoleChunk::Object>> objects;      // a role's object grant rows on one name, reused
+	ListingJudge judge(chunks);                                 // spec 224 B: the page walk judges by the same code
 	std::unordered_map<string, Value> vcat_values, kind_values; // one VARCHAR value each, shared by the rows
-	// a function's bare reading: a flat name of the one MAIN catalog (VisibleFunctions' `bare`)
-	bool unique_main = UniqueMain(chunks);
 	auto &listed = functions ? names->functions : names->relations;
 	for (auto &entry : listed) {
 		// a function's index key is its folded name and its kind
@@ -1440,68 +1619,13 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::BuildListingObjectRows(c
 			if (!held.count(vcat) || !in_scope(vcat, vname)) {
 				continue;
 			}
-			// a key with no '.' is one part; one with a '.' is parsed (a quoted part may hold one) - only when asked
-			int flat = vname.find('.') == string::npos ? 1 : -1;
-			bool bare = false;
-			string object_key; // once an object, when a role holds object grants
-			rows.clear();
-			bool any_reads = false, any_inserts = false;
-			for (idx_t r = 0; r < roles.size(); r++) {
-				auto held_grants = grants_of[r].find(vcat);
-				if (held_grants == grants_of[r].end()) {
-					continue;
-				}
-				auto &chunk = *chunks[r];
-				// the role's object grant rows on the name (exact), else none
-				objects.clear();
-				if (!chunk.objects_by_name.empty()) {
-					if (object_key.empty()) {
-						object_key = RoleChunk::ObjectKey(vcat, vname);
-					}
-					auto range = chunk.objects_by_name.equal_range(object_key);
-					for (auto it = range.first; it != range.second; ++it) {
-						if (chunk.objects[it->second].vname == vname) {
-							objects.push_back(&chunk.objects[it->second]);
-						}
-					}
-				}
-				if (objects.empty()) {
-					objects.push_back(nullptr);
-				}
-				// the longest schema grant's caps, read only when an object grant leaves it to them
-				bool schema_read = false;
-				Value schema_caps;
-				for (auto &grant_ref : held_grants->second) {
-					auto &grant = grant_ref.get();
-					for (auto &oc : objects) {
-						bool own = oc && !oc->caps.IsNull();
-						if (!own && !schema_read) {
-							schema_caps = SchemaCaps(chunk, vcat, vname);
-							schema_read = true;
-						}
-						// RowCaps: the object grant's caps, else the longest schema grant's, else the catalog grant's
-						auto &judgment = judge.Of(own ? oc->caps : (schema_caps.IsNull() ? grant.caps : schema_caps));
-						if (!judgment.shown) {
-							continue; // the explicit nothing '{}': not shown (spec 012)
-						}
-						any_reads = any_reads || judgment.reads;
-						any_inserts = any_inserts || judgment.inserts;
-						if (!bare && grant.is_main && unique_main) {
-							if (flat < 0) {
-								flat = NamePath::KeySize(vname) <= 1 ? 1 : 0;
-							}
-							bare = flat == 1;
-						}
-						auto &obj_columns = oc && !oc->ocols.IsNull() && oc->ocols.type().id() == LogicalTypeId::STRUCT
-						                        ? StructValue::GetChildren(oc->ocols)[0]
-						                        : no_columns;
-						rows.push_back(Visible {std::cref(grant.columns), std::cref(obj_columns), judgment.reads});
-					}
-				}
-			}
-			if (rows.empty()) {
+			if (!judge.Judge(vcat, vname)) {
 				continue;
 			}
+			auto &rows = judge.rows;
+			auto any_reads = judge.any_reads;
+			auto any_inserts = judge.any_inserts;
+			auto bare = judge.bare;
 			// spec 145: the rows that read narrow the listing; none does (write-only) - every visible row's lists
 			std::set<std::pair<string, string>> seen; // the distinct pairs (one row - the common case - is distinct)
 			Value vname_value(vname);
@@ -1537,6 +1661,279 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::BuildListingObjectRows(c
 		Keep<vector<vector<Value>>>("acl_listing_objects", key, scope.epoch, built, bytes);
 	}
 	return built;
+}
+
+namespace {
+
+//! spec 224 B: past this many names a page is not walked - its names are literals of the listing's SQL
+constexpr idx_t LISTING_PAGE_MAX = 1000;
+
+//! a schema as the objects CTE of the listing takes it from a stored name: its parent key, `main` for a flat name
+string ListingSchemaSql(const string &vname) {
+	return "CASE WHEN " + KeyNestedSql(vname) + " THEN " + KeyParentSql(vname) + " ELSE 'main' END";
+}
+
+} // namespace
+
+shared_ptr<const NameOrder> CatalogBackend::NameOrderOf(const string &catalog_fold, const string &schema_fold,
+                                                        ChunkScope &scope) {
+	// spec 224 B: kept per epoch and the schema's generation in its catalog (an object change in it, anything in the
+	// catalog); the key taken once, before the read (spec 220)
+	auto cache_key = std::to_string(scope.epoch) + "\x1f" +
+	                 std::to_string(SchemaGeneration(catalog_fold, schema_fold)) + "\x1f" + "order\x1f" +
+	                 std::to_string(catalog_fold.size()) + ":" + catalog_fold + schema_fold;
+	auto load = [&](ChunkScope &at) -> shared_ptr<const NameOrder> {
+		CountLoad("listing_order");
+		// the names as the tables listing shows them - its own SQL fragments (the objects CTE and `named`): the catalog
+		// and the leaf unquoted, the schema displayed; only the relations that listing can show (a view, or one over a
+		// physical object of three parts)
+		auto parts = KeyPartsSql("\"phys\"");
+		vector<PolicyRows> read;
+		auto read_at = ReadSnapshot(
+		    {"SELECT \"vcat\", \"vname\", \"form\", \"phys\", " + parts + ", " + KeyUnquoteSql("\"vcat\"") + ", " +
+		         KeyDisplaySql("s") + ", " + KeyUnquoteSql(KeyLeafSql("\"vname\"")) +
+		         " FROM (SELECT \"vcat\", \"vname\", \"form\", \"phys\", " + ListingSchemaSql("\"vname\"") +
+		         " AS s FROM " + Tbl("relations") + " WHERE " + KeyFoldSql("\"vcat\"") + " = " + Lit(catalog_fold) +
+		         ") WHERE " + KeyFoldSql("s") + " = " + Lit(schema_fold) + " AND (\"form\" = 'view' OR len(" + parts +
+		         ") = 3)",
+		     "SELECT count(*) FROM " + Tbl("schemas") + " WHERE \"phys_path\" IS NOT NULL AND " +
+		         KeyFoldSql("\"vcat\"") + " = " + Lit(catalog_fold) + " AND " + KeyFoldSql("\"path\"") + " = " +
+		         Lit(schema_fold)},
+		    read);
+		auto order = make_shared_ptr<NameOrder>();
+		idx_t bytes = sizeof(NameOrder);
+		for (auto &row : read[0].rows) {
+			NameOrder::Entry entry;
+			entry.vcat = Text(row[0]);
+			entry.vname = Text(row[1]);
+			entry.catalog = Text(row[5]);
+			entry.schema = Text(row[6]);
+			entry.name = Text(row[7]);
+			if (Text(row[2]) == "view") {
+				entry.listed = NameOrder::Entry::Listed::VIEW;
+			} else {
+				// the parts the listing joins its physical row on; a stored phys that is no key is read by no reader -
+				// maybe listed (another key's schema read), never counted
+				if (!row[4].IsNull()) {
+					for (auto &part : ListValue::GetChildren(row[4])) {
+						entry.phys.push_back(Text(part));
+					}
+				}
+				NamePath path;
+				string error;
+				bool key = NamePath::TryFromKey(Text(row[3]), path, error) && path.Parts() == entry.phys;
+				entry.listed = key ? NameOrder::Entry::Listed::PHYSICAL : NameOrder::Entry::Listed::DOUBTFUL;
+			}
+			bytes += sizeof(entry) + entry.catalog.size() + entry.schema.size() + entry.name.size() +
+			         entry.vcat.size() + entry.vname.size();
+			for (auto &part : entry.phys) {
+				bytes += sizeof(string) + part.size();
+			}
+			order->entries.push_back(std::move(entry));
+		}
+		// duckdb's ORDER BY on VARCHAR: bytes (no collation - the walk is taken only without one)
+		std::sort(
+		    order->entries.begin(), order->entries.end(), [](const NameOrder::Entry &a, const NameOrder::Entry &b) {
+			    return std::tie(a.schema, a.name, a.catalog, a.vname) < std::tie(b.schema, b.name, b.catalog, b.vname);
+		    });
+		order->alias =
+		    !read[1].rows.empty() && !read[1].rows[0][0].IsNull() && read[1].rows[0][0].GetValue<int64_t>() > 0;
+		order->bytes = bytes;
+		if (read_at < 0 || read_at != at.version) {
+			at.consistent = false; // a write since the scope's version: neither kept nor used
+		} else if (at.cached) {
+			Keep<NameOrder>("acl_name_order", cache_key, at.epoch, order, bytes);
+		}
+		return order;
+	};
+	if (!scope.cached) {
+		return load(scope);
+	}
+	bool consistent = true;
+	auto order = KeptOnce<NameOrder>("acl_name_order", cache_key, -1, [&]() {
+		ChunkScope own = scope;
+		auto loaded = load(own);
+		consistent = own.consistent;
+		return loaded;
+	});
+	scope.consistent = scope.consistent && consistent;
+	return order;
+}
+
+shared_ptr<const SchemaOrder> CatalogBackend::SchemaOrderOf(const string &catalog_fold, ChunkScope &scope) {
+	// spec 224 B: kept per epoch and the catalog's objects' generation (any object change in it, anything in it)
+	auto cache_key = std::to_string(scope.epoch) + "\x1f" + std::to_string(CatalogObjectsGeneration(catalog_fold)) +
+	                 "\x1f" + "schemas\x1f" + catalog_fold;
+	auto load = [&](ChunkScope &at) -> shared_ptr<const SchemaOrder> {
+		CountLoad("listing_schemas");
+		vector<PolicyRows> read;
+		auto read_at =
+		    ReadSnapshot({"SELECT DISTINCT " + KeyDisplaySql("s") + ", " + KeyFoldSql("s") + " FROM (SELECT " +
+		                      ListingSchemaSql("\"vname\"") + " AS s FROM " + Tbl("relations") + " WHERE " +
+		                      KeyFoldSql("\"vcat\"") + " = " + Lit(catalog_fold) + ")",
+		                  "SELECT count(*) FROM " + Tbl("schemas") + " WHERE \"phys_path\" IS NOT NULL AND " +
+		                      KeyFoldSql("\"vcat\"") + " = " + Lit(catalog_fold)},
+		                 read);
+		auto order = make_shared_ptr<SchemaOrder>();
+		idx_t bytes = sizeof(SchemaOrder);
+		for (auto &row : read[0].rows) {
+			order->schemas.emplace_back(Text(row[0]), Text(row[1]));
+			bytes += 2 * sizeof(string) + order->schemas.back().first.size() + order->schemas.back().second.size();
+		}
+		std::sort(order->schemas.begin(), order->schemas.end());
+		order->alias =
+		    !read[1].rows.empty() && !read[1].rows[0][0].IsNull() && read[1].rows[0][0].GetValue<int64_t>() > 0;
+		order->bytes = bytes;
+		if (read_at < 0 || read_at != at.version) {
+			at.consistent = false;
+		} else if (at.cached) {
+			Keep<SchemaOrder>("acl_schema_order", cache_key, at.epoch, order, bytes);
+		}
+		return order;
+	};
+	if (!scope.cached) {
+		return load(scope);
+	}
+	bool consistent = true;
+	auto order = KeptOnce<SchemaOrder>("acl_schema_order", cache_key, -1, [&]() {
+		ChunkScope own = scope;
+		auto loaded = load(own);
+		consistent = own.consistent;
+		return loaded;
+	});
+	scope.consistent = scope.consistent && consistent;
+	return order;
+}
+
+bool CatalogBackend::ListingPageNames(const vector<string> &principal_roles, const ListingPage &page,
+                                      vector<string> &names) {
+	// spec 213 B: at the version adopted now; chunks read past it are read again in one snapshot
+	auto roles = SortedRoles(principal_roles);
+	PhysicalProbe probe(Db());
+	auto scope = AdoptedScope();
+	auto walked = WalkListingPage(roles, page, scope, probe, names);
+	if (scope.consistent) {
+		return walked;
+	}
+	struct Walk {
+		bool walked = false;
+		vector<string> names;
+	};
+	auto again = ListingInSnapshot<Walk>([&](ChunkScope &snapshot) {
+		Walk walk;
+		walk.walked = WalkListingPage(roles, page, snapshot, probe, walk.names);
+		return walk;
+	});
+	names = std::move(again.names);
+	return again.walked;
+}
+
+bool CatalogBackend::WalkListingPage(const vector<string> &roles, const ListingPage &page, ChunkScope &scope,
+                                     PhysicalProbe &probe, vector<string> &names) {
+	using Listed = NameOrder::Entry::Listed;
+	names.clear();
+	auto catalog_fold = KeyFold(NamePath::QuotePart(page.catalog));
+	// the schemas in the order shown: the one the WHERE names (its key, as the listing reads a shown schema), else the
+	// catalog's - and a live alias among them leaves the page to the whole listing (its tables are a source's)
+	vector<std::pair<string, string>> schemas;
+	if (page.has_schema) {
+		schemas.emplace_back(page.schema, KeyFold(NamePath::FromDisplay(page.schema)));
+	} else {
+		auto order = SchemaOrderOf(catalog_fold, scope);
+		if (!scope.consistent || order->alias) {
+			return false;
+		}
+		schemas = order->schemas;
+	}
+	if (page.count == 0) {
+		return true;
+	}
+	auto chunks = RoleChunks(roles, scope);
+	if (!scope.consistent) {
+		return false;
+	}
+	ListingJudge judge(chunks);
+	// visible names wait here until enough of them could make the count; then the physical ones are probed at once
+	vector<std::reference_wrapper<const NameOrder::Entry>> pending;
+	idx_t pending_counts = 0; // the pending ones that may count (a view, a physical one)
+	idx_t counted = 0;
+	auto settle = [&]() {
+		vector<std::reference_wrapper<const vector<string>>> asked;
+		for (auto &entry : pending) {
+			if (entry.get().listed == Listed::PHYSICAL) {
+				asked.push_back(std::cref(entry.get().phys));
+			}
+		}
+		probe.Probe(asked);
+		bool full = false;
+		for (auto &pending_entry : pending) {
+			auto &entry = pending_entry.get();
+			names.push_back(entry.name);
+			// a name the listing may drop is taken, never counted: the page holds the true first rows either way
+			bool counts =
+			    entry.listed == Listed::VIEW || (entry.listed == Listed::PHYSICAL && probe.Listed(entry.phys));
+			if (counts && ++counted >= page.count) {
+				full = true;
+				break;
+			}
+		}
+		pending.clear();
+		pending_counts = 0;
+		return full;
+	};
+	vector<shared_ptr<const NameOrder>> orders; // the entries `pending` points into
+	auto by_name = [](const NameOrder::Entry &entry, const string &name) {
+		return entry.name < name;
+	};
+	auto name_below = [](const string &name, const NameOrder::Entry &entry) {
+		return name < entry.name;
+	};
+	for (auto &schema : schemas) {
+		auto order = NameOrderOf(catalog_fold, schema.second, scope);
+		if (!scope.consistent || order->alias) {
+			return false;
+		}
+		orders.push_back(order);
+		auto &entries = order->entries;
+		// the shown schema's run (a folded key may hold spellings that show apart), from the page's start
+		auto first =
+		    std::lower_bound(entries.begin(), entries.end(), schema.first,
+		                     [](const NameOrder::Entry &entry, const string &shown) { return entry.schema < shown; });
+		auto last =
+		    std::upper_bound(first, entries.end(), schema.first,
+		                     [](const string &shown, const NameOrder::Entry &entry) { return shown < entry.schema; });
+		auto start = first;
+		if (page.has_bound) {
+			start = page.inclusive ? std::lower_bound(first, last, page.bound, by_name)
+			                       : std::upper_bound(first, last, page.bound, name_below);
+		}
+		if (page.has_prefix) {
+			auto at = std::lower_bound(first, last, page.prefix, by_name);
+			if (at > start) {
+				start = at;
+			}
+		}
+		for (auto it = start; it != last; ++it) {
+			if (page.has_prefix && !StringUtil::StartsWith(it->name, page.prefix)) {
+				break; // past the names the prefix holds
+			}
+			if (it->catalog != page.catalog || !judge.Judge(it->vcat, it->vname)) {
+				continue;
+			}
+			pending.push_back(std::cref(*it));
+			if (it->listed != Listed::DOUBTFUL) {
+				pending_counts++;
+			}
+			if (names.size() + pending.size() > LISTING_PAGE_MAX) {
+				return false;
+			}
+			if (counted + pending_counts >= page.count && settle()) {
+				return true;
+			}
+		}
+	}
+	settle();
+	return true;
 }
 
 vector<vector<Value>> CatalogBackend::ListingAliasRows(const vector<string> &principal_roles,

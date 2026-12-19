@@ -1,6 +1,7 @@
 # Spec 224: a listing costs its page
 
-- **Status**: A, A2 implemented (PR #401); B designed, the next PR
+- **Status**: implemented - A, A2 (PR #401); B for `information_schema.tables` (the schemas level, the other surfaces
+  and `duckdb_functions()` later, each measured first)
 - **Date**: 2026-12-19
 - **Author**: the owner's ask (a service walks a user's catalog of 200,000 objects with ordinary statements: "the LIMIT
   must cut where it can"), Claude
@@ -174,6 +175,10 @@ path); nothing is added to the client's parameters.
 
 - The columns surfaces: a page of whole tables (their columns all) under `ORDER BY table_name, ordinal_position` - a
   later step, if a measurement asks.
+- Found while testing B, on the base as well (today's path, not the walk's): under a bound the listing exceeds, `WHERE
+  table_catalog = 'c' AND table_schema = 's' AND table_name LIKE '%1'` (or `'a%1'`) answers no row instead of the
+  guard's refusal - with `acl_metadata_max_rows = 0` it answers its two rows; `'%a%'` and `contains()` are refused as
+  they should be. Spec 119's guard (`count(*) OVER ()` + `error()`) under a suffix LIKE - to investigate.
 
 ## As built (A, A2 - 2026-12-19)
 
@@ -192,3 +197,64 @@ role, warm median ms (`limit_scale_virtual.py`, on top of 2b5f477):
 
 Every level is inside spec 121's budget at 200,000; a LIMIT still saves nothing (B), and a role set's first listing at a
 version still pays its scope (100 roles: 1.4 s cold).
+
+## As built (B - 2026-12-20)
+
+For `information_schema.tables`, as designed, with these choices:
+
+- **The shape** (`AclRewriter::ListingPageOf`, read off the SelectNode before its FROM is rewritten): the surface alone in
+  FROM (no column aliases, AT or sample); a WHERE whose every conjunct is one `table_catalog = '<c>'` (not `system`,
+  `temp`, `platform`), at most one `table_schema = '<s>'`, one `table_name > / >= '<x>'` (or the mirror) and one
+  `table_name LIKE '<p>%'` (no other wildcard; duckdb's LIKE has no default escape) or `starts_with(table_name,
+  '<p>')`, string constants as written; a select list of the surface's columns under their own names (an ORDER BY reads
+  a select alias first) or a plain star; no GROUP BY, HAVING, QUALIFY, DISTINCT, sample or CTE; ORDER BY, after the
+  columns the WHERE fixes, exactly the open ones in the surface's order, ascending (`ORDER_DEFAULT` only under an
+  ascending `default_order`), NULLS unwritten - or no ORDER BY and then no OFFSET; a constant LIMIT [OFFSET];
+  `default_collation` empty. Anything else is today's path.
+- **The order, per schema, not per version.** The owner's ask (targeted invalidation, spec 220): one schema's
+  relations in the listing's order (`NameOrderOf`, `acl_name_order`) - the shown catalog, schema and name computed by the
+  listing's own SQL fragments (`KeyUnquoteSql`, `KeyDisplaySql`, `KeyLeafSql`), sorted by bytes; only a view or a
+  relation over three physical parts (what the listing can show) - kept per epoch and `SchemaGeneration(c, s)`
+  (`catalog_generations[c]` + `schema_generations[(c, s)]`, the latter bumped by an `object` change of a name in s);
+  a catalog's schemas likewise (`SchemaOrderOf`, `acl_schema_order`, `CatalogObjectsGeneration`). A write in one schema
+  reloads that schema's order alone; a grant reloads none (visibility is judged per statement on the role chunks); a
+  full flush is a new epoch. Nothing is kept per role set.
+- **The judgment** is one code: `ListingJudge` (acl_policy_chunks.cpp) is what `BuildListingObjectRows` judges each
+  name by and what the walk asks of each name it visits.
+- **The drop** is mirrored by `PhysicalProbe`: the reader's lookup (`GetEntry` of the three parts on a connection of
+  its own, one transaction a batch of the names that could make the count), the listing's exact join on the stored
+  parts, an unread or detached source listed (the reader's `failed` / `failed_database` rule), a hidden database not.
+  A name the probe cannot confirm (missing, a stored phys that is no key) is taken into the page but never counted, so
+  the page still holds the true first rows if the statement's own transaction sees otherwise.
+- **The page's names** narrow the scope's tables (an empty page to `''`, a name no relation has); the guard, temps and
+  the statement's WHERE / ORDER BY / LIMIT stay. A page past `LISTING_PAGE_MAX` (1,000) names, and a live alias in the
+  scope (`NameOrder::alias`, `SchemaOrder::alias` - its tables are a source's), keep today's path: page by the name, not
+  by a deep OFFSET.
+- **A prepared page keeps its names** - a prepared statement executes as decided (platform.md's known limit); the
+  rows' facts and visibility are read when it runs.
+
+Measured (`limit_scale_virtual.py`, 200,000 virtual tables in 10 schemas over one physical schema, 100 roles in the
+policy; warm = the same statement again in the process, ms; the before column is A's):
+
+| | before | after B, 1 role | after B, 100 roles |
+| --- | --- | --- | --- |
+| `WHERE table_catalog = 'c' LIMIT 100` | 359 | 19 (first 326) | 19 (first 411) |
+| one schema, `ORDER BY table_name LIMIT 100` | 110 | 22 (first 369) | 21 (first 445) |
+| the next page (`AND table_name > '…'`) | ~110 (the schema's) | 21 (first 360) | 21 (first 429) |
+| the catalog, `ORDER BY table_schema, table_name LIMIT 100` | ~360 (the catalog's) | 19 (first 316) | 20 (first 405) |
+
+Paging one schema in one process (1 and 100 roles alike): the first page 351 ms (its schema's order built, ~115 ms),
+every next page by the name bound ~180 ms, the first page again 20 ms. Of a new page's 180 ms the walk is 0.6 ms; the
+rest is phase 2's per-scope work each new scope pays - `ListingSourceKeys` 123 ms (A's relations scan with its
+`KeyParentSql` / `KeyLeafSql` filters over all 200,000 rows) and `BuildListingObjectRows` 39 ms (it visits every name
+of the version, whatever the scope's tables). Both are the next step: a scope that names tables can find its relations
+through the names index instead of a scan.
+
+Tests `acl_listing_page.test`: a page of 5,000 relations under `acl_metadata_max_rows` 1000 answers (refused without
+B), and a page of the parity catalog under 10; every page (LIMIT 1, 7, 100, OFFSET; bounds at the first, a middle, the
+last name and past it; prefixes; names with a dot, a quote, mixed case; a nested schema and a one-part schema holding a
+dot; a view; a dropped physical table; a detached source; an expansion; a role seeing part of a schema) equals the same
+rows of the whole listing (EXCEPT ALL both ways); fourteen shapes keep the whole listing (refused under the bound);
+the next page after a create, a rename, a drop, an object grant and its revoke, a catalog grant's caps; a write in one
+schema reloads no other schema's order, a grant none (`acl.policy.cache_loads{listing_order}`). Mutations - B off, the
+judgment skipped, every probe confirmed, the order keyed by the objects' generation, no schema bump - each fail it.

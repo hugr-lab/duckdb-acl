@@ -255,10 +255,11 @@ roles it moves, none = no write), schema writers (catalog; a drop + roles, funct
 `CatalogSessionScript` (role or grant), `CatalogBindResourceGroup`, `CatalogDropRole` (role; a mapping names it: none) -
 virtual function writers (function; a drop + roles), `CatalogWriteFunctionGrant` (function_grants r or ''), category
 writers (function_grants ''). A reference going, past `DECLARED_CHANGES_MAX`, or any other writer: none (the full
-flush). `EnsureFresh`: object → `catalog_name_generations[(c, leaf)]` + objects; catalog → `catalog_generations[c]` +
-objects; role → `role_generations[r]`; function → `functions_generation` + objects; function_grants →
-`function_model.reset()` + r's generation or the functions'; source → `name_generations[leaf]` (all cleared with the
-epoch). Keys: `RoleGeneration` / `RoleSetSig` (RoleSig `len:role@gen;`) in role chunks, `acl_known_role`,
+flush). `EnsureFresh`: object → `catalog_name_generations[(c, leaf)]` + objects (spec 224 B: + `schema_generations[(c,
+its schema)]` and `catalog_object_generations[c]` - a schema's name order, the catalog's schemas); catalog →
+`catalog_generations[c]` + objects; role → `role_generations[r]`; function → `functions_generation` + objects;
+function_grants → `function_model.reset()` + r's generation or the functions'; source → `name_generations[leaf]` (all
+cleared with the epoch). Keys: `RoleGeneration` / `RoleSetSig` (RoleSig `len:role@gen;`) in role chunks, `acl_known_role`,
 `acl_role_claims`, `acl_session_scripts` and every role set's (`acl_objects`, `acl_functions`, `acl_rights`,
 `acl_callable`, `acl_description`, `acl_listing_objects`); `FunctionsGeneration` in `acl_functions`, `acl_callable`,
 `acl_function_chunk`; `NameGeneration(vcat, vname)` (object chunk, `acl_description`) and `NameGeneration(catalogs,

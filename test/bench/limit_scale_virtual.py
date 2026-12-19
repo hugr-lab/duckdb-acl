@@ -233,6 +233,9 @@ class Bench:
             "SELECT count(*) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE '%123%' LIMIT 100);",
             "SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's001';",
             "SELECT count(*) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's001' ORDER BY table_name LIMIT 100);",
+            # spec 224 B: the next page by a name bound, and the catalog's first page in the surface's order
+            "SELECT count(*) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's001' AND table_name > 't10001' ORDER BY table_name LIMIT 100);",
+            "SELECT count(*) FROM (SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 100);",
             "SELECT count(*) FROM information_schema.columns WHERE table_schema = 's001' AND table_name = 't00001';",
             "SELECT count(*) FROM information_schema.schemata WHERE catalog_name = 'c';",
         ]

@@ -1378,6 +1378,15 @@ bool PolicyStore::MetadataListing(const Principal &principal, const string &surf
 	return true;
 }
 
+bool PolicyStore::ListingPageNames(const Principal &principal, const ListingPage &page, vector<string> &names) {
+	if (!catalog || catalog->FunctionMode()) {
+		return false; // the memory store lists nothing; a driver enumerates nothing (its listing refuses)
+	}
+	catalog->Recheck(); // as MetadataListingSql: a listing starts from the newest version the node knows
+	catalog->EnsureFresh();
+	return catalog->ListingPageNames(principal.roles, page, names);
+}
+
 shared_ptr<const vector<vector<Value>>>
 PolicyStore::ListingObjects(const vector<string> &roles, const ListingScope &scope, int64_t version, bool functions) {
 	if (!catalog) {

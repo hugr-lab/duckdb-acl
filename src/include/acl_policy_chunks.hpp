@@ -142,6 +142,39 @@ struct NameIndex {
 	idx_t bytes = 0;
 };
 
+//! spec 224 B: one schema's relations of a catalog in the order the tables listing shows them (type `acl_name_order`,
+//! per epoch, the catalog's generation and the schema's: a write in another schema keeps it). Only the relations that
+//! listing can show: a view, or one over a physical object of three parts
+struct NameOrder {
+	struct Entry {
+		string catalog; // table_catalog as shown
+		string schema;  // table_schema as shown
+		string name;    // table_name as shown
+		string vcat;    // as stored
+		string vname;
+		//! VIEW: listed; PHYSICAL: listed when its physical row is (`phys` - the parts the listing joins it on);
+		//! DOUBTFUL: maybe (a stored phys that is no key) - taken, never counted
+		enum class Listed : uint8_t { VIEW, PHYSICAL, DOUBTFUL } listed = Listed::VIEW;
+		vector<string> phys;
+	};
+	vector<Entry> entries; // by (schema, name), bytes - duckdb's ORDER BY on VARCHAR
+	//! a live alias schema of the catalog is this schema: its tables are listed beside the relations
+	bool alias = false;
+	idx_t bytes = 0;
+};
+
+//! spec 224 B: the schemas a catalog's relations sit in (type `acl_schema_order`), by the shown name - (shown, folded
+//! key) - and whether the catalog holds a live alias schema
+struct SchemaOrder {
+	vector<std::pair<string, string>> schemas;
+	bool alias = false;
+	idx_t bytes = 0;
+};
+
+//! spec 224 B: whether the listing lists a relation by its physical row - probed in duckdb's catalog (PhysicalProbe,
+//! acl_policy_chunks.cpp)
+class PhysicalProbe;
+
 //! A relation (type `acl_object_chunk`, key ChunkKey): its row, the columns `Column` names
 struct ObjectChunk {
 	enum Column : idx_t {

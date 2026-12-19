@@ -113,7 +113,7 @@ SCHEMAS` / `SHOW TABLES` take `MainCatalog` (two MAIN catalogs: none current, no
 duckdb_tables / _views count and describe columns by one aggregation (`tcols`). Test `acl_listing_one_rule.test`; bench
 `door_catalog.py` (numbers in the spec).
 
-**Spec 224 — a listing costs its page** (A and A2 built; B, a lazy producer the LIMIT stops, to come): no physical key
+**Spec 224 — a listing costs its page** (A, A2 built; B for `information_schema.tables`): no physical key
 is a literal of a listing's SQL - `CatalogBackend::ListingSourceKeys(scope)` computes spec 119's keys (an object's when
 the scope narrows, else its schema; an alias's schema or the scope's tables; the declared lists) and keeps them per
 version, objects' generation (a targeted object / catalog write, spec 220) and scope (`acl_listing_keys`); the SQL calls `acl_physical_tables / _columns / _unread(catalogs, schemas,
@@ -123,4 +123,21 @@ list, one key an alias) - 200,000 literals were 2.4 s and 2.5 GiB a catalog-scop
 a scope (`ScopeOf`: `database_name` / `schema_name` / `function_name`): the admitted builtins' keys outside it are left
 out (`InScope`, acl_principal_functions.cpp), the virtual rows built only inside it
 (`acl_principal_function_rows(…, catalogs, schemas, names)`); the callable set is still built whole per role set
-(`acl_callable`). Tests `test_acl_listing_keys.cpp`, `acl_listing_functions_scope.test`; bench `test/bench/limit_scale*.py`.
+(`acl_callable`). B - a level statement's page is walked: `AclRewriter::ListingPageOf` (before the SelectNode's FROM
+is rewritten) takes only `information_schema.tables` alone in FROM under a WHERE of one `table_catalog = '<c>'` (not
+system / temp / platform), at most one `table_schema = '<s>'`, one `table_name >` / `>=` and one `LIKE '<p>%'` /
+`starts_with` (string constants; anything else - an OR, `$1`, a cast - keeps the whole listing), a select list of its
+columns under their own names or a plain star, no GROUP BY / HAVING / QUALIFY / DISTINCT / sample / CTE, an ORDER BY of
+the surface's order over the columns the WHERE leaves open, ascending (none: no OFFSET), a constant LIMIT [OFFSET], no
+`default_collation`; `PolicyStore::ListingPageNames` → `CatalogBackend::WalkListingPage` visits, from the bound and the
+prefix, a schema's relations in the listing's order (`NameOrderOf`, `acl_name_order`: the shown catalog / schema / name
+computed by the listing's own SQL fragments, byte order - only a view or a relation over three physical parts; key epoch
++ `SchemaGeneration(c, s)`) across the catalog's schemas when none is named (`SchemaOrderOf`, `acl_schema_order`,
+`CatalogObjectsGeneration`), judges each by `ListingJudge` (the one code `BuildListingObjectRows` judges by) and mirrors
+the drop by `PhysicalProbe` (the reader's lookup and its exact join; an unread or detached source is listed; a name it
+cannot confirm is taken, never counted) until LIMIT + OFFSET count; `BuildMetadataSubquery` then narrows the scope's
+tables to the page (an empty page to `''`, a name no relation has). Whole listing: a live alias in the scope (its tables
+are a source's), more than `LISTING_PAGE_MAX` (1,000) names. Nothing is kept per role set - a grant moves no order; a
+prepared page keeps its names (as decided). Tests `test_acl_listing_keys.cpp`, `acl_listing_functions_scope.test`,
+`acl_listing_page.test` (a page of 5,000 under `acl_metadata_max_rows` 1000; parity with the whole listing; the shapes
+kept; the next page after each write, `listing_order` loads per schema); bench `test/bench/limit_scale*.py`.

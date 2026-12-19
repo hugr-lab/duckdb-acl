@@ -372,8 +372,26 @@ struct ListingScope {
 	}
 };
 
+//! spec 224 B: what a level statement over `information_schema.tables` asks for - one catalog and at most one schema
+//! (as shown), a bound on the name and a prefix of it, and how many rows (LIMIT + OFFSET): the page its ORDER BY and
+//! LIMIT cut. Every value is a constant the statement wrote
+struct ListingPage {
+	string catalog;
+	bool has_schema = false;
+	string schema;
+	//! `table_name > bound` (`>=` when inclusive)
+	bool has_bound = false;
+	bool inclusive = false;
+	string bound;
+	//! `table_name LIKE 'prefix%'` / `starts_with(table_name, 'prefix')`
+	bool has_prefix = false;
+	string prefix;
+	idx_t count = 0;
+};
+
 struct CatalogBackend; // catalog-DB policy backend (spec 006), declared in acl_policy_catalog.hpp
 } // namespace acl_detail
+using acl_detail::ListingPage;
 using acl_detail::ListingScope;
 
 //! Per-database policy store: the seam the rewriter and the admin functions talk to. Two backends:
@@ -892,6 +910,9 @@ struct PolicyStore {
 	//! active source cannot enumerate (memory mode); the driver mode throws with the reason.
 	bool MetadataListing(const Principal &principal, const string &surface, string &sql,
 	                     const ListingScope &scope = ListingScope());
+	//! spec 224 B: the tables of a level statement's page (CatalogBackend::ListingPageNames) - false when it is not
+	//! walked (no policy catalog, a driver, a live alias in its scope, a page past what one holds)
+	bool ListingPageNames(const Principal &principal, const ListingPage &page, vector<string> &names);
 	//! spec 205 step 4: `acl_principal_objects` - the relations (or functions) a listing built at `version` shows for
 	//! `roles` in `scope` (CatalogBackend::ListingObjectRows); refused without a policy catalog
 	shared_ptr<const vector<vector<Value>>> ListingObjects(const vector<string> &roles, const ListingScope &scope,
