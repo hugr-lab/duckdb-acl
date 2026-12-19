@@ -15,8 +15,8 @@ A service (the MCP server for agents) walks a user's catalog with ordinary state
 schemas of a catalog, the tables of a schema, with `ORDER BY name LIMIT 100` and a name bound for the next page. Today
 the node computes the whole narrowed scope and cuts the page off at the end, so a level costs what the scope holds,
 not what the page holds; and a scope that names only a catalog costs more than no scope at all. This spec makes a
-level cost its page: A - a scope that names no tables reads its sources by schema; B - a simple level statement's
-LIMIT, ORDER BY name and name bound reach the producers, each part of the listing giving its own first rows.
+level cost its page: A - a scope that names no tables reads its sources by schema; B - a simple level statement is
+answered by a lazy producer in name order, which its LIMIT stops (duckdb pulls a table function a chunk at a time).
 
 ## Problem
 
@@ -57,50 +57,52 @@ handful of rows spec 119 meant -, else by its schema, as the unscoped listing do
 relations in the scope is read by schema whatever the scope (a schema read is one `Scan`, a key a `GetEntry`; 256
 literals are the bound on the SQL the keys make). Nothing else changes: the same rows, the same unread marks.
 
-### B. A simple level statement's page reaches the producers
+### B. A simple level statement is answered by a lazy producer, and its LIMIT stops it
+
+A duckdb table function is pulled: it fills one chunk per call and is called again only while its consumer wants more.
+A streaming LIMIT stops wanting once it has its rows - so a producer that computes a chunk only when asked for it costs
+the page, with no count passed to it. Two things stand between that and today's listing, and B removes both for one
+shape of statement:
+
+- **The listing's SQL is blocking**: MATERIALIZED CTEs, hash joins, DISTINCT and the union of parts read their inputs
+  whole. For the shape below the listing is ONE lazy producer per surface that does in C++ what that SQL does - judges
+  every row by the resolver's rule (`SchemaCaps`, `CapsJudge`, the caps `'{}'` hidden), drops what the listing drops (a
+  relation whose physical object is missing unless its source is unread - `LookupPhysical`, one `GetEntry`; a live
+  alias's table under `alias_rows` and the relation-shadowing rule), merges the parts (relations, views, live aliases'
+  tables, the platform's objects, the session's temps) in name order - and the SQL above it is a projection.
+- **`ORDER BY name LIMIT k` is a Top-N**, which reads everything to choose k. The producer emits in the surface's name
+  order (catalog, schema, name as displayed, byte order - what duckdb's ORDER BY gives), single-threaded, so the
+  rewriter drops an ORDER BY that order already satisfies and the LIMIT streams. Under `preserve_insertion_order =
+  false` (an operator's setting) the ORDER BY stays and the statement takes today's path.
 
 **Which statements.** The rewriter sees the enclosing SELECT's modifiers where it sees its WHERE
-(`RewriteSelectNode`: `listing_where`). A page is pushed only into a statement of exactly this shape - anything else
-keeps today's path, so a page is only ever an optimisation of an answer that stays the same:
+(`RewriteSelectNode`: `listing_where`). The lazy producer answers only a statement of exactly this shape - anything
+else keeps today's path, so B is only ever an optimisation of an answer that stays the same:
 
 - one surface in FROM - `information_schema.schemata` / `.tables`, `duckdb_schemas()`, `duckdb_tables()`,
   `duckdb_views()` (the columns surfaces multiply rows per table; `duckdb_functions()` has no scope - both later);
 - a WHERE of conjuncts the scope consumes exactly (catalog / schema / name `=` or `IN`), plus at most one name bound
-  (`table_name > '<constant>'`) and one name prefix (`starts_with(table_name, '<constant>')` / `LIKE '<constant>%'`);
+  (`table_name > '<constant>'`, where the producer starts) and one name prefix (`starts_with(table_name, '<constant>')`
+  / `LIKE '<constant>%'`, where it starts and stops);
 - no GROUP BY, HAVING, aggregate, window, QUALIFY, DISTINCT; no set operation around it;
-- an ORDER BY that is absent or exactly the surface's name order, ascending (catalog, schema, name - the names as
-  displayed, byte order, the order duckdb's own ORDER BY gives them);
-- a constant LIMIT (and OFFSET), at most `acl_listing_page_max` (10,000) rows.
+- an ORDER BY that is absent or exactly the surface's name order, ascending;
+- a LIMIT (and OFFSET) that is a constant.
 
-**What a part gives.** The listing is a union of parts (the tables surface: relations, views, live aliases' tables,
-the platform's objects, the session's temps). Each part gives its first `limit + offset` rows after the bound, in the
-name order, with every row it would drop ALREADY dropped - so its top is exact:
+**How it walks.** The scope's names come from the names chunk (spec 203), sorted once per version and kept beside it
+(weighed in the pool, as every listing cache is); a live alias's from its source's catalog (`Scan` - a scanner may load
+its catalog whole; what is saved is acl's work per table after it), sorted per statement. A chunk starts small (128
+rows) and doubles to duckdb's 2,048, so a page of 100 judges about 100 names. Nothing of the page - the bound, the
+LIMIT - is part of a cache key or of the SQL text the template cache keeps.
 
-- `acl_principal_objects` / `acl_principal_aliases` take a bound and a count: the scope's names are visited in order
-  (the names chunk sorted once per version and kept), each judged as today (`SchemaCaps`, `CapsJudge`), visible rows
-  counted until the count is reached;
-- a relation whose physical object is missing (the listing drops it unless its source is unread) is checked as it is
-  visited (`LookupPhysical`, one `GetEntry`), not after;
-- a live alias's tables: the source schema's names, sorted, filtered as `alias_rows` and the relation-shadowing rule
-  filter them today (in C++, from the same chunks), the first `count` kept - the source's `Scan` is the source's (a
-  scanner may load its catalog whole), what is saved is acl's work per table after it;
-- the session's temps and the platform's objects are few; they are sorted and cut the same way.
-
-The SQL above the parts keeps the statement's own ORDER BY and LIMIT, so the result is the same rows in the same
-order as today's: a part's exact top can only remove rows that could never be in the page.
-
-**Caching.** The parts' sorted, judged lists are kept per version, role set and scope as `acl_listing_objects` is now
-(spec 203: weighed, evicted by the pool); a page slices them. The bound and the count are never part of a cache key and
-never in the SQL text the template cache keeps: the page reaches the producer as arguments (the SQL keeps them as
-literals only in the instance the statement runs).
-
-**Guard.** `acl_metadata_max_rows` keeps wrapping the result; a page under it never trips it, which is also what the
-regression test leans on.
+**Guard.** `acl_metadata_max_rows` wraps today's listing with a window (`count(*) OVER ()`), itself blocking: the lazy
+producer counts the rows it emits and refuses past the limit instead, so the guard still bounds what a statement
+computes - now the page, not the scope.
 
 ## Enforcement & security
 
-A page changes which rows are computed, never which rows are visible: every row a part gives is judged by the same
-rule as today's listing, and the outer SQL still applies the statement's whole WHERE. A statement outside the shape
+B changes which rows are computed, never which rows are visible: every row the producer gives is judged by the same
+rule as today's listing (the same chunks, `SchemaCaps`, `CapsJudge`), and the outer SQL still applies the statement's
+whole WHERE. A statement outside the shape
 takes today's path. The bound and the prefix are constants the grammar read (never a parameter: a `$1` keeps the old
 path); nothing is added to the client's parameters.
 
@@ -123,16 +125,16 @@ path); nothing is added to the client's parameters.
 
 ## Alternatives considered
 
-- **A cap inside the producers without moving the drops**: a page could come back short while more rows exist - a
-  client paging by "fewer than asked means the end" stops early. Wrong answers, refused.
-- **Streaming the listing SQL** so duckdb's LIMIT stops pulling: the listing's MATERIALIZED CTEs, hash joins, DISTINCT
-  and unions are blocking; reshaping it all for streaming is a larger change for the same effect.
+- **A count passed into today's producers, the drops left in the SQL above**: a page could come back short while more
+  rows exist - a client paging by "fewer than asked means the end" stops early. Wrong answers, refused. With the drops
+  in the producer a count is not needed at all: the LIMIT stops the pull (the owner's point, 2026-12-19).
+- **Streaming today's listing SQL as it is**: its CTEs, joins, DISTINCT and unions are blocking by nature; the shape B
+  answers is the one a level walk sends, and the rest keeps the SQL it has.
 - **An API of our own for navigation** (functions answering a page): the owner preferred ordinary statements - every
   tool already speaks them, and the node keeps one listing rule.
 
 ## Open questions
 
-- `acl_listing_page_max` (10,000): the largest page pushed; larger keeps the old path.
 - The columns surfaces: a page of whole tables (their columns all) under `ORDER BY table_name, ordinal_position` - a
   later step, if a measurement asks.
 - `duckdb_functions()` (no scope reaches it): its cost is the callable set, built per role set and cached; a schema
