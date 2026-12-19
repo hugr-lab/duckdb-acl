@@ -223,7 +223,7 @@ A pool's connection goes through the front (hugr-platform spec 002) like any Fli
   expiry opening the next record, and a pool's end taking its records. Each regression check was seen failing without
   its fix (the temp capability: the user read the pool's temp table).
 - Whether ADBC's drivers send a statement's headers on its DoGet is the clients' spec (acl-clients), the next step.
-- duckdb-ext-common is pinned to its spec 023 branch until the tag v0.20.0 (the owner's word).
+- duckdb-ext-common v0.20.0 (spec 023: ACLA 5, ACLC 5, TRSA 2), tagged on the owner's word 2026-12-19.
 
 ## Alternatives considered
 
