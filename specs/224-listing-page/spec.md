@@ -15,8 +15,9 @@ A service (the MCP server for agents) walks a user's catalog with ordinary state
 schemas of a catalog, the tables of a schema, with `ORDER BY name LIMIT 100` and a name bound for the next page. Today
 the node computes the whole narrowed scope and cuts the page off at the end, so a level costs what the scope holds,
 not what the page holds; and a scope that names only a catalog costs more than no scope at all. This spec makes a
-level cost its page: A - a scope that names no tables reads its sources by schema; B - a simple level statement is
-answered by a lazy producer in name order, which its LIMIT stops (duckdb pulls a table function a chunk at a time).
+level cost its page: A - a scope that names no tables reads its sources by schema, and `duckdb_functions()` takes a
+scope at all; B - a simple level statement is answered by a lazy producer in name order, which its LIMIT stops (duckdb
+pulls a table function a chunk at a time).
 
 ## Problem
 
@@ -57,6 +58,16 @@ handful of rows spec 119 meant -, else by its schema, as the unscoped listing do
 relations in the scope is read by schema whatever the scope (a schema read is one `Scan`, a key a `GetEntry`; 256
 literals are the bound on the SQL the keys make). Nothing else changes: the same rows, the same unread marks.
 
+### A2. `duckdb_functions()` takes a scope
+
+No scope reaches the functions listing today (`ScopeOf` maps no column for it): a principal's `duckdb_functions()` is
+(a) duckdb's own rows filtered by the keys the gate admits - every builtin the roles may call - and (b) every virtual
+function a call of the principal reaches (`VisibleFunctions`, each confirmed by `Resolve*Function`), whatever the WHERE
+asks. Its `database_name` / `schema_name` / `function_name` narrow it as they narrow the relations: (a) is read only
+when the scope admits `system` (a scope naming a virtual catalog reads no builtin), (b) only for the scope's catalogs,
+schemas (a prefix with its descendants, as spec 205's) and names. The callable set per role set stays cached as it is
+(spec 147); what a level walk pays is its schema's functions.
+
 ### B. A simple level statement is answered by a lazy producer, and its LIMIT stops it
 
 A duckdb table function is pulled: it fills one chunk per call and is called again only while its consumer wants more.
@@ -80,7 +91,7 @@ shape of statement:
 else keeps today's path, so B is only ever an optimisation of an answer that stays the same:
 
 - one surface in FROM - `information_schema.schemata` / `.tables`, `duckdb_schemas()`, `duckdb_tables()`,
-  `duckdb_views()` (the columns surfaces multiply rows per table; `duckdb_functions()` has no scope - both later);
+  `duckdb_views()`, `duckdb_functions()` (the columns surfaces multiply rows per table - later);
 - a WHERE of conjuncts the scope consumes exactly (catalog / schema / name `=` or `IN`), plus at most one name bound
   (`table_name > '<constant>'`, where the producer starts) and one name prefix (`starts_with(table_name, '<constant>')`
   / `LIKE '<constant>%'`, where it starts and stops);
@@ -90,9 +101,9 @@ else keeps today's path, so B is only ever an optimisation of an answer that sta
 
 **How it walks.** The scope's names come from the names chunk (spec 203), sorted once per version and kept beside it
 (weighed in the pool, as every listing cache is); a live alias's from its source's catalog (`Scan` - a scanner may load
-its catalog whole; what is saved is acl's work per table after it), sorted per statement. A chunk starts small (128
-rows) and doubles to duckdb's 2,048, so a page of 100 judges about 100 names. Nothing of the page - the bound, the
-LIMIT - is part of a cache key or of the SQL text the template cache keeps.
+its catalog whole; what is saved is acl's work per table after it), sorted per statement. A chunk is duckdb's (2,048
+rows): a page of 100 costs one chunk's names judged. Nothing of the page - the bound, the LIMIT - is part of a cache
+key or of the SQL text the template cache keeps.
 
 **Guard.** `acl_metadata_max_rows` wraps today's listing with a window (`count(*) OVER ()`), itself blocking: the lazy
 producer counts the rows it emits and refuses past the limit instead, so the guard still bounds what a statement
@@ -113,8 +124,11 @@ path); nothing is added to the client's parameters.
   same rows cut from today's whole listing - over virtual relations, views, a live alias, temps, an object whose
   physical table was dropped, an unread source, a role that sees part of a schema.
 - **The page is what is computed** (B's regression test - it fails without the change): with
-  `acl_metadata_max_rows = 1000` and a schema of 5,000 tables, `… ORDER BY table_name LIMIT 100` is refused today (the
-  guard counts the scope, not the page) and answers after B.
+  `acl_metadata_max_rows = 3000` and a schema of 10,000 tables, `… ORDER BY table_name LIMIT 100` is refused today (the
+  guard counts the scope) and answers after B (one chunk of 2,048 computed); the same for a schema's functions.
+- **The functions' scope** (A2's regression test): a catalog of 5,000 virtual functions in 50 schemas, `acl_metadata_
+  max_rows = 1000`: `duckdb_functions() WHERE database_name = 'c' AND schema_name = 's01'` (100 rows) is refused today
+  (the whole callable set is the surface) and answers after A2; a scope naming a virtual catalog lists no builtin.
 - **A catalog scope reads by schema** (A's regression test, C++ on `MetadataListingSql`): a scope naming only the
   catalog over 1,000 relations of one physical schema names that schema's key, not 1,000 object keys; a scope naming a
   table still names that table's key.
@@ -137,5 +151,3 @@ path); nothing is added to the client's parameters.
 
 - The columns surfaces: a page of whole tables (their columns all) under `ORDER BY table_name, ordinal_position` - a
   later step, if a measurement asks.
-- `duckdb_functions()` (no scope reaches it): its cost is the callable set, built per role set and cached; a schema
-  scope for it is a separate step.
