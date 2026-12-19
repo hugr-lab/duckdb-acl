@@ -1,6 +1,6 @@
 # Spec 224: a listing costs its page
 
-- **Status**: draft
+- **Status**: A, A2 implemented (PR #401); B designed, the next PR
 - **Date**: 2026-12-19
 - **Author**: the owner's ask (a service walks a user's catalog of 200,000 objects with ordinary statements: "the LIMIT
   must cut where it can"), Claude
