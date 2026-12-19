@@ -68,8 +68,9 @@ schemata surface is the DISTINCT of every object's schema.
 
 The keys stay what spec 119 §2 makes them - a relation's object when the scope narrows, else its schema; a live
 alias's schema, or the tables the scope names - but the SQL no longer carries them. `CatalogBackend::ListingSourceKeys
-(scope)` computes them (the same policy reads `MetadataListingSql` made) and keeps them in the object cache per version
-and scope (`acl_listing_keys`); the listing's SQL calls the readers with the scope and a part -
+(scope)` computes them (the same policy reads `MetadataListingSql` made) and keeps them in the object cache per version,
+objects' generation and scope (`acl_listing_keys`: a targeted write of a relation or a catalog - spec 220 - keeps the
+epoch and moves the generation; a role's write never changes a key); the listing's SQL calls the readers with the scope and a part -
 `acl_physical_tables / _columns / _unread(catalogs, schemas, tables, 'sources' | 'aliases' | 'declared')`, an overload
 beside the keys form - and each reader's bind asks the backend. The scope is a handful of names; the keys can be
 200,000. Reading a narrowed schema by its objects stays (a virtual schema of 300 relations over a physical schema of
@@ -151,6 +152,9 @@ path); nothing is added to the client's parameters.
 - **No key in the SQL** (A's regression test, `test/cpp/test_acl_listing_keys.cpp`): a catalog scope over 300
   relations - its listing's SQL names no relation's key, the backend gives the readers all 300; a table scope reads that
   table; the rows of every scope are the listing's. It fails with the keys spliced back.
+- **A write after a listing** (the same file): a relation created after a catalog-scoped listing is listed by the next
+  one and its key read, a dropped one is not - a targeted write keeps the epoch, so a key kept per epoch alone served the
+  old keys (it fails without the objects' generation in the key).
 - **Shapes that keep the old path**: a join, a GROUP BY, an OR, a `$1` limit, an ORDER BY on another column - same
   rows as before, and refused under the small `acl_metadata_max_rows` exactly as before.
 - **Bench**: `test/bench/limit_scale.py` / `limit_scale_virtual.py` (in the repo with this spec) at 20,000 and 200,000,

@@ -67,6 +67,31 @@ int main() {
 			      "one key, the table's: " + (keys->sources.empty() ? string() : keys->sources[0]));
 		});
 
+		Scenario("a relation written after a listing: the next catalog-scoped listing reads its key", [&]() {
+			acl::ListingScope scope;
+			scope.catalogs = {"c"};
+			Check(Count(con, "ACL ROLE \"analyst\" SELECT count(*) FROM information_schema.tables WHERE "
+			                 "table_catalog = 'c'") == std::to_string(tables),
+			      "the keys are kept for the scope");
+			Exec(con, "CREATE TABLE phys.main.t_new (id INTEGER)");
+			// a targeted write (spec 220: an object change) - the epoch stays, the objects' generation moves
+			Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE c.t_new AS phys.main.t_new");
+			Check(Count(con, "ACL ROLE \"analyst\" SELECT count(*) FROM information_schema.tables WHERE "
+			                 "table_catalog = 'c'") == std::to_string(tables + 1),
+			      "the new relation is listed");
+			// the listing adopted the write (EnsureFresh); the keys it read are the new generation's
+			auto keys = store->catalog->ListingSourceKeys(scope);
+			bool found = false;
+			for (auto &key : keys->sources) {
+				found = found || key == "phys.main.t_new";
+			}
+			Check(found, "the new relation's key is read");
+			Exec(con, "ACL ADMIN DROP VIRTUAL TABLE c.t_new");
+			Check(Count(con, "ACL ROLE \"analyst\" SELECT count(*) FROM information_schema.tables WHERE "
+			                 "table_catalog = 'c'") == std::to_string(tables),
+			      "the dropped relation is not");
+		});
+
 		Scenario("the rows are the listing's: scoped, unscoped, by schema, by table", [&]() {
 			Check(Count(con, "ACL ROLE \"analyst\" SELECT count(*) FROM information_schema.tables") ==
 			          std::to_string(tables),

@@ -123,6 +123,9 @@ shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(
 		}
 		sig += "]";
 	}
+	// spec 213 C / 220: a targeted object or catalog write keeps the epoch and moves the objects' generation - the
+	// keys are the relations' and aliases' (a role's write never changes them), so that generation is in the key
+	sig += "\x1f" + std::to_string(ObjectsGeneration());
 	uint64_t epoch;
 	auto cache_key = CacheKey(sig, epoch);
 	if (auto kept = Kept<ListingKeys>("acl_listing_keys", cache_key)) {
