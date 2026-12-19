@@ -219,3 +219,34 @@ keep both kinds. Audit: `session` events `call_script_ran` / `call_script_failed
 `script_failed` / `refused`, never a session's. Views: `call_script`, `call_on_error` on `platform.roles` /
 `resource_groups` / `role_resource_groups` (`ScriptColumnsSql`). Tests: `acl_session_scripts.test` (spec 212
 section), `test_acl_user_call.cpp` (the two spec 212 scenarios).
+
+**Spec 223 — a service's pool runs a statement as its user** (duckdb-ext-common spec 023: `Principal::actor`,
+`AclSessionView::statement`; tresor spec 061): `ALTER ROLE <pool> SET ACT FOR ROLES (…)` / `DROP ACT FOR`
+(`acl_set_act_for(role, '<json array>')` / `acl_drop_act_for`, `CatalogSetActFor`; schema v34, min_reader 34:
+`role_act_for(role, target)`; the policy bundle's alone - `PolicyBundleOnly`; a target that `RolePrivileged` refused;
+`platform.roles.act_for`, `acl_role_act_for()`; `ActForTargets(roles)`, cached `acl_act_for` per role set). A Flight
+call on the pool's durable session declares `x-acl-act-as: <token>` (`ActAsOfCall`; read before `SessionFor`, judged
+before `DeclaredViewAs`): `PolicyStore::SessionActing(pool, token, pool_client)` verifies the token as a bearer
+(`VerifySessionToken`, shared with `SessionOpenBody`), cuts the roles to the pool's set (role claims after the cut),
+and finds or opens the pool's **record** of that user - a `Session` with `acting_for` (no connection, no placement, the
+pool's limits with `charged` cleared, no scripts; the observers told with the user's token), keyed in the pool's
+`acting` by `<issuer>\x1f<subject>`, reused while `ActingIdentity` holds and its `exp` is ahead (`ExpJudged`: a record's
+`exp` is judged on every use), at `acl_max_acting_records` (256) the pool's own oldest idle record ends; records hold
+no seat (`acting_records`), stay out of `Tally`, end with their pool in `SessionClosed` (the cascade) and touch it in
+use (`TouchPoolLocked`). The door maps a record to its pool's connection (`acting_pools`, `ConnFor` / `ConnIfAny`,
+`SweepActingLocked` ends only the stream a record owns - `ResultStream::owner`) and runs the body with the record's
+handle; `BoundCall::acting` / `acting_key` (set by `Composed`, ingest and the catalog RPCs - `ActingInto`) make
+`Bound()` decide as the record (`AclPrefix::acting`: `session_connection` false - SET / USE refused), trace and lineage
+from the call's headers only (`TraceOfCall` / `LineageOfCall` `headers_only`); refused there: transaction statements,
+`SET SESSION TRACE` / `VIEW AS`, a pool's open transaction, temps (`TempAllowed` false under an actor - the rewriter's
+temp fallback answers yes), `getvariable` / `current_setting` anywhere in the rewritten statement
+(`RefuseConnectionReads` on duckdb's tokens; acl's own `current_setting('acl_metadata_max_rows')` passes); reason
+`ACT_AS` (`act_as`). The decided-text gate keys by `acting_key`; `OwnerOf` adds issuer + the pool's ops id +
+`act_as`; the session RPCs refuse the header (`RefuseActingSessionRpc`); a per-call session, view-as / native with it,
+two users - refused; quack refuses a request carrying it (`AclQuackActAsRefused`). A user call under a record carries
+only the budget (`CarrySessionState(…, acting)`) and the caller's `statement` (`BindUserCall(…, statement)`,
+`ProfileNote::statement_id` from `AuditPipeline::NextStatementId`). `acl_sessions()` / `platform.sessions`
+`actor_session`; `acl_audit_events()` / `platform.audit_events` `actor_subject`, `actor_session`; gauge
+`acl.sessions.acting`. Tests `acl_act_for.test`, e2e `test/e2e/flight/run.sh` (`act_as_client.py`: two users on one
+pool connection, the pool's temps / variables / transaction unreachable, prepared and tickets per user, the cut, every
+refusal, the records' cap, a token's expiry, the pool's end).

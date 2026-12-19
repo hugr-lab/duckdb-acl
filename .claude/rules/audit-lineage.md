@@ -82,8 +82,9 @@ before it submits, `QueryBegin` on the gateway path) and never over a client's o
 result closed before anything ended it (a superseded or cancelled stream) is ABORTED - rolled back in autocommit - and
 its profile is the same, `detail = 'aborted'`.
 
-**Spec 078 — the acl_connection contract** (duckdb-ext-common spec 005, `contracts/acl_connection.hpp`, magic `ACLC` v4
-since spec 207 / ext-common v0.19.0 - `user_context`; consumer tresor's delegation): `AclConnection` (a ClientContextState, key
+**Spec 078 — the acl_connection contract** (duckdb-ext-common spec 005, `contracts/acl_connection.hpp`, magic `ACLC` v5
+since spec 223 / ext-common v0.20.0 - `Principal::actor`, `AclSessionView::statement`; v4 spec 207 - `user_context`;
+consumer tresor's delegation): `AclConnection` (a ClientContextState, key
 `acl_connection`) names the session a statement runs under - published at QueryBegin from the override's note
 (`proto.session`, set only by `ACL SESSION`; the note carries opened/expires from `SessionRefOf`) and withdrawn at
 QueryEnd whatever ended it, so a gateway's shared connection never shows one principal's session to the next;

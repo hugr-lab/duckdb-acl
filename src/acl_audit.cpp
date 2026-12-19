@@ -772,6 +772,15 @@ string AuditEventJson(const AuditEvent &event) {
 	}
 	roles += "]";
 	field("roles", roles, false);
+	if (!event.principal.actor.Empty()) {
+		// spec 223: a pool acted for the principal - who it was, by name (duckdb-ext-common spec 023)
+		field("actor_subject", event.principal.actor.subject);
+		field("actor_issuer", event.principal.actor.issuer);
+		if (!event.principal.actor.client.empty()) {
+			field("actor_client", event.principal.actor.client);
+		}
+		field("actor_session", event.principal.actor.session);
+	}
 	field("kind", event.kind);
 	field("statement", event.statement);
 	string objects = "[";
@@ -895,6 +904,9 @@ unique_ptr<FunctionData> AuditEventsBind(ClientContext &, TableFunctionBindInput
 	column("truncated", LogicalType::BOOLEAN);
 	column("sources", LogicalType::JSON());
 	column("plan", LogicalType::JSON());
+	// spec 223: who acted for the principal - a service's pool (NULL when the principal acted for itself)
+	column("actor_subject", LogicalType::VARCHAR);
+	column("actor_session", LogicalType::VARCHAR);
 	return make_uniq<AuditBindData>(info.pipeline);
 }
 
@@ -969,6 +981,8 @@ void AuditEventsScan(ClientContext &, TableFunctionInput &data, DataChunk &outpu
 		output.data[col++].SetValue(count,
 		                            profile ? Value(AuditSourcesJson(event.sources)) : Value(LogicalType::VARCHAR));
 		output.data[col++].SetValue(count, profile ? Value(AuditPlanJson(event.plan)) : Value(LogicalType::VARCHAR));
+		output.data[col++].SetValue(count, NullableVarchar(event.principal.actor.subject));
+		output.data[col++].SetValue(count, NullableVarchar(event.principal.actor.session));
 		count++;
 	}
 	output.SetChildCardinality(count);
@@ -1119,6 +1133,9 @@ void RegisterAclAudit(ExtensionLoader &loader, const shared_ptr<PolicyStore> &st
 	});
 	gauges.Register("acl.sessions.max", {}, "{session}", "acl_max_sessions",
 	                with_store([](PolicyStore &s) { return s.MaxSessions(); }));
+	gauges.Register("acl.sessions.acting", {}, "{session}",
+	                "pools' records of the users they act for (spec 223) - no seat of acl_max_sessions",
+	                with_store([](PolicyStore &s) { return s.ActingRecordCount(); }));
 	gauges.Register("acl.node.draining", {}, "", "1 while acl_drain() is in effect",
 	                with_store([](PolicyStore &s) { return int64_t(s.Draining() ? 1 : 0); }));
 	gauges.Register("acl.policy.version", {}, "", "the policy version the caches are keyed by (-1: no catalog)",

@@ -121,8 +121,13 @@ void HoldNodeSettingsOff(ClientContext &context) {
 //! script put there. The lineage context is carried on purpose: the client's statement reads a table function, which
 //! a lineage run does not name - the call's statement, a read under the same declared parent, is the run that names
 //! what the call reads (spec 107)
-void CarrySessionState(ClientContext &caller, ClientContext &call) {
+void CarrySessionState(ClientContext &caller, ClientContext &call, bool acting) {
 	call.config.operator_memory_limit = caller.config.operator_memory_limit;
+	if (acting) {
+		// spec 223: the caller's connection is a pool's - its settings and variables are the pool's, never the user's
+		// (the budget is the pool's group's: carried)
+		return;
+	}
 	auto &db_config = DBConfig::GetConfig(call);
 	for (auto name : PORTABLE_SETTINGS) {
 		Value value;
@@ -206,9 +211,9 @@ public:
 		// spec 212: the session's state first, then the node's settings held off, the binding, the user context
 		// scripts - and the hold again, last: nothing carried and nothing a script set turns the node-wide cache or
 		// the node's credentials back on
-		CarrySessionState(caller, *con->context);
+		CarrySessionState(caller, *con->context, !view.principal.actor.Empty());
 		HoldNodeSettingsOff(*con->context);
-		BindUserCall(*con->context, handle, door);
+		BindUserCall(*con->context, handle, door, view.statement);
 		registered = store->user_calls.Add(view.session_id, con->context);
 		string failed;
 		vector<SessionScript> scripts;

@@ -37,6 +37,13 @@ struct BoundCall {
 	//! spec 201: a native connection's call (Flight's `x-acl-statement-mode: native`) - each statement the client wrote
 	//! no marker before is decided as if written `ACL NATIVE`; passthrough judged per statement
 	bool native = false;
+	//! spec 223: a pool's call that acts for a user - the handle of the pool session's record of that user; the call's
+	//! statements are decided as the user's (never a session of the user's: `session_connection` false) on the pool's
+	//! connection. Set by the door under the connection's `exec`, for the call alone
+	string acting;
+	//! spec 223: who `acting` stands for - "<issuer>\x1f<subject>", the same across the records of one user: what a
+	//! text decided on the connection is decided for (a prepared statement's later execution, its record renewed)
+	string acting_key;
 };
 
 class AclBinding : public ClientContextState {
@@ -45,7 +52,7 @@ public:
 	enum class Kind : uint8_t { SESSION, ROLE };
 
 	AclBinding(Kind kind, string value, string door, case_insensitive_map_t<string> claims = {},
-	           string door_connection = string(), bool user_call = false);
+	           string door_connection = string(), bool user_call = false, int64_t user_call_statement = 0);
 
 	//! a door's session (its handle) or a role
 	const Kind kind;
@@ -60,6 +67,9 @@ public:
 	//! there is published with `user_context` (the secrets service resolves the user's secrets there and nowhere
 	//! else) and opens no call of its own. Set only by acl's code (BindUserCall)
 	const bool user_call;
+	//! duckdb-ext-common spec 023: the id of the caller's statement the call is part of - what the call's connection
+	//! publishes as its statement (0 = none)
+	const int64_t user_call_statement;
 
 	BoundCall Call() const;
 	void SetCall(BoundCall call);
@@ -106,7 +116,7 @@ void ActivateAclGrammar(ClientContext &context);
 void BindSession(ClientContext &context, const string &handle, const string &door,
                  const string &door_connection = string());
 //! spec 207: binds acl's own connection for a call in the user's context to the reader's session. Throws if bound.
-void BindUserCall(ClientContext &context, const string &handle, const string &door);
+void BindUserCall(ClientContext &context, const string &handle, const string &door, int64_t statement = 0);
 //! spec 207: `context` is acl's connection for a call in the user's context
 bool IsUserCallConnection(const ClientContext &context);
 //! Binds `context`'s connection to a role (acl_bind_role). Throws if the connection is bound already.

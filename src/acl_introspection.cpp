@@ -342,6 +342,7 @@ void RegisterAclIntrospection(ExtensionLoader &loader, const shared_ptr<PolicySt
 	                                 "function_grants",
 	                                 "resource_groups",
 	                                 "role_resource_groups",
+	                                 "role_act_for",
 	                                 "status"};
 	for (auto listing : LISTINGS) {
 		TableFunction function(Identifier(string("acl_") + listing), {}, AclIntrospectionScan, AclIntrospectionBind,

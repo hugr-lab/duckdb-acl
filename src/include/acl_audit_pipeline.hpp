@@ -31,6 +31,11 @@ public:
 	explicit AuditPipeline(shared_ptr<AuditHooks> hooks);
 	~AuditPipeline();
 
+	//! duckdb-ext-common spec 023: acl's id of a decided statement - increasing per instance, never reused, never 0
+	int64_t NextStatementId() {
+		return ++statement_ids;
+	}
+
 	//! Bind to the instance whose settings drive the pipeline (level, queue, ring, file, node id).
 	void Attach(DatabaseInstance &db);
 	AuditHooks &Hooks() {
@@ -71,6 +76,7 @@ public:
 	void Stop();
 
 private:
+	std::atomic<int64_t> statement_ids {0};
 	void Run();
 	//! `bytes`: the event's weight, counted in the pool since Emit - kept by a ring or given back here
 	void Handle(const AuditEvent &event, idx_t bytes);

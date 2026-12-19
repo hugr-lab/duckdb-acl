@@ -29,7 +29,10 @@ one `reason_code` from a bounded taxonomy (`no_access`, `capability`, `read_only
 `statement_type`, `unchecked_predicate`, `setting_denied`, `parse`, `principal`,
 `mgmt_unauthorized`, `ddl_home`, `draining`, `at_capacity`, `wrong_resource_group`, `session_script` (a session
 script refused the session, or failed under `CONTINUE` - spec 181), `source_error`,
-`unavailable`, `write_policy`, `policy_error`, `write_conflict`, `store_error`) plus the refusal text.
+`unavailable`, `write_policy`, `policy_error`, `write_conflict`, `store_error`, `act_as` (a pool's call acting for a
+user that cannot be run as the user - spec 223)) plus the refusal text. An event of a statement a pool ran for a user
+names the pool too (`actor_subject`, `actor_session`; the file adds `actor_issuer`, `actor_client`), and the gauge
+`acl.sessions.acting` counts the pools' records of their users.
 
 - **Levels** - `SET GLOBAL acl_audit_level = 'off' | 'denied' | 'decisions' | 'all'` (default
   `decisions`): refusals only (and the warnings that refuse nothing: spec 146's `role_union_widens`, spec 154's

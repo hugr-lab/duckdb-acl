@@ -514,8 +514,17 @@ ALTER ROLE <role> SET SESSION SCRIPT '<sql>' [ON ERROR FAIL SESSION | CONTINUE] 
 ALTER ROLE <role> DROP SESSION SCRIPT
 ALTER ROLE <role> SET USER CONTEXT SCRIPT '<sql>' [ON ERROR FAIL CALL | CONTINUE] -- spec 212: User context scripts
 ALTER ROLE <role> DROP USER CONTEXT SCRIPT
+ALTER ROLE <role> SET ACT FOR ROLES (<role>, …)                                    -- spec 223: A pool acts for its users
+ALTER ROLE <role> DROP ACT FOR
 DROP ROLE [IF EXISTS] <role>
 ```
+
+`SET ACT FOR ROLES` lets a service's pool - a principal of `<role>` - run a statement as a user whose token its call
+carries, for the user's roles among those named (see [A pool acts for its users](serving.md#a-pool-acts-for-its-users)).
+The set as written replaces the one held; a role that administers (a bundle, a catalog's `manage`, a point grant on
+`platform`) is refused, and a target that comes to administer later is never taken. The `policy` bundle's alone
+(`platform.set_act_for(role, '["a", "b"]')` / `platform.drop_act_for(role)`); `platform.roles.act_for` lists it, and
+dropping either role drops the right.
 
 In the list form a claim's name is one word or a quoted name (`"custom:tenant"`, `"tenant id"`). A value is a word,
 words joined by `.`, a signed number (`-1`), or a quoted literal (`'eu-west'`), which may hold `,`, `=` or `'`

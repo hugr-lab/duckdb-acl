@@ -1,0 +1,172 @@
+# name: test/sql/acl_act_for.test
+# description: spec 223 - the right of a service's pool (its role) to run a statement as a user whose token it carries:
+#   ALTER ROLE r SET ACT FOR ROLES (...) / DROP ACT FOR, its refusals (an unknown role, a role that administers), who
+#   writes it (the policy bundle alone), platform.roles.act_for, what goes with a dropped role, and the listing.
+#   Acting itself is the Flight door's and lives in test/cpp/test_acl_act_as.cpp.
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE ROLE mcp;
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE ROLE viewer;
+
+statement ok
+ACL ADMIN CREATE ROLE pol;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE pol;
+
+statement ok
+ACL ADMIN CREATE ROLE cat;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE cat WITH (select, manage);
+
+statement ok
+ACL ADMIN CREATE ROLE root;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE root;
+
+# --- the forms -----------------------------------------------------------------------------------------------------
+
+statement ok
+ACL ADMIN ALTER ROLE mcp SET ACT FOR ROLES (analyst, viewer);
+
+query II
+SELECT role, target FROM acl_role_act_for() ORDER BY ALL;
+----
+mcp	analyst
+mcp	viewer
+
+query II
+ACL ROLE "pol" SELECT role, act_for FROM platform.roles WHERE role IN ('mcp', 'analyst') ORDER BY 1;
+----
+analyst	NULL
+mcp	[analyst, viewer]
+
+# the set as written replaces the one held; a name twice is one
+statement ok
+ACL ADMIN ALTER ROLE mcp SET ACT FOR ROLES (viewer, viewer);
+
+query I
+ACL ROLE "pol" SELECT act_for FROM platform.roles WHERE role = 'mcp';
+----
+[viewer]
+
+# the platform function is the same writer
+statement ok
+ACL ROLE "pol" SELECT platform.set_act_for('mcp', '["analyst"]');
+
+query I
+ACL ROLE "pol" SELECT act_for FROM platform.roles WHERE role = 'mcp';
+----
+[analyst]
+
+statement ok
+ACL ADMIN ALTER ROLE mcp DROP ACT FOR;
+
+query I
+SELECT count(*) FROM acl_role_act_for();
+----
+0
+
+# --- the refusals --------------------------------------------------------------------------------------------------
+
+# nothing to drop
+statement error
+ACL ADMIN ALTER ROLE mcp DROP ACT FOR;
+----
+<REGEX>:.*mcp.*
+
+statement error
+ACL ADMIN ALTER ROLE ghost SET ACT FOR ROLES (analyst);
+----
+<REGEX>:.*role "ghost" does not exist.*
+
+statement error
+ACL ADMIN ALTER ROLE mcp SET ACT FOR ROLES (ghost);
+----
+<REGEX>:.*role "ghost" does not exist.*
+
+# a role that administers never crosses a pool: a bundle, a catalog's manage
+statement error
+ACL ADMIN ALTER ROLE mcp SET ACT FOR ROLES (analyst, pol);
+----
+<REGEX>:.*role "pol" holds administration - no pool acts for it.*
+
+statement error
+ACL ADMIN ALTER ROLE mcp SET ACT FOR ROLES (cat);
+----
+<REGEX>:.*role "cat" holds administration - no pool acts for it.*
+
+statement error
+SELECT acl_set_act_for('mcp', '[]');
+----
+<REGEX>:.*name at least one role.*
+
+statement error
+SELECT acl_set_act_for('mcp', 'analyst');
+----
+<REGEX>:.*roles is a JSON array of role names.*
+
+# nothing was written by a refused statement
+query I
+SELECT count(*) FROM acl_role_act_for();
+----
+0
+
+# --- who writes it: the policy bundle alone ------------------------------------------------------------------------
+
+statement error
+ACL ROLE "cat" ALTER ROLE mcp SET ACT FOR ROLES (analyst);
+----
+<REGEX>:.*platform.set_act_for needs the policy bundle \(an unrestricted manage scope\).*
+
+statement error
+ACL ROLE "analyst" ALTER ROLE mcp SET ACT FOR ROLES (analyst);
+----
+
+statement error
+ACL ROLE "root" GRANT FUNCTION platform.set_act_for TO ROLE viewer;
+----
+<REGEX>:.*platform.set_act_for is the policy bundle's - it is never granted by name.*
+
+statement ok
+ACL ROLE "pol" ALTER ROLE mcp SET ACT FOR ROLES (analyst, viewer);
+
+# --- what goes with a dropped role ---------------------------------------------------------------------------------
+
+statement ok
+ACL ADMIN DROP ROLE viewer;
+
+query II
+SELECT role, target FROM acl_role_act_for() ORDER BY ALL;
+----
+mcp	analyst
+
+statement ok
+ACL ADMIN DROP ROLE mcp;
+
+query I
+SELECT count(*) FROM acl_role_act_for();
+----
+0

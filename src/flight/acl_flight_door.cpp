@@ -9,6 +9,7 @@
 // SQL arrives, and DoGetStatement is where its rows go out.
 //===----------------------------------------------------------------------===//
 
+#include "acl_token.hpp"
 #include "acl_flight_door.hpp"
 #include "acl_binding.hpp"
 
@@ -189,6 +190,9 @@ struct FlightDoorState {
 		unique_ptr<QueryResultStream<>> stream;
 		unique_ptr<QueryResult> handle;
 		bool superseded = false;
+		//! spec 223: the session whose statement made it - a pool's record of a user when the pool acted for one, so a
+		//! record that ends ends its own stream on the pool's connection, never the pool's
+		string owner;
 
 		bool Open() const {
 			return stream || handle;
@@ -294,6 +298,10 @@ struct FlightDoorState {
 	std::unordered_map<string, shared_ptr<SessionConn>> session_conns;
 	//! spec 207's addendum: the per-call sessions whose call is running, by handle (KeepTransient)
 	unordered_map<string, std::weak_ptr<void>> transient_scopes;
+	//! spec 223: a pool's records of its users -> the pool session's handle. A record has no connection of its own: a
+	//! call that acts for a user runs on the pool's (ConnFor resolves it), and the record is what decides, owns and
+	//! touches
+	std::unordered_map<string, string> acting_pools;
 	int64_t last_conn_sweep = 0;
 	//! spec 070: result streams open right now on this door's connections (the gauge)
 	std::atomic<int64_t> open_streams {0};
@@ -481,11 +489,27 @@ struct FlightDoorState {
 	//! The session's connection, made on first use. Every execution path of a session goes through
 	//! here, which is the whole point: what one statement of a session leaves on the connection, the
 	//! next statement of the same session finds, and nobody else can.
-	shared_ptr<SessionConn> ConnFor(const string &handle) {
+	//! spec 223: a record of a pool's user, run on the pool's connection from now on
+	void RegisterActing(const string &record, const string &pool) {
+		std::lock_guard<std::mutex> guard(lock);
+		acting_pools[record] = pool;
+	}
+	//! spec 223: the pool session a record acts in ("" - not a record)
+	string ActingPoolOf(const string &handle) {
+		std::lock_guard<std::mutex> guard(lock);
+		auto found = acting_pools.find(handle);
+		return found == acting_pools.end() ? string() : found->second;
+	}
+
+	shared_ptr<SessionConn> ConnFor(const string &handle_p) {
 		vector<shared_ptr<SessionConn>> reaped;
+		vector<std::pair<shared_ptr<SessionConn>, string>> ended_records;
 		shared_ptr<SessionConn> entry;
 		{
 			std::lock_guard<std::mutex> guard(lock);
+			// spec 223: a record of a pool's user runs on the pool's connection - it never makes one of its own
+			auto acting = acting_pools.find(handle_p);
+			auto handle = acting == acting_pools.end() ? handle_p : acting->second; // a copy: the sweep below edits
 			auto now = NowSeconds();
 			if (now - last_conn_sweep >= 60) {
 				last_conn_sweep = now;
@@ -496,6 +520,7 @@ struct FlightDoorState {
 				// the reservation cap.
 				SweepReservationsLocked(store->SessionIdleTimeout());
 				reaped = SweepConnsLocked();
+				ended_records = SweepActingLocked();
 			}
 			auto &slot = session_conns[handle];
 			if (!slot) {
@@ -513,13 +538,40 @@ struct FlightDoorState {
 			std::lock_guard<std::mutex> stream(conn->stream_lock);
 			conn->EndStreamLocked();
 		}
+		// spec 223: a record that ended ends the stream it opened on its pool's connection - and nothing else there
+		for (auto &record : ended_records) {
+			std::lock_guard<std::mutex> stream(record.first->stream_lock);
+			if (record.first->stream && record.first->stream->owner == record.second) {
+				record.first->EndStreamLocked();
+			}
+		}
 		return entry;
+	}
+
+	//! spec 223: the records whose session ended (idle, expired, killed, their pool's end) leave the map; answers each
+	//! with its pool's connection, for the caller to end a stream the record opened there. Caller holds the lock
+	vector<std::pair<shared_ptr<SessionConn>, string>> SweepActingLocked() {
+		vector<std::pair<shared_ptr<SessionConn>, string>> ended;
+		for (auto it = acting_pools.begin(); it != acting_pools.end();) {
+			if (store->SessionAlive(it->first)) {
+				++it;
+				continue;
+			}
+			auto pool = session_conns.find(it->second);
+			if (pool != session_conns.end()) {
+				ended.emplace_back(pool->second, it->first);
+			}
+			it = acting_pools.erase(it);
+		}
+		return ended;
 	}
 
 	//! spec 135: the session's connection if it has one - never made here: what a session holds is read
 	//! from the connection it ran on, and a session that ran nothing holds nothing there
-	shared_ptr<SessionConn> ConnIfAny(const string &handle) {
+	shared_ptr<SessionConn> ConnIfAny(const string &handle_p) {
 		std::lock_guard<std::mutex> guard(lock);
+		auto acting = acting_pools.find(handle_p);
+		auto handle = acting == acting_pools.end() ? handle_p : acting->second;
 		auto found = session_conns.find(handle);
 		return found == session_conns.end() ? nullptr : found->second;
 	}
@@ -814,13 +866,16 @@ string PrincipalFingerprint(const Principal &principal) {
 //! first - a driver sets them per request - else whatever the client SET on its session's
 //! connection (spec 068's allowlist, or SetSessionOptions).
 void TraceOfCall(const flight::ServerCallContext &context, ClientContext &session_context, string &correlation_id,
-                 string &traceparent) {
+                 string &traceparent, bool headers_only = false) {
 	for (const auto &header : context.incoming_headers()) {
 		if (StringUtil::CIEquals(string(header.first), "x-correlation-id")) {
 			correlation_id = string(header.second);
 		} else if (StringUtil::CIEquals(string(header.first), "traceparent")) {
 			traceparent = string(header.second);
 		}
+	}
+	if (headers_only) {
+		return; // spec 223: a call acting for a user - never what the pool's connection SET
 	}
 	string set_correlation_id, set_traceparent;
 	TraceFromContext(session_context, set_correlation_id, set_traceparent);
@@ -837,7 +892,7 @@ void TraceOfCall(const flight::ServerCallContext &context, ClientContext &sessio
 //! OPENLINEAGE_PARENT_ID), else what the client SET on its session's connection.
 //! spec 109: a header with a parent that is not `<namespace>/<job>/<UUID>` is the call's error.
 arrow::Status LineageOfCall(const flight::ServerCallContext &context, ClientContext &session_context, string &parent,
-                            string &root_parent, string &job) {
+                            string &root_parent, string &job, bool headers_only = false) {
 	for (const auto &header : context.incoming_headers()) {
 		string name(header.first);
 		if (StringUtil::CIEquals(name, "x-openlineage-parent")) {
@@ -849,7 +904,9 @@ arrow::Status LineageOfCall(const flight::ServerCallContext &context, ClientCont
 		}
 	}
 	string set_parent, set_root, set_job;
-	LineageFromContext(session_context, set_parent, set_root, set_job);
+	if (!headers_only) { // spec 223: a call acting for a user - never what the pool's connection SET
+		LineageFromContext(session_context, set_parent, set_root, set_job);
+	}
 	if (parent.empty()) {
 		parent = set_parent;
 	}
@@ -865,6 +922,27 @@ arrow::Status LineageOfCall(const flight::ServerCallContext &context, ClientCont
 		if (!LineageRunRefCheck(*header.second, error)) {
 			return arrow::Status::Invalid("acl: ", header.first, ": ", error);
 		}
+	}
+	return arrow::Status::OK();
+}
+
+//! spec 223: the token of the user a pool's call acts for (`x-acl-act-as`) - "" none; two different values refuse the
+//! call (one call, one user)
+arrow::Status ActAsOfCall(const flight::ServerCallContext &context, string &token) {
+	token.clear();
+	for (const auto &header : context.incoming_headers()) {
+		if (!StringUtil::CIEquals(string(header.first), "x-acl-act-as") || header.second.empty()) {
+			continue;
+		}
+		string value(header.second);
+		if (value.size() > 7 && StringUtil::CIEquals(value.substr(0, 7), "Bearer ")) {
+			value = value.substr(7);
+		}
+		if (!token.empty() && token != value) {
+			return flight::MakeFlightError(flight::FlightStatusCode::Unauthorized,
+			                               "acl: act_as - one call acts for one user (x-acl-act-as twice)");
+		}
+		token = value;
 	}
 	return arrow::Status::OK();
 }
@@ -1480,6 +1558,7 @@ public:
 	arrow::Result<flightsql::ActionBeginTransactionResult>
 	BeginTransaction(const flight::ServerCallContext &context,
 	                 const flightsql::ActionBeginTransactionRequest &) override {
+		ARROW_RETURN_NOT_OK(RefuseActingSessionRpc(context, "a transaction"));
 		return UnderSession(context,
 		                    [&](const string &handle) -> arrow::Result<flightsql::ActionBeginTransactionResult> {
 			                    if (!ClientSentCookie(context)) {
@@ -1516,6 +1595,7 @@ public:
 	//! strand the session in a transaction it can no longer name.
 	arrow::Status EndTransaction(const flight::ServerCallContext &context,
 	                             const flightsql::ActionEndTransactionRequest &request) override {
+		ARROW_RETURN_NOT_OK(RefuseActingSessionRpc(context, "a transaction"));
 		auto ended = UnderSession(context, [&](const string &handle) -> arrow::Result<bool> {
 			auto conn = state->ConnFor(handle);
 			auto execution = state->LockForStatement(*conn);
@@ -2197,8 +2277,9 @@ public:
 			ClientCall prefixed;
 			prefixed.text = sql;
 			prefixed.call.ingest = true;
+			bool acting = ActingInto(handle, prefixed.call);
 			ARROW_RETURN_NOT_OK(LineageOfCall(context, *conn->con->context, prefixed.call.lineage_parent,
-			                                  prefixed.call.lineage_root, prefixed.call.lineage_job));
+			                                  prefixed.call.lineage_root, prefixed.call.lineage_job, acting));
 			if (!state->store->SessionUse(handle)) {
 				return arrow::Status::Invalid("acl: this session is no longer usable - reconnect");
 			}
@@ -2637,7 +2718,68 @@ public:
 				                              ") - connect again");
 			}
 		}
+		if (!principal.actor.Empty()) {
+			// spec 223: the user (with its issuer) on this pool, acting - not the user's own session, not another pool,
+			// not the pool without the header; the same across the records of one user
+			return PrincipalFingerprint(principal) + "\x1c" + mode +
+			       "\x1c"
+			       "act_as"
+			       "\x1c" +
+			       principal.issuer + "\x1c" + principal.actor.session;
+		}
 		return PrincipalFingerprint(principal) + "\x1c" + mode;
+	}
+
+	//! spec 223: a call on a pool's record of a user - its statements are decided as the user's (`acting`), keyed by
+	//! the user for the decided-text gate. A record whose session ended still sets `acting`: the decision then refuses
+	//! it, never runs it as the pool. Answers whether the handle is a record
+	bool ActingInto(const string &handle, acl::BoundCall &call) {
+		if (state->ActingPoolOf(handle).empty()) {
+			return false;
+		}
+		call.acting = handle;
+		PolicyStore::SessionRef ref;
+		call.acting_key =
+		    state->store->SessionRefOf(handle, ref) ? ref.principal.issuer + "\x1f" + ref.principal.subject : handle;
+		return true;
+	}
+
+	//! spec 223: the record of the user a pool's call acts for - found or opened by the store, then run on the pool's
+	//! connection. Refusals: PERMISSION_DENIED with the store's words (never a role of the user's), UNAVAILABLE
+	//! "draining" (a front seats the pool elsewhere)
+	arrow::Result<string> ActingFor(const flight::ServerCallContext &context, const string &pool, const string &token) {
+		if (state->store->SessionInViewAs(pool)) {
+			state->store->AuditSessionRefused("flight", pool, "act_as", "act_as: the pool's session views as a role");
+			return flight::MakeFlightError(flight::FlightStatusCode::Unauthorized,
+			                               "acl: act_as - a pool's session in view-as mode acts for nobody");
+		}
+		string why;
+		auto record = state->store->SessionActing(pool, token, acl::JwtClient(TokenFromHeaders(context)), why);
+		if (record.empty()) {
+			if (why.find("draining") != string::npos) {
+				return flight::MakeFlightError(flight::FlightStatusCode::Unavailable,
+				                               "acl: node is draining - not accepting new sessions");
+			}
+			if (why.find("no longer usable") != string::npos) {
+				return arrow::Status::Invalid(why);
+			}
+			return flight::MakeFlightError(flight::FlightStatusCode::Unauthorized,
+			                               why.empty() ? string("acl: act_as - refused") : "acl: " + why);
+		}
+		state->RegisterActing(record, pool);
+		return record;
+	}
+
+	//! spec 223: a session RPC (a transaction, a session option, the session's close) is the pool session's - a call
+	//! that acts for a user is refused it
+	static arrow::Status RefuseActingSessionRpc(const flight::ServerCallContext &context, const char *what) {
+		string token;
+		auto read = ActAsOfCall(context, token);
+		if (!read.ok() || !token.empty()) {
+			return flight::MakeFlightError(flight::FlightStatusCode::Unauthorized,
+			                               string("acl: act_as - ") + what + " is the pool session's");
+		}
+		return arrow::Status::OK();
 	}
 
 	//! Prepare under the caller and hand back both schemas the protocol wants: the result's, and the
@@ -2853,10 +2995,11 @@ public:
 	                                   FlightDoorState::SessionConn &conn, const string &query, string &traceparent) {
 		ClientCall result;
 		result.text = query;
-		TraceOfCall(context, *conn.con->context, result.call.correlation_id, traceparent);
+		bool acting = ActingInto(handle, result.call);
+		TraceOfCall(context, *conn.con->context, result.call.correlation_id, traceparent, acting);
 		result.call.traceparent = traceparent;
 		ARROW_RETURN_NOT_OK(LineageOfCall(context, *conn.con->context, result.call.lineage_parent,
-		                                  result.call.lineage_root, result.call.lineage_job));
+		                                  result.call.lineage_root, result.call.lineage_job, acting));
 		ARROW_RETURN_NOT_OK(StatementModeOfCall(context, result.call.native));
 		if (!state->store->SessionUse(handle)) {
 			return arrow::Status::Invalid("acl: this session is no longer usable - reconnect");
@@ -3050,6 +3193,7 @@ public:
 		ARROW_ASSIGN_OR_RAISE(schema, Described(schema, *reservation));
 		auto slot = make_shared_ptr<FlightDoorState::ResultStream>();
 		slot->Take(std::move(result), written, retained);
+		slot->owner = handle; // spec 223: a record's own, on its pool's connection
 		{
 			auto &conn = *reservation->conn;
 			std::lock_guard<std::mutex> stream(conn.stream_lock);
@@ -3126,7 +3270,9 @@ public:
 			    auto conn = state->ConnFor(handle);
 			    auto execution = state->LockForStatement(*conn);
 			    TempScanScope temp_scan(conn->con->context.get());
-			    acl::BoundCallScope mode(*conn->con->context, CallMode(context));
+			    auto mode_call = CallMode(context);
+			    ActingInto(handle, mode_call);
+			    acl::BoundCallScope mode(*conn->con->context, mode_call);
 			    ARROW_ASSIGN_OR_RAISE(auto tables,
 			                          RunCatalogQuery(*state->store, *conn->con, handle,
 			                                          BuildCatalogListing(CatalogListing::DESCRIBED_TABLES, filter)));
@@ -3289,7 +3435,9 @@ private:
 			    auto conn = state->ConnFor(handle);
 			    auto execution = state->LockForStatement(*conn);
 			    TempScanScope temp_scan(conn->con->context.get());
-			    acl::BoundCallScope mode(*conn->con->context, CallMode(context));
+			    auto mode_call = CallMode(context);
+			    ActingInto(handle, mode_call);
+			    acl::BoundCallScope mode(*conn->con->context, mode_call);
 			    ARROW_ASSIGN_OR_RAISE(auto rows, RunCatalogQuery(*state->store, *conn->con, handle, query));
 			    return BatchFrom(schema, *rows, nullptr);
 		    });
@@ -3381,11 +3529,29 @@ private:
 		Takeover moving;
 		try {
 			bool transient = false;
+			// spec 223: the user a pool's call acts for - read first, so a call naming two refuses before anything
+			string act_token;
+			ARROW_RETURN_NOT_OK(ActAsOfCall(context, act_token));
 			ARROW_ASSIGN_OR_RAISE(handle, SessionFor(context, transient, moving, redeems));
 			if (!transient) {
 				// a connection-long session (spec 050): the sweeper, exp, CloseSession or the door's
 				// stop end it - an RPC boundary does not
 				durable = true;
+				if (!act_token.empty()) {
+					// spec 223: one mode per call - judged before the view-as mode could be put on the pool's session
+					bool native = false;
+					(void)StatementModeOfCall(context, native);
+					if (!DeclaredRole(context).empty() || native) {
+						if (moving.read != SessionStateRead::ABSENT) {
+							AbandonTakeover(handle, moving);
+						}
+						state->store->AuditSessionRefused("flight", handle, "act_as",
+						                                  "act_as: declared with view-as or native");
+						return flight::MakeFlightError(flight::FlightStatusCode::Unauthorized,
+						                               "acl: act_as - a call acts for a user in no other mode "
+						                               "(x-acl-view-as, x-acl-statement-mode)");
+					}
+				}
 				auto declared = DeclaredViewAs(context, handle);
 				if (moving.read != SessionStateRead::ABSENT) {
 					// spec 135: a session this node did not know - its context restored, or the call refused once
@@ -3402,6 +3568,15 @@ private:
 				}
 				ARROW_RETURN_NOT_OK(declared);
 				ARROW_RETURN_NOT_OK(DeclaredNative(context, handle));
+				if (!act_token.empty()) {
+					// spec 223: the body runs as the user, on the pool's connection; the state going out is the
+					// pool session's, never the user's
+					string acting;
+					ARROW_ASSIGN_OR_RAISE(acting, ActingFor(context, handle, act_token));
+					auto answer = body(acting);
+					SendState(context, handle);
+					return answer;
+				}
 				auto answer = body(handle);
 				// spec 135: what the call left the session holding goes out with this very response
 				SendState(context, handle);
@@ -3419,6 +3594,13 @@ private:
 				}
 			} forget {*state, handle};
 			state->store->SessionMarkPerCall(handle);
+			if (!act_token.empty()) {
+				// spec 223: a pool acts from a session of its own - a per-call one ends with the call, and the user's
+				// record (and tresor's grant) with it
+				return flight::MakeFlightError(flight::FlightStatusCode::Unauthorized,
+				                               "acl: act_as - a pool acts from a session of its own: echo the door's "
+				                               "session cookie (a client has one from its second call on)");
+			}
 			ARROW_RETURN_NOT_OK(DeclaredViewAs(context, handle));
 			ARROW_RETURN_NOT_OK(DeclaredNative(context, handle));
 			return body(handle);
@@ -3914,6 +4096,7 @@ private:
 	arrow::Result<flight::SetSessionOptionsResult>
 	SetSessionOptions(const flight::ServerCallContext &context,
 	                  const flight::SetSessionOptionsRequest &request) override {
+		ARROW_RETURN_NOT_OK(RefuseActingSessionRpc(context, "a session option"));
 		return UnderSession(context, [&](const string &handle) -> arrow::Result<flight::SetSessionOptionsResult> {
 			if (!ClientSentCookie(context)) {
 				return arrow::Status::Invalid("acl: a session option needs a connection-long session - echo the "
@@ -3949,6 +4132,7 @@ private:
 	//! principal current_setting, spec 052).
 	arrow::Result<flight::GetSessionOptionsResult>
 	GetSessionOptions(const flight::ServerCallContext &context, const flight::GetSessionOptionsRequest &) override {
+		ARROW_RETURN_NOT_OK(RefuseActingSessionRpc(context, "a session option"));
 		return UnderSession(context, [&](const string &handle) -> arrow::Result<flight::GetSessionOptionsResult> {
 			flight::GetSessionOptionsResult result;
 			if (!ClientSentCookie(context)) {
@@ -3970,6 +4154,7 @@ private:
 	//! for it - a stolen cookie alone ends nothing. Idempotent.
 	arrow::Result<flight::CloseSessionResult> CloseSession(const flight::ServerCallContext &context,
 	                                                       const flight::CloseSessionRequest &) override {
+		ARROW_RETURN_NOT_OK(RefuseActingSessionRpc(context, "the session's close"));
 		try {
 			auto token = TokenFromHeaders(context);
 			auto cookie = CookieOf(context);
