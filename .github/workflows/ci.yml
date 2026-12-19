@@ -43,6 +43,12 @@ jobs:
       # spec 088: no thread_local with a non-trivial destructor - MinGW destroys one on freed storage
       - name: thread_local is trivially destructible
         run: python3 scripts/ci/check_thread_local.py
+      # a forward declaration repeats its definition's class-key: MSVC mangles with the first it sees, and
+      # `class PolicyStore;` for a struct fails to link on windows_amd64 only, after the merge (spec 222)
+      - name: forward declarations keep their class-key
+        run: |
+          git submodule update --init --depth 1 duckdb duckdb-ext-common
+          python3 scripts/ci/check_forward_decls.py
       # spec 116: a name compared in generated SQL folds as the C++ side does (ASCII, KeyFoldSql), and a
       # prefix in SQL is measured in SQL - never `lower(` on a name, never a C++ byte count in SQL text
       - name: one fold for names in SQL

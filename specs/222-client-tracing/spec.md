@@ -213,6 +213,10 @@ Such a statement is stored with its literals replaced, even for its own writer: 
   - `observe`'s redaction of an executed statement;
   - nothing recorded after `RESET`.
 - Spec 074's `test/sql/acl_profile.test` still passes now that a gateway's session statements are profiled.
+- As merged, `acl_trace.hpp` declared `class PolicyStore;` for a struct, and main's distribution build failed to
+  link on windows_amd64 only. Fixed with the other two such declarations (`DBConfig`, `CompiledGrammar`); the
+  lint job's `scripts/ci/check_forward_decls.py` now refuses a forward declaration whose class-key is not its
+  definition's.
 
 ## Alternatives considered
 
