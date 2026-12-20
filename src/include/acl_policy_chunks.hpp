@@ -16,6 +16,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/query_result.hpp"
 
+#include <functional>
 #include <unordered_map>
 
 namespace duckdb {
@@ -171,9 +172,9 @@ struct SchemaOrder {
 	idx_t bytes = 0;
 };
 
-//! spec 224 B: whether the listing lists a relation by its physical row - probed in duckdb's catalog (PhysicalProbe,
-//! acl_policy_chunks.cpp)
-class PhysicalProbe;
+//! spec 224 B: whether the tables listing lists each relation by its physical row (three parts each) - looked up in the
+//! statement's own transaction, as the listing's reader looks it up (ProbeListedRelations, acl_platform_sources.cpp)
+using PhysicalProbe = std::function<vector<bool>(const vector<std::reference_wrapper<const vector<string>>> &)>;
 
 //! A relation (type `acl_object_chunk`, key ChunkKey): its row, the columns `Column` names
 struct ObjectChunk {

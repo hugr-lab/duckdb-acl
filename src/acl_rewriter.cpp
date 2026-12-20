@@ -4101,10 +4101,10 @@ private:
 	//! spec 224 B: whether `node` is a level statement over `information_schema.tables`, and its page: the surface
 	//! alone in FROM (no column aliases, no AT, no sample); a WHERE of only what the walk understands - one
 	//! `table_catalog = '<c>'` (a virtual catalog), at most one `table_schema = '<s>'`, one `table_name > / >= '<x>'`
-	//! and one `table_name LIKE '<p>%'` / `starts_with(table_name, '<p>')`, constants as written; a select list of the
-	//! surface's columns (or a plain star); no GROUP BY, HAVING, QUALIFY, DISTINCT, sample or CTE; an ORDER BY of the
-	//! surface's order over the columns the WHERE leaves open, ascending (or none, then no OFFSET); a constant LIMIT
-	//! [OFFSET]; no default collation. Any other statement is answered from the whole listing, as before
+	//! and one `table_name LIKE '<p>%'`, constants as written; a select list of the surface's columns (or a plain
+	//! star); no GROUP BY, HAVING, QUALIFY, DISTINCT, sample or CTE; an ORDER BY of the surface's order over the
+	//! columns the WHERE leaves open, ascending; a constant LIMIT [OFFSET]; no default collation. Any other statement
+	//! is answered from the whole listing, as before
 	bool ListingPageOf(SelectNode &node, ListingPage &page) {
 		if (!client_context || !node.from_table || node.from_table->type != TableReferenceType::BASE_TABLE ||
 		    !node.where_clause) {
@@ -4225,17 +4225,13 @@ private:
 			    column != Column::NAME || !text_of(arguments[1].GetExpression(), value)) {
 				return false;
 			}
-			auto function_name = function.FunctionName().GetIdentifierName();
-			if (function_name == "~~") {
-				// LIKE '<p>%': a prefix - no other wildcard (duckdb's LIKE has no escape unless one is written)
-				if (value.empty() || value.back() != '%') {
-					return false;
-				}
-				value.pop_back();
-				if (value.find_first_of("%_") != string::npos) {
-					return false;
-				}
-			} else if (!StringUtil::CIEquals(function_name, "starts_with")) {
+			// LIKE '<p>%': a prefix - no other wildcard (duckdb's LIKE has no escape unless one is written). Never a
+			// function by its name: a virtual one of the session's catalog takes a bare call first (`starts_with`)
+			if (function.FunctionName().GetIdentifierName() != "~~" || value.empty() || value.back() != '%') {
+				return false;
+			}
+			value.pop_back();
+			if (value.find_first_of("%_") != string::npos) {
 				return false;
 			}
 			page.has_prefix = true;
@@ -4289,33 +4285,31 @@ private:
 		    !count_of(*limit->limit, rows) || (limit->offset && !count_of(*limit->offset, offset))) {
 			return false;
 		}
-		if (order) {
-			// the surface's order over the columns the WHERE leaves open: a fixed column orders nothing
-			vector<Column> open;
-			std::set<Column> seen;
-			for (auto &by : order->orders) {
-				Column column;
-				if (!by.expression || !column_of(*by.expression, column) || column == Column::OTHER ||
-				    !seen.insert(column).second) {
-					return false;
-				}
-				auto type =
-				    by.type == OrderType::ORDER_DEFAULT ? Settings::Get<DefaultOrderSetting>(*client_context) : by.type;
-				if (type != OrderType::ASCENDING || by.null_order != OrderByNullType::ORDER_DEFAULT) {
-					return false;
-				}
-				if (column == Column::CATALOG || (column == Column::SCHEMA && page.has_schema)) {
-					continue;
-				}
-				open.push_back(column);
-			}
-			auto wanted =
-			    page.has_schema ? vector<Column> {Column::NAME} : vector<Column> {Column::SCHEMA, Column::NAME};
-			if (open != wanted) {
+		if (!order) {
+			return false; // no order: any rows answer it, and the whole listing's natural order stays the answer
+		}
+		// the surface's order over the columns the WHERE leaves open: a fixed column orders nothing
+		vector<Column> open;
+		std::set<Column> seen;
+		for (auto &by : order->orders) {
+			Column column;
+			if (!by.expression || !column_of(*by.expression, column) || column == Column::OTHER ||
+			    !seen.insert(column).second) {
 				return false;
 			}
-		} else if (offset != 0) {
-			return false; // no order: an OFFSET skips rows of no particular order - the whole listing's
+			auto type =
+			    by.type == OrderType::ORDER_DEFAULT ? Settings::Get<DefaultOrderSetting>(*client_context) : by.type;
+			if (type != OrderType::ASCENDING || by.null_order != OrderByNullType::ORDER_DEFAULT) {
+				return false;
+			}
+			if (column == Column::CATALOG || (column == Column::SCHEMA && page.has_schema)) {
+				continue;
+			}
+			open.push_back(column);
+		}
+		auto wanted = page.has_schema ? vector<Column> {Column::NAME} : vector<Column> {Column::SCHEMA, Column::NAME};
+		if (open != wanted) {
+			return false;
 		}
 		// LIMIT + OFFSET rows (a page past what the walk takes is the whole listing's)
 		static constexpr int64_t COUNT_MAX = 1000000000;
@@ -4332,25 +4326,17 @@ private:
 		ListingScope scope;
 		bool paged = false;
 		if (listing_page && string(surface) == "tables" && column_alias.empty()) {
-			// spec 224 B: a level statement's page - its names walked on the policy's chunks, the listing narrowed to
-			// them (an empty page to a name no relation has); its own WHERE, ORDER BY and LIMIT cut the page above
+			// spec 224 B: a level statement's page - the catalog and schema narrow the listing as the WHERE would, and
+			// the page goes to the producers that narrow by tables: the first to run walks it (once an execution, in
+			// its transaction - a prepared statement's each execution too) and each narrows by its names; the
+			// statement's own WHERE, ORDER BY and LIMIT cut the page above
 			auto page = std::move(listing_page);
-			vector<string> names;
-			if (store.ListingPageNames(principal, *page, names)) {
-				scope.catalogs.push_back(StringUtil::Lower(page->catalog));
-				if (page->has_schema) {
-					scope.schemas.push_back(StringUtil::Lower(page->schema));
-				}
-				std::set<string> tables;
-				for (auto &name : names) {
-					tables.insert(StringUtil::Lower(name));
-				}
-				if (tables.empty()) {
-					tables.insert(string()); // a part is never empty: no relation is named so
-				}
-				scope.tables.assign(tables.begin(), tables.end());
-				paged = true;
+			scope.catalogs.push_back(StringUtil::Lower(page->catalog));
+			if (page->has_schema) {
+				scope.schemas.push_back(StringUtil::Lower(page->schema));
 			}
+			scope.page = make_shared_ptr<ListingPage>(*page);
+			paged = true;
 		}
 		if (!paged) {
 			scope = ScopeOf(surface, alias, column_alias);

@@ -318,6 +318,146 @@ void SourcesScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 	output.SetChildCardinality(count);
 }
 
+//! spec 224 B: whether the tables listing lists each relation over three physical parts by its physical row - looked up
+//! as acl_physical_tables looks such a key up, in the statement's own transaction and through its PhysicalReadCache:
+//! the database, the schema and the object found and spelled as stored (the listing joins on the parts exactly); a
+//! source that cannot answer, or a database not attached, lists the object (marked unread) and is kept failed for the
+//! statement's readers, so they skip it as the probe found it; a hidden database lists nothing
+vector<bool> ProbeListedRelations(ClientContext &context, PolicyStore &store,
+                                  const vector<std::reference_wrapper<const vector<string>>> &batch) {
+	vector<bool> out(batch.size(), false);
+	auto &manager = DatabaseManager::Get(context);
+	auto cache = context.registered_state->GetOrCreate<PhysicalReadCache>(PhysicalReadCache::KEY);
+	std::lock_guard<std::mutex> guard(cache->lock);
+	for (idx_t i = 0; i < batch.size(); i++) {
+		auto &parts = batch[i].get();
+		if (parts.size() != 3) {
+			continue;
+		}
+		auto group = StringUtil::Lower(NamePath({parts[0], parts[1]}).ToKey());
+		auto db_key = StringUtil::Lower(parts[0]);
+		if (cache->failed.count(group)) {
+			out[i] = true;
+			continue;
+		}
+		auto known = cache->failed_database.find(db_key);
+		if (known != cache->failed_database.end()) {
+			cache->failed[group] =
+			    PhysicalReadCache::Failure {known->second.database, parts[1], known->second.error_class};
+			out[i] = true;
+			continue;
+		}
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		string db_name = parts[0];
+		auto fail = [&](const string &error_class) {
+			cache->failed[group] = PhysicalReadCache::Failure {db_name, parts[1], error_class};
+			if (!cache->answered.count(db_key)) {
+				cache->failed_database[db_key] = PhysicalReadCache::Failure {db_name, string(), error_class};
+			}
+			if (error_class != NOT_ATTACHED) {
+				store.AuditSourceUnreadable(db_name, error_class);
+			}
+			out[i] = true;
+		};
+		try {
+			auto db = manager.GetDatabase(context, Identifier(parts[0]));
+			if (!db) {
+				fail(NOT_ATTACHED);
+				continue;
+			}
+			if (db->GetVisibility() == AttachVisibility::HIDDEN) {
+				continue;
+			}
+			db_name = db->GetName().GetIdentifierName();
+			auto entry = db->GetCatalog().GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(parts[1]),
+			                                       Identifier(parts[2]), OnEntryNotFound::RETURN_NULL);
+			cache->answered.insert(db_key);
+			out[i] = entry && db_name == parts[0] && entry->ParentSchema().name.GetIdentifierName() == parts[1] &&
+			         entry->name.GetIdentifierName() == parts[2];
+		} catch (std::exception &ex) { // NOLINT: a source that cannot answer is listed by the reader, marked
+			string error_class;
+			if (!SourceFailureClass(context, ex, error_class)) {
+				throw;
+			}
+			fail(error_class);
+		}
+	}
+	return out;
+}
+
+//! spec 224 B: the pages the listings of ONE statement ask for, each walked once - by whichever producer runs first -
+//! so every producer of the statement narrows by the same names. Cleared at each query's start and end: a prepared
+//! statement's next execution walks again, at the version and in the transaction it runs in
+struct ListingPageCache : ClientContextState {
+	static constexpr const char *KEY = "acl_listing_page_cache";
+	struct Page {
+		bool walked = false;
+		vector<string> tables; // the scope's tables: the names lowered, '' for an empty page
+	};
+	std::mutex lock;
+	std::map<string, Page> pages;
+	void QueryBegin(ClientContext &) override {
+		std::lock_guard<std::mutex> guard(lock);
+		pages.clear();
+	}
+	void QueryEnd(ClientContext &) override {
+		std::lock_guard<std::mutex> guard(lock);
+		pages.clear();
+	}
+};
+
+//! spec 224 B: a producer's scope narrowed to the page its listing asks for (`arg`, ListingPageArg's literal) - the
+//! page's names as its tables; a page that cannot be walked (a live alias in its scope, more names than a page holds)
+//! narrows nothing more: the catalog and schema, the whole listing's
+void ResolveListingPage(ClientContext &context, PolicyStore &store, const Value &arg, ListingScope &scope) {
+	ListingPage page;
+	vector<string> roles;
+	if (!store.catalog || !acl_detail::CatalogBackend::ListingPageFromArg(arg, page, roles)) {
+		throw BinderException("acl: a listing's page is (catalog, schema, bound, comparison, prefix, count, roles...)");
+	}
+	// the request as a key: each item length-prefixed (a value may hold any byte), NULL apart
+	string key;
+	for (auto &item : ListValue::GetChildren(arg)) {
+		key += item.IsNull() ? string("N;") : std::to_string(item.ToString().size()) + ":" + item.ToString() + ";";
+	}
+	auto cache = context.registered_state->GetOrCreate<ListingPageCache>(ListingPageCache::KEY);
+	// held across the walk: the producers of one statement initialize in parallel, and all of them take one walk's
+	// names (the probe takes the statement's read cache under it - a reader resolves its page before holding that)
+	std::lock_guard<std::mutex> guard(cache->lock);
+	auto found = cache->pages.find(key);
+	if (found == cache->pages.end()) {
+		// the store's version now, as a listing's build reads it (MetadataListingSql, CallableFunctions): a prepared
+		// statement runs without a rewrite, and its page is walked where the listing's producers and facts read
+		if (!store.catalog->FunctionMode()) {
+			store.catalog->Recheck();
+		}
+		store.catalog->EnsureFresh();
+		ListingPageCache::Page resolved;
+		vector<string> names;
+		PhysicalProbe probe = [&](const vector<std::reference_wrapper<const vector<string>>> &batch) {
+			return ProbeListedRelations(context, store, batch);
+		};
+		resolved.walked = store.catalog->ListingPageNames(roles, page, probe, names);
+		if (resolved.walked) {
+			std::set<string> tables;
+			for (auto &name : names) {
+				tables.insert(StringUtil::Lower(name));
+			}
+			if (tables.empty()) {
+				tables.insert(string()); // a part is never empty: no relation is named so
+			}
+			resolved.tables.assign(tables.begin(), tables.end());
+		}
+		found = cache->pages.emplace(key, std::move(resolved)).first;
+	}
+	auto &resolved = found->second;
+	if (resolved.walked) {
+		scope.tables = resolved.tables;
+	}
+}
+
 //! acl_physical_tables(keys) / acl_physical_columns(keys) (spec 119): duckdb_tables / duckdb_views /
 //! duckdb_columns' rows - only of the named physical schemas (`<db>.<schema>`) and objects
 //! (`<db>.<schema>.<object>`), each read directly: a listing reads the sources it answers about, never a
@@ -333,7 +473,26 @@ struct PhysicalBind : TableFunctionData {
 	bool columns = false;
 	bool unread = false;
 	bool schemas = false;
+	//! spec 224 B: a level statement's page - the keys are its names', resolved when the reader runs (each execution)
+	Value page;
+	ListingScope scope;
+	string part;
 };
+
+//! a listing's reader's keys of `part` for `scope` (spec 224 A)
+vector<string> ListingPartKeys(PolicyStore &store, const ListingScope &scope, const string &part) {
+	auto keys = store.catalog->ListingSourceKeys(scope);
+	if (part == "sources") {
+		return keys->sources;
+	}
+	if (part == "aliases") {
+		return keys->aliases;
+	}
+	if (part == "declared") {
+		return keys->declared;
+	}
+	throw BinderException("acl: a listing's reader part is sources, aliases or declared");
+}
 
 struct PhysicalInfo : TableFunctionInfo {
 	PhysicalInfo(shared_ptr<PolicyStore> store_p, PhysicalKind kind_p) : store(std::move(store_p)), kind(kind_p) {
@@ -350,7 +509,7 @@ unique_ptr<FunctionData> PhysicalBindFn(ClientContext &, TableFunctionBindInput 
 	bind->columns = info.kind == PhysicalKind::COLUMNS;
 	bind->unread = info.kind == PhysicalKind::UNREAD;
 	bind->schemas = info.kind == PhysicalKind::SCHEMAS;
-	if (input.inputs.size() == 4) {
+	if (input.inputs.size() == 4 || input.inputs.size() == 5) {
 		// spec 224 A: a listing's reader names the scope and its part - the keys are the backend's, kept per version
 		// and scope, never literals of the listing's SQL
 		ListingScope scope;
@@ -370,15 +529,17 @@ unique_ptr<FunctionData> PhysicalBindFn(ClientContext &, TableFunctionBindInput 
 		if (!info.store->catalog) {
 			throw BinderException("acl: a listing's reader needs the policy catalog");
 		}
-		auto keys = info.store->catalog->ListingSourceKeys(scope);
-		if (part == "sources") {
-			bind->keys = keys->sources;
-		} else if (part == "aliases") {
-			bind->keys = keys->aliases;
-		} else if (part == "declared") {
-			bind->keys = keys->declared;
+		if (input.inputs.size() == 5) {
+			// spec 224 B: a level statement's page - the reader reads its names' sources, the page walked when it runs
+			// (a prepared statement's next execution is not bound again)
+			if (part != "sources" && part != "aliases" && part != "declared") {
+				throw BinderException("acl: a listing's reader part is sources, aliases or declared");
+			}
+			bind->page = input.inputs[4];
+			bind->scope = std::move(scope);
+			bind->part = part;
 		} else {
-			throw BinderException("acl: a listing's reader part is sources, aliases or declared");
+			bind->keys = ListingPartKeys(*info.store, scope, part);
 		}
 	} else if (!input.inputs.empty() && !input.inputs[0].IsNull()) {
 		for (auto &value : ListValue::GetChildren(input.inputs[0])) {
@@ -530,6 +691,15 @@ void PhysicalRows(ClientContext &context, const PhysicalBind &bind, SourcesState
 unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<PhysicalBind>();
 	auto state = make_uniq<SourcesState>();
+	// spec 224 B: a page's keys, resolved here - before this statement's read cache is held, which the page's probe
+	// takes
+	vector<string> page_keys;
+	if (!bind.page.IsNull()) {
+		auto scope = bind.scope;
+		ResolveListingPage(context, *bind.store, bind.page, scope);
+		page_keys = ListingPartKeys(*bind.store, scope, bind.part);
+	}
+	auto &keys = bind.page.IsNull() ? bind.keys : page_keys;
 	// acl_physical_unread probes what no sibling read yet, as the tables reader would, and keeps no row of it
 	SourcesState scratch;
 	auto &rows = bind.unread ? scratch : *state;
@@ -544,7 +714,7 @@ unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableF
 		    .insert(StringUtil::Lower(NamePath({db_name, schema_name, entry.name.GetIdentifierName()}).ToKey()))
 		    .second;
 	};
-	for (auto &key : bind.keys) {
+	for (auto &key : keys) {
 		NamePath path;
 		string error;
 		if (!NamePath::TryFromKey(key, path, error) || path.Parts().size() < 2 || path.Parts().size() > 3 ||
@@ -639,7 +809,7 @@ unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableF
 	}
 	if (bind.unread) {
 		std::set<string> answered;
-		for (auto &key : bind.keys) {
+		for (auto &key : keys) {
 			NamePath path;
 			string error;
 			if (!NamePath::TryFromKey(key, path, error) || path.Parts().size() < 2 || path.Parts().size() > 3) {
@@ -825,6 +995,7 @@ struct PrincipalRelationsBind : TableFunctionData {
 	ListingScope scope;
 	int64_t version = -1;
 	bool functions = false;
+	Value page; // spec 224 B: a level statement's page (ListingPageArg), resolved when it runs
 };
 
 struct PrincipalRelationsInfo : TableFunctionInfo {
@@ -854,6 +1025,9 @@ unique_ptr<FunctionData> PrincipalRelationsBindFn(ClientContext &, TableFunction
 	bind->scope.tables = strings(3);
 	bind->version = input.inputs.size() > 4 && !input.inputs[4].IsNull() ? input.inputs[4].GetValue<int64_t>() : -1;
 	bind->functions = input.inputs.size() > 5 && !input.inputs[5].IsNull() && input.inputs[5].GetValue<bool>();
+	if (input.inputs.size() > 6) {
+		bind->page = input.inputs[6]; // spec 224 B: a level statement's page - the objects of its names, when it runs
+	}
 	for (auto &column : vector<std::pair<const char *, LogicalType>> {{"vcat", LogicalType::VARCHAR},
 	                                                                  {"vname", LogicalType::VARCHAR},
 	                                                                  {"kind", LogicalType::VARCHAR},
@@ -868,10 +1042,17 @@ unique_ptr<FunctionData> PrincipalRelationsBindFn(ClientContext &, TableFunction
 	return std::move(bind);
 }
 
-unique_ptr<GlobalTableFunctionState> PrincipalRelationsInit(ClientContext &, TableFunctionInitInput &input) {
+unique_ptr<GlobalTableFunctionState> PrincipalRelationsInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<PrincipalRelationsBind>();
 	auto state = make_uniq<SourcesState>();
-	state->kept = bind.store->ListingObjects(bind.roles, bind.scope, bind.version, bind.functions);
+	if (bind.page.IsNull()) {
+		state->kept = bind.store->ListingObjects(bind.roles, bind.scope, bind.version, bind.functions);
+		return std::move(state);
+	}
+	// spec 224 B: the page walked at each execution, in its transaction - a prepared statement is not bound again
+	auto scope = bind.scope;
+	ResolveListingPage(context, *bind.store, bind.page, scope);
+	state->kept = bind.store->ListingObjects(bind.roles, scope, bind.version, bind.functions);
 	return std::move(state);
 }
 
@@ -1035,16 +1216,29 @@ void RegisterAclPlatformSources(ExtensionLoader &loader, const shared_ptr<Policy
 			                     PhysicalBindFn, PhysicalInit);
 			scoped.function_info = make_shared_ptr<PhysicalInfo>(store, kind);
 			set.AddFunction(scoped);
+			// spec 224 B: (…, part, page) - a level statement's page, walked when the reader binds
+			TableFunction paged(Identifier(name), {list, list, list, LogicalType::VARCHAR, list}, SourcesScan,
+			                    PhysicalBindFn, PhysicalInit);
+			paged.function_info = make_shared_ptr<PhysicalInfo>(store, kind);
+			set.AddFunction(paged);
 		}
 		loader.RegisterFunction(set);
 	}
 	{
 		auto list = LogicalType::LIST(LogicalType::VARCHAR);
+		TableFunctionSet relations_set((Identifier("acl_principal_objects")));
 		TableFunction relations(Identifier("acl_principal_objects"),
 		                        {list, list, list, list, LogicalType::BIGINT, LogicalType::BOOLEAN}, SourcesScan,
 		                        PrincipalRelationsBindFn, PrincipalRelationsInit);
 		relations.function_info = make_shared_ptr<PrincipalRelationsInfo>(store);
-		loader.RegisterFunction(relations);
+		relations_set.AddFunction(relations);
+		// spec 224 B: (…, page) - a level statement's page, walked when it binds
+		TableFunction paged(Identifier("acl_principal_objects"),
+		                    {list, list, list, list, LogicalType::BIGINT, LogicalType::BOOLEAN, list}, SourcesScan,
+		                    PrincipalRelationsBindFn, PrincipalRelationsInit);
+		paged.function_info = make_shared_ptr<PrincipalRelationsInfo>(store);
+		relations_set.AddFunction(paged);
+		loader.RegisterFunction(relations_set);
 		TableFunction aliases(Identifier("acl_principal_aliases"), {list, list, list, LogicalType::BIGINT}, SourcesScan,
 		                      PrincipalAliasesBindFn, PrincipalAliasesInit);
 		aliases.function_info = make_shared_ptr<PrincipalRelationsInfo>(store);

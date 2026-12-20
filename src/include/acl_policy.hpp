@@ -358,20 +358,6 @@ struct TemplateCache {
 };
 
 namespace acl_detail {
-//! spec 119: what a metadata query asks about - the constant conjuncts of the WHERE above a substituted
-//! surface on its catalog / schema / name columns (`=`, `IN`, a LIKE with no wildcard). Each list holds the
-//! names as shown, folded; empty = not narrowed. A narrowing only selects which physical sources are read -
-//! the WHERE stays as written, so it never changes an answer
-struct ListingScope {
-	vector<string> catalogs, schemas, tables;
-	//! spec 121: the keys / references surfaces name objects by key (`raw.eu.events`, `customers`) - the backend
-	//! adds a reference's other ends and reads their schemas and tables
-	vector<string> objects;
-	bool Empty() const {
-		return catalogs.empty() && schemas.empty() && tables.empty() && objects.empty();
-	}
-};
-
 //! spec 224 B: what a level statement over `information_schema.tables` asks for - one catalog and at most one schema
 //! (as shown), a bound on the name and a prefix of it, and how many rows (LIMIT + OFFSET): the page its ORDER BY and
 //! LIMIT cut. Every value is a constant the statement wrote
@@ -383,10 +369,27 @@ struct ListingPage {
 	bool has_bound = false;
 	bool inclusive = false;
 	string bound;
-	//! `table_name LIKE 'prefix%'` / `starts_with(table_name, 'prefix')`
+	//! `table_name LIKE 'prefix%'`
 	bool has_prefix = false;
 	string prefix;
 	idx_t count = 0;
+};
+
+//! spec 119: what a metadata query asks about - the constant conjuncts of the WHERE above a substituted
+//! surface on its catalog / schema / name columns (`=`, `IN`, a LIKE with no wildcard). Each list holds the
+//! names as shown, folded; empty = not narrowed. A narrowing only selects which physical sources are read -
+//! the WHERE stays as written, so it never changes an answer
+struct ListingScope {
+	vector<string> catalogs, schemas, tables;
+	//! spec 121: the keys / references surfaces name objects by key (`raw.eu.events`, `customers`) - the backend
+	//! adds a reference's other ends and reads their schemas and tables
+	vector<string> objects;
+	//! spec 224 B: a level statement's page - the producers that narrow by `tables` walk it when they run (once an
+	//! execution) and narrow by its names; the rest read `catalogs` / `schemas` alone, a superset
+	shared_ptr<const ListingPage> page;
+	bool Empty() const {
+		return catalogs.empty() && schemas.empty() && tables.empty() && objects.empty();
+	}
 };
 
 struct CatalogBackend; // catalog-DB policy backend (spec 006), declared in acl_policy_catalog.hpp
@@ -910,9 +913,6 @@ struct PolicyStore {
 	//! active source cannot enumerate (memory mode); the driver mode throws with the reason.
 	bool MetadataListing(const Principal &principal, const string &surface, string &sql,
 	                     const ListingScope &scope = ListingScope());
-	//! spec 224 B: the tables of a level statement's page (CatalogBackend::ListingPageNames) - false when it is not
-	//! walked (no policy catalog, a driver, a live alias in its scope, a page past what one holds)
-	bool ListingPageNames(const Principal &principal, const ListingPage &page, vector<string> &names);
 	//! spec 205 step 4: `acl_principal_objects` - the relations (or functions) a listing built at `version` shows for
 	//! `roles` in `scope` (CatalogBackend::ListingObjectRows); refused without a policy catalog
 	shared_ptr<const vector<vector<Value>>> ListingObjects(const vector<string> &roles, const ListingScope &scope,

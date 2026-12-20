@@ -950,14 +950,22 @@ struct CatalogBackend {
 	                                                               const string &key, bool functions);
 	//! spec 224 B: the names of a level statement's page (ListingPage) - the relations of the catalog (and schema) in
 	//! the order the tables listing shows them, from the page's start, each judged as ListingObjectRows judges it and
-	//! dropped as the listing drops it, until `count` are listed (`names`: the tables as shown; a name the listing may
-	//! drop is taken but not counted). False when the page cannot be walked (a live alias in the scope, more names than
-	//! a page holds): the listing is built whole. Nothing is kept per role set: the role chunks judge, the names' order
-	//! is kept per schema (`acl_name_order`, `acl_schema_order`)
-	bool ListingPageNames(const vector<string> &roles, const ListingPage &page, vector<string> &names);
-	//! ListingPageNames over `scope`'s chunks (its `consistent` says whether they were one version's)
-	bool WalkListingPage(const vector<string> &roles, const ListingPage &page, ChunkScope &scope, PhysicalProbe &probe,
-	                     vector<string> &names);
+	//! dropped as the listing drops it (`probe`, in the statement's transaction), until `count` are listed (`names`:
+	//! the tables as shown; a name the listing may drop is taken but not counted). False when the page cannot be walked
+	//! (a live alias in the scope, more names than a page holds): the listing is built whole. Asked by the producers
+	//! when they run, once an execution; nothing is kept per role set - the role chunks judge, the names' order is kept
+	//! per schema (`acl_name_order`, `acl_schema_order`)
+	bool ListingPageNames(const vector<string> &roles, const ListingPage &page, const PhysicalProbe &probe,
+	                      vector<string> &names);
+	//! ListingPageNames over `scope`'s chunks (its `consistent` says whether they were one version's); `probed` keeps
+	//! the probe's answers across the attempts
+	bool WalkListingPage(const vector<string> &roles, const ListingPage &page, ChunkScope &scope,
+	                     const PhysicalProbe &probe, std::unordered_map<string, bool> &probed, vector<string> &names);
+	//! spec 224 B: a page as the listing's SQL hands it to its producers - one VARCHAR[] literal (the catalog, the
+	//! schema, the bound and its comparison, the prefix, the count, then the roles; NULL for what it does not state) -
+	//! and back
+	static string ListingPageArg(const ListingPage &page, const vector<string> &roles);
+	static bool ListingPageFromArg(const Value &arg, ListingPage &page, vector<string> &roles);
 	//! spec 224 B: one schema's relations of a catalog in the listing's order, and the schemas a catalog holds - kept
 	//! per epoch and the catalog's / schema's generations (both folded keys)
 	shared_ptr<const NameOrder> NameOrderOf(const string &catalog_fold, const string &schema_fold, ChunkScope &scope);

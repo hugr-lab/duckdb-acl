@@ -14,107 +14,13 @@
 #include "acl_policy_catalog.hpp"
 #include "acl_rewriter.hpp"
 #include "acl_name_path.hpp"
-#include "duckdb/catalog/catalog.hpp"
-#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/printer.hpp"
-#include "duckdb/main/attached_database.hpp"
-#include "duckdb/main/client_context.hpp"
-#include "duckdb/main/connection.hpp"
-#include "duckdb/main/database_manager.hpp"
 
 #include <cstdlib>
 #include <unordered_set>
 
 namespace duckdb {
 namespace acl {
-
-//! spec 224 B: whether the tables listing lists a relation by its physical row - what its reader (acl_physical_tables,
-//! a key of three parts: the database, the schema and the object looked up) answers, joined on the parts exactly as the
-//! catalog spells them; a source that could not be read lists the object too (marked), a database not attached as well
-//! (an unread source to the reader), a hidden one not. Looked up in duckdb's catalog on a connection of its own, one
-//! transaction a batch, as the reader does in its statement - a database whose read failed before it answered anything
-//! is not tried again, a schema that failed neither. Kept for one walk (its attempts)
-class PhysicalProbe {
-public:
-	explicit PhysicalProbe(shared_ptr<DatabaseInstance> db_p) : db(std::move(db_p)) {
-	}
-	//! the parts of each (three each) not probed yet, probed
-	void Probe(const vector<std::reference_wrapper<const vector<string>>> &batch) {
-		vector<std::reference_wrapper<const vector<string>>> asked;
-		for (auto &parts : batch) {
-			if (!listed.count(NamePath(parts.get()).ToKey())) {
-				asked.push_back(parts);
-			}
-		}
-		if (asked.empty() || !db) {
-			return; // no instance: nothing is known - every one stays unconfirmed (taken, never counted)
-		}
-		if (!connection) {
-			connection = make_uniq<Connection>(*db);
-		}
-		auto &context = *connection->context;
-		try {
-			context.RunFunctionInTransaction([&]() {
-				auto &manager = DatabaseManager::Get(context);
-				for (auto &parts_ref : asked) {
-					auto &parts = parts_ref.get();
-					auto key = NamePath(parts).ToKey();
-					if (listed.count(key)) {
-						continue; // asked twice in the batch
-					}
-					auto db_key = StringUtil::Lower(parts[0]);
-					auto group = StringUtil::Lower(NamePath({parts[0], parts[1]}).ToKey());
-					if (failed_database.count(db_key) || failed_schema.count(group)) {
-						listed[key] = true; // the reader skips it as failed: listed, marked
-						continue;
-					}
-					auto fail = [&]() {
-						failed_schema.insert(group);
-						if (!answered.count(db_key)) {
-							failed_database.insert(db_key);
-						}
-						listed[key] = true;
-					};
-					try {
-						auto attached = manager.GetDatabase(context, Identifier(parts[0]));
-						if (!attached) {
-							fail(); // not attached: an unread source to the reader
-							continue;
-						}
-						if (attached->GetVisibility() == AttachVisibility::HIDDEN) {
-							listed[key] = false;
-							continue;
-						}
-						auto entry =
-						    attached->GetCatalog().GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(parts[1]),
-						                                    Identifier(parts[2]), OnEntryNotFound::RETURN_NULL);
-						answered.insert(db_key);
-						// the listing joins its physical row on the parts as stored: the catalog spells them so
-						listed[key] = entry && attached->GetName().GetIdentifierName() == parts[0] &&
-						              entry->ParentSchema().name.GetIdentifierName() == parts[1] &&
-						              entry->name.GetIdentifierName() == parts[2];
-					} catch (std::exception &) { // NOLINT: a source that cannot answer is listed by the reader, marked
-						fail();
-					}
-				}
-			});
-		} catch (std::exception &) { // NOLINT: the transaction itself failed - what it did not answer stays unconfirmed
-		}
-	}
-	//! probed and listed - unprobed or not listed: false
-	bool Listed(const vector<string> &parts) const {
-		auto found = listed.find(NamePath(parts).ToKey());
-		return found != listed.end() && found->second;
-	}
-
-private:
-	shared_ptr<DatabaseInstance> db;
-	unique_ptr<Connection> connection;
-	std::unordered_map<string, bool> listed; // by the parts' key, exact
-	std::set<string> failed_database;        // lowered
-	std::set<string> failed_schema;          // `<db>.<schema>` lowered
-	std::set<string> answered;               // lowered: a database that answered a lookup
-};
 
 namespace acl_detail {
 
@@ -1806,12 +1712,12 @@ shared_ptr<const SchemaOrder> CatalogBackend::SchemaOrderOf(const string &catalo
 }
 
 bool CatalogBackend::ListingPageNames(const vector<string> &principal_roles, const ListingPage &page,
-                                      vector<string> &names) {
+                                      const PhysicalProbe &probe, vector<string> &names) {
 	// spec 213 B: at the version adopted now; chunks read past it are read again in one snapshot
 	auto roles = SortedRoles(principal_roles);
-	PhysicalProbe probe(Db());
+	std::unordered_map<string, bool> probed; // the probe's answers, kept across the attempts
 	auto scope = AdoptedScope();
-	auto walked = WalkListingPage(roles, page, scope, probe, names);
+	auto walked = WalkListingPage(roles, page, scope, probe, probed, names);
 	if (scope.consistent) {
 		return walked;
 	}
@@ -1821,7 +1727,7 @@ bool CatalogBackend::ListingPageNames(const vector<string> &principal_roles, con
 	};
 	auto again = ListingInSnapshot<Walk>([&](ChunkScope &snapshot) {
 		Walk walk;
-		walk.walked = WalkListingPage(roles, page, snapshot, probe, walk.names);
+		walk.walked = WalkListingPage(roles, page, snapshot, probe, probed, walk.names);
 		return walk;
 	});
 	names = std::move(again.names);
@@ -1829,7 +1735,8 @@ bool CatalogBackend::ListingPageNames(const vector<string> &principal_roles, con
 }
 
 bool CatalogBackend::WalkListingPage(const vector<string> &roles, const ListingPage &page, ChunkScope &scope,
-                                     PhysicalProbe &probe, vector<string> &names) {
+                                     const PhysicalProbe &probe, std::unordered_map<string, bool> &probed,
+                                     vector<string> &names) {
 	using Listed = NameOrder::Entry::Listed;
 	names.clear();
 	auto catalog_fold = KeyFold(NamePath::QuotePart(page.catalog));
@@ -1853,25 +1760,38 @@ bool CatalogBackend::WalkListingPage(const vector<string> &roles, const ListingP
 		return false;
 	}
 	ListingJudge judge(chunks);
-	// visible names wait here until enough of them could make the count; then the physical ones are probed at once
+	// visible names wait here until enough of them could make the count; then the physical ones are probed at once. A
+	// batch that came back short is followed by bigger ones (twice what is missing, at most PROBE_BATCH_MAX): a schema
+	// whose physical tables are mostly gone costs a few probes, not one a name
+	static constexpr idx_t PROBE_BATCH_MAX = 256;
 	vector<std::reference_wrapper<const NameOrder::Entry>> pending;
 	idx_t pending_counts = 0; // the pending ones that may count (a view, a physical one)
 	idx_t counted = 0;
+	idx_t batch = page.count; // the first batch: what could make the count
+	auto listed = [&](const NameOrder::Entry &entry) {
+		auto found = probed.find(NamePath(entry.phys).ToKey());
+		return found != probed.end() && found->second;
+	};
 	auto settle = [&]() {
 		vector<std::reference_wrapper<const vector<string>>> asked;
 		for (auto &entry : pending) {
-			if (entry.get().listed == Listed::PHYSICAL) {
-				asked.push_back(std::cref(entry.get().phys));
+			auto &phys = entry.get().phys;
+			if (entry.get().listed == Listed::PHYSICAL && !probed.count(NamePath(phys).ToKey())) {
+				asked.push_back(std::cref(phys));
 			}
 		}
-		probe.Probe(asked);
+		if (!asked.empty()) {
+			auto answers = probe(asked);
+			for (idx_t i = 0; i < asked.size(); i++) {
+				probed[NamePath(asked[i].get()).ToKey()] = i < answers.size() && answers[i];
+			}
+		}
 		bool full = false;
 		for (auto &pending_entry : pending) {
 			auto &entry = pending_entry.get();
 			names.push_back(entry.name);
 			// a name the listing may drop is taken, never counted: the page holds the true first rows either way
-			bool counts =
-			    entry.listed == Listed::VIEW || (entry.listed == Listed::PHYSICAL && probe.Listed(entry.phys));
+			bool counts = entry.listed == Listed::VIEW || (entry.listed == Listed::PHYSICAL && listed(entry));
 			if (counts && ++counted >= page.count) {
 				full = true;
 				break;
@@ -1879,6 +1799,9 @@ bool CatalogBackend::WalkListingPage(const vector<string> &roles, const ListingP
 		}
 		pending.clear();
 		pending_counts = 0;
+		if (!full) {
+			batch = MinValue<idx_t>(2 * (page.count - counted), PROBE_BATCH_MAX);
+		}
 		return full;
 	};
 	vector<shared_ptr<const NameOrder>> orders; // the entries `pending` points into
@@ -1927,7 +1850,7 @@ bool CatalogBackend::WalkListingPage(const vector<string> &roles, const ListingP
 			if (names.size() + pending.size() > LISTING_PAGE_MAX) {
 				return false;
 			}
-			if (counted + pending_counts >= page.count && settle()) {
+			if (pending_counts >= batch && settle()) {
 				return true;
 			}
 		}

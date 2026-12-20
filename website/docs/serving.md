@@ -309,10 +309,11 @@ door's metadata, all of it answered for the connected principal (spec 115):
   falls under it too. A session may lower the bound (`SET acl_metadata_max_rows = 100`); a value above the
   node's is refused, and the node's lower bound always holds (a `RESET` or the default written back changes
   nothing). A **page** of one level costs the page (spec 224): `SELECT <columns> FROM information_schema.tables
-  WHERE table_catalog = 'c' [AND table_schema = 's'] [AND table_name > 'x'] [AND table_name LIKE 'p%'] [ORDER BY
-  table_schema, table_name] LIMIT n [OFFSET m]` - constants as written, the ORDER BY over the columns the WHERE leaves
-  open - builds only the rows of the page's names, so the next page by a name bound costs a page and fits under the
-  bound however big the schema. Any other statement is answered from the whole listing, and so is a catalog with a
+  WHERE table_catalog = 'c' [AND table_schema = 's'] [AND table_name > 'x'] [AND table_name LIKE 'p%'] ORDER BY
+  [table_schema,] table_name LIMIT n [OFFSET m]` - constants as written, the ORDER BY over the columns the WHERE leaves
+  open - builds only the rows of the page's names, walked when the statement runs (a prepared one at each execution,
+  in its transaction), so the next page by a name bound costs a page and fits under the bound however big the schema.
+  Any other statement is answered from the whole listing (one without the ORDER BY too), and so is a catalog with a
   live alias schema in the scope and a page past 1,000 names (page by the name, not by a deep OFFSET).
 
 ### Descriptions and tags in the Arrow schema
