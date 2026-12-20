@@ -358,6 +358,23 @@ struct TemplateCache {
 };
 
 namespace acl_detail {
+//! spec 224 B: what a level statement over `information_schema.tables` asks for - one catalog and at most one schema
+//! (as shown), a bound on the name and a prefix of it, and how many rows (LIMIT + OFFSET): the page its ORDER BY and
+//! LIMIT cut. Every value is a constant the statement wrote
+struct ListingPage {
+	string catalog;
+	bool has_schema = false;
+	string schema;
+	//! `table_name > bound` (`>=` when inclusive)
+	bool has_bound = false;
+	bool inclusive = false;
+	string bound;
+	//! `table_name LIKE 'prefix%'`
+	bool has_prefix = false;
+	string prefix;
+	idx_t count = 0;
+};
+
 //! spec 119: what a metadata query asks about - the constant conjuncts of the WHERE above a substituted
 //! surface on its catalog / schema / name columns (`=`, `IN`, a LIKE with no wildcard). Each list holds the
 //! names as shown, folded; empty = not narrowed. A narrowing only selects which physical sources are read -
@@ -367,6 +384,9 @@ struct ListingScope {
 	//! spec 121: the keys / references surfaces name objects by key (`raw.eu.events`, `customers`) - the backend
 	//! adds a reference's other ends and reads their schemas and tables
 	vector<string> objects;
+	//! spec 224 B: a level statement's page - the producers that narrow by `tables` walk it when they run (once an
+	//! execution) and narrow by its names; the rest read `catalogs` / `schemas` alone, a superset
+	shared_ptr<const ListingPage> page;
 	bool Empty() const {
 		return catalogs.empty() && schemas.empty() && tables.empty() && objects.empty();
 	}
@@ -374,6 +394,7 @@ struct ListingScope {
 
 struct CatalogBackend; // catalog-DB policy backend (spec 006), declared in acl_policy_catalog.hpp
 } // namespace acl_detail
+using acl_detail::ListingPage;
 using acl_detail::ListingScope;
 
 //! Per-database policy store: the seam the rewriter and the admin functions talk to. Two backends:

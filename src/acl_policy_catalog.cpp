@@ -527,6 +527,15 @@ void CatalogBackend::EnsureFresh() {
 					// spec 220: an object's name in its catalog - acl's own entries for the name there go ("not found"
 					// too); a role set reading no such catalog keeps what it read
 					catalog_name_generations[KeyFold(change.vcat) + "\x1f" + NameLeaf(change.vname)]++;
+					// spec 224 B: the order of the name's schema in its catalog, and the catalog's schemas
+					string parent, leaf;
+					if (NamePath::SplitLeaf(change.vname, parent, leaf)) {
+						schema_generations[KeyFold(change.vcat) + "\x1f" +
+						                   (parent.empty() ? string("main") : KeyFold(parent))]++;
+						catalog_object_generations[KeyFold(change.vcat)]++;
+					} else {
+						catalog_generations[KeyFold(change.vcat)]++; // no key: which schema is unknown - all of them
+					}
 					objects = true;
 				} else {
 					// a source's table (spec 214): every catalog over it - the leaf's own generation
@@ -552,6 +561,8 @@ void CatalogBackend::EnsureFresh() {
 			role_generations.clear();      // spec 220: the same
 			catalog_name_generations.clear();
 			catalog_generations.clear();
+			schema_generations.clear(); // spec 224 B: the same
+			catalog_object_generations.clear();
 			functions_generation = 0;
 			held_catalogs.clear();
 			function_model.reset();
@@ -677,6 +688,34 @@ void CatalogBackend::Notice(int64_t version_told) {
 uint64_t CatalogBackend::ObjectsGeneration() {
 	lock_guard<mutex> guard(lock);
 	return objects_generation;
+}
+
+uint64_t CatalogBackend::SchemaGeneration(const string &catalog_fold, const string &schema_fold) {
+	lock_guard<mutex> guard(lock);
+	uint64_t generation = 0;
+	auto whole = catalog_generations.find(catalog_fold);
+	if (whole != catalog_generations.end()) {
+		generation += whole->second;
+	}
+	auto own = schema_generations.find(catalog_fold + "\x1f" + schema_fold);
+	if (own != schema_generations.end()) {
+		generation += own->second;
+	}
+	return generation;
+}
+
+uint64_t CatalogBackend::CatalogObjectsGeneration(const string &catalog_fold) {
+	lock_guard<mutex> guard(lock);
+	uint64_t generation = 0;
+	auto whole = catalog_generations.find(catalog_fold);
+	if (whole != catalog_generations.end()) {
+		generation += whole->second;
+	}
+	auto objects = catalog_object_generations.find(catalog_fold);
+	if (objects != catalog_object_generations.end()) {
+		generation += objects->second;
+	}
+	return generation;
 }
 
 uint64_t CatalogBackend::FunctionsGeneration() {

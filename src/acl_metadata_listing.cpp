@@ -250,6 +250,50 @@ shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(
 	return answer;
 }
 
+string CatalogBackend::ListingPageArg(const ListingPage &page, const vector<string> &roles) {
+	auto item = [](bool stated, const string &value) {
+		return stated ? Lit(value) : string("NULL");
+	};
+	vector<string> items {item(true, page.catalog),           item(page.has_schema, page.schema),
+	                      item(page.has_bound, page.bound),   item(page.has_bound, page.inclusive ? ">=" : ">"),
+	                      item(page.has_prefix, page.prefix), Lit(std::to_string(page.count))};
+	for (auto &role : roles) {
+		items.push_back(Lit(role));
+	}
+	return "[" + StringUtil::Join(items, ", ") + "]::VARCHAR[]";
+}
+
+bool CatalogBackend::ListingPageFromArg(const Value &arg, ListingPage &page, vector<string> &roles) {
+	if (arg.IsNull() || arg.type().id() != LogicalTypeId::LIST) {
+		return false;
+	}
+	auto &items = ListValue::GetChildren(arg);
+	if (items.size() < 6 || items[0].IsNull() || items[5].IsNull()) {
+		return false;
+	}
+	page = ListingPage();
+	page.catalog = items[0].ToString();
+	page.has_schema = !items[1].IsNull();
+	page.schema = page.has_schema ? items[1].ToString() : string();
+	page.has_bound = !items[2].IsNull() && !items[3].IsNull();
+	page.bound = page.has_bound ? items[2].ToString() : string();
+	page.inclusive = page.has_bound && items[3].ToString() == ">=";
+	page.has_prefix = !items[4].IsNull();
+	page.prefix = page.has_prefix ? items[4].ToString() : string();
+	try {
+		page.count = NumericCast<idx_t>(std::stoll(items[5].ToString()));
+	} catch (std::exception &) { // NOLINT: no count the listing wrote - no page
+		return false;
+	}
+	roles.clear();
+	for (idx_t i = 6; i < items.size(); i++) {
+		if (!items[i].IsNull()) {
+			roles.push_back(items[i].ToString());
+		}
+	}
+	return true;
+}
+
 string CatalogBackend::MetadataListingSql(const Principal &principal, const string &surface,
                                           const string &platform_objects, const string &platform_columns,
                                           const ListingScope &asked) {
@@ -315,10 +359,14 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		}
 		return "[" + StringUtil::Join(items, ", ") + "]::VARCHAR[]";
 	};
+	// spec 224 B: a level statement's page goes to the producers that narrow by tables - the first to run walks it
+	// (once an execution, in its transaction) and each narrows by its names; what the SQL is shaped by here is the
+	// page's catalog and schema, a superset
+	auto page_arg = scope.page ? ", " + ListingPageArg(*scope.page, principal.roles) : string();
 	auto principal_objects = [&](bool functions) {
 		return "(SELECT * FROM acl_principal_objects(" + lit_list(principal.roles) + ", " + lit_list(scope.catalogs) +
 		       ", " + lit_list(scope.schemas) + ", " + lit_list(scope.tables) + ", " + std::to_string(listing_version) +
-		       ", " + (functions ? "true" : "false") + "))";
+		       ", " + (functions ? "true" : "false") + page_arg + "))";
 	};
 	string principal_relations =
 	    "prel AS MATERIALIZED " + principal_objects(false) + ", pfun AS MATERIALIZED " + principal_objects(true) +
@@ -339,7 +387,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	auto keys = ListingSourceKeys(scope);
 	auto scope_args = lit_list(scope.catalogs) + ", " + lit_list(scope.schemas) + ", " + lit_list(scope.tables);
 	auto reader = [&](const char *part) {
-		return scope_args + ", '" + part + "'";
+		return scope_args + ", '" + part + "'" + page_arg;
 	};
 	// spec 143: the alias schemas' tags are read by key (acl_physical_schemas) - one a live alias, never a table's
 	string alias_list = lit_list(keys->aliases);

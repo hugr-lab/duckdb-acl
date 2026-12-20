@@ -1,6 +1,7 @@
 # Spec 224: a listing costs its page
 
-- **Status**: A, A2 implemented (PR #401); B designed, the next PR
+- **Status**: implemented - A, A2 (PR #401); B for `information_schema.tables` (the schemas level, the other surfaces
+  and `duckdb_functions()` later, each measured first)
 - **Date**: 2026-12-19
 - **Author**: the owner's ask (a service walks a user's catalog of 200,000 objects with ordinary statements: "the LIMIT
   must cut where it can"), Claude
@@ -101,18 +102,23 @@ set and scope - so a role set's first listing at a version pays the scope, and a
 already make the judgment cheap and shared (specs 203 / 205 / 220: a role's chunk per role and generation, composed per
 role set when asked); what is missing is ORDER. B reuses that approach (the owner's point, 2026-12-19):
 
-- **The names in order, once a version**: beside the names chunk (`acl_name_index`), its relations sorted by the names
-  a listing displays (catalog, schema, name - byte order, duckdb's ORDER BY on VARCHAR), kept in the object cache per
-  version and shared by every role set.
-- **Phase 1, the walk** (C++, at rewrite): from the statement's start - its schema, its name bound (`table_name >
-  '<constant>'`) or prefix - the sorted names are visited in order, each judged by the same rule on the role set's
-  chunks (the judgment `BuildListingObjectRows` makes, taken out of its loop) and by the drop the listing makes (a
-  relation whose physical object is missing and whose source is readable is not listed; a view always is), until
-  `limit + offset` names are listed. That is the early stop: a page costs its names plus the invisible ones skipped.
-- **Phase 2, the rows**: the statement's surface becomes today's listing SQL narrowed to exactly those names (the scope's
-  tables), which builds their rows with everything the listing carries (the physical facts, the marks, the comment);
-  the statement's own WHERE, ORDER BY and LIMIT stay above it. The answer is today's: the relations' true first rows are
-  among the walked names, and a row the walk did not name sorts after them.
+- **The names in order, per schema**: a schema's relations sorted by the names a listing displays (catalog, schema,
+  name - byte order, duckdb's ORDER BY on VARCHAR), kept in the object cache per schema and its generation (a write in
+  another schema keeps it, spec 220's targeted changes) and shared by every role set.
+- **Phase 1, the walk** (C++, when the listing's producers run): from the statement's start - its schema, its name
+  bound (`table_name > '<constant>'`) or prefix - the sorted names are visited in order, each judged by the same rule
+  on the role set's chunks (the judgment `BuildListingObjectRows` makes, taken out of its loop) and by the drop the
+  listing makes (a relation whose physical object is missing and whose source is readable is not listed; a view always
+  is), until `limit + offset` names are listed. That is the early stop: a page costs its names plus the invisible ones
+  skipped. It runs at execution, not at rewrite (the review of the first build): the rewriter hands the producers the
+  page's request - its constants - and the first producer to run walks it, once an execution, in the statement's own
+  transaction; so a prepared statement (duckdb does not bind it again) walks again at each execution, and the drop is
+  judged in the snapshot the listing's reader reads.
+- **Phase 2, the rows**: the producers that narrow by tables (`acl_principal_objects`, the readers' sources and
+  declared lists) narrow by exactly those names, and today's listing SQL builds their rows with everything the listing
+  carries (the physical facts, the marks, the comment); the statement's own WHERE, ORDER BY and LIMIT stay above it. The
+  answer is today's: the relations' true first rows are among the walked names, and a row the walk did not name sorts
+  after them.
 
 **Which statements.** The rewriter sees the enclosing SELECT's modifiers where it sees its WHERE
 (`RewriteSelectNode`: `listing_where`). The walk answers only a statement of exactly this shape - anything else keeps
@@ -120,10 +126,12 @@ today's path:
 
 - one surface in FROM: `information_schema.tables` (the schemas level, the other surfaces and `duckdb_functions()`
   later - each measured first);
-- a WHERE of exactly one virtual catalog, at most one schema, plus at most one name bound and one name prefix, every
-  conjunct of it understood;
+- a WHERE of exactly one virtual catalog, at most one schema, plus at most one name bound and one `LIKE '<p>%'` prefix,
+  every conjunct of it understood (never a function by its name: a virtual `starts_with` of the session's catalog takes
+  a bare call first);
 - a select list of columns (no aggregate, no window), no GROUP BY, HAVING, QUALIFY, DISTINCT;
-- an ORDER BY that is absent or the surface's order over the columns the WHERE does not fix, ascending;
+- an ORDER BY of the surface's order over the columns the WHERE does not fix, ascending (without one any rows answer,
+  and the whole listing's natural order stays the answer);
 - a constant LIMIT (and OFFSET);
 - no live alias in the scope (an alias's tables are its source's names, read by its `Scan` - today's path, measured
   inside the budget), no `default_collation` on the node (the order would not be byte order).
@@ -174,6 +182,9 @@ path); nothing is added to the client's parameters.
 
 - The columns surfaces: a page of whole tables (their columns all) under `ORDER BY table_name, ordinal_position` - a
   later step, if a measurement asks.
+- A suffix LIKE under the guard (`… AND table_name LIKE '%1'` answering no row instead of the refusal), seen while
+  testing B: it was A's keys kept per epoch alone (fixed before #401 merged - the objects' generation in the key); on
+  dcc183e every form tried (`'%1'`, `'a%1'`, `'%a%'`) is refused as it should be.
 
 ## As built (A, A2 - 2026-12-19)
 
@@ -192,3 +203,81 @@ role, warm median ms (`limit_scale_virtual.py`, on top of 2b5f477):
 
 Every level is inside spec 121's budget at 200,000; a LIMIT still saves nothing (B), and a role set's first listing at a
 version still pays its scope (100 roles: 1.4 s cold).
+
+## As built (B - 2026-12-20)
+
+For `information_schema.tables`, as designed, with these choices:
+
+- **The shape** (`AclRewriter::ListingPageOf`, read off the SelectNode before its FROM is rewritten): the surface alone in
+  FROM (no column aliases, AT or sample); a WHERE whose every conjunct is one `table_catalog = '<c>'` (not `system`,
+  `temp`, `platform`), at most one `table_schema = '<s>'`, one `table_name > / >= '<x>'` (or the mirror) and one
+  `table_name LIKE '<p>%'` (no other wildcard; duckdb's LIKE has no default escape), string constants as written - no
+  function by its name (`starts_with`: a virtual scalar of the session's catalog takes the bare call first); a select
+  list of the surface's columns under their own names (an ORDER BY reads a select alias first) or a plain star; no
+  GROUP BY, HAVING, QUALIFY, DISTINCT, sample or CTE; an ORDER BY that, after the columns the WHERE fixes, is exactly
+  the open ones in the surface's order, ascending (`ORDER_DEFAULT` only under an ascending `default_order`), NULLS
+  unwritten; a constant LIMIT [OFFSET]; `default_collation` empty. Anything else is today's path - a statement without
+  an ORDER BY too (any rows answer it; the whole listing's natural order stays the answer).
+- **Phase 1 runs when the listing runs, not at rewrite** (the review of the first build: a prepared statement is not
+  bound again, so names decided at rewrite - or at bind - answered a stale or short page after a policy write; and a
+  probe on a connection of its own confirmed a physical table the client's open transaction could not see, a short
+  page). The rewrite narrows the scope by the catalog and schema (a superset: what shapes the SQL there - the declared
+  and unread parts - reads them) and hands `ListingScope::page` to the producers that narrow by tables -
+  `acl_principal_objects` and the readers `acl_physical_tables / _columns / _unread`, each a `page` overload (a
+  VARCHAR[] of the page's constants and the roles, `CatalogBackend::ListingPageArg`). The first of them to initialize
+  walks it (`ResolveListingPage`, acl_platform_sources.cpp) after reading the store's version, as a listing's build
+  does; `ListingPageCache` (a `ClientContextState` cleared at QueryBegin / QueryEnd, its lock held across the walk -
+  duckdb initializes sources in parallel) gives every producer of the execution the same names.
+- **The order, per schema.** The owner's ask (targeted invalidation, spec 220): one schema's relations in the
+  listing's order (`NameOrderOf`, `acl_name_order`) - the shown catalog, schema and name computed by the listing's own
+  SQL fragments (`KeyUnquoteSql`, `KeyDisplaySql`, `KeyLeafSql`), sorted by bytes; only a view or a relation over three
+  physical parts (what the listing can show) - kept per epoch and `SchemaGeneration(c, s)` (`catalog_generations[c]` +
+  `schema_generations[(c, s)]`, the latter bumped by an `object` change of a name in s); a catalog's schemas likewise
+  (`SchemaOrderOf`, `acl_schema_order`, `CatalogObjectsGeneration`). A write in one schema reloads that schema's order
+  alone; a grant reloads none (visibility is judged per execution on the role chunks); a full flush is a new epoch.
+  Nothing is kept per role set.
+- **The judgment** is one code: `ListingJudge` (acl_policy_chunks.cpp) is what `BuildListingObjectRows` judges each
+  name by and what the walk asks of each name it visits.
+- **The drop** is mirrored by `ProbeListedRelations`: the reader's lookup (`GetEntry` of the three parts) in the
+  statement's transaction and through its `PhysicalReadCache` (a source that fails there is failed for the readers
+  too - they skip it as the probe found it), the listing's exact join on the stored parts, an unread or detached source
+  listed, a hidden database not. A name the probe cannot confirm (missing, a stored phys that is no key) is taken into
+  the page but never counted. Probed in batches of the names that could make the count, then - when that came back
+  short - twice what is missing, at most 256 (a schema whose physical tables are mostly gone costs a few probes).
+- **The page's names** narrow the producers' tables (an empty page to `''`, a name no relation has); the guard, temps
+  and the statement's WHERE / ORDER BY / LIMIT stay. A page past `LISTING_PAGE_MAX` (1,000) names, and a live alias in
+  the scope (`NameOrder::alias`, `SchemaOrder::alias` - its tables are a source's), narrow nothing more: the catalog and
+  schema, the whole listing's (page by the name, not by a deep OFFSET).
+
+Measured (`limit_scale_virtual.py`, 200,000 virtual tables in 10 schemas over one physical schema, 100 roles in the
+policy; warm = the same statement again in the process, ms; the before column is A's):
+
+| | before | after B, 1 role | after B, 100 roles |
+| --- | --- | --- | --- |
+| one schema, `ORDER BY table_name LIMIT 100` | 110 | 22 (first 463) | 23 (first 574) |
+| the next page (`AND table_name > '…'`) | ~110 (the schema's) | 21 (first 459) | 23 (first 555) |
+| the catalog, `ORDER BY table_schema, table_name LIMIT 100` | ~360 (the catalog's) | 18 (first 338) | 20 (first 438) |
+| `WHERE table_catalog = 'c' LIMIT 100` (no ORDER BY: today's path) | 359 | 381 | 353 |
+
+Paging one schema in one process (1 and 100 roles alike): the first page 420 ms (its schema's order built, the
+unpaged scope's keys read at rewrite), every next page by the name bound ~160 ms, the first page again 21 ms; a
+catalog-wide page past a bound 280 ms. Of a new page's time the walk is under a millisecond; the rest is phase 2's
+per-scope work each new page pays - `ListingSourceKeys` (~120 ms: A's relations scan with its `KeyParentSql` /
+`KeyLeafSql` filters over all 200,000 rows) and `BuildListingObjectRows` (~40 ms: it visits every name of the version,
+whatever the scope's tables). Both are the next step: a scope that names tables can find its relations through the
+names index instead of a scan.
+
+Tests: `acl_listing_page.test` - a page of 5,000 relations under `acl_metadata_max_rows` 1000 answers (refused
+without B), and a page of the parity catalog under 10; every page (LIMIT 1, 7, 100, OFFSET; bounds at the first, a
+middle, the last name and past it; prefixes; names with a dot, a quote, mixed case; a nested schema and a one-part
+schema holding a dot; a view; a dropped physical table; a detached source; an expansion; a role seeing part of a
+schema) equals the same rows of the whole listing (EXCEPT ALL both ways); sixteen shapes keep the whole listing
+(refused under the bound) - no ORDER BY, `starts_with` among them; a virtual `starts_with` of the MAIN catalog answers
+with its macro's rows; a live alias in the scope keeps the whole listing; the next page after a create, a rename, a
+drop, an object grant and its revoke, a catalog grant's caps; a write in one schema reloads no other schema's order, a
+grant none (`acl.policy.cache_loads{listing_order}`). `test_acl_listing_page.cpp` - a prepared page executed after a
+create shows the new relation and after a drop is still full; a page inside an open transaction, after another
+connection created a relation's physical table, equals the whole listing's answer in that transaction and is full.
+Mutations each fail them: B off, the judgment skipped, every probe confirmed, the order keyed by the objects'
+generation, no schema bump, `starts_with` read as a prefix, no ORDER BY walked, the probe on a connection of its own,
+the page kept across executions.

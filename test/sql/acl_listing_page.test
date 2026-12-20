@@ -1,0 +1,1424 @@
+# name: test/sql/acl_listing_page.test
+# description: spec 224 B - a level statement over information_schema.tables (one catalog, at most one schema, a name
+#   bound and a prefix, the surface's order, a constant LIMIT [OFFSET]) costs its page: its names are walked in order on
+#   the policy's chunks, judged as the listing judges them, and the listing is built for those names alone - so a page
+#   of a big schema fits under acl_metadata_max_rows, and every page equals the same rows cut from the whole listing.
+#   The names' order is kept per schema: a write in one schema leaves another's (spec 220's targeted invalidation).
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS phys2;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+# another node's writes (raw SQL below) are read at the next statement
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
+statement ok
+CREATE MACRO order_loads() AS (SELECT coalesce(sum(value), 0) FROM acl_metrics() WHERE name = 'acl.policy.cache_loads' AND attributes LIKE '%"listing_order"%');
+
+statement ok
+CREATE TABLE phys.main.t(a INTEGER);
+
+statement ok
+CREATE SCHEMA phys.s;
+
+statement ok
+CREATE TABLE phys.s.gone(a INTEGER);
+
+statement ok
+CREATE TABLE phys2.main.u(a INTEGER);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+loop i 0 20
+
+statement ok
+CREATE TABLE phys.s.a{i}(a INTEGER);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s.a{i} AS phys.s.a{i};
+
+endloop
+
+# names with a dot, a quote, mixed case; a view; a relation whose physical table goes; one over a source detached
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s."x.y" AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s."q""uote" AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s."MixedCase" AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s."Zed" AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW c.s.v1 AS SELECT 1 AS a;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s.b_gone AS phys.s.gone;
+
+statement ok
+DROP TABLE phys.s.gone;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s.c_unread AS phys2.main.u;
+
+statement ok
+DETACH phys2;
+
+# a nested schema, a schema whose one part holds a dot, a second schema (an expansion)
+loop i 0 5
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s.sub.n{i} AS phys.main.t;
+
+endloop
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c."s.sub".m0 AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c."s.sub".m1 AS phys.main.t;
+
+statement ok
+CREATE SCHEMA phys.s2;
+
+loop i 0 10
+
+statement ok
+CREATE TABLE phys.s2.b{i}(a INTEGER);
+
+endloop
+
+# an expansion: a record per physical table
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.s2 FROM phys.s2;
+
+# analyst: the catalog, one table hidden; part: nothing of the catalog but two tables, a view and a schema
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.s.a5 TO ROLE analyst CAPS '{}';
+
+statement ok
+ACL ADMIN CREATE ROLE part;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE part CAPS '{}';
+
+statement ok
+ACL ADMIN GRANT TABLE c.s.a3 TO ROLE part WITH (select);
+
+statement ok
+ACL ADMIN GRANT TABLE c.s.a12 TO ROLE part WITH (select);
+
+statement ok
+ACL ADMIN GRANT VIEW c.s.v1 TO ROLE part WITH (select);
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.s2 TO ROLE part WITH (select);
+
+# --- the whole listing (a conjunct the page does not read keeps it): what every page below is cut from ---------------
+
+query TTT
+ACL ROLE "analyst" SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name;
+----
+"s.sub"	m0	BASE TABLE
+"s.sub"	m1	BASE TABLE
+s	MixedCase	BASE TABLE
+s	Zed	BASE TABLE
+s	a0	BASE TABLE
+s	a1	BASE TABLE
+s	a10	BASE TABLE
+s	a11	BASE TABLE
+s	a12	BASE TABLE
+s	a13	BASE TABLE
+s	a14	BASE TABLE
+s	a15	BASE TABLE
+s	a16	BASE TABLE
+s	a17	BASE TABLE
+s	a18	BASE TABLE
+s	a19	BASE TABLE
+s	a2	BASE TABLE
+s	a3	BASE TABLE
+s	a4	BASE TABLE
+s	a6	BASE TABLE
+s	a7	BASE TABLE
+s	a8	BASE TABLE
+s	a9	BASE TABLE
+s	c_unread	BASE TABLE
+s	q"uote	BASE TABLE
+s	v1	VIEW
+s	x.y	BASE TABLE
+s.sub	n0	BASE TABLE
+s.sub	n1	BASE TABLE
+s.sub	n2	BASE TABLE
+s.sub	n3	BASE TABLE
+s.sub	n4	BASE TABLE
+s2	b0	BASE TABLE
+s2	b1	BASE TABLE
+s2	b2	BASE TABLE
+s2	b3	BASE TABLE
+s2	b4	BASE TABLE
+s2	b5	BASE TABLE
+s2	b6	BASE TABLE
+s2	b7	BASE TABLE
+s2	b8	BASE TABLE
+s2	b9	BASE TABLE
+
+# --- a page answers where the whole listing is refused: the listing computes the page's names only --------------------
+
+statement ok
+SET GLOBAL acl_metadata_max_rows = 10;
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 7;
+----
+MixedCase
+Zed
+a0
+a1
+a10
+a11
+a12
+
+query TT
+ACL ROLE "analyst" SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 4 OFFSET 1;
+----
+"s.sub"	m1
+s	MixedCase
+s	Zed
+s	a0
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables t WHERE t.table_schema = 's' AND t.table_catalog = 'c' AND t.table_name > 'a3' ORDER BY t.table_catalog, t.table_schema, t.table_name LIMIT 5;
+----
+a4
+a6
+a7
+a8
+a9
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND 'b' <= table_name ORDER BY table_name LIMIT 3;
+----
+c_unread
+q"uote
+v1
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' ORDER BY table_name LIMIT 5;
+----
+a1
+a10
+a11
+a12
+a13
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'x.%' AND table_schema = 's' ORDER BY table_name LIMIT 5;
+----
+x.y
+
+query TT
+ACL ROLE "analyst" SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 2;
+----
+s.sub	n0
+s.sub	n1
+
+query TT
+ACL ROLE "analyst" SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 5;
+----
+"s.sub"	m0
+"s.sub"	m1
+
+query TT
+ACL ROLE "part" SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 5;
+----
+s	a12
+s	a3
+s	v1
+s2	b0
+s2	b1
+
+query T
+ACL ROLE "part" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 10;
+----
+a12
+a3
+v1
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 'nope' ORDER BY table_name LIMIT 5);
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'C' ORDER BY table_schema, table_name LIMIT 5);
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' ORDER BY table_name LIMIT 5);
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 0);
+----
+0
+
+# --- any other shape is the whole listing's: refused under the bound, exactly as before -----------------------------
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name DESC LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_type, table_name LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 7 OFFSET 0 + 1;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND (table_schema = 's' OR table_schema = 's2') ORDER BY table_schema, table_name LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE '%a1%' ORDER BY table_name LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' LIMIT 7 OFFSET 2;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND starts_with(table_name, 'a') ORDER BY table_name LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_schema, count(*) FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' GROUP BY table_schema LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT DISTINCT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT t.table_name FROM information_schema.tables t, (SELECT 1) x WHERE t.table_catalog = 'c' AND t.table_schema = 's' ORDER BY t.table_name LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_type AS table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema IN ('s') ORDER BY table_name LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name ILIKE 'a%' ORDER BY table_name LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT upper(table_name) FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT n FROM information_schema.tables AS t(a, b, n) WHERE a = 'c' AND b = 's' ORDER BY n LIMIT 7;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement ok
+SET GLOBAL acl_metadata_max_rows = 0;
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name DESC LIMIT 3;
+----
+x.y
+v1
+q"uote
+
+# --- every page equals the same rows of the whole listing ------------------------------------------------------------
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_catalog, table_schema, table_name LIMIT 1 OFFSET 3) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_catalog, table_schema, table_name LIMIT 1 OFFSET 3)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_catalog, table_schema, table_name LIMIT 1 OFFSET 3) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_catalog, table_schema, table_name LIMIT 1 OFFSET 3)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_catalog, table_schema, table_name LIMIT 7 OFFSET 3) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_catalog, table_schema, table_name LIMIT 7 OFFSET 3)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_catalog, table_schema, table_name LIMIT 7 OFFSET 3) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_catalog, table_schema, table_name LIMIT 7 OFFSET 3)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 100)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 100)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 100)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 100)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 100)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 100)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_catalog, table_schema, table_name LIMIT 100 OFFSET 3) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_catalog, table_schema, table_name LIMIT 100 OFFSET 3)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_catalog, table_schema, table_name LIMIT 100 OFFSET 3) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_catalog, table_schema, table_name LIMIT 100 OFFSET 3)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' ORDER BY table_schema, table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' ORDER BY table_schema, table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' ORDER BY table_schema, table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' ORDER BY table_schema, table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' ORDER BY table_schema, table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' ORDER BY table_schema, table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' ORDER BY table_schema, table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' ORDER BY table_schema, table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' ORDER BY table_schema, table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' ORDER BY table_schema, table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a1' AND table_name LIKE 'a%' ORDER BY table_name LIMIT 7 OFFSET 2) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a1' AND table_name LIKE 'a%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7 OFFSET 2)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a1' AND table_name LIKE 'a%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7 OFFSET 2) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a1' AND table_name LIKE 'a%' ORDER BY table_name LIMIT 7 OFFSET 2)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_catalog, table_schema, table_name LIMIT 1 OFFSET 3) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_catalog, table_schema, table_name LIMIT 1 OFFSET 3)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_catalog, table_schema, table_name LIMIT 1 OFFSET 3) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_catalog, table_schema, table_name LIMIT 1 OFFSET 3)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_catalog, table_schema, table_name LIMIT 7 OFFSET 3) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_catalog, table_schema, table_name LIMIT 7 OFFSET 3)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_catalog, table_schema, table_name LIMIT 7 OFFSET 3) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_catalog, table_schema, table_name LIMIT 7 OFFSET 3)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' ORDER BY table_name LIMIT 100)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 100)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's.sub' ORDER BY table_name LIMIT 100)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = '"s.sub"' ORDER BY table_name LIMIT 100)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 100)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 100) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 100)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_catalog, table_schema, table_name LIMIT 100 OFFSET 3) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_catalog, table_schema, table_name LIMIT 100 OFFSET 3)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name IS NOT NULL ORDER BY table_catalog, table_schema, table_name LIMIT 100 OFFSET 3) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_catalog, table_schema, table_name LIMIT 100 OFFSET 3)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' ORDER BY table_schema, table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' ORDER BY table_schema, table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' ORDER BY table_schema, table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' ORDER BY table_schema, table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' ORDER BY table_schema, table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' ORDER BY table_name LIMIT 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 1 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' ORDER BY table_schema, table_name LIMIT 1 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'MixedCase' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a19' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a5' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'c_unread' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'x.y' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > '' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'MixedCase' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a19' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'a5' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'c_unread' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= 'x.y' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name >= '' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'a3' ORDER BY table_schema, table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'b5' ORDER BY table_schema, table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'm1' ORDER BY table_schema, table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'n4' ORDER BY table_schema, table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name > 'zz' ORDER BY table_schema, table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'a1%' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'Mi%' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'x.%' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'q"%' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'b%' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name LIKE 'zz%' ORDER BY table_name LIMIT 7)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'a1%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'n%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' AND table_name IS NOT NULL ORDER BY table_schema, table_name LIMIT 7 OFFSET 1) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'm%' ORDER BY table_schema, table_name LIMIT 7 OFFSET 1)));
+----
+0
+
+query I
+ACL ROLE "part" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a1' AND table_name LIKE 'a%' ORDER BY table_name LIMIT 7 OFFSET 2) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a1' AND table_name LIKE 'a%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7 OFFSET 2)) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a1' AND table_name LIKE 'a%' AND table_name IS NOT NULL ORDER BY table_name LIMIT 7 OFFSET 2) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a1' AND table_name LIKE 'a%' ORDER BY table_name LIMIT 7 OFFSET 2)));
+----
+0
+
+# --- the names' order is kept per schema and version: the next page sees every write; a write in one schema leaves
+#     another's order (spec 220's targeted changes), and a grant leaves every order
+
+statement ok
+SET GLOBAL acl_metadata_max_rows = 0;
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 3;
+----
+b0
+b1
+b2
+
+query TT
+ACL ROLE "analyst" SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' ORDER BY table_schema, table_name LIMIT 3;
+----
+s2	b0
+s2	b1
+s2	b2
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s2.b00 AS phys.s2.b0;
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 3;
+----
+b0
+b00
+b1
+
+statement ok
+SELECT acl_rename_relation('c', 's2.b00', 's2.a00');
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 3;
+----
+a00
+b0
+b1
+
+statement ok
+ACL ADMIN DROP VIRTUAL TABLE c.s2.a00;
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 3;
+----
+b0
+b1
+b2
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s.b1 AS phys.main.t;
+
+# (this page's scope - c; b0, b1, b_gone - was read by a parity page above at this epoch: its source keys follow the
+# write too - spec 224 A's acl_listing_keys carry the objects' generation)
+query TT
+ACL ROLE "analyst" SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' ORDER BY table_schema, table_name LIMIT 3;
+----
+s	b1
+s2	b0
+s2	b1
+
+statement ok
+ACL ADMIN DROP VIRTUAL TABLE c.s.b1;
+
+query TT
+ACL ROLE "analyst" SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_name LIKE 'b%' ORDER BY table_schema, table_name LIMIT 3;
+----
+s2	b0
+s2	b1
+s2	b2
+
+statement ok
+ACL ADMIN GRANT TABLE c.s2.b0 TO ROLE analyst CAPS '{}';
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 3;
+----
+b1
+b2
+b3
+
+statement ok
+ACL ADMIN REVOKE TABLE c.s2.b0 FROM ROLE analyst;
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 3;
+----
+b0
+b1
+b2
+
+statement ok
+ACL ADMIN ALTER GRANT CATALOG c TO ROLE analyst SET CAPS '{}';
+
+query I
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 3);
+----
+0
+
+statement ok
+ACL ADMIN ALTER GRANT CATALOG c TO ROLE analyst SET CAPS '{"select": true}';
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 3;
+----
+b0
+b1
+b2
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a3' ORDER BY table_name LIMIT 2;
+----
+a4
+a6
+
+statement ok
+SET VARIABLE loads = order_loads();
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s.a40 AS phys.main.t;
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 3;
+----
+b0
+b1
+b2
+
+query I
+SELECT order_loads() - getvariable('loads');
+----
+0
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a3' ORDER BY table_name LIMIT 2;
+----
+a4
+a40
+
+query I
+SELECT order_loads() - getvariable('loads');
+----
+1
+
+statement ok
+ACL ADMIN GRANT TABLE c.s.a40 TO ROLE analyst CAPS '{}';
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name > 'a3' ORDER BY table_name LIMIT 2;
+----
+a4
+a6
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's2' ORDER BY table_name LIMIT 3;
+----
+b0
+b1
+b2
+
+query I
+SELECT order_loads() - getvariable('loads');
+----
+1
+
+statement ok
+ACL ADMIN DROP VIRTUAL TABLE c.s.a40;
+
+# --- a live alias schema lists its source's tables: a page whose scope holds one is answered from the whole listing,
+#     a page of another schema of the catalog is walked
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG d;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA d.live AS phys.s;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE d.r.x1 AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE d.r.x2 AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE d.r.x3 AS phys.main.t;
+
+statement ok
+ACL ADMIN GRANT CATALOG d TO ROLE analyst WITH (select);
+
+statement ok
+SET GLOBAL acl_metadata_max_rows = 10;
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'd' AND table_schema = 'r' ORDER BY table_name LIMIT 2;
+----
+x1
+x2
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'd' AND table_schema = 'live' ORDER BY table_name LIMIT 2;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'd' ORDER BY table_schema, table_name LIMIT 2;
+----
+<REGEX>:.*acl: more than 10 rows of tables.*
+
+statement ok
+SET GLOBAL acl_metadata_max_rows = 0;
+
+query TT
+ACL ROLE "analyst" SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'd' ORDER BY table_schema, table_name LIMIT 3;
+----
+live	a0
+live	a1
+live	a10
+
+query TT
+ACL ROLE "analyst" SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'd' AND table_name > 'a9' ORDER BY table_schema, table_name LIMIT 3;
+----
+r	x1
+r	x2
+r	x3
+
+# --- a virtual scalar of the principal's MAIN catalog takes a bare call first: `starts_with` there is its macro (here
+#     a suffix), so the page never reads it as a prefix - the whole listing answers, with the macro's rows
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCALAR c.starts_with(x VARCHAR, y VARCHAR) RETURNS BOOLEAN AS ends_with(acl_arg(1), acl_arg(2));
+
+query T
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND starts_with(table_name, '1') ORDER BY table_name LIMIT 3;
+----
+a1
+a11
+v1
+
+statement ok
+ACL ADMIN DROP VIRTUAL SCALAR c.starts_with;
+
+# --- B's regression: a schema of 5,000 relations (written as another node writes them: raw SQL, the version bumped)
+#     under acl_metadata_max_rows = 1000 - the whole listing is refused, a page answers
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.big.t AS phys.main.t;
+
+statement ok
+INSERT INTO store.acl.relations SELECT r.* REPLACE ('big.t' || lpad(i::VARCHAR, 4, '0') AS vname) FROM store.acl.relations r, range(5000) n(i) WHERE r.vcat = 'c' AND r.vname = 'big.t';
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(CAST("value" AS BIGINT) + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+statement ok
+SET GLOBAL acl_metadata_max_rows = 1000;
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 'big' AND table_name IS NOT NULL ORDER BY table_name LIMIT 100;
+----
+<REGEX>:.*acl: more than 1000 rows of tables.*
+
+query ITT
+ACL ROLE "analyst" SELECT count(*), min(table_name), max(table_name) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 'big' ORDER BY table_name LIMIT 100);
+----
+100	t	t0098
+
+query ITT
+ACL ROLE "analyst" SELECT count(*), min(table_name), max(table_name) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 'big' ORDER BY table_name LIMIT 100 OFFSET 200);
+----
+100	t0199	t0298
+
+query ITT
+ACL ROLE "analyst" SELECT count(*), min(table_name), max(table_name) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 'big' AND table_name > 't4950' ORDER BY table_name LIMIT 100);
+----
+49	t4951	t4999
+
+query ITT
+ACL ROLE "analyst" SELECT count(*), min(table_name), max(table_name) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 'big' AND table_name LIKE 't12%' ORDER BY table_name LIMIT 100);
+----
+100	t1200	t1299
+
+query TT
+ACL ROLE "analyst" SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'c' ORDER BY table_schema, table_name LIMIT 4;
+----
+"s.sub"	m0
+"s.sub"	m1
+big	t
+big	t0000
+
+statement error
+ACL ROLE "analyst" SELECT count(*) FROM (SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 'big' LIMIT 100);
+----
+<REGEX>:.*acl: more than 1000 rows of tables.*
+
+statement error
+ACL ROLE "analyst" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 'big' ORDER BY table_name LIMIT 100 OFFSET 4900;
+----
+<REGEX>:.*acl: more than 1000 rows of tables.*

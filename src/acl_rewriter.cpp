@@ -69,6 +69,9 @@
 #include "duckdb/parser/tableref/showref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/parser/result_modifier.hpp"
 
 #include <chrono>
 
@@ -1980,7 +1983,13 @@ private:
 		// FROM is rewritten before it)
 		auto outer_where = listing_where;
 		listing_where = node.where_clause.get();
+		// spec 224 B: a level statement's page - its FROM is the surface alone, so the next listing built is its own
+		ListingPage page;
+		if (ListingPageOf(node, page)) {
+			listing_page = make_uniq<ListingPage>(std::move(page));
+		}
 		RewriteTableRef(node.from_table);
+		listing_page.reset();
 		listing_where = outer_where;
 		for (auto &item : node.select_list) {
 			RewriteExpr(item);
@@ -4086,10 +4095,252 @@ private:
 		return scope;
 	}
 
+	//! spec 224 B: the page of the SELECT whose FROM is being rewritten, when it is a level statement (ListingPageOf)
+	unique_ptr<ListingPage> listing_page;
+
+	//! spec 224 B: whether `node` is a level statement over `information_schema.tables`, and its page: the surface
+	//! alone in FROM (no column aliases, no AT, no sample); a WHERE of only what the walk understands - one
+	//! `table_catalog = '<c>'` (a virtual catalog), at most one `table_schema = '<s>'`, one `table_name > / >= '<x>'`
+	//! and one `table_name LIKE '<p>%'`, constants as written; a select list of the surface's columns (or a plain
+	//! star); no GROUP BY, HAVING, QUALIFY, DISTINCT, sample or CTE; an ORDER BY of the surface's order over the
+	//! columns the WHERE leaves open, ascending; a constant LIMIT [OFFSET]; no default collation. Any other statement
+	//! is answered from the whole listing, as before
+	bool ListingPageOf(SelectNode &node, ListingPage &page) {
+		if (!client_context || !node.from_table || node.from_table->type != TableReferenceType::BASE_TABLE ||
+		    !node.where_clause) {
+			return false;
+		}
+		auto &base = node.from_table->Cast<BaseTableRef>();
+		// the surface as RewriteTableRef finds it: Key() keeps a surface's written name, so that decides (no policy
+		// read)
+		auto surface = MetadataSurfaceOf(VirtualKey(base.GetQualifiedName()));
+		string leaf;
+		if (!surface || string(surface) != "tables" || !base.column_name_alias.empty() || base.at_clause ||
+		    base.sample || IsCteName(base) || PlatformObjectName(NameParts(base.GetQualifiedName()), leaf)) {
+			return false;
+		}
+		if (!node.cte_map.map.empty() || !node.groups.group_expressions.empty() || !node.groups.grouping_sets.empty() ||
+		    node.having || node.qualify || node.sample ||
+		    node.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
+			return false;
+		}
+		// the walk's order is bytes: a collation orders (and compares) otherwise
+		if (!Settings::Get<DefaultCollationSetting>(*client_context).empty()) {
+			return false;
+		}
+		auto alias = base.alias.empty() ? base.Table() : base.alias;
+		enum class Column : uint8_t { OTHER, CATALOG, SCHEMA, NAME };
+		// a column of the surface: unqualified, or qualified by its alias; OTHER for any other column
+		auto column_of = [&](const ParsedExpression &expr, Column &out) {
+			if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return false;
+			}
+			auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+			if (names.empty() || names.size() > 2 ||
+			    (names.size() == 2 && !StringUtil::CIEquals(names[0].GetIdentifierName(), alias.GetIdentifierName()))) {
+				return false;
+			}
+			auto &column = names.back().GetIdentifierName();
+			out = StringUtil::CIEquals(column, "table_catalog")  ? Column::CATALOG
+			      : StringUtil::CIEquals(column, "table_schema") ? Column::SCHEMA
+			      : StringUtil::CIEquals(column, "table_name")   ? Column::NAME
+			                                                     : Column::OTHER;
+			return true;
+		};
+		auto text_of = [](const ParsedExpression &expr, string &out) {
+			if (expr.GetExpressionClass() != ExpressionClass::CONSTANT) {
+				return false;
+			}
+			auto &literal = expr.Cast<ConstantExpression>().GetLiteral();
+			if (literal.kind != LiteralKind::STRING) {
+				return false;
+			}
+			out = literal.text;
+			return true;
+		};
+		auto count_of = [](const ParsedExpression &expr, int64_t &out) {
+			if (expr.GetExpressionClass() != ExpressionClass::CONSTANT) {
+				return false;
+			}
+			auto &literal = expr.Cast<ConstantExpression>().GetLiteral();
+			return literal.kind == LiteralKind::INTEGER && literal.TryGetInt64(out) && out >= 0;
+		};
+		// the WHERE: every conjunct understood, each kind once
+		bool has_catalog = false;
+		std::function<bool(const ParsedExpression &)> conjunct = [&](const ParsedExpression &expr) -> bool {
+			auto type = expr.GetExpressionType();
+			if (type == ExpressionType::CONJUNCTION_AND) {
+				for (auto &child : expr.Cast<ConjunctionExpression>().GetChildren()) {
+					if (!conjunct(*child)) {
+						return false;
+					}
+				}
+				return true;
+			}
+			Column column;
+			string value;
+			if (expr.GetExpressionClass() == ExpressionClass::COMPARISON) {
+				auto &comparison = expr.Cast<ComparisonExpression>();
+				// the column on the left, the constant on the right - or the mirror, its comparison flipped
+				bool flipped = false;
+				if (!column_of(comparison.Left(), column) || !text_of(comparison.Right(), value)) {
+					if (!column_of(comparison.Right(), column) || !text_of(comparison.Left(), value)) {
+						return false;
+					}
+					flipped = true;
+				}
+				if (type == ExpressionType::COMPARE_EQUAL && column == Column::CATALOG && !has_catalog) {
+					has_catalog = true;
+					page.catalog = value;
+					return true;
+				}
+				if (type == ExpressionType::COMPARE_EQUAL && column == Column::SCHEMA && !page.has_schema) {
+					page.has_schema = true;
+					page.schema = value;
+					return true;
+				}
+				if (column != Column::NAME || page.has_bound) {
+					return false;
+				}
+				auto greater = flipped ? ExpressionType::COMPARE_LESSTHAN : ExpressionType::COMPARE_GREATERTHAN;
+				auto at_least =
+				    flipped ? ExpressionType::COMPARE_LESSTHANOREQUALTO : ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+				if (type != greater && type != at_least) {
+					return false;
+				}
+				page.has_bound = true;
+				page.inclusive = type == at_least;
+				page.bound = value;
+				return true;
+			}
+			if (expr.GetExpressionClass() != ExpressionClass::FUNCTION || page.has_prefix) {
+				return false;
+			}
+			auto &function = expr.Cast<FunctionExpression>();
+			auto &arguments = function.GetArguments();
+			auto &name = function.GetQualifiedName();
+			if (!name.Catalog().empty() || !name.Schema().empty() || arguments.size() != 2 || function.Distinct() ||
+			    function.Filter() || (function.OrderBy() && !function.OrderBy()->orders.empty()) ||
+			    arguments[0].HasName() || arguments[1].HasName() || !column_of(arguments[0].GetExpression(), column) ||
+			    column != Column::NAME || !text_of(arguments[1].GetExpression(), value)) {
+				return false;
+			}
+			// LIKE '<p>%': a prefix - no other wildcard (duckdb's LIKE has no escape unless one is written). Never a
+			// function by its name: a virtual one of the session's catalog takes a bare call first (`starts_with`)
+			if (function.FunctionName().GetIdentifierName() != "~~" || value.empty() || value.back() != '%') {
+				return false;
+			}
+			value.pop_back();
+			if (value.find_first_of("%_") != string::npos) {
+				return false;
+			}
+			page.has_prefix = true;
+			page.prefix = value;
+			return true;
+		};
+		if (!conjunct(*node.where_clause) || !has_catalog || page.catalog.empty()) {
+			return false;
+		}
+		// one virtual catalog: the system's, the session's temps and the platform's list otherwise
+		auto catalog_fold = StringUtil::Lower(page.catalog);
+		if (catalog_fold == "system" || catalog_fold == "temp" || catalog_fold == "platform") {
+			return false;
+		}
+		// the select list: the surface's columns, each under its own name (an ORDER BY reads a select alias first)
+		for (auto &item : node.select_list) {
+			if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				Column column;
+				if (!column_of(*item, column) ||
+				    (!item->GetAlias().empty() &&
+				     !StringUtil::CIEquals(item->GetAlias().GetIdentifierName(),
+				                           item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()))) {
+					return false;
+				}
+				continue;
+			}
+			if (item->GetExpressionClass() != ExpressionClass::STAR || !item->GetAlias().empty()) {
+				return false;
+			}
+			auto &star = item->Cast<StarExpression>();
+			if ((!star.RelationName().empty() &&
+			     !StringUtil::CIEquals(star.RelationName().GetIdentifierName(), alias.GetIdentifierName())) ||
+			    !star.ReplaceList().empty() || !star.RenameList().empty() || star.Expression() || star.IsColumns()) {
+				return false;
+			}
+		}
+		// the modifiers: ORDER BY then LIMIT [OFFSET], nothing else
+		optional_ptr<const OrderModifier> order;
+		optional_ptr<const LimitModifier> limit;
+		for (auto &modifier : node.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER && !order && !limit) {
+				order = &modifier->Cast<OrderModifier>();
+			} else if (modifier->type == ResultModifierType::LIMIT_MODIFIER && !limit) {
+				limit = &modifier->Cast<LimitModifier>();
+			} else {
+				return false;
+			}
+		}
+		int64_t rows = 0, offset = 0;
+		if (!limit || limit->limit_type != LimitValueType::ROW_COUNT || !limit->limit ||
+		    !count_of(*limit->limit, rows) || (limit->offset && !count_of(*limit->offset, offset))) {
+			return false;
+		}
+		if (!order) {
+			return false; // no order: any rows answer it, and the whole listing's natural order stays the answer
+		}
+		// the surface's order over the columns the WHERE leaves open: a fixed column orders nothing
+		vector<Column> open;
+		std::set<Column> seen;
+		for (auto &by : order->orders) {
+			Column column;
+			if (!by.expression || !column_of(*by.expression, column) || column == Column::OTHER ||
+			    !seen.insert(column).second) {
+				return false;
+			}
+			auto type =
+			    by.type == OrderType::ORDER_DEFAULT ? Settings::Get<DefaultOrderSetting>(*client_context) : by.type;
+			if (type != OrderType::ASCENDING || by.null_order != OrderByNullType::ORDER_DEFAULT) {
+				return false;
+			}
+			if (column == Column::CATALOG || (column == Column::SCHEMA && page.has_schema)) {
+				continue;
+			}
+			open.push_back(column);
+		}
+		auto wanted = page.has_schema ? vector<Column> {Column::NAME} : vector<Column> {Column::SCHEMA, Column::NAME};
+		if (open != wanted) {
+			return false;
+		}
+		// LIMIT + OFFSET rows (a page past what the walk takes is the whole listing's)
+		static constexpr int64_t COUNT_MAX = 1000000000;
+		if (rows > COUNT_MAX || offset > COUNT_MAX) {
+			return false;
+		}
+		page.count = NumericCast<idx_t>(rows + offset);
+		return true;
+	}
+
 	unique_ptr<TableRef> BuildMetadataSubquery(const char *surface, const Identifier &alias,
 	                                           vector<Identifier> column_alias = {}) {
 		string sql;
-		auto scope = ScopeOf(surface, alias, column_alias);
+		ListingScope scope;
+		bool paged = false;
+		if (listing_page && string(surface) == "tables" && column_alias.empty()) {
+			// spec 224 B: a level statement's page - the catalog and schema narrow the listing as the WHERE would, and
+			// the page goes to the producers that narrow by tables: the first to run walks it (once an execution, in
+			// its transaction - a prepared statement's each execution too) and each narrows by its names; the
+			// statement's own WHERE, ORDER BY and LIMIT cut the page above
+			auto page = std::move(listing_page);
+			scope.catalogs.push_back(StringUtil::Lower(page->catalog));
+			if (page->has_schema) {
+				scope.schemas.push_back(StringUtil::Lower(page->schema));
+			}
+			scope.page = make_shared_ptr<ListingPage>(*page);
+			paged = true;
+		}
+		if (!paged) {
+			scope = ScopeOf(surface, alias, column_alias);
+		}
 		if (!store.MetadataListing(principal, surface, sql, scope)) {
 			Deny(Reason::UNAVAILABLE,
 			     string("metadata is not available: this policy source cannot enumerate ") + surface);
