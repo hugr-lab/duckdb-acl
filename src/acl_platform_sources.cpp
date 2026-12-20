@@ -394,7 +394,8 @@ struct ListingPageCache : ClientContextState {
 	static constexpr const char *KEY = "acl_listing_page_cache";
 	struct Page {
 		bool walked = false;
-		vector<string> tables; // the scope's tables: the names lowered, '' for an empty page
+		vector<string> tables;  // the scope's tables: the names lowered, '' for an empty page
+		vector<string> schemas; // spec 224 C: the schemas the names sit in, lowered (none for an empty page)
 	};
 	std::mutex lock;
 	std::map<string, Page> pages;
@@ -409,7 +410,8 @@ struct ListingPageCache : ClientContextState {
 };
 
 //! spec 224 B: a producer's scope narrowed to the page its listing asks for (`arg`, ListingPageArg's literal) - the
-//! page's names as its tables; a page that cannot be walked (a live alias in its scope, more names than a page holds)
+//! page's names as its tables, the schemas they sit in as its schemas (spec 224 C: a scope that names all three finds
+//! its relations by name); a page that cannot be walked (a live alias in its scope, more names than a page holds)
 //! narrows nothing more: the catalog and schema, the whole listing's
 void ResolveListingPage(ClientContext &context, PolicyStore &store, const Value &arg, ListingScope &scope) {
 	ListingPage page;
@@ -435,26 +437,33 @@ void ResolveListingPage(ClientContext &context, PolicyStore &store, const Value 
 		}
 		store.catalog->EnsureFresh();
 		ListingPageCache::Page resolved;
-		vector<string> names;
+		vector<string> names, schemas;
 		PhysicalProbe probe = [&](const vector<std::reference_wrapper<const vector<string>>> &batch) {
 			return ProbeListedRelations(context, store, batch);
 		};
-		resolved.walked = store.catalog->ListingPageNames(roles, page, probe, names);
+		resolved.walked = store.catalog->ListingPageNames(roles, page, probe, names, schemas);
 		if (resolved.walked) {
-			std::set<string> tables;
+			std::set<string> tables, page_schemas;
 			for (auto &name : names) {
 				tables.insert(StringUtil::Lower(name));
 			}
 			if (tables.empty()) {
 				tables.insert(string()); // a part is never empty: no relation is named so
 			}
+			for (auto &schema : schemas) {
+				page_schemas.insert(StringUtil::Lower(schema));
+			}
 			resolved.tables.assign(tables.begin(), tables.end());
+			resolved.schemas.assign(page_schemas.begin(), page_schemas.end());
 		}
 		found = cache->pages.emplace(key, std::move(resolved)).first;
 	}
 	auto &resolved = found->second;
 	if (resolved.walked) {
 		scope.tables = resolved.tables;
+		if (!resolved.schemas.empty()) {
+			scope.schemas = resolved.schemas;
+		}
 	}
 }
 

@@ -114,7 +114,7 @@ SCHEMAS` / `SHOW TABLES` take `MainCatalog` (two MAIN catalogs: none current, no
 duckdb_tables / _views count and describe columns by one aggregation (`tcols`). Test `acl_listing_one_rule.test`; bench
 `door_catalog.py` (numbers in the spec).
 
-**Spec 224 — a listing costs its page** (A, A2 built; B for `information_schema.tables`): no physical key
+**Spec 224 — a listing costs its page** (A, A2, C built; B for `information_schema.tables`): no physical key
 is a literal of a listing's SQL - `CatalogBackend::ListingSourceKeys(scope)` computes spec 119's keys (an object's when
 the scope narrows, else its schema; an alias's schema or the scope's tables; the declared lists) and keeps them per
 version, objects' generation (a targeted object / catalog write, spec 220) and scope (`acl_listing_keys`); the SQL calls `acl_physical_tables / _columns / _unread(catalogs, schemas,
@@ -143,9 +143,16 @@ schemas when none is named (`SchemaOrderOf`, `acl_schema_order`, `CatalogObjects
 `ListingJudge` (the one code `BuildListingObjectRows` judges by) and mirrors the drop by `ProbeListedRelations` (the
 reader's lookup and exact join in the statement's transaction, through its `PhysicalReadCache`: a failure is the
 readers' too; an unread or detached source is listed; a name it cannot confirm is taken, never counted; probed in
-batches - twice what is missing, at most 256) until LIMIT + OFFSET count (an empty page narrows to `''`). Whole listing:
+batches - twice what is missing, at most 256) until LIMIT + OFFSET count (an empty page narrows to `''`), narrowing the
+schemas to the ones its names sit in. Whole listing:
 a live alias in the scope, more than `LISTING_PAGE_MAX` (1,000) names. Nothing is kept per role set - a grant moves no
 order. Tests `test_acl_listing_keys.cpp`, `acl_listing_functions_scope.test`, `acl_listing_page.test` (a page of 5,000
 under `acl_metadata_max_rows` 1000; parity with the whole listing; the shapes kept, a shadowing `starts_with`; the next
 page after each write, `listing_order` loads per schema), `test_acl_listing_page.cpp` (a prepared page across writes; a
-page in an open transaction); bench `test/bench/limit_scale*.py`.
+page in an open transaction); bench `test/bench/limit_scale*.py`. C - a scope naming a schema and a name (a page, a
+table's columns; the catalog optional) finds its relations by key in `NameIndex::relations`
+(`CatalogBackend::NamedRelations`: the schema's key and the name's part, a flat name for `main`; no descendant - the
+surfaces that narrow by name show a relation under its own schema): `BuildListingObjectRows` visits those alone and
+`ListingSourceKeys` takes their sources from `ObjectChunks` (`NamedRelationKeys`, at the adopted version); any other
+scope, or a chunk read past that version, is the store's query (`cache_loads{listing_keys}`). Test
+`acl_listing_named.test`.

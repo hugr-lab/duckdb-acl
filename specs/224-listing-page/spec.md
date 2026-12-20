@@ -1,7 +1,7 @@
 # Spec 224: a listing costs its page
 
-- **Status**: implemented - A, A2 (PR #401); B for `information_schema.tables` (the schemas level, the other surfaces
-  and `duckdb_functions()` later, each measured first)
+- **Status**: implemented - A, A2 (PR #401); B for `information_schema.tables` (PR #402; the schemas level, the other
+  surfaces and `duckdb_functions()` later, each measured first); C
 - **Date**: 2026-12-19
 - **Author**: the owner's ask (a service walks a user's catalog of 200,000 objects with ordinary statements: "the LIMIT
   must cut where it can"), Claude
@@ -136,6 +136,22 @@ today's path:
 - no live alias in the scope (an alias's tables are its source's names, read by its `Scan` - today's path, measured
   inside the budget), no `default_collation` on the node (the order would not be byte order).
 
+### C. A scope that names its tables' schema and name finds them by name
+
+B left a new page paying for every relation of the version twice: `ListingSourceKeys` asks the store for the scope's
+physical objects with a query that folds the parent and the leaf of every relation's name, and
+`BuildListingObjectRows` visits every name of the index to keep the scope's. A table's columns - a tool's most common
+expansion - pays the same. When the scope names a schema and a name (a catalog too, or not), the relations are the
+names index's own keys - the schema's key and the name's part, a flat name for `main` - so both look them up instead:
+the producers' rows visit those relations, and the keys come from their object chunks (the resolver's, kept per
+object in the object cache - weighed into the buffer pool, evicted as any chunk). A page narrows its scope to the schemas its names sit in as well (a catalog-wide page names no schema), so
+every page is such a scope. Any other scope, or chunks read past the adopted version, keeps the store's query
+(`acl.policy.cache_loads{listing_keys}` counts it).
+
+A schema's descendants are not looked up: the scope's schema narrows the surfaces that show a relation under its own
+schema (`ScopeOf`), so a nested `a.b.t` never answers `table_schema = 'a'`; the unnamed scopes keep them (a schemata
+listing shows a schema that only holds a nested one).
+
 ## Enforcement & security
 
 B changes which rows are computed, never which rows are visible: every name the walk takes is judged by the same rule
@@ -163,6 +179,11 @@ path); nothing is added to the client's parameters.
 - **A write after a listing** (the same file): a relation created after a catalog-scoped listing is listed by the next
   one and its key read, a dropped one is not - a targeted write keeps the epoch, so a key kept per epoch alone served the
   old keys (it fails without the objects' generation in the key).
+- **A named scope** (C's regression test, `test/sql/acl_listing_named.test`): a table's columns named by schema and
+  name asks the store nothing (`cache_loads{listing_keys}` - it fails with the lookup off), a schema alone asks; the
+  rows equal the listing narrowed by nothing - a flat name in main, a dot, a quote, mixed case, a nested schema beside a
+  one-part schema holding a dot, a descendant of the same name, two catalogs, duckdb's surfaces, a declared list whose
+  source lost a column, a relation created and dropped in between. B's page parity runs through it.
 - **Shapes that keep the old path**: a join, a GROUP BY, an OR, a `$1` limit, an ORDER BY on another column - same
   rows as before, and refused under the small `acl_metadata_max_rows` exactly as before.
 - **Bench**: `test/bench/limit_scale.py` / `limit_scale_virtual.py` (in the repo with this spec) at 20,000 and 200,000,
@@ -281,3 +302,24 @@ connection created a relation's physical table, equals the whole listing's answe
 Mutations each fail them: B off, the judgment skipped, every probe confirmed, the order keyed by the objects'
 generation, no schema bump, `starts_with` read as a prefix, no ORDER BY walked, the probe on a connection of its own,
 the page kept across executions.
+
+## As built (C - 2026-12-20)
+
+`CatalogBackend::NamedRelations` (the scope's relations from `NameIndex::relations` by key, the catalog optional) and
+`NamedRelationKeys` (their sources and declared lists from `ObjectChunks`, at the adopted version; false sends
+`ListingSourceKeys` to the store's query, counted as `listing_keys`); `BuildListingObjectRows` visits the named
+relations alone; `WalkListingPage` / `ListingPageNames` answer the page's schemas too, and `ResolveListingPage` narrows
+the producers' schemas to them.
+
+Measured on the same 200,000 virtual tables (`limit_scale_virtual.py`'s catalog, one process, ms, 1 role / 100 roles;
+before = B's build for the pages, A's for the columns - B does not touch them):
+
+| | before | after C |
+| --- | --- | --- |
+| the next page of one schema (`AND table_name > '…'`, each a new page) | 154-176 | 36-43 |
+| the first page of a schema | 420 / 511 | 316 / 389 |
+| a catalog-wide page past a bound | 281 / 285 | 245 / 253 |
+| a table's columns, each a new table (`table_schema` and `table_name`, with or without `table_catalog`) | 103-125 | 35-38 |
+
+What a first page still pays is its unpaged scope's keys, read at rewrite (the catalog's or the schema's - one store
+query each, kept per scope and the objects' generation), and the schema's order.

@@ -1419,6 +1419,82 @@ T CatalogBackend::ListingInSnapshot(const std::function<T(ChunkScope &)> &build)
 	throw BinderException("acl: the policy changed while the listing was read - run it again");
 }
 
+bool CatalogBackend::NamedRelations(const ListingScope &listing, const NameIndex &names,
+                                    vector<std::pair<string, string>> &out) {
+	if (listing.schemas.empty() || listing.tables.empty()) {
+		return false;
+	}
+	// the scope as the listing's SQL reads it (ListingSourceKeys' in_list): a catalog and a table one part each, a
+	// schema as shown; a relation's folded name is its schema's key and its own part - a flat name sits in main
+	std::set<string> catalogs;
+	for (auto &catalog : listing.catalogs) {
+		catalogs.insert(KeyFold(NamePath::QuotePart(catalog)));
+	}
+	std::set<string> keys;
+	for (auto &schema : listing.schemas) {
+		auto schema_key = KeyFold(NamePath::FromDisplay(schema));
+		for (auto &table : listing.tables) {
+			auto table_key = KeyFold(NamePath::QuotePart(table));
+			keys.insert(schema_key + "." + table_key);
+			if (schema_key == "main") {
+				keys.insert(table_key);
+			}
+		}
+	}
+	for (auto &key : keys) {
+		auto found = names.relations.find(key);
+		if (found == names.relations.end()) {
+			continue;
+		}
+		for (auto &relation : found->second) {
+			if (catalogs.empty() || catalogs.count(KeyFold(relation.first))) {
+				out.push_back(relation);
+			}
+		}
+	}
+	return true;
+}
+
+bool CatalogBackend::NamedRelationKeys(const ListingScope &listing, vector<string> &phys, vector<string> &declared) {
+	if (listing.schemas.empty() || listing.tables.empty()) {
+		return false; // no name to look up: the index is not even read
+	}
+	auto scope = AdoptedScope();
+	auto names = Names(scope);
+	vector<std::pair<string, string>> named;
+	if (!scope.consistent || !NamedRelations(listing, *names, named)) {
+		return false;
+	}
+	auto chunks = ObjectChunks(named, scope);
+	if (!scope.consistent) {
+		return false;
+	}
+	// the store's query's answers: the distinct physical objects; the declared-list sources - an alias or a subquery
+	// over a physical object that declares a column
+	std::set<string> phys_seen, declared_seen;
+	for (auto &relation : named) {
+		auto found = chunks.find(ChunkKey(relation.first, relation.second));
+		if (found == chunks.end()) {
+			continue; // gone at this version
+		}
+		auto &row = found->second->row;
+		if (row[ObjectChunk::PHYS].IsNull()) {
+			continue;
+		}
+		auto object = Text(row[ObjectChunk::PHYS]);
+		if (phys_seen.insert(object).second) {
+			phys.push_back(object);
+		}
+		auto form = Text(row[ObjectChunk::FORM]);
+		auto &columns = row[ObjectChunk::COLS];
+		if ((form == "alias" || form == "subquery") && !columns.IsNull() && !ListValue::GetChildren(columns).empty() &&
+		    declared_seen.insert(object).second) {
+			declared.push_back(object);
+		}
+	}
+	return true;
+}
+
 shared_ptr<const vector<vector<Value>>> CatalogBackend::ListingObjectRows(const vector<string> &principal_roles,
                                                                           const ListingScope &listing, int64_t,
                                                                           bool functions) {
@@ -1515,39 +1591,49 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::BuildListingObjectRows(c
 	};
 	ListingJudge judge(chunks);                                 // spec 224 B: the page walk judges by the same code
 	std::unordered_map<string, Value> vcat_values, kind_values; // one VARCHAR value each, shared by the rows
-	auto &listed = functions ? names->functions : names->relations;
-	for (auto &entry : listed) {
-		// a function's index key is its folded name and its kind
-		auto kind = functions ? entry.first.substr(entry.first.rfind('\x1f') + 1) : string("relation");
-		for (auto &relation : entry.second) {
-			auto &vcat = relation.first;
-			auto &vname = relation.second;
-			if (!held.count(vcat) || !in_scope(vcat, vname)) {
+	auto visit = [&](const string &kind, const string &vcat, const string &vname) {
+		if (!held.count(vcat) || !in_scope(vcat, vname)) {
+			return;
+		}
+		if (!judge.Judge(vcat, vname)) {
+			return;
+		}
+		auto &rows = judge.rows;
+		auto any_reads = judge.any_reads;
+		auto any_inserts = judge.any_inserts;
+		auto bare = judge.bare;
+		// spec 145: the rows that read narrow the listing; none does (write-only) - every visible row's lists
+		std::set<std::pair<string, string>> seen; // the distinct pairs (one row - the common case - is distinct)
+		Value vname_value(vname);
+		auto &vcat_value = vcat_values.emplace(vcat, Value(vcat)).first->second;
+		auto &kind_value = kind_values.emplace(kind, Value(kind)).first->second;
+		for (auto &row : rows) {
+			if (any_reads && !row.reads) {
 				continue;
 			}
-			if (!judge.Judge(vcat, vname)) {
+			auto &cat_columns = row.cat_columns.get();
+			auto &obj_columns = row.obj_columns.get();
+			if (rows.size() > 1 && !seen.insert({text_of(cat_columns), text_of(obj_columns)}).second) {
 				continue;
 			}
-			auto &rows = judge.rows;
-			auto any_reads = judge.any_reads;
-			auto any_inserts = judge.any_inserts;
-			auto bare = judge.bare;
-			// spec 145: the rows that read narrow the listing; none does (write-only) - every visible row's lists
-			std::set<std::pair<string, string>> seen; // the distinct pairs (one row - the common case - is distinct)
-			Value vname_value(vname);
-			auto &vcat_value = vcat_values.emplace(vcat, Value(vcat)).first->second;
-			auto &kind_value = kind_values.emplace(kind, Value(kind)).first->second;
-			for (auto &row : rows) {
-				if (any_reads && !row.reads) {
-					continue;
-				}
-				auto &cat_columns = row.cat_columns.get();
-				auto &obj_columns = row.obj_columns.get();
-				if (rows.size() > 1 && !seen.insert({text_of(cat_columns), text_of(obj_columns)}).second) {
-					continue;
-				}
-				out.push_back({vcat_value, vname_value, kind_value, Value::BOOLEAN(bare), Value::BOOLEAN(any_reads),
-				               Value::BOOLEAN(any_inserts), AsText(cat_columns), AsText(obj_columns)});
+			out.push_back({vcat_value, vname_value, kind_value, Value::BOOLEAN(bare), Value::BOOLEAN(any_reads),
+			               Value::BOOLEAN(any_inserts), AsText(cat_columns), AsText(obj_columns)});
+		}
+	};
+	// spec 224 C: a scope that names its relations' schema and name visits those - a table's columns, a page -
+	// never every name of the version
+	vector<std::pair<string, string>> named;
+	if (!functions && NamedRelations(listing, *names, named)) {
+		for (auto &relation : named) {
+			visit("relation", relation.first, relation.second);
+		}
+	} else {
+		auto &listed = functions ? names->functions : names->relations;
+		for (auto &entry : listed) {
+			// a function's index key is its folded name and its kind
+			auto kind = functions ? entry.first.substr(entry.first.rfind('\x1f') + 1) : string("relation");
+			for (auto &relation : entry.second) {
+				visit(kind, relation.first, relation.second);
 			}
 		}
 	}
@@ -1712,33 +1798,35 @@ shared_ptr<const SchemaOrder> CatalogBackend::SchemaOrderOf(const string &catalo
 }
 
 bool CatalogBackend::ListingPageNames(const vector<string> &principal_roles, const ListingPage &page,
-                                      const PhysicalProbe &probe, vector<string> &names) {
+                                      const PhysicalProbe &probe, vector<string> &names, vector<string> &schemas) {
 	// spec 213 B: at the version adopted now; chunks read past it are read again in one snapshot
 	auto roles = SortedRoles(principal_roles);
 	std::unordered_map<string, bool> probed; // the probe's answers, kept across the attempts
 	auto scope = AdoptedScope();
-	auto walked = WalkListingPage(roles, page, scope, probe, probed, names);
+	auto walked = WalkListingPage(roles, page, scope, probe, probed, names, schemas);
 	if (scope.consistent) {
 		return walked;
 	}
 	struct Walk {
 		bool walked = false;
-		vector<string> names;
+		vector<string> names, schemas;
 	};
 	auto again = ListingInSnapshot<Walk>([&](ChunkScope &snapshot) {
 		Walk walk;
-		walk.walked = WalkListingPage(roles, page, snapshot, probe, probed, walk.names);
+		walk.walked = WalkListingPage(roles, page, snapshot, probe, probed, walk.names, walk.schemas);
 		return walk;
 	});
 	names = std::move(again.names);
+	schemas = std::move(again.schemas);
 	return again.walked;
 }
 
 bool CatalogBackend::WalkListingPage(const vector<string> &roles, const ListingPage &page, ChunkScope &scope,
                                      const PhysicalProbe &probe, std::unordered_map<string, bool> &probed,
-                                     vector<string> &names) {
+                                     vector<string> &names, vector<string> &page_schemas) {
 	using Listed = NameOrder::Entry::Listed;
 	names.clear();
+	page_schemas.clear();
 	auto catalog_fold = KeyFold(NamePath::QuotePart(page.catalog));
 	// the schemas in the order shown: the one the WHERE names (its key, as the listing reads a shown schema), else the
 	// catalog's - and a live alias among them leaves the page to the whole listing (its tables are a source's)
@@ -1790,6 +1878,9 @@ bool CatalogBackend::WalkListingPage(const vector<string> &roles, const ListingP
 		for (auto &pending_entry : pending) {
 			auto &entry = pending_entry.get();
 			names.push_back(entry.name);
+			if (page_schemas.empty() || page_schemas.back() != entry.schema) {
+				page_schemas.push_back(entry.schema); // the walk visits a schema's names together
+			}
 			// a name the listing may drop is taken, never counted: the page holds the true first rows either way
 			bool counts = entry.listed == Listed::VIEW || (entry.listed == Listed::PHYSICAL && listed(entry));
 			if (counts && ++counted >= page.count) {

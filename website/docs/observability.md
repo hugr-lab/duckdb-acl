@@ -122,7 +122,9 @@ plus `ingest_cancelled` - the stream in the other direction) and the gauge
 its version row again after another node's commit - spec 219), `acl.policy.write_failures{stage,class,conflict}` (a
 write the store refused), `acl.policy.cache_loads{kind}` (the keys read from the
 policy store into the node's caches - `role`, `names`, `object`, `function` chunks, and the `listing` / `callable` sets
-built from them; concurrent statements asking for one key load it once), `acl.listing.sources_unreadable{class}` (a
+built from them, a listing page's `listing_order` / `listing_schemas`, and `listing_keys` - the sources a listing's scope
+reads, asked of the store when the scope does not name its tables' schema and name; concurrent statements asking for
+one key load it once), `acl.listing.sources_unreadable{class}` (a
 source schema a listing could not read, by the exception's class - spec 136), `acl.jwks.refreshes/age`,
 `acl.audit.events/dropped/sink_errors/queue_fill/ring_fill/held_bytes`, `acl.registries.held_bytes` (what the
 node's principal texts and write guards keep in the buffer pool, spec 190), `acl.node.draining/uptime/info`.

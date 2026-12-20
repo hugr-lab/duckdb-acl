@@ -954,13 +954,15 @@ struct CatalogBackend {
 	//! the tables as shown; a name the listing may drop is taken but not counted). False when the page cannot be walked
 	//! (a live alias in the scope, more names than a page holds): the listing is built whole. Asked by the producers
 	//! when they run, once an execution; nothing is kept per role set - the role chunks judge, the names' order is kept
-	//! per schema (`acl_name_order`, `acl_schema_order`)
+	//! per schema (`acl_name_order`, `acl_schema_order`). `schemas`: the schemas the names sit in, as shown (spec 224
+	//! C)
 	bool ListingPageNames(const vector<string> &roles, const ListingPage &page, const PhysicalProbe &probe,
-	                      vector<string> &names);
+	                      vector<string> &names, vector<string> &schemas);
 	//! ListingPageNames over `scope`'s chunks (its `consistent` says whether they were one version's); `probed` keeps
 	//! the probe's answers across the attempts
 	bool WalkListingPage(const vector<string> &roles, const ListingPage &page, ChunkScope &scope,
-	                     const PhysicalProbe &probe, std::unordered_map<string, bool> &probed, vector<string> &names);
+	                     const PhysicalProbe &probe, std::unordered_map<string, bool> &probed, vector<string> &names,
+	                     vector<string> &schemas);
 	//! spec 224 B: a page as the listing's SQL hands it to its producers - one VARCHAR[] literal (the catalog, the
 	//! schema, the bound and its comparison, the prefix, the count, then the roles; NULL for what it does not state) -
 	//! and back
@@ -1054,6 +1056,16 @@ struct CatalogBackend {
 		idx_t Bytes() const;
 	};
 	shared_ptr<const ListingKeys> ListingSourceKeys(const ListingScope &scope);
+	//! spec 224 C: the relations a scope names by schema and name (and catalog, when it names one), looked up in
+	//! `names` - never a walk of it. False when the scope leaves the schema or the name open. A schema's descendants
+	//! are not looked up: a listing shows a relation under its own schema, and only the surfaces that do narrow by name
+	//! (ScopeOf)
+	static bool NamedRelations(const ListingScope &listing, const NameIndex &names,
+	                           vector<std::pair<string, string>> &out);
+	//! spec 224 C: ListingSourceKeys' physical objects (`phys`) and declared-list sources (`declared`) of a scope that
+	//! names its relations - their chunks at the version adopted now. False when the scope does not, or a chunk was
+	//! read past that version: the store's query decides
+	bool NamedRelationKeys(const ListingScope &listing, vector<string> &phys, vector<string> &declared);
 
 	//! Targeted gate lookup: only the rows for this name and these roles leave the database ('' as
 	//! role means a global row - NULL cannot be part of the primary key). Role-specific rows beat
