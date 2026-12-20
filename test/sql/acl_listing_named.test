@@ -1,0 +1,229 @@
+# name: test/sql/acl_listing_named.test
+# description: spec 224 C - a listing whose WHERE names its tables' schema and name (a table's columns, a page) finds
+#   its relations in the names index and their sources in their chunks: never the store's query over every relation
+#   (`acl.policy.cache_loads{listing_keys}`), and the same rows as the listing narrowed by nothing - a flat name in
+#   main, a dot, a quote, mixed case, a nested schema beside a one-part schema holding a dot, a schema's descendant of
+#   the same name, two catalogs, a declared column list whose source lost a column.
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+CREATE MACRO key_loads() AS (SELECT coalesce(sum(value), 0) FROM acl_metrics() WHERE name = 'acl.policy.cache_loads' AND attributes LIKE '%"listing_keys"%');
+
+statement ok
+CREATE SCHEMA phys.s;
+
+statement ok
+CREATE TABLE phys.s.t1(id INTEGER, x VARCHAR);
+
+statement ok
+CREATE TABLE phys.s.t2(id INTEGER, x VARCHAR);
+
+statement ok
+CREATE TABLE phys.main.lone(id INTEGER NOT NULL);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c2;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s.t1 AS phys.s.t1;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c2.s.t1 AS phys.s.t2;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.flat AS phys.main.lone;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.main.m AS phys.main.lone;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s."x.y" AS phys.s.t1;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s."q""r" AS phys.s.t1;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c."Mixed"."TabX" AS phys.s.t1;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c."d.e".t AS phys.s.t1;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.d.e.t AS phys.s.t2;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.a.t AS phys.s.t1;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.a.b.t AS phys.s.t2;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s.narrow AS phys.s.t2 COLUMNS (id, x);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW c.s.v AS SELECT 1 AS a;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r WITH (select);
+
+statement ok
+ACL ADMIN GRANT CATALOG c2 TO ROLE r WITH (select);
+
+# --- a named scope is answered from the index: the store is asked nothing; a scope that is no name is asked ----------
+
+statement ok
+SET VARIABLE before_named = key_loads();
+
+query TTTT
+ACL ROLE "r" SELECT table_catalog, table_schema, table_name, column_name FROM information_schema.columns WHERE table_schema = 's' AND table_name = 't1' ORDER BY ALL;
+----
+c	s	t1	id
+c	s	t1	x
+c2	s	t1	id
+c2	s	t1	x
+
+query I
+SELECT key_loads() - getvariable('before_named');
+----
+0
+
+statement ok
+SET VARIABLE before_unnamed = key_loads();
+
+query I
+ACL ROLE "r" SELECT count(*) FROM information_schema.columns WHERE table_schema = 's';
+----
+11
+
+query I
+SELECT key_loads() - getvariable('before_unnamed') > 0;
+----
+true
+
+# --- each named scope: its rows, and the same rows as the listing narrowed by nothing (EXCEPT ALL both ways) ---------
+
+query TTT
+ACL ROLE "r" SELECT table_catalog, table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 'main' AND table_name IN ('flat', 'm') ORDER BY ALL;
+----
+c	main	flat
+c	main	m
+
+query I
+ACL ROLE "r" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 'main' AND table_name IN ('flat', 'm')) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, TABLE_COMMENT FROM (FROM information_schema.tables) WHERE table_catalog = 'c' AND table_schema = 'main' AND table_name IN ('flat', 'm'))) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, TABLE_COMMENT FROM (FROM information_schema.tables) WHERE table_catalog = 'c' AND table_schema = 'main' AND table_name IN ('flat', 'm')) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, TABLE_COMMENT FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 'main' AND table_name IN ('flat', 'm'))));
+----
+0
+
+query TT
+ACL ROLE "r" SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 's' AND table_name IN ('x.y', 'q"r') ORDER BY ALL;
+----
+q"r	id
+q"r	x
+x.y	id
+x.y	x
+
+query I
+ACL ROLE "r" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 's' AND table_name IN ('x.y', 'q"r')) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, column_name, data_type FROM (FROM information_schema.columns) WHERE table_schema = 's' AND table_name IN ('x.y', 'q"r'))) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, column_name, data_type FROM (FROM information_schema.columns) WHERE table_schema = 's' AND table_name IN ('x.y', 'q"r')) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 's' AND table_name IN ('x.y', 'q"r'))));
+----
+0
+
+query TT
+ACL ROLE "r" SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = 'Mixed' AND table_name = 'TabX';
+----
+Mixed	TabX
+
+# a one-part schema holding a dot and the nested schema it reads like: each its own
+query TTT
+ACL ROLE "r" SELECT table_schema, table_name, column_name FROM information_schema.columns WHERE table_schema = '"d.e"' AND table_name = 't' ORDER BY ALL;
+----
+"d.e"	t	id
+"d.e"	t	x
+
+query TTT
+ACL ROLE "r" SELECT table_schema, table_name, column_name FROM information_schema.columns WHERE table_schema = 'd.e' AND table_name = 't' ORDER BY ALL;
+----
+d.e	t	id
+d.e	t	x
+
+# a schema's descendant of the same name is its own schema's
+query TT
+ACL ROLE "r" SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = 'a' AND table_name = 't';
+----
+a	t
+
+query I
+ACL ROLE "r" SELECT count(*) FROM (SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, TABLE_COMMENT FROM information_schema.tables WHERE table_schema IN ('a', 'a.b', 'd.e', '"d.e"', 'Mixed', 's') AND table_name IN ('t', 'TabX', 'v', 'narrow', 'nope')) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, TABLE_COMMENT FROM (FROM information_schema.tables) WHERE table_schema IN ('a', 'a.b', 'd.e', '"d.e"', 'Mixed', 's') AND table_name IN ('t', 'TabX', 'v', 'narrow', 'nope'))) UNION ALL SELECT * FROM ((SELECT table_catalog, table_schema, table_name, table_type, TABLE_COMMENT FROM (FROM information_schema.tables) WHERE table_schema IN ('a', 'a.b', 'd.e', '"d.e"', 'Mixed', 's') AND table_name IN ('t', 'TabX', 'v', 'narrow', 'nope')) EXCEPT ALL (SELECT table_catalog, table_schema, table_name, table_type, TABLE_COMMENT FROM information_schema.tables WHERE table_schema IN ('a', 'a.b', 'd.e', '"d.e"', 'Mixed', 's') AND table_name IN ('t', 'TabX', 'v', 'narrow', 'nope'))));
+----
+0
+
+# duckdb's own surfaces narrow by their schema and name the same way
+query TT
+ACL ROLE "r" SELECT database_name, table_name FROM duckdb_tables() WHERE schema_name = 's' AND table_name = 't1' ORDER BY ALL;
+----
+c	t1
+c2	t1
+
+query TT
+ACL ROLE "r" SELECT schema_name, view_name FROM duckdb_views() WHERE schema_name = 's' AND view_name = 'v';
+----
+s	v
+
+query I
+ACL ROLE "r" SELECT count(*) FROM duckdb_columns() WHERE database_name = 'c' AND schema_name = 'a.b' AND table_name = 't';
+----
+2
+
+query I
+ACL ROLE "r" SELECT count(*) FROM information_schema.tables WHERE table_schema = 's' AND table_name = 'nope';
+----
+0
+
+# --- a declared list whose source lost a column is marked under a named scope too (spec 039) -------------------------
+
+statement ok
+ALTER TABLE phys.s.t2 DROP COLUMN x;
+
+query T
+ACL ROLE "r" SELECT "TABLE_COMMENT" FROM information_schema.tables WHERE table_catalog = 'c' AND table_schema = 's' AND table_name = 'narrow';
+----
+acl: broken - declared column(s) x no longer exist in the source
+
+# --- a write the scope names is seen at the next listing (the keys are kept per the objects' generation) -------------
+
+statement ok
+CREATE TABLE phys.s.t3(id INTEGER, y INTEGER, z INTEGER);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.s.t3 AS phys.s.t3;
+
+query I
+ACL ROLE "r" SELECT count(*) FROM information_schema.columns WHERE table_catalog = 'c' AND table_schema = 's' AND table_name = 't3';
+----
+3
+
+statement ok
+ACL ADMIN DROP VIRTUAL TABLE c.s.t3;
+
+query I
+ACL ROLE "r" SELECT count(*) FROM information_schema.columns WHERE table_catalog = 'c' AND table_schema = 's' AND table_name = 't3';
+----
+0

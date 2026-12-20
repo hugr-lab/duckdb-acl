@@ -178,19 +178,39 @@ shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(
 			keys->aliases.push_back(key);
 		}
 	};
+	// spec 224 C: a scope that names its relations (a table's columns, a page) finds them in the names index and their
+	// physical objects in their chunks; any other scope is the store's query over every relation
+	vector<string> phys_values, declared_values;
+	if (!NamedRelationKeys(scope, phys_values, declared_values)) {
+		phys_values.clear();
+		declared_values.clear();
+		CountLoad("listing_keys");
+		auto rows =
+		    Query("SELECT DISTINCT \"phys\" FROM " + Tbl("relations") + " WHERE \"phys\" IS NOT NULL" + relation_scope);
+		ResultRows phys_rows(*rows);
+		for (idx_t i = 0; i < phys_rows.Count(); i++) {
+			phys_values.push_back(phys_rows.GetValue(0, i).ToString());
+		}
+		auto declared_rows =
+		    Query("SELECT DISTINCT r.\"phys\" FROM " + Tbl("relations") + " r JOIN " + Tbl("relation_columns") +
+		          " dc ON dc.\"vcat\" = r.\"vcat\" AND dc.\"vname\" = r.\"vname\" WHERE r.\"form\" IN ('alias',"
+		          " 'subquery') AND r.\"phys\" IS NOT NULL" +
+		          relation_scope_of("r."));
+		ResultRows declared_phys_rows(*declared_rows);
+		for (idx_t i = 0; i < declared_phys_rows.Count(); i++) {
+			declared_values.push_back(declared_phys_rows.GetValue(0, i).ToString());
+		}
+	}
 	// a relation: its physical object when the query narrows (a handful of rows), else its schema
-	auto rows =
-	    Query("SELECT DISTINCT \"phys\" FROM " + Tbl("relations") + " WHERE \"phys\" IS NOT NULL" + relation_scope);
-	ResultRows phys_rows(*rows);
 	// spec 224 A: a physical schema that more than LISTING_OBJECT_KEYS_MAX relations of the scope read is read as a
 	// schema (one Scan) - one lookup a relation costs about three times a scanned entry; fewer are read by object (a
 	// virtual schema of 300 over a physical schema of 200,000 reads 300)
 	vector<string> schema_order;
 	std::unordered_map<string, vector<vector<string>>> by_schema;
-	for (idx_t i = 0; i < phys_rows.Count(); i++) {
+	for (auto &phys : phys_values) {
 		NamePath path;
 		string error;
-		if (!NamePath::TryFromKey(phys_rows.GetValue(0, i).ToString(), path, error) || path.Parts().size() < 2) {
+		if (!NamePath::TryFromKey(phys, path, error) || path.Parts().size() < 2) {
 			continue;
 		}
 		auto parts = path.Parts();
@@ -236,15 +256,7 @@ shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(
 			add_key({path.Parts()[0], path.Parts()[1], table}, true);
 		}
 	}
-	auto declared_rows =
-	    Query("SELECT DISTINCT r.\"phys\" FROM " + Tbl("relations") + " r JOIN " + Tbl("relation_columns") +
-	          " dc ON dc.\"vcat\" = r.\"vcat\" AND dc.\"vname\" = r.\"vname\" WHERE r.\"form\" IN ('alias',"
-	          " 'subquery') AND r.\"phys\" IS NOT NULL" +
-	          relation_scope_of("r."));
-	ResultRows declared_phys_rows(*declared_rows);
-	for (idx_t i = 0; i < declared_phys_rows.Count(); i++) {
-		keys->declared.push_back(declared_phys_rows.GetValue(0, i).ToString());
-	}
+	keys->declared = std::move(declared_values);
 	shared_ptr<const ListingKeys> answer = keys;
 	Keep<ListingKeys>("acl_listing_keys", cache_key, epoch, answer, keys->Bytes());
 	return answer;
