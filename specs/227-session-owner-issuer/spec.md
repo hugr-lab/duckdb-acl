@@ -5,6 +5,7 @@
 - **Author**: found in the review of spec 223 and by the end-to-end of the clients' pools, Claude
 - **Builds on**: specs 050 (F5: the subject in a session's identity), 069 (audit), 095 (issuers), 135 (a session moves),
   223 (a pool acts for its users)
+- **Supersedes in part**: specs 040 / 044, whose door gave one flat refusal for every cause
 
 ## Problem
 
