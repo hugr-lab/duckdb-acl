@@ -195,11 +195,11 @@ What the door serves, every RPC authenticated per call from the `authorization: 
   on the wire in tens of milliseconds. The stream's end interrupts the query the way duckdb's own
   `LIMIT` stops a pipeline: *consumed* (the last chunk), *cancelled* (the client closed the reader,
   cancelled the call, applied its own LIMIT or died - gRPC tears the call down and the door
-  interrupts what still runs), *superseded* (the session's next statement found the stream unpulled
+  interrupts what still runs, a query still computing its first row included), *superseded* (the session's next statement found the stream unpulled
   for `acl_flight_stream_idle` seconds - default 30 - and ended it before running; a driver that
   consumes sequentially never sees this, a statement arriving while the stream is being pulled waits
-  for it; a session the operator kills, or one that expires, takes its stream with it at the next
-  pull - `acl: the session ended` - while a pull itself counts as the session's activity), *capped*
+  for it; a session the operator kills, or one that expires, takes its stream with it at once
+  - `acl: the session ended` - while a pull itself counts as the session's activity, however long it computes), *capped*
   (`acl_max_result_rows`, default 0 = unlimited: exactly N rows go out, then the stream ends in
   `acl: the result exceeds acl_max_result_rows (N)` - the mirror of `acl_max_ingest_rows`) or
   *failed* (a source error mid-stream reaches the client as an error, never as a short result; the

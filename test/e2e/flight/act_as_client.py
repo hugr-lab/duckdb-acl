@@ -13,6 +13,7 @@ import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 # the protocol helpers of client.py (everything above its command line)
 exec(open(os.path.join(HERE, "client.py")).read().split("uri, ask = sys.argv")[0])
+import pyarrow
 from pyarrow import flight
 
 
@@ -143,6 +144,21 @@ prepared = prepare("SELECT DISTINCT tenant FROM c.orders ORDER BY 1", a)
 check("prep_a", lambda: execute(prepared, a))
 check("prep_b", lambda: execute(prepared, b))
 check("prep_pool", lambda: execute(prepared, None))
+# spec 226: a parameter with no type until it is bound - the row the client bound says what the result is, for a user
+# as for the pool itself
+for who, token in (("a", a), ("pool", None)):  # the user first: a text decided for the pool is known by itself
+    def untyped(sql, value):
+        handle = prepare(sql, token)
+        descriptor = flight.FlightDescriptor.for_command(command("CommandPreparedStatementQuery", field(1, handle)))
+        row = pyarrow.table({"1": [value]})
+        writer, _ = client.do_put(descriptor, row.schema, opts(token))
+        writer.write_table(row)
+        writer.close()
+        info = client.get_flight_info(descriptor, opts(token))
+        got = client.do_get(info.endpoints[0].ticket, opts(token)).read_all()
+        return f"{info.schema.names == got.schema.names and info.schema.types == got.schema.types} {rows(got)}"
+    check(f"untyped_{who}", lambda: untyped("SELECT ? AS x", 5))
+    check(f"untyped_where_{who}", lambda: untyped("SELECT 3 AS n WHERE ? IS NOT NULL", "v"))
 o_a = opts(a)
 info = client.get_flight_info(flight.FlightDescriptor.for_command(
     statement_query("SELECT DISTINCT tenant FROM c.orders ORDER BY 1")), o_a)
