@@ -432,7 +432,7 @@ bool PolicyStore::ReadDocumentText(const string &uri, string &out, string &error
 //! The node's service account token (spec 225): read at each use - the kubelet renews the file - from this machine's
 //! own filesystem, never one an extension adds. "" with `error` naming the setting and the path, never the content
 static string ServiceAccountToken(const string &path, string &error) {
-	static constexpr idx_t MAX_TOKEN = 64 * 1024;
+	static constexpr idx_t MAX_TOKEN = 65536;
 	const string named = "the node's service account token (acl_kubernetes_token_file = \"" + path + "\") ";
 	string token;
 	try {
