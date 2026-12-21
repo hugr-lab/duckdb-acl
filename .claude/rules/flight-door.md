@@ -76,6 +76,16 @@ never a short one). Schema and batches are built from ONE `ClientProperties` sna
 `denied/unavailable`, `door` event `ingest_cancelled`). The e2e is `test/e2e/flight/stream.sh` (pyarrow client; server
 answers read through its own stdin) — the 200M-row view, the ms to the first batch, and each outcome.
 
+**Spec 226 — a pull that computes is watched**: a pull blocks until its chunk exists, so `AclResultReader` cannot look at
+its own call while an aggregate computes its first one. The door's `PullWatch` (one thread, started with the first
+stream, a look each 100 ms at the streams being pulled) interrupts a pull whose call is cancelled (`stream_cancelled`) or
+whose session ended (`stream_superseded`, "the session ended"), and touches the session of the others - a client waiting
+for its result is no idle one. Only a stream is watched: a statement that writes runs to its end whatever its client
+does (spec 123). What runs for a user on its pool's connection does so under `ActingRun` (a `BoundCallScope` with
+`acting`) in GetFlightInfo, DoGet and the update of a prepared statement: duckdb binds a statement with an untyped
+parameter again, and the decided-text gate knows the text by the user. Tests: `stream.sh` (compute), `act_as_client.py`
+(untyped_*).
+
 **Spec 084**: the doors' registries (quack's `Servers()`, Flight's `ServedDoors`) are never destroyed - a door's
 connections hold its instance, and a static map tore the instance down among the static destructors (an attached quack
 client's curl destructor on a dead mutex, abort; Flight: a serving thread still joinable, `std::terminate`); at exit an

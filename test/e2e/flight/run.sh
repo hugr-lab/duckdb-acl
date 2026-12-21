@@ -980,6 +980,10 @@ expect a_delete "\[1\]"
 expect prep_a "\['acme'\]"
 expect prep_b "refused"
 expect prep_pool "refused"
+expect untyped_pool "True \[5\]"
+expect untyped_where_pool "True \[3\]"
+expect untyped_a "True \[5\]"
+expect untyped_where_a "True \[3\]"
 expect ticket_b "refused"
 expect ticket_pool "refused"
 expect ticket_a "\['acme'\]"
@@ -1045,6 +1049,8 @@ for _ in $(seq 1 40); do
 	sleep 0.25
 done
 [ -n "$stopped" ] || fail "the door was still answering after acl_flight_stop"
+# the port closes before the statement's answer is written
+for _ in $(seq 1 50); do grep -q "session(s) closed" "$TMP/server.log" && break; sleep 0.1; done
 grep -q "session(s) closed" "$TMP/server.log" || fail "acl_flight_stop did not report what it closed"
 
 echo "PASS: a third-party Flight SQL client read its own slice, a cookie connection reused one session, session temp tables stayed the session's own, a session moved with its context or was told once what it lost, and the door closed"

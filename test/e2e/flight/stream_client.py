@@ -8,6 +8,9 @@ client that pulls a result the way a driver does, and stops the way a client sto
                                            same session (a cookie), print how long that waited
   stream_client.py <uri> killed <sql>      read one batch, pause (stream.sh kills the session), then
                                            drain to the error that ends the stream
+  stream_client.py <uri> compute <sql>     spec 226: a statement whose first batch takes minutes: cancel it after
+                                           half a second (ACL_STREAM_PAUSE: leave it running, for stream.sh to
+                                           kill its session), then the session's next statement
   stream_client.py <uri> ingest <table>    stream batches into <table> forever - stream.sh kills it
   stream_client.py <uri> stall <table>     spec 174: one batch into <table>, then silence; the session's next
                                            statement runs beside it (ACL_STALL_PROBE=0: only say "stalled")
@@ -173,6 +176,27 @@ def main():
             probe = open_stream("SELECT 1 AS ok").read_all().to_pydict()
             waited_ms = int((time.monotonic() - started) * 1000)
             print({"held": held, "ok": probe.get("ok"), "waited_ms": waited_ms})
+        elif mode == "compute":
+            import threading
+            open_stream("SELECT 1 AS warm").read_all()
+            reader = open_stream(arg)
+            if not os.environ.get("ACL_STREAM_PAUSE"):
+                threading.Timer(0.5, reader.cancel).start()
+            sys.stdout.write("held\n")
+            sys.stdout.flush()
+            started = time.monotonic()
+            try:
+                rows, error = reader.read_chunk().data.num_rows, ""
+            except StopIteration:
+                rows, error = 0, "end of stream"
+            except Exception as ex:  # noqa: BLE001
+                rows, error = 0, str(ex)
+            answer = {"rows": rows, "ended_ms": int((time.monotonic() - started) * 1000), "error": error}
+            if not os.environ.get("ACL_STREAM_PAUSE"):
+                started = time.monotonic()
+                answer["ok"] = open_stream("SELECT 1 AS ok").read_all().to_pydict().get("ok")
+                answer["waited_ms"] = int((time.monotonic() - started) * 1000)
+            print(answer)
         elif mode == "ingest":
             # CommandStatementIngest (spec 049): table_definition_options=1 {if_not_exist=1: FAIL(2),
             # if_exists=2: APPEND(2)}, table=2 - the shape client.py's do_ingest composes
