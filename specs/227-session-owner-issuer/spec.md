@@ -1,4 +1,4 @@
-# Spec 227: a session's owner is known with its issuer, and a pool's refusals say whose they are
+# Spec 227: a session's owner is known with its issuer, and a refusal says whose and what it is
 
 - **Status**: accepted
 - **Date**: 2026-12-21
@@ -21,6 +21,11 @@
 3. **A temporary table under `x-acl-act-as` is refused with the wrong advice**: "temporary objects need the temp
    capability on the MAIN catalog grant". The user may hold that capability; it is the pool's session that has no place
    for the user's table, and no grant changes it.
+4. **The Flight door answers three different things with one code.** A session it does not seat is gRPC `UNKNOWN`
+   `acl: authentication failed`, whether the token does not verify, the node is at `acl_max_sessions` (or the resource
+   group at its own), or the policy source did not answer. A client cannot tell "get a new token" from "try another
+   node" from "try again". The front cannot either: it looks for `UNAVAILABLE` with `acl: node at capacity` to seat the
+   call on another node, and the Flight door never says it, so a full node refuses a client its neighbour would take.
 
 ## Design
 
@@ -43,8 +48,20 @@
   service as "this user may not be acted for". A door's ingest with a temporary target is refused with the same words
   before its statement is composed: its append would otherwise answer "no access" to a table nobody named. Every other
   principal keeps the present texts.
+- **A refused session has its cause's code** (`SessionFor` and what it calls):
+
+  | cause (the audit's `reason_code`) | code | text |
+  | --- | --- | --- |
+  | no token, one that does not verify, a policy that does not route it (`principal`, `policy_error`) | `UNAUTHENTICATED` | `acl: authentication failed` |
+  | the node's or the group's cap (`at_capacity`) | `UNAVAILABLE` | `acl: node at capacity - it seats no new session now; try another node` |
+  | the policy source, or an issuer's keys, not read (`source_error`) | `UNAVAILABLE` | `acl: the node cannot decide now - try again` |
+  | the session ended while the call was on its way | as elsewhere in the door | `acl: this session is no longer usable - reconnect` |
+
+  `SessionOpen` hands its caller the refusal's code beside the empty handle, and the check of a token on a known cookie
+  (`VerifyQuietly`) says whether the token was refused or could not be judged. A drain and a wrong resource group keep
+  their answers, and are asked first as today. The password handshake's broken source answers the third row too.
 - **Docs**: `website/docs/security.md` and `authentication.md` describe the fingerprint as holding the subject; they and
-  `.claude/rules/flight-door.md` / `sessions.md` say the issuer too.
+  `.claude/rules/flight-door.md` / `sessions.md` say the issuer too. `serving.md` gets the table above.
 
 No schema change, no new setting, no change of a contract: the actor's fields are in the audit contract since ACLA 5.
 
@@ -55,6 +72,9 @@ No schema change, no new setting, no change of a contract: the actor's fields ar
   first one ended by the swap of spec 066 once the new one has opened - so a cookie in another's hands can still end
   its session, as it can today for any two principals; it never gives it. A foreign ticket or prepared statement is
   refused as an unknown one is.
+- **What a caller without a valid token learns**: nothing about the cap, since the token is verified before it is
+  looked at. It does learn that the node cannot read its policy or the keys of the issuer its token names; the text
+  never says which, and the audit does. Why a token was refused stays unsaid.
 - The event names the pool by what its session proved at sign-in. It holds no token and no claim's value (spec 069).
 - **A rolling update loses a moving session's `USE` and settings, silently**: the tag in its state changes with the
   function, so a node of the other build reads the state as another principal's and seats the client afresh (an open
@@ -74,6 +94,10 @@ Each fails without its change.
   alone).
 - The same run: the audit's refused `act_as` events have `actor_subject` for a role the pool may not act for, a role
   that administers, an expired token and a forged one; the last two have no `subject`.
+- `run.sh`: no token, a garbage and an expired one are `UNAUTHENTICATED`; a valid token at `acl_max_sessions = 1` is
+  `UNAVAILABLE` with `node at capacity`, and a garbage one there still `UNAUTHENTICATED`; the issuer whose keys cannot
+  be read is `UNAVAILABLE` with no word of the cause. The front's and the console's tests in hugr-platform with these
+  answers: the front seats the call on another node, the console asks for no new sign-in.
 - `a_create_temp` and a temporary ingest under the header expect the new text; a principal without the `temp`
   capability and without an actor, the old one (`test/sql`).
 
@@ -88,5 +112,8 @@ Each fails without its change.
 
 ## Follow-ups
 
+- The quack door keeps its flat `Authentication failed`: its protocol has no codes, and its seats answer `node at
+  capacity` already.
+- acl-clients' fake node answers a refused token with `UNAUTHENTICATED` today; the real one will from this spec on.
 - The rare internal error of quack under load (`ActiveTransaction called without active transaction`, once in about 3900
   statements) is looked for apart: it has no reproduction yet.
