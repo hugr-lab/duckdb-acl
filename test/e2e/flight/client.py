@@ -438,6 +438,9 @@ if ask.startswith("@ticket_out:"):  # a statement's ticket handed out, not fetch
     info = client.get_flight_info(flight.FlightDescriptor.for_command(statement_query(ask[len("@ticket_out:"):])), options)
     print({"ticket": info.endpoints[0].ticket.ticket.hex()})
     raise SystemExit(0)
+if ask == "@close_session":  # the driver's end of its connection: the session the cookie names, if the token speaks for it
+    print({"closed": len(list(client.do_action(flight.Action("CloseSession", b""), options)))})
+    raise SystemExit(0)
 if ask.startswith("@redeem:"):
     print(client.do_get(flight.Ticket(bytes.fromhex(ask[len("@redeem:"):])), options).read_all().to_pydict())
     raise SystemExit(0)

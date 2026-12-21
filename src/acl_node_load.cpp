@@ -131,17 +131,12 @@ ObserveVerdict ObserveAuthorize(DatabaseInstance &db, PolicyStore &store, const 
 		} catch (std::exception &ex) {
 			// the keys' source failing, or a policy the node cannot apply (a refused key location, an
 			// ambiguous client), is not the caller's fault: 503, and the audit says which
-			auto code = TakeDenyReason();
 			auto message = ErrorData(ex).RawMessage();
+			auto code = TokenRefusalCode(message);
 			if (code == "source_error" || code == "policy_error") {
 				return unavailable(code, message, nullptr);
 			}
-			// a token the policy refuses always says so (`acl_rewrite: token rejected: ...`); anything
-			// else without a note is the node's - a catalog read that failed between freshness checks
-			if (code.empty() && !StringUtil::StartsWith(message, "acl_rewrite: token rejected")) {
-				return unavailable("source_error", message, nullptr);
-			}
-			return refuse(ObserveVerdict::UNAUTHENTICATED, code.empty() ? "principal" : code, message, nullptr);
+			return refuse(ObserveVerdict::UNAUTHENTICATED, code, message, nullptr);
 		}
 		PolicyStore::AdminRights rights;
 		try {

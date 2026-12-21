@@ -1354,6 +1354,9 @@ struct PolicyStore {
 	//! the issuer registry (spec 007, throws with a specific reason on failure); a non-JWT token is a
 	//! dev-stub lookup in the in-memory map; the ROLE form trusts the gateway.
 	bool VerifyPrincipal(bool is_token, const string &value, Principal &out, bool ignore_exp = false);
+	//! spec 227: a token verified for a caller who must not learn why it failed: "" = verified, else the refusal's code
+	//! (TokenRefusalCode) - whether the token was refused or could not be judged - with the audit's text in `reason`
+	string JudgeToken(const string &token, Principal &out, string &reason, bool ignore_exp = false);
 	//! Verify a token and mint an opaque handle for it (spec 040). Empty when the token does not
 	//! verify: a door refuses rather than learning why, and the reason belongs to whoever verified.
 	//!
@@ -1372,9 +1375,11 @@ struct PolicyStore {
 	//! session keeps working there (spec 066: the node seats nobody NEW).
 	//! `per_call` (spec 066's addendum): the session lives for one call and closes on its way out (a cookie-less
 	//! Flight call, spec 050) - the one kind a draining node seats for a principal who may resume it.
+	//! `refusal` (spec 227) receives the refusal's code beside the empty handle - draining, principal, policy_error,
+	//! source_error, wrong_resource_group, at_capacity: a door answers by it, the reason stays the audit's.
 	string SessionOpen(const string &token, const string &door = "session", const string &replacing = string(),
 	                   string *placement = nullptr, vector<string> *placement_groups = nullptr,
-	                   bool despite_drain = false, bool per_call = false);
+	                   bool despite_drain = false, bool per_call = false, string *refusal = nullptr);
 	//! spec 223: the record of a pool's user for a call that declares `x-acl-act-as` - found, or opened (no placement:
 	//! the pool session's node, group and limits; the observers told with the user's token). `token` is verified as a
 	//! door verifies a bearer, every call; the user's roles are cut to the pool's ACT FOR set, a role's default claims
@@ -1887,7 +1892,7 @@ private:
 	//! directly is how the guard above would be bypassed, and a door must never be able to.
 	string SessionOpenBody(const string &token, const string &door, Principal &principal, SessionOpenInfo &opened,
 	                       const string &replacing, string *placement, vector<string> *placement_groups,
-	                       bool despite_drain, bool per_call);
+	                       bool despite_drain, bool per_call, string *refusal);
 	//! A session's token verified as SessionOpenBody verifies it (spec 223 shares it): a native ticket, an IdP's JWT,
 	//! the dev stub. "" = verified (`principal`, `expires_at`, `issuer` filled); else the refusal's code, `reason` its
 	//! text. `role_claims`: the roles' default claims merged (an acting record merges them after its cut)
@@ -1970,6 +1975,20 @@ void RegisterIdentitySecretTypes(ExtensionLoader &loader);
 //! Its destruction is also the audit's shutdown seam: the instance resets its object cache early in
 //! its own teardown, while the file system and the sinks are still whole, so the pipeline drains
 //! there - not from whatever destructor happens to release the store last.
+
+//! Who a principal is (spec 227): the issuer, the subject within it, the sorted roles and claims, each after its
+//! length. Two tokens of one principal (a reconnect, a refresh) are one identity, two principals never are. The one
+//! answer to "is this the same caller": a session's owner, a ticket's, a moved state's, a pool's record. Never shown or
+//! stored
+string PrincipalIdentity(const Principal &principal);
+
+//! The code of a verification that threw `message`: the note it left (taken), else `principal` for a token the policy
+//! refused and `source_error` for anything else - the node could not judge it
+string TokenRefusalCode(const string &message);
+
+//! spec 227: a temporary table under `x-acl-act-as`. acl-clients types a refusal as the session's by these words
+constexpr const char *ACT_AS_NO_TEMP =
+    "acl: act_as - a statement run for a user makes no temporary table: the session is the pool's";
 
 class PolicyStoreHandle : public ObjectCacheEntry {
 public:

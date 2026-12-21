@@ -258,9 +258,21 @@ What the door serves, every RPC authenticated per call from the `authorization: 
   only. `x-acl-sign-in: native | idp` and `x-acl-issuer` / `x-acl-client` name the account and the password
   client (spec 206). See [Authentication](authentication.md#discovery-and-the-password-handshake-on-the-flight-door).
 
-Refusals a client sees: `acl: authentication failed` for a missing, unverifiable or expired-at-open
-token (and nothing more); `acl: node is draining - not accepting new sessions` (gRPC UNAVAILABLE)
-for a new client on a draining node; the rewriter's own sentences for policy refusals (`no access to
+A call the door gives no session answers what to do about it (spec 227); the reason itself is in the
+audit's `session` / `refused` event:
+
+| gRPC code, text | cause (`reason_code`) | what helps |
+| --- | --- | --- |
+| `UNAUTHENTICATED` `acl: authentication failed` | no token, one that does not verify or had expired at open (`principal`), a policy that does not route it (`policy_error`) | another token |
+| `UNAVAILABLE` `acl: node at capacity - it seats no new session now; try another node` | `acl_max_sessions`, or the resource group's `max_sessions` (`at_capacity`) | another node, or later |
+| `UNAVAILABLE` `acl: the node cannot decide now - try again` | the policy source or the issuer's keys could not be read (`source_error`) | later |
+| `UNAVAILABLE` `acl: node is draining - not accepting new sessions` | the node is in drain (`draining`) | another node |
+| `UNAVAILABLE`, naming the resource groups | the node serves other resource groups (`wrong_resource_group`) | a node of those groups |
+
+A caller whose token does not verify is never told that the node is full. A session that ends while a
+call is on its way answers `acl: this session is no longer usable - reconnect`.
+
+Other refusals: the rewriter's own sentences for policy refusals (`no access to
 object ...`, `... does not satisfy the grant ...`, `EXPLAIN needs the explain capability`). A duckdb
 exception under any RPC is turned into a named status; `Unexpected error in RPC handling` never
 appears (spec 046).
@@ -703,7 +715,8 @@ x-acl-act-as: <the user's token>
   options, `CloseSession`). The quack door refuses a request carrying it: a quack client sends one header set per
   connection.
 - **Audit**: every event of an acting statement names the pool (`actor_subject`, `actor_session` in
-  `acl_audit_events()` / `platform.audit_events`, `actor_*` fields in the file); a refusal's `reason_code` is `act_as`.
+  `acl_audit_events()` / `platform.audit_events`, `actor_*` fields in the file); a refusal's `reason_code` is `act_as`,
+  and names the pool too - alone, when the user's token did not verify.
 
 Through a front the pool's connections behave as any client's: a warm-up call gets the cookie and the pool's
 session on a node of its group; a ticket or a prepared handle (`<label>.<hex>`) goes to its holder, which judges the
@@ -871,6 +884,8 @@ the metrics are in [Observability](observability.md#the-audit).
 | `acl_*_stop: ... belongs to another database instance` | two instances in one process; stop it from the instance that opened it |
 | `acl_flight_stop: no door of ours is listening on <uri>` / `No server found listening on <uri>` | nothing served on that uri (the uri must match what was served); the quack form is a status, not an error, and closes nothing |
 | client: `acl: authentication failed` | no `authorization: Bearer` header, a token that does not verify (issuer, signature, audience, `nbf`), or an expired token at session open; the door says no more by design |
+| client: `acl: node at capacity - it seats no new session now; try another node` | `acl_max_sessions` or the resource group's `max_sessions` is reached; raise it, or connect to another node |
+| client: `acl: the node cannot decide now - try again` | the node could not read its policy source or the issuer's keys; the `session` / `refused` event with `source_error` says which |
 | client: `acl: node is draining - not accepting new sessions` / quack discovery `503 draining` | the node is in drain; connect to another node, or `acl_resume()` |
 | client: `acl: the password handshake needs a TLS door ...` | BasicAuth on a cleartext Flight door |
 | client: `acl: no client here runs the password flow ...` | no client has `FLOWS (password)` and a client id; add one, or use a bearer |

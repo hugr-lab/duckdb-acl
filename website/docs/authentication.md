@@ -273,8 +273,9 @@ The order of the checks, and what each refuses with (every message is prefixed
 7. **`nbf`** - optional; refused while `nbf - acl_jwt_clock_skew > now`: *"token not yet valid"*.
 8. **Client** - exactly one client of the issuer accepts it (audiences, `AZP`, `REQUIRE`,
    `TOKEN TYPE`), as above.
-9. **Subject** - the client's subject paths; it goes into the Flight door's principal fingerprint so
-   two users who share roles and claims are not one principal (spec 050).
+9. **Subject** - the client's subject paths; with the issuer it is part of who the Flight door takes a
+   caller for, so two users who share roles and claims are not one principal (spec 050), nor two providers' users
+   with one subject (spec 227).
 10. **Roles** - the client's roles; groups overage and zero roles refuse as above.
 11. **Attributes** - the client's attributes become the principal's claims.
 

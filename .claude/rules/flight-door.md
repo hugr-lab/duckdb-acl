@@ -27,8 +27,8 @@ as text, the native mode, the Arrow schema's comments and tags, certificates, ex
 
 **Specs 045–053 — the Flight SQL door**: `acl_flight_serve(uri[, cert, key])` / `acl_flight_stop(uri)` serve the
 protocol ADBC and JDBC drivers speak. A statement is a single-use **reservation** (spec 047): parsed, rewritten and
-bound once at GetFlightInfo, redeemable at DoGet only by the principal fingerprint that made it. The catalog RPCs answer
-the principal's catalog (spec 046), bulk ingest appends as the door's own load, set on the session's bound connection
+bound once at GetFlightInfo, redeemable at DoGet only by the principal that made it (`PrincipalIdentity`, spec 227). The catalog RPCs
+answer the principal's catalog (spec 046), bulk ingest appends as the door's own load, set on the session's bound connection
 (spec 049; spec 200: no text form). **Spec 050**: a session IS a duckdb connection — identified by the door's own CSPRNG
 cookie (a cookie-less call gets a per-call session - ending with the call, or with the stream of its result, spec 207's addendum: `KeepTransient` / `HoldTransient`; a client has a durable one from its second call on), held as a
 `Connection` per session and executed on under a per-session lock. On it, **session temp tables**: `CREATE TEMP TABLE`

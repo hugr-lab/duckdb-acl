@@ -1,6 +1,6 @@
 # Spec 227: a session's owner is known with its issuer, and a refusal says whose and what it is
 
-- **Status**: accepted
+- **Status**: implemented
 - **Date**: 2026-12-21
 - **Author**: found in the review of spec 223 and by the end-to-end of the clients' pools, Claude
 - **Builds on**: specs 050 (F5: the subject in a session's identity), 069 (audit), 095 (issuers), 135 (a session moves),
@@ -34,8 +34,9 @@
   `PrincipalFingerprint` and `ActingIdentity`. It holds the issuer, the subject, the sorted roles and the sorted claims,
   **each part preceded by its length**: a value that contains a separator is then never read as two parts. The issuer
   is `Principal::issuer`, the provider's URL (or the native users' own issuer), the same on every node of a cluster.
-  The door's owner of a record keeps its additions (the mode, `act_as`, the pool's session); the issuer it adds by hand
-  there goes.
+  The door's owner of a record keeps its additions (`act_as`, the pool's session, the mode); the issuer it adds by hand
+  there goes. The mode is the last of them now: the owner rule sets the last part aside for a result already kept, and
+  the pool's session stood there, so such a result was the same user's from any pool session, against spec 223.
 - **The actor before the first refusal**: `SessionActing` fills `user.actor` (subject, issuer, client, roles, session)
   before the user's token is verified, and again on the verified principal
   (verification may replace the whole struct). Every refusal's event carries it, the failed
@@ -47,7 +48,8 @@
   `CAPABILITY` noted as before. The words matter: the clients (acl-clients spec 018) type a refusal as the session's
   by `acl: act_as - ` together with `statement run for a user` or `pool session`; any other text would be told to the
   service as "this user may not be acted for". A door's ingest with a temporary target is refused with the same words
-  before its statement is composed: its append would otherwise answer "no access" to a table nobody named. Every other
+  before its statement is composed: its append would otherwise answer "no access" to a table nobody named (the event is
+  an `act_as` refusal, as the door's other ones). Every other
   principal keeps the present texts.
 - **A refused session has its cause's code** (`SessionFor` and what it calls):
 

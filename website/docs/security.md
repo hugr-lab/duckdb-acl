@@ -605,10 +605,11 @@ useless outside this instance".
   callbacks "run on a fresh
   transient connection of quack's own making".
 - Flight (spec 050): the session cookie "only selects a session, and only one of the **same
-  principal**" - the match is the principal fingerprint including the token's subject; "a cookie
+  principal**" - the match is the principal's identity: the issuer, the subject within it, the roles and
+  the claims (spec 227), so two providers' users never merge; "a cookie
   presented with a different principal's token closes the old session and opens a fresh one"; the
   token is verified **before** the idle clock is touched; "Our handle never leaves the server". A
-  ticket is a single-use reservation redeemable only by the fingerprint that made it, and "a
+  ticket is a single-use reservation redeemable only by the principal that made it, and "a
   mismatch answers exactly like a handle that never existed: no oracle" (spec 047).
 
 **A session is a connection** (spec 050): statements execute on the session's own held `Connection`
