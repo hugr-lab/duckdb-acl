@@ -205,6 +205,32 @@ echo "$got" | grep -q "the session ended" || fail "the killed session's stream d
 ended="$(await_stream "^stream_superseded,[1-9]" "the killed session's stream was not recorded")"
 echo "  pass a killed session's stream ends at its next pull ($ended)"
 
+# --- a query whose first batch takes minutes is ended like any other (spec 226) --------------------
+# one aggregate over 2 * 10^14 pairs: nothing is pulled between its start and its answer, so only the door can see
+# that the client left, or that the operator killed the session
+COMPUTE="SELECT count(*) AS n FROM big x, (SELECT i FROM big LIMIT 1000000) y WHERE (x.i * y.i) % 7 = 3"
+got="$(ACL_STREAM_DEADLINE=30 client compute "$COMPUTE")"
+echo "$got" | grep -q "'ok': \[1\]" || fail "the session of a cancelled computation did not run its next statement: $got"
+waited="$(echo "$got" | sed -n "s/.*'waited_ms': \([0-9]*\).*/\1/p")"
+[ "$waited" -lt 5000 ] || fail "the session waited ${waited}ms for a query its client had cancelled"
+ended="$(await_stream "^stream_consumed,1$" "the next statement's stream")"
+ended="$(server_says "SELECT count(*) FROM acl_audit_events() WHERE kind = 'door' AND detail = 'stream_cancelled' AND rows = 0")"
+[ "$ended" = "1" ] || fail "the cancelled computation was not recorded as stream_cancelled: $ended"
+echo "  pass a cancelled computation is interrupted, its session's next statement ran after ${waited}ms"
+ACL_STREAM_DEADLINE=30 ACL_STREAM_PAUSE=1 python3 "$HERE/stream_client.py" "$URI" compute "$COMPUTE" >"$TMP/compute.out" 2>&1 &
+COMPUTE_PID=$!
+for _ in $(seq 1 100); do
+	grep -q "^held" "$TMP/compute.out" 2>/dev/null && break
+	sleep 0.1
+done
+sleep 0.5
+killed="$(server_says "SELECT count(*) FROM (SELECT acl_session_kill(id) AS k FROM (SELECT unnest(regexp_extract_all(acl_sessions(), '\"id\":\s*\"([^\"]+)\"', 1)) AS id)) WHERE k")"
+[ "$killed" -ge 1 ] || fail "no session was killed: $killed"
+wait "$COMPUTE_PID" 2>/dev/null || true
+got="$(tail -1 "$TMP/compute.out")"
+echo "$got" | grep -q "the session ended" || fail "a killed session's computation ran on: $got"
+echo "  pass a killed session's computation ends with it"
+
 # --- the row cap ends the stream in a refusal, after exactly N rows -------------------------------
 echo "SET GLOBAL acl_max_result_rows=1000;" >&3
 cap="$(server_says "SELECT current_setting('acl_max_result_rows')")"

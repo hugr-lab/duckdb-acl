@@ -163,15 +163,132 @@ struct ArrowIngestScope {
 	}
 };
 
+//! spec 226: a pull that computes - an aggregate answers its first chunk after minutes - cannot look at its own call.
+//! One thread of the door does: it interrupts a pull whose client cancelled or went away and one whose session ended,
+//! and touches the session of the others (a client waiting for its result is no idle one).
+class PullWatch {
+public:
+	struct Pull {
+		std::mutex lock;
+		//! while a chunk is computed; the call's context and the connection are read only then, under `lock`
+		const flight::ServerCallContext *call = nullptr;
+		ClientContext *context = nullptr;
+		//! the session's handle, or "" for a stream no session outlives
+		string session;
+		std::atomic<bool> cancelled {false};
+		std::atomic<bool> session_ended {false};
+	};
+	//! The pull's side: watched for as long as it is in scope
+	struct Scope {
+		Scope(Pull &pull_p, const flight::ServerCallContext &call, ClientContext &context) : pull(pull_p) {
+			std::lock_guard<std::mutex> guard(pull.lock);
+			pull.call = &call;
+			pull.context = &context;
+		}
+		~Scope() {
+			std::lock_guard<std::mutex> guard(pull.lock);
+			pull.call = nullptr;
+			pull.context = nullptr;
+		}
+		Pull &pull;
+	};
+
+	explicit PullWatch(PolicyStore &store_p) : store(store_p) {
+	}
+	~PullWatch() {
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			stopping = true;
+		}
+		wake.notify_all();
+		if (thread.joinable()) {
+			thread.join();
+		}
+	}
+	//! A stream's pulls, watched until the stream drops what this answers
+	std::shared_ptr<Pull> Add(string session) {
+		auto pull = std::make_shared<Pull>();
+		pull->session = std::move(session);
+		std::lock_guard<std::mutex> guard(lock);
+		if (!thread.joinable()) {
+			thread = std::thread([this]() { Run(); });
+		}
+		pulls.push_back(pull);
+		if (pulls.size() == 1) {
+			wake.notify_all();
+		}
+		return pull;
+	}
+
+private:
+	void Run() {
+		std::unique_lock<std::mutex> guard(lock);
+		while (!stopping) {
+			if (pulls.empty()) {
+				wake.wait(guard);
+				continue;
+			}
+			wake.wait_for(guard, std::chrono::milliseconds(100));
+			vector<std::shared_ptr<Pull>> open;
+			for (auto it = pulls.begin(); it != pulls.end();) {
+				if (auto pull = it->lock()) {
+					open.push_back(std::move(pull));
+					++it;
+				} else {
+					it = pulls.erase(it);
+				}
+			}
+			guard.unlock(); // a judgement waits for the store's lock: no stream opens behind it
+			for (auto &pull : open) {
+				try {
+					Judge(*pull);
+				} catch (std::exception &) { // NOLINT: judged again at the next look
+				}
+			}
+			open.clear();
+			guard.lock();
+		}
+	}
+	void Judge(Pull &pull) {
+		{
+			std::lock_guard<std::mutex> guard(pull.lock);
+			if (!pull.call) {
+				return;
+			}
+			if (pull.call->is_cancelled()) {
+				pull.cancelled = true;
+				pull.context->Interrupt();
+				return;
+			}
+		}
+		if (pull.session.empty() || store.SessionTouch(pull.session)) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(pull.lock);
+		pull.session_ended = true;
+		if (pull.call) {
+			pull.context->Interrupt();
+		}
+	}
+
+	PolicyStore &store;
+	std::mutex lock;
+	std::condition_variable wake;
+	vector<std::weak_ptr<Pull>> pulls;
+	std::thread thread;
+	bool stopping = false;
+};
+
 //! Everything one served instance needs: the database the statements run against, the store that
 //! resolves sessions, and the statements whose tickets are outstanding.
 struct FlightDoorState {
 	explicit FlightDoorState(DatabaseInstance &db_p, shared_ptr<PolicyStore> store_p)
-	    : db(db_p), store(std::move(store_p)) {
+	    : db(db_p), store(std::move(store_p)), watch(*store) {
 	}
 
 	DatabaseInstance &db;
 	shared_ptr<PolicyStore> store;
+	PullWatch watch;
 
 	std::mutex lock;
 
@@ -702,6 +819,7 @@ public:
 				gone = true;
 				superseded = slot->superseded;
 			} else {
+				PullWatch::Scope watched(*pull, context, *conn.con->context); // spec 226
 				try {
 					chunk = slot->Fetch();
 				} catch (std::exception &ex) {
@@ -722,8 +840,12 @@ public:
 			           ? arrow::Status::Cancelled("acl: the stream was superseded by the session's next statement")
 			           : arrow::Status::OK();
 		}
+		if (pull->session_ended) {
+			End("superseded", "acl: the session ended");
+			return arrow::Status::Cancelled("acl: the session ended");
+		}
 		if (!error.empty()) {
-			if (context.is_cancelled()) {
+			if (pull->cancelled || context.is_cancelled()) {
 				End("cancelled");
 				return arrow::Status::OK();
 			}
@@ -830,11 +952,13 @@ public:
 	void KeepSession(std::shared_ptr<void> scope) {
 		kept = scope != nullptr;
 		session = std::move(scope);
+		pull = state->watch.Add(durable || kept ? handle : string());
 	}
 
 private:
 	bool kept = false;
 	std::shared_ptr<void> session;
+	std::shared_ptr<PullWatch::Pull> pull; // spec 226
 };
 
 //! Who a principal *is*, for owning door state across calls: the sorted roles and claims. Two tokens
@@ -2552,6 +2676,7 @@ public:
 			    {
 				    auto execution = state->LockForStatement(*reservation->conn);
 				    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, reservation->query));
+				    auto acting = ActingRun(handle, *reservation->conn);
 				    auto bound = reservation->parameter_rows.empty() ? nullptr : &reservation->parameter_rows.front();
 				    ARROW_RETURN_NOT_OK(SchemasFromStatement(*reservation->conn->con->context, *reservation->stmt,
 				                                             bound, dataset_schema, parameter_schema));
@@ -2671,6 +2796,7 @@ public:
 					    return StatusFromDuck("acl", begun->GetError());
 				    }
 			    }
+			    auto acting = ActingRun(caller, *reservation->conn);
 			    ArmProfile(caller, *reservation->conn, reservation.get(), string()); // one note, every row's execution
 			    // spec 112 §2: the rows are one run - ended before the transaction is, so a commit hands
 			    // it on and a rollback aborts it
@@ -2780,6 +2906,17 @@ public:
 			                               string("acl: act_as - ") + what + " is the pool session's");
 		}
 		return arrow::Status::OK();
+	}
+
+	//! spec 226: what runs for a user on its pool's connection runs as that user's call - a statement duckdb binds
+	//! again (a parameter's type known at last) is asked for again, and the gate knows it by the user. Null for a
+	//! session's own. The caller holds the connection's `exec`
+	unique_ptr<acl::BoundCallScope> ActingRun(const string &handle, FlightDoorState::SessionConn &conn) {
+		acl::BoundCall call;
+		if (!ActingInto(handle, call)) {
+			return nullptr;
+		}
+		return make_uniq<acl::BoundCallScope>(*conn.con->context, std::move(call));
 	}
 
 	//! Prepare under the caller and hand back both schemas the protocol wants: the result's, and the
@@ -3176,6 +3313,7 @@ public:
 			retained = true;
 		} else {
 			auto &stmt = *reservation->stmt;
+			auto acting = ActingRun(handle, *reservation->conn);
 			ArmProfile(handle, *reservation->conn, reservation.get(), string());
 			result = StreamsAtDoor(stmt.GetStatementType(), stmt) ? stmt.Submit(values) : stmt.Execute(values);
 		}
@@ -3202,8 +3340,8 @@ public:
 		auto reader =
 		    std::make_shared<AclResultReader>(state, std::move(reservation), std::move(slot), std::move(schema),
 		                                      std::move(properties), context, handle, ClientSentCookie(context));
-		reader->KeepSession(state->HoldTransient(handle));
 		try {
+			reader->KeepSession(state->HoldTransient(handle));
 			return std::make_unique<flight::RecordBatchStream>(reader);
 		} catch (...) {
 			reader->Abandon(); // its destructor must not take `exec`, which this thread holds
