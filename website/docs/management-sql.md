@@ -1316,8 +1316,9 @@ statement, and the call is a part of that statement. So the call's connection ta
 
 Nothing else is carried: not the session's `USE` (a definition reads the same whatever the reader `USE`d), and no other
 local setting. A session script runs as the node and may have put a credential on the session's connection; the call's
-connection exists so that only the user's credentials are used there. The node-wide HTTP metadata cache and the node's
-`s3_*` credentials stay off on it, whatever was carried or set.
+connection exists so that only the user's credentials are used there. The node-wide metadata caches (HTTP, parquet)
+and the node's `s3_*` and azure credential settings stay off on it, whatever was carried or set. Each file is asked of
+the storage at every open with the user's credentials, so a read by a mask makes one small request per file (spec 228).
 
 **A user context script** is SQL an administrator writes for that connection. It is a second kind of session script,
 set at the same three levels and resolved in the same order (the group's, each role's, each grant's; see

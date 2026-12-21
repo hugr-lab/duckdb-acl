@@ -20,6 +20,7 @@
 
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/open_file_info.hpp"
+#include "duckdb/common/opener_file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/partition_info.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -29,6 +30,7 @@
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
@@ -95,10 +97,45 @@ namespace {
 
 const char *const CALL_NAME = "acl_user_call";
 
-//! What a call's connection holds off before anything runs there (a connection's settings take no lock): the
-//! node-wide metadata cache - each open then asks the server with the user's credentials, the one check of the
-//! user's access when another reader's bytes are cached - and the credentials httpfs falls back to when no secret
-//! matches, which are the node's
+//! spec 228: how a call's connection opens a file - by asking the server with the user's credentials, always. A listing
+//! gives each file its size, etag and time; an open that has them sends nothing, and the node's shared file cache then
+//! answers with the bytes another reader fetched - to a user who may list the file and not read it. The cache itself
+//! stays shared: an open the server allowed is served from it
+class UserCallFileSystem : public OpenerFileSystem {
+public:
+	explicit UserCallFileSystem(ClientContext &context_p) : context(context_p) {
+	}
+	FileSystem &GetFileSystem() const override {
+		return *DBConfig::GetConfig(context).file_system;
+	}
+	optional_ptr<FileOpener> GetOpener() const override {
+		return ClientData::Get(context).file_opener.get();
+	}
+	std::string GetName() const override {
+		return "UserCallFileSystem";
+	}
+	unique_ptr<FileHandle> OpenFileExtended(const OpenFileInfo &file, FileOpenFlags flags,
+	                                        optional_ptr<FileOpener> opener = nullptr) override {
+		if (!file.extended_info) {
+			return OpenerFileSystem::OpenFileExtended(file, flags, opener);
+		}
+		auto asked = file;
+		asked.extended_info = make_shared_ptr<ExtendedOpenFileInfo>(*file.extended_info);
+		for (auto name : {"file_size", "etag", "last_modified"}) {
+			asked.extended_info->options.erase(name);
+		}
+		return OpenerFileSystem::OpenFileExtended(asked, flags, opener);
+	}
+
+private:
+	ClientContext &context;
+};
+
+//! What a call's connection holds at a fixed value before anything runs there (a connection's settings take no lock):
+//! - the node-wide caches that would answer without the server being asked: httpfs's metadata cache, the parquet
+//!   metadata cache (its row counts are read before a file is opened), the file cache with its validation off;
+//! - the credentials an extension falls back to when no secret matches, which are the node's. A user's own secret is
+//!   looked up first and is not touched
 void HoldNodeSettingsOff(ClientContext &context) {
 	auto &db_config = DBConfig::GetConfig(context);
 	auto set = [&](const char *name, Value value) {
@@ -109,7 +146,10 @@ void HoldNodeSettingsOff(ClientContext &context) {
 		}
 	};
 	set("enable_http_metadata_cache", Value::BOOLEAN(false));
-	for (auto name : {"s3_access_key_id", "s3_secret_access_key", "s3_session_token"}) {
+	set("parquet_metadata_cache", Value::BOOLEAN(false));
+	set("validate_external_file_cache", Value("VALIDATE_ALL"));
+	for (auto name : {"s3_access_key_id", "s3_secret_access_key", "s3_session_token", "azure_storage_connection_string",
+	                  "azure_credential_chain", "azure_account_name"}) {
 		set(name, Value(""));
 	}
 }
@@ -208,6 +248,7 @@ public:
 			throw InvalidInputException("%s: %s", CALL_NAME, why);
 		}
 		con = make_uniq<Connection>(*caller.db);
+		ClientData::Get(*con->context).client_file_system = make_uniq<UserCallFileSystem>(*con->context);
 		// spec 212: the session's state first, then the node's settings held off, the binding, the user context
 		// scripts - and the hold again, last: nothing carried and nothing a script set turns the node-wide cache or
 		// the node's credentials back on

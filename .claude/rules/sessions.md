@@ -187,7 +187,7 @@ administrator's definition (`RETURNS` declared; never in a principal's text - th
 duckdb's parser, its `$n` the values as literals duckdb prints (`CallStatement` / `ScalarStatement`), sent as TEXT to
 `UserCallScope` - a connection bound to the reader's session (`BindUserCall`: an `AclBinding` with `user_call`, the
 handle found by the ops id, `PolicyStore::SessionHandleForCall`; view-as refused) and so decided as the reader's own
-statement; `enable_http_metadata_cache` off and the node's `s3_*` credential settings empty there before anything runs;
+statement; every open there asks the server (spec 228: below);
 a scope (RAII: interrupted, off the registry, destroyed whatever ended the call - bind and execution each their own, no
 prepared statement keeps one); `PolicyStore::user_calls` (`UserCallRegistry`, gauge `acl.user_calls.open`) -
 `SessionClosed` interrupts a session's calls. Refused: no session (a gateway's prefix), a value that is a file with its
@@ -199,6 +199,14 @@ the first rows; errors keep their type, a LIMIT closes without one. Test `test_a
 httplib server serving one token). A Flight client without a cookie: its per-call session lives as long as the stream
 of its result (the call's scope is made as the rows are pulled; `KeepTransient` / `HoldTransient` in the door; e2e
 `c.who_calls()`).
+
+**Spec 228 — a file in the user's context is asked of the server**: a call's connection has its own
+`ClientData::client_file_system` (`UserCallFileSystem`: an open drops the listing's `file_size` / `etag` /
+`last_modified`, with which httpfs and azure send no request and the shared file cache answers with another reader's
+bytes), and `HoldNodeSettingsOff` holds `enable_http_metadata_cache` and `parquet_metadata_cache` off,
+`validate_external_file_cache` at `VALIDATE_ALL`, the credential fallbacks (`s3_*`, `azure_storage_connection_string`,
+`azure_credential_chain`, `azure_account_name`) empty. `enable_external_file_cache` stays on and shared: never turn it
+off for the node (DuckLake, Iceberg). Test: the bucket `lake` in `test_acl_user_call.cpp`.
 
 **Spec 212 — a call's connection: the session's state and a user context script**: `UserCallScope` (acl_user_call.cpp)
 opens the call's connection, then `CarrySessionState(caller, call)` (the caller's `operator_memory_limit`, the

@@ -572,20 +572,25 @@ secrets service knows who runs it; it resolves the user's own secrets only on a 
 kind of connection: its own, for a call an administrator wrote into a definition (`acl_user_call`,
 `acl_user_call_scalar`). Everything else a session reads - a DuckLake table, an attached source, a reader granted the
 ordinary way - is read with the node's secrets. A call's text runs as the reader's statement (the reader's grants, not
-the definition author's), on a connection that lives as long as the call; the node-wide HTTP metadata cache is off
-there, so each file it opens is asked of the server with the reader's credentials, and a value that is a file carrying
+the definition author's), on a connection that lives as long as the call. Each file it opens is asked of the server with
+the reader's credentials (spec 228): the node-wide HTTP and parquet metadata caches are off there, and what a listing
+said of a file does not replace the request, so a reader who may list a prefix and not read a file in it is refused
+even when the node has that file cached. The file cache itself (`enable_external_file_cache`) stays shared and serves
+an open the server allowed. A value that is a file carrying
 its own metadata (`file_size`, `etag`, `last_modified`, `validate_external_file_cache`) - which would skip that
 request and be served what another reader cached - is refused. A call needs a session: under a gateway's prefix it is
 refused. Whose secrets it reads is the node's configuration - with no secrets service acting for sessions, the node's.
 
 **What a call's connection starts with** (spec 212). It carries a fixed list from the session's connection: the memory
-budget (`operator_memory_limit`), the portable settings set there (`TimeZone`, `Calendar`, the trace and lineage
-ids) and the variables. It carries no other setting: a session script runs as the node and may have put a credential on the
-session's connection, and that credential stays there. The metadata cache and the node's `s3_*` credentials are held
-off after everything else has run. A user context script (`ALTER ROLE … SET USER CONTEXT SCRIPT`) then runs there as
-the node, in the user's context: it acts with the user's credentials inside that user's calls. That is the `policy`
-bundle's power, and the reason that bundle is given as `passthrough` is. A principal can neither write one nor change
-what is carried: `SET` stays refused under a principal.
+budget (`operator_memory_limit`), the portable settings set there (`TimeZone`, `Calendar`, the trace and lineage ids)
+and the variables. It carries no other setting: a session script runs as the node and may have put a credential on the
+session's connection, and that credential stays there. The metadata caches and the credentials an extension falls back
+to without a secret (`s3_*`; `azure_storage_connection_string`, `azure_credential_chain`, `azure_account_name`), which
+are the node's, are held off after everything else has run; the user's own secrets are not affected. A user context
+script (`ALTER ROLE … SET USER CONTEXT SCRIPT`) then runs there as the node, in the user's context: it acts with the
+user's credentials inside that user's calls. That is the `policy` bundle's power, and the reason that bundle is given
+as `passthrough` is. A principal can neither write one nor change what is carried: `SET` stays refused under a
+principal.
 
 **Handles, tickets and cookies are bearer credentials**, and they come from one minter.
 `MintRandomHex` reads `std::random_device` - the OS CSPRNG on glibc, libc++
