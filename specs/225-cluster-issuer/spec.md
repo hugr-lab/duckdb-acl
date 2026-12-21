@@ -1,6 +1,6 @@
 # Spec 225: the cluster's own issuer - its keys read with the node's service account
 
-- **Status**: draft
+- **Status**: implemented
 - **Date**: 2026-12-20
 - **Author**: the owner, 2026-12-20: services around the platform run in the same Kubernetes cluster, in namespaces of
   their own, with no credential pinned in an environment variable or anywhere else and their identity managed where
@@ -48,6 +48,14 @@ service account token, over TLS verified by the cluster's CA alone.
   header reaches only a server holding a certificate the cluster's CA issued - the API server the discovery document
   and its `jwks_uri` name. A location that fails that check is a read error, never a fallback to the public bundle or
   to a read without the header. `acl_jwks_locations` applies as for every location.
+- **The CA alone is ext-common's to give** (its spec 024, `CaTrust::BUNDLE_ONLY`): the scope of its spec 016 adds a
+  bundle BESIDE the system's roots, and a token sent under it could reach any host with a public certificate. The read
+  also runs on the core's own client whatever transport the thread has set, since a consumer's transport ignores the
+  bundle, and takes `https://` only: the issuer's URL is checked at the write, a `jwks_uri` or `KEYS_FROM` at the read.
+- **With a secret**: `KEYS_FROM` is read the same way; pasted `KEYS` beside `KUBERNETES` contradict it and are refused.
+- **The doors' discovery document** lists the issuer without endpoints: it runs no flow a driver could use.
+- **The cache keeps the two reads apart**: an entry is keyed by the location and by how it was read, so a document an
+  ordinary issuer read from the same location (httpfs, no cluster CA) is never a `KUBERNETES` issuer's.
 - **Everything else is the issuer's as today**: the cache by location (`acl_jwks_refresh_interval`, a new `kid`,
   `acl_jwks_max_stale`), `acl_jwks_cache()`, `acl_jwks_refresh(...)`, the algorithms (RS256 / ES256), the clients and
   their mappings.

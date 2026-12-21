@@ -296,6 +296,24 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		    }
 	    },
 	    SetScope::GLOBAL);
+	for (auto &file : vector<pair<const char *, const char *>> {{"acl_kubernetes_token_file", "token"},
+	                                                            {"acl_kubernetes_ca_file", "ca.crt"}}) {
+		config.AddExtensionOption(
+		    file.first,
+		    string("acl: ") +
+		        (string(file.second) == "token"
+		             ? "the node's service account token, sent to a KUBERNETES issuer when its documents are read"
+		             : "the cluster's CA, the only one trusted when a KUBERNETES issuer's documents are read") +
+		        " (spec 225)",
+		    LogicalType::VARCHAR, Value(string("/var/run/secrets/kubernetes.io/serviceaccount/") + file.second),
+		    [](ClientContext &, SetScope scope, Value &) {
+			    if (scope != SetScope::GLOBAL) {
+				    throw InvalidInputException("acl_kubernetes_token_file and acl_kubernetes_ca_file are global - "
+				                                "use SET GLOBAL");
+			    }
+		    },
+		    SetScope::GLOBAL);
+	}
 	config.AddExtensionOption(
 	    "acl_session_idle_timeout",
 	    "acl: seconds a session may go unused before it is dead, whatever its "

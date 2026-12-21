@@ -9,6 +9,7 @@
 
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
@@ -16,6 +17,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+#include "oidc_core.hpp"
 #include "yyjson.hpp"
 
 #include <chrono>
@@ -46,7 +48,8 @@ string Fingerprint(const string &text) {
 }
 
 bool SameIssuer(const IdentityIssuer &a, const IdentityIssuer &b) {
-	return a.url == b.url && a.secret == b.secret && StringUtil::CIEquals(a.secret_service, b.secret_service);
+	return a.url == b.url && a.secret == b.secret && StringUtil::CIEquals(a.secret_service, b.secret_service) &&
+	       a.kubernetes == b.kubernetes;
 }
 
 bool SameClient(const IdentityClient &a, const IdentityClient &b) {
@@ -283,7 +286,11 @@ PolicyStore::ResolvedIssuer PolicyStore::ResolveIssuer(const IdentityIssuer &iss
 	ResolvedIssuer out;
 	out.name = issuer.name;
 	out.url = url;
+	out.kubernetes = issuer.kubernetes;
+	// spec 225: how the documents are read is part of the connection
+	const string how = issuer.kubernetes ? "|kubernetes" : "";
 	if (issuer.secret.empty()) {
+		NoteConnection("issuer", issuer.name, url + "|||" + how);
 		return out;
 	}
 	case_insensitive_map_t<string> fields;
@@ -298,6 +305,10 @@ PolicyStore::ResolvedIssuer PolicyStore::ResolveIssuer(const IdentityIssuer &iss
 		NoteDenyReason(Reason::POLICY_ERROR);
 		Reject("the secret of issuer \"" + issuer.name + "\" carries both KEYS and KEYS_FROM");
 	}
+	if (issuer.kubernetes && !out.keys_json.empty()) {
+		NoteDenyReason(Reason::POLICY_ERROR);
+		Reject("issuer \"" + issuer.name + "\" is KUBERNETES and its secret carries KEYS");
+	}
 	for (auto &alg : SecretFieldList(Field(fields, "algs"))) {
 		out.algs.insert(alg);
 	}
@@ -310,7 +321,7 @@ PolicyStore::ResolvedIssuer PolicyStore::ResolveIssuer(const IdentityIssuer &iss
 	// of it is ever written; a token already lets anyone test guesses at an HS256 key offline.
 	NoteConnection("issuer", issuer.name,
 	               url + "|" + out.keys_from + "|" + out.keys_json + "|" +
-	                   StringUtil::Join(vector<string>(out.algs.begin(), out.algs.end()), ","));
+	                   StringUtil::Join(vector<string>(out.algs.begin(), out.algs.end()), ",") + how);
 	return out;
 }
 
@@ -358,7 +369,7 @@ string PolicyStore::IssuerKeys(ResolvedIssuer &issuer, const string &kid) {
 	auto location = issuer.keys_from;
 	if (location.empty()) {
 		auto discovery = DiscoveryLocation(issuer.url);
-		auto found = ParseDiscovery(CachedDocument(discovery, issuer.name, string(), false), issuer.url, issuer.name);
+		auto found = ParseDiscovery(CachedDocument(discovery, issuer, string(), false), issuer.url, issuer.name);
 		location = found.jwks_uri;
 		issuer.key_source = "discovery " + location;
 		if (issuer.algs.empty()) {
@@ -382,7 +393,7 @@ string PolicyStore::IssuerKeys(ResolvedIssuer &issuer, const string &kid) {
 		NoteDenyReason(Reason::POLICY_ERROR);
 		Reject("issuer \"" + issuer.name + "\" allows no algorithm this node verifies with keys read from a location");
 	}
-	return CachedDocument(location, issuer.name, kid, true);
+	return CachedDocument(location, issuer, kid, true);
 }
 
 bool PolicyStore::ReadDocumentText(const string &uri, string &out, string &error) {
@@ -418,10 +429,84 @@ bool PolicyStore::ReadDocumentText(const string &uri, string &out, string &error
 	return true;
 }
 
+//! The node's service account token (spec 225): read at each use - the kubelet renews the file - from this machine's
+//! own filesystem, never one an extension adds. "" with `error` naming the setting and the path, never the content
+static string ServiceAccountToken(const string &path, string &error) {
+	static constexpr idx_t MAX_TOKEN = 64 * 1024;
+	const string named = "the node's service account token (acl_kubernetes_token_file = \"" + path + "\") ";
+	string token;
+	try {
+		auto fs = FileSystem::CreateLocal();
+		if (!fs->FileExists(path)) {
+			error = named + "is not there - is this node in the cluster, with its token mounted?";
+			return string();
+		}
+		auto handle = fs->OpenFile(path, FileFlags::FILE_FLAGS_READ);
+		token.resize(MAX_TOKEN + 1);
+		idx_t read = 0;
+		while (read < token.size()) {
+			auto got = handle->Read(&token[read], token.size() - read);
+			if (got <= 0) {
+				break;
+			}
+			read += idx_t(got);
+		}
+		token.resize(read);
+	} catch (std::exception &) {
+		error = named + "cannot be read";
+		return string();
+	}
+	StringUtil::Trim(token);
+	// a JWT: anything a header could not carry whole is no token
+	bool plain = !token.empty() && token.size() <= MAX_TOKEN;
+	for (auto c : token) {
+		plain = plain && c > ' ' && c < 0x7f;
+	}
+	if (!plain) {
+		error = named + "holds no token";
+		return string();
+	}
+	return token;
+}
+
+bool PolicyStore::ReadClusterDocument(const string &uri, string &out, string &error) {
+	// the write checks the issuer's URL; a jwks_uri or a secret's KEYS_FROM is judged here
+	if (!StringUtil::StartsWith(StringUtil::Lower(uri), "https://")) {
+		error = "the issuer is KUBERNETES: its documents are read over https only";
+		return false;
+	}
+	auto token = ServiceAccountToken(KubernetesFile("acl_kubernetes_token_file", "token"), error);
+	if (token.empty()) {
+		return false;
+	}
+	// the core's own client whatever transport is set, trusting the cluster's CA and nothing else: the handshake
+	// completes before the request is sent, so the token reaches only a server that CA vouches for
+	auto ca_file = KubernetesFile("acl_kubernetes_ca_file", "ca.crt");
+	oidc::TransportScope built_in {oidc::Transport()};
+	oidc::CaBundleScope trust(ca_file, oidc::CaTrust::BUNDLE_ONLY);
+	auto response =
+	    oidc::HttpSend("GET", uri, {{"Authorization", "Bearer " + token}, {"Accept", "application/json"}}, "", "", 10);
+	if (!response.error.empty()) {
+		error = response.error + " (the cluster's CA is acl_kubernetes_ca_file = \"" + ca_file + "\")";
+		return false;
+	}
+	if (!response.Ok()) {
+		error = "the cluster answered HTTP " + std::to_string(response.status);
+		return false;
+	}
+	out = response.body;
+	return true;
+}
+
 //! spec 023's reading rules, keyed by location (spec 095): a TTL says when to read again, a document
 //! without the token's kid is worth one early re-read, and a failed read is survived for a bounded
 //! while. Every location is judged against acl_jwks_locations first (spec 071).
-string PolicyStore::CachedDocument(const string &location, const string &issuer, const string &kid, bool is_jwks) {
+string PolicyStore::CachedDocument(const string &location, const ResolvedIssuer &resolved, const string &kid,
+                                   bool is_jwks) {
+	auto &issuer = resolved.name;
+	// spec 225: a document is trusted as it was read - one another issuer read without the cluster's CA is never a
+	// KUBERNETES issuer's, nor the other way round
+	const string key = (resolved.kubernetes ? "kubernetes\x1f" : "") + location;
 	auto now = Now();
 	static constexpr int64_t RETRY_FLOOR_SECONDS = 10;
 	string why;
@@ -429,7 +514,7 @@ string PolicyStore::CachedDocument(const string &location, const string &issuer,
 		bool record = false;
 		{
 			lock_guard<mutex> guard(lock);
-			auto &entry = jwks_cache[location];
+			auto &entry = jwks_cache[key];
 			entry.uri = location;
 			entry.issuer = issuer;
 			record = entry.error != why || now - entry.tried_at >= RETRY_FLOOR_SECONDS;
@@ -449,7 +534,7 @@ string PolicyStore::CachedDocument(const string &location, const string &issuer,
 	JwksEntry entry;
 	{
 		lock_guard<mutex> guard(lock);
-		auto found = jwks_cache.find(location);
+		auto found = jwks_cache.find(key);
 		if (found != jwks_cache.end()) {
 			entry = found->second;
 		}
@@ -462,7 +547,9 @@ string PolicyStore::CachedDocument(const string &location, const string &issuer,
 	if ((expired || rotated) && now - entry.tried_at >= (rotated ? RETRY_FLOOR_SECONDS : 0)) {
 		string document, error;
 		entry.tried_at = now;
-		if (ReadDocumentText(location, document, error)) {
+		bool read = resolved.kubernetes ? ReadClusterDocument(location, document, error)
+		                                : ReadDocumentText(location, document, error);
+		if (read) {
 			entry.keys_json = std::move(document);
 			entry.fetched_at = now;
 			entry.error.clear();
@@ -471,13 +558,13 @@ string PolicyStore::CachedDocument(const string &location, const string &issuer,
 		}
 		AuditKeys(issuer, entry.error.empty(), entry.error);
 		lock_guard<mutex> guard(lock);
-		if (!entry.error.empty() && jwks_cache.find(location) == jwks_cache.end()) {
+		if (!entry.error.empty() && jwks_cache.find(key) == jwks_cache.end()) {
 			// acl_jwks_refresh dropped the entry while this read was in flight and the read failed: the
 			// copy in hand carries the old document, which the drop meant to end (spec 071 review)
 			entry.keys_json.clear();
 			entry.fetched_at = 0;
 		}
-		jwks_cache[location] = entry;
+		jwks_cache[key] = entry;
 	}
 	if (entry.keys_json.empty()) {
 		NoteDenyReason(Reason::SOURCE_ERROR); // the document's source, not the principal, is what failed
@@ -670,6 +757,7 @@ vector<PolicyStore::DoorIssuer> PolicyStore::DoorIssuers(bool with_client_secret
 	for (auto &issuer : model->issuers) {
 		DoorIssuer door;
 		door.name = issuer.name;
+		door.kubernetes = issuer.kubernetes;
 		try {
 			if (!IssuerUrl(issuer, door.url)) {
 				continue; // its URL is in a secret that cannot be read now: not advertised (fail closed)

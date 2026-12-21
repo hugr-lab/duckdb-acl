@@ -155,7 +155,7 @@ Policy views (the `policy` bundle; marked *c* - also a catalog admin, narrowed):
 | `object_grants` *c* | role, catalog, object, caps, rls, rls_checked BOOLEAN, columns VARCHAR[] |
 | `admins` | role, scope, catalog (NULL = global) |
 | `platform_grants` | role, object, kind, allowed BOOLEAN |
-| `issuers` | name, url, secret_service, secret (a secret by its **name**, never its content) |
+| `issuers` | name, url, secret_service, secret (a secret by its **name**, never its content), kubernetes (read with the node's service account, spec 225) |
 | `clients` | name, issuer, audiences VARCHAR[], azp VARCHAR[], requires `STRUCT(path VARCHAR, op VARCHAR, "values" VARCHAR[])[]`, roles_from VARCHAR[], roles_constant VARCHAR[], unmapped, attributes `STRUCT(name VARCHAR, paths VARCHAR[], constant VARCHAR)[]`, subject VARCHAR[], token_type, client_id, flows VARCHAR[], secret_service, secret, implicit BOOLEAN |
 | `role_mappings` | scope_kind, scope_name, source, external_value, role |
 | `jwks_cache` | issuer, location, allowed BOOLEAN, fetched_at TIMESTAMP, age_seconds BIGINT, last_tried_at TIMESTAMP, error, keys BIGINT, kids VARCHAR[] |

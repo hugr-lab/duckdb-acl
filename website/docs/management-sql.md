@@ -606,10 +606,10 @@ key.
 
 ```
 CREATE [OR REPLACE] ISSUER [IF NOT EXISTS] <name | '<url>'> [URL '<url>'] [FROM SECRET <s> [IN <service>]]
-    [<client clause> …] [CLIENT FROM SECRET <s> [IN <service>]]
+    [KUBERNETES] [<client clause> …] [CLIENT FROM SECRET <s> [IN <service>]]
 ALTER ISSUER <name> SET [URL '<url>'] [FROM SECRET <s> [IN <service>]] [CLIENT FROM SECRET <s> [IN <service>]]
-    [<client clause> …]
-ALTER ISSUER <name> DROP FROM SECRET | DROP CLIENT FROM SECRET
+    [KUBERNETES] [<client clause> …]
+ALTER ISSUER <name> DROP FROM SECRET | DROP CLIENT FROM SECRET | DROP KUBERNETES
 DROP ISSUER [IF EXISTS] <name>
 
 CREATE [OR REPLACE] CLIENT [IF NOT EXISTS] <name> ISSUER <issuer> <client clause> … [FROM SECRET <s> [IN <service>]]
@@ -648,6 +648,9 @@ read so is refused saying how its items are written.
   they go: an `oidc_issuer` (`URL`, `KEYS`, `KEYS_FROM`, `ALGS`) or `oidc_client` (`AUDIENCES`,
   `CLIENT_ID`, `CLIENT_SECRET`) secret of the node's secrets service, named by `FROM SECRET`. Without
   them the keys come from the issuer's OIDC discovery.
+- **`KUBERNETES`** (spec 225) - the cluster's own issuer: its discovery document and keys are read with the
+  node's service account token, over TLS verified by the cluster's CA alone; the URL is `https://`. See
+  [authentication.md](authentication.md#a-kubernetes-clusters-own-issuer).
 - **Write checks**: one URL per issuer; every client has audiences (on it or in its secret); a
   parameter is on the object or in its secret, never both; two clients of one issuer that would
   accept the same tokens are refused (judged at use when `REQUIRE` is involved); `FLOWS` needs a

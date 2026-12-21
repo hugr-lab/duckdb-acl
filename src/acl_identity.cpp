@@ -540,6 +540,11 @@ void ApplyIssuerSpec(IdentityIssuer &issuer, const string &spec_json, string &cl
 			issuer.secret_service = keys.count("service") ? issuer.secret_service : string(); // as a client's
 		} else if (key == "service") {
 			issuer.secret_service = StringOf(value, "service");
+		} else if (key == "kubernetes") {
+			if (!duckdb_yyjson::yyjson_is_bool(value) && !duckdb_yyjson::yyjson_is_null(value)) {
+				Bad("an issuer's \"kubernetes\" is true or false");
+			}
+			issuer.kubernetes = duckdb_yyjson::yyjson_is_true(value);
 		} else if (key == "client") {
 			if (!duckdb_yyjson::yyjson_is_obj(value)) {
 				Bad("an issuer's \"client\" is the client spec object");
@@ -817,6 +822,9 @@ void ValidateIdentity(const IdentityModel &model, const IdentityCheckContext &co
 			}
 			auto keys = fields.find("keys");
 			auto keys_from = fields.find("keys_from");
+			if (issuer.kubernetes && keys != fields.end() && !keys->second.empty()) {
+				Bad("issuer \"" + issuer.name + "\" is KUBERNETES and its secret carries KEYS - keep one");
+			}
 			if (keys != fields.end() && !keys->second.empty() && keys_from != fields.end() &&
 			    !keys_from->second.empty()) {
 				Bad("issuer \"" + issuer.name + "\": its secret carries both KEYS and KEYS_FROM - keep one");
@@ -828,6 +836,10 @@ void ValidateIdentity(const IdentityModel &model, const IdentityCheckContext &co
 		if (StringUtil::CIEquals(url, "local")) {
 			// spec 192: `local` is the issuer a native user's principal names
 			Bad("issuer \"" + issuer.name + "\": the URL \"local\" names the node's own users");
+		}
+		if (issuer.kubernetes && !StringUtil::StartsWith(StringUtil::Lower(url), "https://")) {
+			// spec 225: its documents are read with the node's service account token, which never travels in the clear
+			Bad("issuer \"" + issuer.name + "\" is KUBERNETES and its URL \"" + url + "\" is not https://");
 		}
 		auto taken = urls.find(url);
 		if (taken != urls.end()) {

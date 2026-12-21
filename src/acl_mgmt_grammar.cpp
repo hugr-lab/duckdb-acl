@@ -2212,6 +2212,12 @@ void ClientClauseInto(PEGTransformer &transformer, ParseResult &result, idx_t ar
 		    "issuer's OIDC discovery supplies them, or KEYS / KEYS_FROM / ALGS in an oidc_issuer secret "
 		    "named with FROM SECRET");
 	}
+	if (clause.type == ParseResultType::KEYWORD) {
+		// AclKubernetes <- 'KUBERNETES', the one clause that is a word - an issuer's (spec 225)
+		ClauseOnce(seen, "AclKubernetes", "KUBERNETES");
+		issuer->push_back("\"kubernetes\":true");
+		return;
+	}
 	auto name = clause.Name();
 	auto &parts = clause.Cast<ListParseResult>();
 	// each clause once, by what it writes (a repeated one wrote its key twice into the spec, the last taking effect):
@@ -2366,7 +2372,8 @@ arena_ptr<TransformResultValue> FinalizeCreateClient(PEGTransformer &transformer
 }
 
 // AclAlterIssuer <- 'ALTER' 'ISSUER' AclNameValue AclIssuerChange - SET (URL | [CLIENT] FROM SECRET | a client clause)
-// … | DROP [CLIENT] FROM SECRET (AclIssuerChange <- AclIssuerDropSecret / AclIssuerSet)
+// … | KUBERNETES | DROP [CLIENT] FROM SECRET | DROP KUBERNETES (AclIssuerChange <- AclIssuerDropSecret /
+// AclIssuerDropKubernetes / AclIssuerSet)
 arena_ptr<TransformResultValue> FinalizeAlterIssuer(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
 	auto data = Call("acl_alter_issuer");
@@ -2378,6 +2385,8 @@ arena_ptr<TransformResultValue> FinalizeAlterIssuer(PEGTransformer &transformer,
 		// AclIssuerDropSecret <- 'DROP' 'CLIENT'? 'FROM' 'SECRET'
 		(change.Child<OptionalParseResult>(1).HasResult() ? client_entries : issuer_entries)
 		    .push_back("\"secret\":null");
+	} else if (change.Name() == "AclIssuerDropKubernetes") {
+		issuer_entries.push_back("\"kubernetes\":false"); // AclIssuerDropKubernetes <- 'DROP' 'KUBERNETES'
 	} else {
 		// AclIssuerSet <- 'SET' AclIssuerClause+
 		case_insensitive_set_t seen;
@@ -3451,9 +3460,11 @@ public:
 		    "AclClientCommon <- AclAudiences / AclAzp / AclRequire / AclRolesFrom / AclRolesConstant / AclRoleClaim / "
 		    "AclUnmapped / AclAttributes / AclClaimMap / AclSubject / AclTokenType / AclFlows / AclClientId / "
 		    "AclClientSecretValue / AclKeysClause"));
-		// the short form's clauses: the issuer's URL and secret, the implicit client's CLIENT FROM SECRET
+		changes.push_back(GrammarChange::AddRule("AclKubernetes <- 'KUBERNETES'"));
+		// the issuer's own clauses - its URL, its secret, KUBERNETES (spec 225) -, the implicit client's CLIENT FROM
+		// SECRET
 		changes.push_back(GrammarChange::AddRule(
-		    "AclIssuerClause <- AclUrlClause / AclFromSecret / AclClientSecret / AclClientCommon"));
+		    "AclIssuerClause <- AclUrlClause / AclFromSecret / AclKubernetes / AclClientSecret / AclClientCommon"));
 		// a client's own: its FROM SECRET
 		changes.push_back(GrammarChange::AddRule("AclClientClause <- AclFromSecret / AclClientCommon"));
 		changes.push_back(GrammarChange::AddRule("AclIssuerName <- StringLiteral / AclNameToken"));
@@ -3465,7 +3476,9 @@ public:
 		                                         Start<FinalizeCreateClient>));
 		changes.push_back(GrammarChange::AddRule("AclIssuerDropSecret <- 'DROP' 'CLIENT'? 'FROM' 'SECRET'"));
 		changes.push_back(GrammarChange::AddRule("AclIssuerSet <- 'SET' AclIssuerClause+"));
-		changes.push_back(GrammarChange::AddRule("AclIssuerChange <- AclIssuerDropSecret / AclIssuerSet"));
+		changes.push_back(GrammarChange::AddRule("AclIssuerDropKubernetes <- 'DROP' 'KUBERNETES'"));
+		changes.push_back(
+		    GrammarChange::AddRule("AclIssuerChange <- AclIssuerDropSecret / AclIssuerDropKubernetes / AclIssuerSet"));
 		changes.push_back(GrammarChange::AddRule("AclAlterIssuer <- 'ALTER' 'ISSUER' AclNameValue AclIssuerChange",
 		                                         Start<FinalizeAlterIssuer>));
 		changes.push_back(GrammarChange::AddRule("AclClientDropSecret <- 'DROP' 'FROM' 'SECRET'"));
