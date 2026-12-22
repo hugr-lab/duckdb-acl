@@ -148,6 +148,18 @@ public:
 		held = held >= bytes ? held - bytes : 0;
 	}
 
+	//! A silent client's unread result was released (spec 230)
+	void Released() {
+		lock_guard<mutex> guard(lock);
+		released++;
+	}
+
+	//! Whether batches of `stream` wait in its buffer for the client
+	bool Unread(const Stream &stream) const {
+		lock_guard<mutex> guard(lock);
+		return !stream.pending.empty();
+	}
+
 	bool ShortOfRoom(const Stream &stream) const {
 		lock_guard<mutex> guard(lock);
 		return stream.short_of_room;
@@ -161,6 +173,7 @@ public:
 	struct Snapshot {
 		idx_t held = 0;
 		int64_t parked = 0;
+		int64_t released = 0;
 		int64_t forced = 0;
 	};
 	Snapshot Now() const {
@@ -168,6 +181,7 @@ public:
 		Snapshot now;
 		now.held = held;
 		now.parked = parked;
+		now.released = released;
 		now.forced = forced;
 		return now;
 	}
@@ -192,6 +206,7 @@ private:
 	mutable mutex lock;
 	idx_t held = 0;
 	int64_t parked = 0;
+	int64_t released = 0;
 	int64_t forced = 0;
 	vector<InterruptState> waiters;
 };

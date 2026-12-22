@@ -326,6 +326,62 @@ int main(int argc, char *argv[]) {
 			}
 			Check(held == 0, "the abandoned stream gave its bytes back: " + std::to_string(held));
 		});
+		Scenario("the door: a silent client's unread result is released, a slow one's is not (spec 230)", [&] {
+			auto held = [&]() -> int64_t {
+				auto load = con.Query("SELECT acl_node_load()::VARCHAR");
+				auto json = load->HasError() ? std::string() : load->Collection().GetValue(0, 0).ToString();
+				auto at = json.find("\"held_bytes\":");
+				return at == std::string::npos ? -1 : std::stoll(json.substr(at + 13));
+			};
+			Exec(con, "SET GLOBAL acl_quack_unread_silence_max = 1");
+			// the client asked for 6 s of its own: a heartbeat every 2 s, and it is not gone before 6 s without one
+			Exec(con, "ATTACH 'quack:localhost:31599' AS paused (TYPE quack, TOKEN '" + std::string(TOKEN) +
+			              "', HEARTBEAT_TIMEOUT 6)");
+			Connection reading(db);
+			QueryResultStream<> stream(reading.Submit("SELECT i, h FROM paused.main.big"));
+			auto first = stream.Fetch();
+			Check(first && first->size() > 0, "the first rows came");
+			std::this_thread::sleep_for(std::chrono::seconds(9)); // longer than any bound, its heartbeats arriving
+			Check(held() > 0, "a client that only reads slowly keeps its result: " + std::to_string(held()));
+			// the client is gone: nothing of it arrives, and nobody else comes to the door
+			Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = true");
+			std::this_thread::sleep_for(std::chrono::seconds(2));
+			Check(held() > 0, "not before the client's own timeout, whatever the bound: " + std::to_string(held()));
+			int64_t left = -1;
+			for (int i = 0; i < 150 && left != 0; i++) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+				left = held();
+			}
+			Check(left == 0, "a silent client's result is released: " + std::to_string(left));
+			auto counted = con.Query("SELECT value::BIGINT FROM acl_metrics() WHERE name = 'acl.streams.released'");
+			if (CheckOk(*counted, "acl_metrics answers")) {
+				Check(counted->RowCount() == 1 && counted->Collection().GetValue(0, 0).GetValue<int64_t>() == 1,
+				      "and counted");
+			}
+			std::this_thread::sleep_for(std::chrono::seconds(7)); // past its own timeout again: the connection stays
+			Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = false");
+			// it comes back: that result is over, with the reason - its connection is not
+			std::string error;
+			try {
+				while (auto chunk = stream.Fetch()) {
+					if (chunk->size() == 0) {
+						break;
+					}
+				}
+				if (stream.HasError()) {
+					error = stream.GetError();
+				}
+			} catch (std::exception &ex) {
+				error = ex.what();
+			}
+			Check(error.find("the client was silent for 6 s") != std::string::npos, "and says why: " + error);
+			auto again = con.Query("SELECT count(*)::BIGINT FROM paused.main.big");
+			if (CheckOk(*again, "the same connection answers the next statement")) {
+				Check(again->Collection().GetValue(0, 0).GetValue<int64_t>() > 0, "with its rows");
+			}
+			Exec(con, "RESET GLOBAL acl_quack_unread_silence_max");
+			con.Query("DETACH paused");
+		});
 		Exec(con, "SELECT acl_quack_stop('quack:localhost:31599')");
 	});
 }

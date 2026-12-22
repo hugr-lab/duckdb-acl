@@ -570,6 +570,61 @@ void AclQuackPoolClosed(ClientContext &context, const shared_ptr<QuackResultStre
 	}
 }
 
+idx_t AclQuackUnreadSweepMs(const weak_ptr<DatabaseInstance> &db) {
+	static constexpr idx_t LONGEST_MS = 5000;
+	try {
+		auto instance = db.lock();
+		auto bound =
+		    instance ? SettingOr(*instance, "acl_quack_unread_silence_max", ACL_QUACK_UNREAD_SILENCE_MAX_DEFAULT) : 0;
+		return bound == 0 || bound >= LONGEST_MS / 250 ? LONGEST_MS : bound * 250;
+	} catch (...) {
+		return LONGEST_MS;
+	}
+}
+
+void AclQuackReleaseUnread(DatabaseInstance &db, QuackConnection &connection) {
+	try {
+		auto bound = SettingOr(db, "acl_quack_unread_silence_max", ACL_QUACK_UNREAD_SILENCE_MAX_DEFAULT);
+		auto store = PolicyStore::Of(db);
+		if (bound == 0 || !store || !connection.duckdb_connection) {
+			return;
+		}
+		// a client that asked for a longer silence of its own heartbeats less often: it is not gone before that
+		auto silence = MaxValue(bound, connection.heartbeat_timeout_seconds);
+		// the stream first, the silence after: a client that starts a new statement in between has put another stream
+		// in this one's place
+		shared_ptr<QuackResultStream> stream;
+		{
+			annotated_lock_guard<annotated_mutex> guard(connection.statement.lock);
+			stream = connection.statement.stream;
+		}
+		if (!stream) {
+			return;
+		}
+		{
+			annotated_lock_guard<annotated_mutex> guard(connection.lease_lock);
+			if (steady_clock::now() - connection.lease_last_renewed_at < std::chrono::seconds(silence)) {
+				return;
+			}
+		}
+		bool unread = store->stream_pool->Unread(*LedgerOf(*connection.duckdb_connection->context, stream));
+		{
+			lock_guard<mutex> guard(stream->serve_lock);
+			if (stream->retain_all) {
+				return; // a result kept for a reconnect has a bound of its own (acl_quack_result_ttl)
+			}
+			unread = unread || !stream->served.empty(); // sent, never acknowledged
+		}
+		// the connection's state stays: a client that comes back finds its session, as before the release (spec 217)
+		if (unread && AclQuackAbortStream(connection, *stream,
+		                                  "acl: the client was silent for " + to_string(silence) +
+		                                      " s, so the rest of its result was released")) {
+			store->stream_pool->Released();
+		}
+	} catch (...) { // the next sweep judges it again
+	}
+}
+
 AclQuackPoolGrowth::AclQuackPoolGrowth(shared_ptr<StreamPool> pool_p, weak_ptr<DatabaseInstance> db_p)
     : pool(std::move(pool_p)), db(std::move(db_p)) {
 }

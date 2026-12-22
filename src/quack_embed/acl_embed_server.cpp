@@ -87,10 +87,14 @@ static void AbortDetachedStatement(QuackConnection &connection, DetachedResultSt
 }
 
 //! Stop and join the connection's fetch collector. Call this WITHOUT the execution lock.
-static void AbortStatement(QuackConnection &connection, const string &reason) {
+static bool AbortStatement(QuackConnection &connection, const string &reason,
+                           optional_ptr<QuackResultStream> only = nullptr) {
 	DetachedResultStream detached;
 	{
 		annotated_lock_guard<annotated_mutex> guard(connection.statement.lock);
+		if (only && connection.statement.stream.get() != only.get()) {
+			return false;
+		}
 		detached.stream = std::move(connection.statement.stream);
 		detached.thread = std::move(connection.statement.thread);
 		if (detached.stream) {
@@ -107,6 +111,11 @@ static void AbortStatement(QuackConnection &connection, const string &reason) {
 		}
 	}
 	AbortDetachedStatement(connection, std::move(detached), reason);
+	return true;
+}
+
+bool acl::AclQuackAbortStream(QuackConnection &connection, QuackResultStream &stream, const string &reason) {
+	return AbortStatement(connection, reason, &stream);
 }
 
 //! Update the cache with what its stream holds. Drops the cache when the result grows past
