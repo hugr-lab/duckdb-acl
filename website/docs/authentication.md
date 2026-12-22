@@ -389,8 +389,9 @@ SELECT acl_session_reason('<handle>');  -- 'live' | 'expired' | 'idle' | 'unknow
 
 - **`connect` (default)** - freshness gates *establishment*. A session opened with a valid token
   keeps working until it goes idle, is closed, or is killed. Nobody has to refresh a token
-  mid-session - which no real client stack can do anyway - and short-lived IdP tokens stop breaking
-  interactive work. `acl_sessions()` reports `expires_at` raw, so under `connect` a session may
+  mid-session, and short-lived IdP tokens stop breaking interactive work. One thing follows the token
+  and not the session: the user's own secrets in a secrets service that acts for sessions (spec 229). A
+  Flight client that sends a renewed token on its connection keeps them; otherwise attach again. `acl_sessions()` reports `expires_at` raw, so under `connect` a session may
   legitimately outlive it.
 - **`every_use`** - `exp` is re-judged on every use, so disabling a user at the IdP ends their open
   session at the next statement. Choose it when revocation latency matters more than short-token

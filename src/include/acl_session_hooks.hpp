@@ -6,7 +6,8 @@
 // acl fills them: SessionNotifier delivers the opens and the closes of the store's sessions to the
 // observers - never under the store's lock (an observer may call back into acl), a session's close
 // never before its open (a close that arrives while its open is being delivered waits for it), each
-// exactly once - and the two calls that put a statement's session on its connection and take it off.
+// exactly once, a session's renewed tokens between the two, one at a time (spec 229) - and the two calls that put a
+// statement's session on its connection and take it off.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -17,6 +18,7 @@
 #include "duckdb/common/random_engine.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <unordered_map>
 #include <unordered_set>
@@ -38,6 +40,14 @@ public:
 	//! Outside the store's lock, before the handle is returned: every observer's OnSessionOpen, the
 	//! token by reference for the call only; then any close that came meanwhile.
 	void Opened(const SessionOpenInfo &info, const string &access_token);
+	//! spec 229 - under the store's lock, when a session's client came with a newer token: its turn among the
+	//! session's renewals, which are delivered in this order. From here the session's close waits for it.
+	idx_t BeginRenewal(const string &session_id);
+	//! Outside the store's lock: every observer's OnSessionRenewed once the turns before are done, the token by
+	//! reference for the call only; then any close that came meanwhile. Every BeginRenewal is followed by one.
+	void Renewed(const SessionOpenInfo &info, const string &access_token, idx_t turn);
+	//! Outside the store's lock: returns once the renewals announced so far for the session are delivered
+	void AwaitRenewals(const string &session_id);
 	//! Under the store's lock, wherever a session record is removed: queued for Flush().
 	void QueueClose(const string &session_id, const string &reason);
 	//! Outside the store's lock: every queued close, to every observer.
@@ -54,10 +64,23 @@ public:
 	int64_t ObserverCount() const;
 
 private:
+	//! One session's renewals: the turns given out, and the one being delivered
+	struct Turns {
+		idx_t given = 0;
+		idx_t done = 0;
+	};
+	//! An observer's call, timed and counted; what it throws is dropped
+	template <class CALL>
+	void Tell(CALL &&call);
+	//! Caller holds `lock`: the close that waited for the session's open and renewals is due
+	void ReleaseCloseLocked(const string &session_id);
+
 	shared_ptr<AclSessionHooks> hooks;
 	bool refused = false;
 	mutex lock;
+	std::condition_variable turned;
 	std::unordered_set<string> opening;
+	std::unordered_map<string, Turns> renewing;
 	std::unordered_map<string, string> deferred;
 	std::deque<std::pair<string, string>> closes;
 	std::atomic<int64_t> failures {0};

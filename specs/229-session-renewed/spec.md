@@ -1,6 +1,6 @@
 # Spec 229: a session's renewed token reaches who acts for it
 
-- **Status**: accepted
+- **Status**: implemented
 - **Date**: 2026-12-22
 - **Author**: found live by hugr-platform's spec 033; Vladimir Gribanov (the direction), Claude
 - **Builds on**: specs 059 (`exp` judged at the connect), 078 (session observers), 207 (the user's context), 223 (a
@@ -33,7 +33,7 @@ principal, passes the call's token on: `PolicyStore::SessionRenewed(handle, toke
   already made. Any difference is a swap, a new session, as today.
 
 The verification already made for the call answers `exp` too (`JudgeToken` gets an out parameter), so a call costs one
-comparison under the lock `SessionPrincipal` takes. Two calls with one renewed token: the first moves the session's
+comparison under the store's lock, and nothing while nobody observes. Two calls with one renewed token: the first moves the session's
 mark under the lock and announces; the second announces nothing, but waits until that announcement is delivered.
 
 **Before the statement.** A renewal is delivered before the call that brought it runs anything, and before any other
@@ -67,11 +67,11 @@ headers of the three byte for byte), then hugr-node takes all three in one relea
 
 ## Testing
 
-- `test/cpp/test_acl_session_hooks.cpp`: a newer token is announced once with the session's id and the new `exp`; the
-  same token, an older one and an expired one are not; another principal's is not; two threads with one token announce
-  it once, and neither goes on before it is delivered; a close during a renewal comes after it; a throwing observer fails no call.
-- `test/e2e/flight`: a client that changes its bearer on a live connection keeps its session, and an observer hears
-  it; a client that keeps sending its first token causes nothing.
+- `test/cpp/test_acl_session_renewed.cpp`: the notifier's turns (renewals in order, a close after them, a caller that
+  waits, a throwing observer), and through a real Flight door with `test/e2e/flight/renewed_client.py`: a newer token
+  is announced once with the session's id and its own `exp`, before its call's statement; the same token, an older one
+  and a lapsed one are not; six calls at once with one newer token announce it once, and each runs after it; another
+  principal's token ends the session. Fails without the door's call, without the wait and without the `exp` check.
 - hugr-node with tresor and tresor-server on Keycloak with short tokens: a session reads the user's storage past its
   first token. Fails today.
 - hugr-platform: `HUGR_DEMO_LONG_SESSION` on Entra (the check that found this).

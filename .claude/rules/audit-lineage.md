@@ -82,8 +82,8 @@ before it submits, `QueryBegin` on the gateway path) and never over a client's o
 result closed before anything ended it (a superseded or cancelled stream) is ABORTED - rolled back in autocommit - and
 its profile is the same, `detail = 'aborted'`.
 
-**Spec 078 — the acl_connection contract** (duckdb-ext-common spec 005, `contracts/acl_connection.hpp`, magic `ACLC` v5
-since spec 223 / ext-common v0.20.0 - `Principal::actor`, `AclSessionView::statement`; v4 spec 207 - `user_context`;
+**Spec 078 — the acl_connection contract** (duckdb-ext-common spec 005, `contracts/acl_connection.hpp`, magic `ACLC` v6
+since spec 229 / ext-common v0.22.0 - `OnSessionRenewed`; v5 spec 223 - `Principal::actor`, `AclSessionView::statement`; v4 spec 207 - `user_context`;
 consumer tresor's delegation): `AclConnection` (a ClientContextState, key
 `acl_connection`) names the session a statement runs under - published at QueryBegin from the override's note
 (`proto.session`, set only by `ACL SESSION`; the note carries opened/expires from `SessionRefOf`) and withdrawn at
@@ -97,6 +97,16 @@ destructor). An observer that throws is counted, never fails an open; gauges `ac
 contract version), `.observer_failures`, `.observer_slow` (>100 ms). Never the handle, never a stored token. **Spec
 081**: acl marks the registry at load (`MarkPublisher("duckdb-acl <build> (ACLC <n>)")`), so a consumer that must act for
 sessions refuses on a node where nobody publishes them.
+
+**Spec 229 — a session's renewed token reaches who acts for it** (ext-common spec 025, ACLC 6): the Flight door's
+`SessionFor`, returning a connection's own live session, calls `PolicyStore::SessionRenewed(handle, token, exp)`
+(`JudgeToken` answers the `exp`): the observers hear `OnSessionRenewed` for a JWT not lapsed, of the session's own
+principal (`PrincipalIdentity`), later than the last one told (`Session::renewed_until`, which judges nothing - the
+session's `expires_at` stays the opening token's). Delivered before the call runs anything: a call with the same token
+waits for the one announcing it (`SessionNotifier::BeginRenewal` under the store's lock gives the turn, `Renewed`,
+`AwaitRenewals`); a close waits for the renewals. No renewal on the quack door (its protocol has none), for a ticket or
+`acl_session_open`; a pool's records (spec 223) are made anew instead. Test `test_acl_session_renewed.cpp` with
+`test/e2e/flight/renewed_client.py` as the client.
 
 **Spec 204 - one trace from a statement to the secrets service** (ext-common spec 021: ACLC 3, ACLA 4): a decided
 statement the caller sent no `traceparent` gets one acl makes (`MintTraceWhenMissing` where the decision takes its

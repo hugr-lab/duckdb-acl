@@ -3987,8 +3987,9 @@ private:
 	//! identity F9 asks for - only its staleness is forgiven, and only against a live session of the
 	//! same fingerprint. Establishment (SessionOpen) never ignores exp, under either binding.
 	//! "" = verified; else the refusal's code (spec 227): the token was refused, or could not be judged.
-	string VerifyQuietly(const string &token, Principal &out, string &reason, bool ignore_exp = false) {
-		return state->store->JudgeToken(token, out, reason, ignore_exp);
+	string VerifyQuietly(const string &token, Principal &out, string &reason, bool ignore_exp = false,
+	                     int64_t *expires_at = nullptr) {
+		return state->store->JudgeToken(token, out, reason, ignore_exp, expires_at);
 	}
 
 	//! The role a call declares (x-acl-view-as, percent-encoded): the last non-empty value; empty = none. The one
@@ -4084,7 +4085,8 @@ private:
 				// under 'connect' the existing session's bearer may be stale; everything else about
 				// it must still verify, and the fingerprint match below still gates (spec 059)
 				string why;
-				auto refused = VerifyQuietly(token, caller, why, !state->store->SessionExpEveryUse());
+				int64_t expires_at = 0;
+				auto refused = VerifyQuietly(token, caller, why, !state->store->SessionExpEveryUse(), &expires_at);
 				if (!refused.empty()) {
 					state->store->AuditSessionRefused("flight", refused.c_str(), why);
 					return SessionRefused(refused);
@@ -4093,7 +4095,10 @@ private:
 				string reason;
 				if (state->store->SessionPrincipal(handle, current, reason)) {
 					if (PrincipalIdentity(caller) == PrincipalIdentity(current)) {
-						return handle; // the connection's own live session, same principal
+						// the connection's own live session, same principal; a renewed token reaches who acts for it
+						// before this call runs anything (spec 229)
+						state->store->SessionRenewed(handle, token, expires_at);
+						return handle;
 					}
 					// Re-authenticating as somebody else is a SWAP: open the new session FIRST, then
 					// end this one (SessionBind below). Whatever refuses the new one - a drain (spec

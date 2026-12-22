@@ -29,32 +29,84 @@ void SessionNotifier::BeginOpen(const string &session_id) {
 	opening.insert(session_id);
 }
 
+template <class CALL>
+void SessionNotifier::Tell(CALL &&call) {
+	auto started = std::chrono::steady_clock::now();
+	try {
+		call();
+	} catch (...) {
+		// an observer never fails what it hears of: counted, and the open, the call or the close goes on (spec 078)
+		failures++;
+	}
+	if (ElapsedMs(started) > SLOW_CALL_MS) {
+		slow++;
+	}
+}
+
+void SessionNotifier::ReleaseCloseLocked(const string &session_id) {
+	if (opening.count(session_id) || renewing.count(session_id)) {
+		return;
+	}
+	auto waiting = deferred.find(session_id);
+	if (waiting != deferred.end()) {
+		closes.emplace_back(waiting->first, waiting->second);
+		deferred.erase(waiting);
+	}
+}
+
 void SessionNotifier::Opened(const SessionOpenInfo &info, const string &access_token) {
 	if (!hooks) {
 		return;
 	}
 	for (auto &observer : hooks->Observers()) {
-		auto started = std::chrono::steady_clock::now();
-		try {
-			observer->OnSessionOpen(info, access_token);
-		} catch (...) {
-			// an observer never fails an open: counted, and the session opens (spec 078)
-			failures++;
-		}
-		if (ElapsedMs(started) > SLOW_CALL_MS) {
-			slow++;
-		}
+		Tell([&] { observer->OnSessionOpen(info, access_token); });
 	}
 	{
 		lock_guard<mutex> guard(lock);
 		opening.erase(info.session_id);
-		auto waiting = deferred.find(info.session_id);
-		if (waiting != deferred.end()) {
-			closes.emplace_back(waiting->first, waiting->second);
-			deferred.erase(waiting);
-		}
+		ReleaseCloseLocked(info.session_id);
 	}
 	Flush();
+}
+
+idx_t SessionNotifier::BeginRenewal(const string &session_id) {
+	lock_guard<mutex> guard(lock);
+	return renewing[session_id].given++;
+}
+
+void SessionNotifier::Renewed(const SessionOpenInfo &info, const string &access_token, idx_t turn) {
+	{
+		unique_lock<mutex> guard(lock);
+		turned.wait(guard, [&] { return renewing[info.session_id].done == turn; });
+	}
+	if (hooks) {
+		for (auto &observer : hooks->Observers()) {
+			Tell([&] { observer->OnSessionRenewed(info, access_token); });
+		}
+	}
+	{
+		lock_guard<mutex> guard(lock);
+		auto entry = renewing.find(info.session_id);
+		if (++entry->second.done == entry->second.given) {
+			renewing.erase(entry);
+		}
+		ReleaseCloseLocked(info.session_id);
+	}
+	turned.notify_all();
+	Flush();
+}
+
+void SessionNotifier::AwaitRenewals(const string &session_id) {
+	unique_lock<mutex> guard(lock);
+	auto entry = renewing.find(session_id);
+	if (entry == renewing.end()) {
+		return;
+	}
+	auto given = entry->second.given;
+	turned.wait(guard, [&] {
+		auto now = renewing.find(session_id);
+		return now == renewing.end() || now->second.done >= given;
+	});
 }
 
 void SessionNotifier::QueueClose(const string &session_id, const string &reason) {
@@ -62,8 +114,8 @@ void SessionNotifier::QueueClose(const string &session_id, const string &reason)
 		return;
 	}
 	lock_guard<mutex> guard(lock);
-	if (opening.count(session_id)) {
-		deferred[session_id] = reason; // its open is being delivered: the close follows it
+	if (opening.count(session_id) || renewing.count(session_id)) {
+		deferred[session_id] = reason; // its open or a renewal is being delivered: the close follows it
 		return;
 	}
 	closes.emplace_back(session_id, reason);
@@ -84,15 +136,7 @@ void SessionNotifier::Flush() {
 	auto observers = hooks->Observers();
 	for (auto &close : due) {
 		for (auto &observer : observers) {
-			auto started = std::chrono::steady_clock::now();
-			try {
-				observer->OnSessionClose(close.first, close.second);
-			} catch (...) {
-				failures++;
-			}
-			if (ElapsedMs(started) > SLOW_CALL_MS) {
-				slow++;
-			}
+			Tell([&] { observer->OnSessionClose(close.first, close.second); });
 		}
 	}
 }
