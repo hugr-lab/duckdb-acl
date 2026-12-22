@@ -95,7 +95,7 @@ object of booleans (`{"select": true, "manage": true}`), extensible without a mi
 | `role_resource_groups` | which roles are in which groups, and the session script of that grant (spec 181) |
 | `admins` | administration scopes keyed `(role, scope, vcat)` - a role holds several bundles (spec 117) - optionally per catalog; a scope this build does not know grants nothing but keeps the role privileged |
 | `platform_grants` | point grants and denies on the `platform` catalog's objects (`role, object, kind, allowed`; kind `view`, `function` or `source`; specs 117, 118.3) |
-| `issuers` | JWT issuers (spec 095): name, URL, and the name of an `oidc_issuer` secret with its service - never a key |
+| `issuers` | JWT issuers (spec 095): name, URL, the name of an `oidc_issuer` secret with its service - never a key -, and `kubernetes` (spec 225) |
 | `clients` | which tokens of an issuer count and what they become: audiences, azp, requires, roles from/constant, unmapped, attributes, subject, token type, client id, flows, an `oidc_client` secret's name, implicit - never a credential |
 | `role_mappings` | external value → role, scoped to a client or an issuer (`scope_kind`, `scope_name`), per source (`group` / `claim-value`) |
 | `references` / `reference_columns` | declared join paths between objects and the columns each end names (spec 022) |
@@ -174,6 +174,7 @@ another engine. The shipped steps are:
 | `v27` | 158 | drops `grant_columns`; stamps `min_reader_version` 27 |
 | `v28` | 172 | adds `relation_write_values` (values an object computes on a write); stamps `min_reader_version` 28 |
 | `v29` | 181 | adds `session_script` / `session_on_error` to `roles`, `resource_groups`, `role_resource_groups`; keeps `min_reader_version` 28 |
+| `v35` | 225 | adds `kubernetes` to `issuers` (an older build reads such an issuer without the service account, so it trusts no token of it); keeps `min_reader_version` 34 |
 
 **The platform catalog needs v21 or later** (spec 117): `admins` is keyed `(role, scope, vcat)` - a role holds
 several bundles - and `platform_grants` is new. The v21 step reads the rows spec 009 wrote as bundles (`manage` →
@@ -296,7 +297,7 @@ arguments arrive as `VARCHAR[]` literals):
 | `function_category_members` | `()` | `(category, database, schema, name, kind)` |
 | `function_grants` | `()` | `(role, category, database, schema, name, kind, allowed)`, `''` role = every role |
 | `role_claims` | `(roles)` | `(role, claim, value)`; absent = no role-default claims |
-| `issuers` | `()` | `(name, url, secret_service, secret)`; absent = no JWT issuers (spec 095) |
+| `issuers` | `()` | `(name, url, secret_service, secret[, kubernetes])`; `kubernetes` a BOOLEAN, absent = false (spec 225); no slot = no JWT issuers (spec 095) |
 | `clients` | `()` | the `clients` table's columns in order (`name, issuer, audiences, azp, requires, roles_from, roles_constant, unmapped, attributes, subject, token_type, client_id, flows, secret_service, secret, implicit`; lists as JSON arrays); absent = no clients, so no token verifies |
 | `role_mappings` | `()` | `(scope_kind, scope_name, source, external_value, role)`; absent = no mappings - an unmapped value counts as a role (for a client with `UNMAPPED AS ROLE`) iff `role_catalogs([value])` grants it something |
 | `admin_scopes` | `(roles)` | `(role, scope, vcat)`; absent = no global admin scopes |

@@ -1,0 +1,172 @@
+# name: test/sql/acl_kubernetes_issuer.test
+# description: spec 225 - the KUBERNETES clause of an issuer: where it is written, listed and taken off, what it is
+#   refused with, the two settings, and an issuer whose node has no service account token failing closed alone. The
+#   read itself - the token, the CA - is test/cpp/test_acl_cluster_issuer.cpp's.
+# group: [sql]
+
+require acl
+
+# the memory store keeps the same model (it lists nothing)
+statement ok
+ACL ADMIN CREATE ISSUER cluster URL 'https://kubernetes.default.svc' KUBERNETES;
+
+statement error
+ACL ADMIN ALTER ISSUER cluster SET URL 'http://kubernetes.default.svc';
+----
+is not https://
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT 1 AS id;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE analyst MAIN;
+
+# --- the settings: the node's own, global ---------------------------------------------------------
+
+query II
+SELECT current_setting('acl_kubernetes_token_file'), current_setting('acl_kubernetes_ca_file');
+----
+/var/run/secrets/kubernetes.io/serviceaccount/token	/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+
+statement error
+SET acl_kubernetes_token_file = '/x';
+----
+are global - use SET GLOBAL
+
+statement error
+SET SESSION acl_kubernetes_ca_file = '/x';
+----
+are global - use SET GLOBAL
+
+statement error
+ACL ROLE "analyst" SET GLOBAL acl_kubernetes_token_file = '/x';
+----
+is not permitted under ACL
+
+statement ok
+SET GLOBAL acl_kubernetes_token_file = 'test/idp/no-such-token';
+
+# --- the clause ------------------------------------------------------------------------------------
+
+statement ok
+ACL ADMIN CREATE ISSUER cluster URL 'https://kubernetes.default.svc.cluster.local' KUBERNETES;
+
+statement ok
+ACL ADMIN CREATE ISSUER kc URL 'https://kc.test/realms/x';
+
+query II
+SELECT name, kubernetes FROM acl_issuers() ORDER BY name;
+----
+cluster	true
+kc	false
+
+query II
+SELECT name, kubernetes FROM store.acl.issuers ORDER BY name;
+----
+cluster	true
+kc	NULL
+
+statement ok
+ACL ADMIN ALTER ISSUER cluster DROP KUBERNETES;
+
+query I
+SELECT kubernetes FROM acl_issuers() WHERE name = 'cluster';
+----
+false
+
+# another change leaves it as it is
+statement ok
+ACL ADMIN ALTER ISSUER cluster SET KUBERNETES;
+
+statement ok
+ACL ADMIN ALTER ISSUER cluster SET URL 'https://kubernetes.default.svc';
+
+query II
+SELECT url, kubernetes FROM acl_issuers() WHERE name = 'cluster';
+----
+https://kubernetes.default.svc	true
+
+# a cleartext URL would carry the node's token in the clear; the clause once; an issuer's, not a client's
+statement error
+ACL ADMIN ALTER ISSUER cluster SET URL 'http://kubernetes.default.svc';
+----
+is KUBERNETES and its URL "http://kubernetes.default.svc" is not https://
+
+statement error
+ACL ADMIN CREATE ISSUER twice URL 'https://a.test' KUBERNETES KUBERNETES;
+----
+KUBERNETES
+
+statement error
+ACL ADMIN CREATE CLIENT svc ISSUER cluster AUDIENCES ('acl-nodes') KUBERNETES;
+----
+write CREATE [OR REPLACE] CLIENT
+
+statement error
+SELECT acl_define_issuer('bad', '{"url":"https://b.test","kubernetes":"yes"}', 'create');
+----
+"kubernetes" is true or false
+
+# a catalog's own name may be the word
+statement ok
+ACL ADMIN CREATE ISSUER kubernetes URL 'https://c.test' KUBERNETES;
+
+statement ok
+ACL ADMIN DROP ISSUER kubernetes;
+
+# --- a node with no token fails that issuer closed, and only it -------------------------------------
+
+statement ok
+ACL ADMIN ALTER ISSUER cluster SET URL 'https://127.0.0.1:1';
+
+statement ok
+ACL ADMIN CREATE CLIENT svc ISSUER cluster AUDIENCES ('acl-nodes') ROLES CONSTANT ('analyst');
+
+statement error
+ACL TOKEN 'eyJhbGciOiJFUzI1NiIsImtpZCI6ImNsdXN0ZXIifQ.eyJpc3MiOiJodHRwczovLzEyNy4wLjAuMToxIiwiYXVkIjoiYWNsLW5vZGVzIiwiZXhwIjo0MTAyNDQ0ODAwfQ.eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA' SELECT id FROM orders;
+----
+acl_kubernetes_token_file = "test/idp/no-such-token"
+
+statement ok
+SET GLOBAL acl_jwks_locations = 'test/idp/, https://';
+
+statement ok
+ACL ADMIN CREATE ISSUER 'test/idp/rs' AUDIENCES ('api://acl-test') ROLE CLAIM 'roles';
+
+query I
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9ycyIsImF1ZCI6ImFwaTovL2FjbC10ZXN0IiwiZXhwIjo0MTAyNDQ0ODAwLCJzdWIiOiJ1MSIsInJvbGVzIjpbImFuYWx5c3QiXSwidGlkIjoiYWNtZSJ9.IfMyuOMYT0tZCxOA9LIT5oHOYJ6rH6FBoXWU8Ly-MQnMXKKj9baF0EMSGM367Od1_uqbhDOuY0HriUhQ_ItPtywx9K3l9atFiWinQ_HAIKI5JZM_wi4sMG8ME0PQkB0HbHp8dWGY7fiqzvdtxxCMyEYCgg9Iw6W3ONxFlhSIdKOJ4Natvo0oNJpz1sbphxExRBuZN2TCN4Ri-Z2xIGdr4abw52xF6PR3str8Zxyqy0eWO_P4dJyobV2j_sXNcFTZGKZ_F_geoqlc8y-aVnxkm-0AXsi8E38b9lm_1H7uAZPuLDJJt5yDKmtnJjkMeD0mj5S5RUR7LSWiEW0XMo1Maw' SELECT id FROM orders;
+----
+1
+
+# the location list applies as for every location
+statement ok
+SET GLOBAL acl_jwks_locations = 'test/idp/';
+
+statement ok
+SELECT acl_jwks_refresh();
+
+statement error
+ACL TOKEN 'eyJhbGciOiJFUzI1NiIsImtpZCI6ImNsdXN0ZXIifQ.eyJpc3MiOiJodHRwczovLzEyNy4wLjAuMToxIiwiYXVkIjoiYWNsLW5vZGVzIiwiZXhwIjo0MTAyNDQ0ODAwfQ.eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA' SELECT id FROM orders;
+----
+is outside acl_jwks_locations

@@ -19,6 +19,9 @@ struct IdentityIssuer {
 	string url;            // empty = the URL is in its secret
 	string secret_service; // the tresor catalog the secret lives in (resolved at write)
 	string secret;         // an `oidc_issuer` secret: URL, KEYS, KEYS_FROM, ALGS
+	//! spec 225: the cluster's own issuer - its documents are read with the node's service account token, over TLS
+	//! verified by the cluster's CA alone (KUBERNETES)
+	bool kubernetes = false;
 };
 
 //! One condition of a client's REQUIRE: all of a client's must hold
@@ -102,7 +105,7 @@ string StoredConditions(const vector<ClaimCondition> &conditions);
 //! Apply a client spec (the JSON the SQL forms compile to) onto `client`: every key present sets
 //! its field, a JSON null clears it. Unknown keys and malformed values throw.
 void ApplyClientSpec(IdentityClient &client, const string &spec_json, case_insensitive_set_t *written = nullptr);
-//! Apply an issuer spec ({"url", "secret", "service"}; "client" is the caller's) onto `issuer`
+//! Apply an issuer spec ({"url", "secret", "service", "kubernetes"}; "client" is the caller's) onto `issuer`
 void ApplyIssuerSpec(IdentityIssuer &issuer, const string &spec_json, string &client_spec_json);
 
 // --- judging a token -----------------------------------------------------------------------------

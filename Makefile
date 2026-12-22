@@ -130,6 +130,15 @@ $(TEST_CPP_DIR)/test_acl_quack_embed: $(OIDC_CORE) src/oidc/acl_quack_auth.cpp s
 $(TEST_CPP_DIR)/test_acl_quack_embed: TEST_CPP_EXTRA := duckdb-ext-common/oidc/src/oidc_core.cpp src/oidc/acl_quack_auth.cpp \
 	duckdb/third_party/yyjson/yyjson.cpp
 
+# spec 225: the cluster-issuer test serves https itself, with the OpenSSL the build took from vcpkg. A tree without it
+# (no Flight door) still compiles the test, which then checks the refusal alone
+TEST_CPP_OPENSSL := $(patsubst %/lib/libssl.a,%,$(firstword $(wildcard build/release/vcpkg_installed/*/lib/libssl.a)))
+ifneq ($(TEST_CPP_OPENSSL),)
+$(TEST_CPP_DIR)/test_acl_cluster_issuer: TEST_CPP_EXTRA := -DACL_TEST_OPENSSL -I $(TEST_CPP_OPENSSL)/include \
+	$(TEST_CPP_OPENSSL)/lib/libssl.a $(TEST_CPP_OPENSSL)/lib/libcrypto.a \
+	$(if $(filter Darwin,$(shell uname -s)),-framework CoreFoundation -framework Security,-ldl)
+endif
+
 $(TEST_CPP_DIR)/%: test/cpp/%.cpp test/cpp/acl_test_util.hpp $(TEST_CPP_DUCKDB_LIB)
 	@mkdir -p $(TEST_CPP_DIR)
 	$(CXX) $(TEST_CPP_FLAGS) $(TEST_CPP_INCLUDES) $< $(TEST_CPP_EXTRA) $(TEST_CPP_LINK) -o $@

@@ -333,8 +333,9 @@ vector<PlatformView> BuildViews() {
 	     "the point grants on the platform catalog's objects"},
 	    {"issuers",
 	     PV::POLICY,
-	     {{"name", V}, {"url", V}, {"secret_service", V}, {"secret", V}},
-	     "the token issuers (a secret by its name, never its content)"},
+	     {{"name", V}, {"url", V}, {"secret_service", V}, {"secret", V}, {"kubernetes", B}},
+	     "the token issuers (a secret by its name, never its content); kubernetes: read with the node's service "
+	     "account"},
 	    {"clients",
 	     PV::POLICY,
 	     {{"name", V},
@@ -2938,7 +2939,9 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 		return "SELECT \"role\", \"object\", \"kind\", \"allowed\" FROM " + table("platform_grants");
 	}
 	if (view == "issuers") {
-		return "SELECT \"name\", \"url\", \"secret_service\", \"secret\" FROM " + table("issuers");
+		return "SELECT \"name\", \"url\", \"secret_service\", \"secret\", coalesce(\"kubernetes\", false) AS "
+		       "\"kubernetes\" FROM " +
+		       table("issuers");
 	}
 	if (view == "clients") {
 		return "SELECT \"name\", \"issuer\", acl_platform_list(\"audiences\") AS \"audiences\", "

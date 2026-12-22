@@ -786,10 +786,10 @@ struct PolicyStore {
 	// role -> default claims (used by the ROLE form, which carries no token)
 	case_insensitive_map_t<case_insensitive_map_t<string>> role_claims;
 	//! What a document location last yielded - an issuer's discovery document or its JWKS (specs 023,
-	//! 095), keyed by location. Reading is the whole mechanism: a TTL says when to read again, and a
-	//! bounded staleness says how long a failed read may be survived.
+	//! 095), keyed by location and how it is read (spec 225). Reading is the whole mechanism: a TTL says when to read
+	//! again, and a bounded staleness says how long a failed read may be survived.
 	struct JwksEntry {
-		string uri;    // the location (the map's key)
+		string uri;    // the location
 		string issuer; // the issuer that read it last - what acl_jwks_cache() and acl_jwks_refresh() name
 		string keys_json;
 		int64_t fetched_at = 0; // seconds since epoch of the last successful read; 0 = never
@@ -1575,6 +1575,7 @@ struct PolicyStore {
 	};
 	struct DoorIssuer {
 		string name, url;
+		bool kubernetes = false;
 		vector<DoorClient> clients;
 	};
 	//! `with_client_secrets` only for the password handshake: discovery answers unauthenticated callers
@@ -1922,6 +1923,7 @@ private:
 		string keys_from;  // a secret's KEYS_FROM, or discovery's jwks_uri
 		string key_source; // "secret <service>.<name>" | "discovery <location>"
 		case_insensitive_set_t algs;
+		bool kubernetes = false; // spec 225: its documents are read with the node's service account
 	};
 	//! The issuer's URL: its own, or its secret's; false when the secret cannot be read
 	bool IssuerUrl(const IdentityIssuer &issuer, string &url);
@@ -1937,9 +1939,14 @@ private:
 	string IssuerKeys(ResolvedIssuer &issuer, const string &kid);
 	//! A document by location through the cache - an issuer's discovery document or a JWKS. `kid`
 	//! (JWKS only) forces one early re-read when the cached document lacks it.
-	string CachedDocument(const string &location, const string &issuer, const string &kid, bool is_jwks);
+	string CachedDocument(const string &location, const ResolvedIssuer &issuer, const string &kid, bool is_jwks);
 	//! Read a document through duckdb's own filesystem: a local path out of the box, https with httpfs
 	bool ReadDocumentText(const string &uri, string &out, string &error);
+	//! spec 225: read a cluster's own issuer - the node's service account token in the header, TLS verified by the
+	//! cluster's CA alone, no redirect; `error` names the setting and the path, never the token
+	bool ReadClusterDocument(const string &uri, string &out, string &error);
+	//! spec 225: `acl_kubernetes_token_file` / `acl_kubernetes_ca_file`, this node's own
+	string KubernetesFile(const char *setting, const char *name);
 	//! A `connection_changed` policy event when an object's resolved connection differs from the last
 	void NoteConnection(const string &kind, const string &name, const string &connection);
 	//! acl_jwt_clock_skew setting (seconds); the memory mode uses the 60s default (no db handle)

@@ -1309,7 +1309,9 @@ IntrospectionRows PolicyStore::Introspect(const string &listing) {
 	    {"admins", "SELECT \"role\", \"scope\", \"vcat\" FROM %s"},
 	    // spec 095: what is stored - a value kept in a secret is NULL here, beside the secret's name;
 	    // nothing in these tables is a key or a credential
-	    {"issuers", "SELECT \"name\", \"url\", \"secret_service\", \"secret\" FROM %s ORDER BY \"name\""},
+	    {"issuers",
+	     "SELECT \"name\", \"url\", \"secret_service\", \"secret\", coalesce(\"kubernetes\", false) AS \"kubernetes\" "
+	     "FROM %s ORDER BY \"name\""},
 	    {"clients", "SELECT \"name\", \"issuer\", \"audiences\", \"azp\", \"requires\", \"roles_from\","
 	                " \"roles_constant\", \"unmapped\", \"attributes\", \"subject\", \"token_type\", \"client_id\","
 	                " \"flows\", \"secret_service\", \"secret\", \"implicit\" FROM %s ORDER BY \"issuer\", \"name\""},

@@ -247,12 +247,42 @@ A client spec is the JSON the SQL forms compile to: `audiences`, `azp`, `require
 `token_type`, `client_id`, `flows`, `secret`, `service`; a JSON `null` clears a field. `mode` is
 `create` (refuse an existing one), `replace` (the function default) or `skip`.
 
-`acl_issuers()` (`name, url, secret_service, secret`), `acl_clients()` and `acl_role_mappings()`
+`acl_issuers()` (`name, url, secret_service, secret, kubernetes`), `acl_clients()` and `acl_role_mappings()`
 list what is stored - a value kept in a secret is NULL there, beside the secret's name; nothing in
 them is a key or a credential. The memory store keeps the same model and reads discovery, documents
 and secrets through its instance like a catalog does; a function-driver source serves the three as
 the optional slots `issuers`, `clients` and `role_mappings` (no arguments, the tables' columns in
 order - a client's list is a JSON array of strings, as the table stores it; another text is refused).
+
+## A Kubernetes cluster's own issuer
+
+A workload in a Kubernetes cluster proves itself with a projected service account token: a JWT the cluster signs, for
+the audience the pod asked for, renewed by the kubelet - no credential in an environment variable. A managed cluster
+(AKS, EKS, GKE) publishes its keys at a public URL, and its issuer is an ordinary one. A cluster's own issuer
+(kind, minikube, on-premises) publishes them on the API server only, to service accounts; `KUBERNETES` says so (spec 225):
+
+```sql
+ACL ADMIN CREATE ISSUER cluster URL 'https://kubernetes.default.svc.cluster.local' KUBERNETES;
+ACL ADMIN CREATE CLIENT mcp ISSUER cluster AUDIENCES ('acl-nodes')
+    REQUIRE (sub = 'system:serviceaccount:agents:mcp') ROLES CONSTANT ('mcp_service');
+ACL ADMIN ALTER ISSUER cluster DROP KUBERNETES;      -- and SET KUBERNETES
+```
+
+- **How it is read**: the discovery document and the keys it names (or a secret's `KEYS_FROM`) are asked for with
+  `Authorization: Bearer <the node's service account token>`. The URL is what the tokens carry in `iss`
+  (`kubectl get --raw /.well-known/openid-configuration` shows it).
+- **Where the token may go**: over `https://` only, to a server whose certificate the cluster's CA issued - that CA is
+  the only one trusted, neither the system's roots nor `ca_cert_file` count - and no redirect is followed. A location
+  that fails is a read error, never a read without the token.
+- **The two files are the node's settings** (GLOBAL): `acl_kubernetes_token_file` and `acl_kubernetes_ca_file`, by
+  default what Kubernetes mounts into every pod. The token is read at each use, so a renewed one needs no restart.
+- **Everything else is the issuer's as above**: the cache, `acl_jwks_locations`, `acl_jwks_cache()`, the algorithms,
+  and a `CLIENT` that says which accounts count. Name the account with `REQUIRE`: without it every workload that can ask
+  for the audience is accepted.
+- **A node outside the cluster** has no token: that issuer alone fails closed, and the refusal names the setting and the
+  path. A build without the Flight door has no TLS client of its own and cannot read such an issuer.
+- The node's service account needs nothing beyond the default `system:service-account-issuer-discovery` binding. Its
+  token is never in the policy, a secret, an event, an error or `acl_jwks_cache()`.
 
 ## What a token must carry, and how it is judged
 
@@ -555,6 +585,8 @@ settings too (spec 095); the session settings need a policy catalog.
 | `acl_jwks_refresh_interval` | 300 | seconds a read document (discovery, JWKS) is used before it is read again |
 | `acl_jwks_max_stale` | 3600 | seconds a document that can no longer be read may still be used; `0` = a failed read is fatal |
 | `acl_jwks_locations` | `https://` | comma-separated prefixes every location the node reads keys from may start with (discovery, JWKS, a secret's `KEYS_FROM`); `''` admits none (specs 071, 095) |
+| `acl_kubernetes_token_file` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | the node's service account token, sent to a `KUBERNETES` issuer (spec 225) |
+| `acl_kubernetes_ca_file` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | the cluster's CA, the only one trusted for those reads |
 | `acl_session_idle_timeout` | 900 | seconds a session may go unused before it is dead; `0` disables the rule - refused while the binding is `connect` (`acl_session_idle_timeout=0 would leave no automatic session reaper under acl_session_token_binding='connect' - set the binding to 'every_use' first (spec 059)`) |
 | `acl_session_token_binding` | `connect` | `connect` judges `exp` at establishment only; `every_use` re-judges it on every use. GLOBAL-only (`acl_session_token_binding is global - use SET GLOBAL`); other values refused (`acl_session_token_binding accepts 'connect' or 'every_use', not '<v>'`); entering `connect` with idle at 0 is refused (`acl_session_token_binding='connect' needs a live idle reaper: set acl_session_idle_timeout > 0 first (it is currently 0/disabled)`). Memory mode (no policy catalog) stays at `every_use` |
 | `acl_max_sessions` | 1000 | sessions that may live at once; at the cap a new one is refused; `0` = unlimited |

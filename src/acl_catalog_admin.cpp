@@ -4776,7 +4776,7 @@ string LitOrNull(const string &value) {
 
 string IssuerValues(const IdentityIssuer &issuer) {
 	return "(" + Lit(issuer.name) + ", " + LitOrNull(issuer.url) + ", " + LitOrNull(issuer.secret_service) + ", " +
-	       LitOrNull(issuer.secret) + ")";
+	       LitOrNull(issuer.secret) + ", " + (issuer.kubernetes ? "true" : "NULL") + ")";
 }
 
 string ClientValues(const IdentityClient &client) {
@@ -4827,8 +4827,8 @@ void PolicyStore::CatalogEditIdentity(const std::function<void(IdentityModel &)>
 	}
 	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
 		// read inside the write's transaction, so what is validated is what the write replaces
-		auto issuers = read("SELECT \"name\", \"url\", \"secret_service\", \"secret\" FROM " + catalog->Tbl("issuers") +
-		                    " ORDER BY \"name\"");
+		auto issuers = read("SELECT \"name\", \"url\", \"secret_service\", \"secret\", \"kubernetes\" FROM " +
+		                    catalog->Tbl("issuers") + " ORDER BY \"name\"");
 		auto clients = read("SELECT \"name\", \"issuer\", \"audiences\", \"azp\", \"requires\", \"roles_from\","
 		                    " \"roles_constant\", \"unmapped\", \"attributes\", \"subject\", \"token_type\","
 		                    " \"client_id\", \"flows\", \"secret_service\", \"secret\", \"implicit\" FROM " +

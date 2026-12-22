@@ -46,6 +46,8 @@ Byte values are written as the node shows them, with the size in parentheses.
 | `acl_jwks_refresh_interval` | BIGINT | `300` | global | — | seconds a key document read (discovery, JWKS) is used before it is read again | [Authentication: keys](authentication.md#keys-and-algorithms-discovery-by-default) |
 | `acl_jwks_max_stale` | BIGINT | `3600` | global | — | seconds a key document that can no longer be read may still be used; past that a token is refused; `0` = a failed read is fatal at once | [Authentication: keys](authentication.md#keys-and-algorithms-discovery-by-default) |
 | `acl_jwks_locations` | VARCHAR | `https://` | global only | — | comma-separated prefixes every location the node reads keys from must start with (discovery, JWKS, a secret's `KEYS_FROM`); `''` admits none | [Authentication: keys](authentication.md#keys-and-algorithms-discovery-by-default) |
+| `acl_kubernetes_token_file` | VARCHAR | `/var/run/secrets/kubernetes.io/serviceaccount/token` | global only | — | the node's service account token, sent when a `KUBERNETES` issuer's documents are read; the file is read at each use | [Authentication: a cluster's own issuer](authentication.md#a-kubernetes-clusters-own-issuer) |
+| `acl_kubernetes_ca_file` | VARCHAR | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | global only | — | the cluster's CA, the only one trusted for those reads | [Authentication: a cluster's own issuer](authentication.md#a-kubernetes-clusters-own-issuer) |
 | `acl_user_ticket_lifetime` | BIGINT | `43200` (12 h) | global | — | seconds a native user's ticket lives after a sign-in | [Authentication: native users](authentication.md#native-users) |
 
 ## Doors
