@@ -35,6 +35,8 @@ public:
 		bool short_of_room = false;
 		//! A batch of this stream ever found no room: a reconnect cache keeping every payload of it lets them go
 		bool pressed = false;
+		//! The stream was aborted (spec 230): its producers wait for nothing, their batches are dropped by its buffer
+		bool closed = false;
 	};
 
 	enum class Admit : uint8_t {
@@ -42,6 +44,7 @@ public:
 		RESERVED, //! the pool gave the bytes (evicting what it could)
 		FORCED,   //! the head of its stream: accounted without eviction, whatever the room
 		PARKED,   //! no room: the producer waits for a pop or a free (`interrupt` fires)
+		CLOSED,   //! the stream was aborted: nothing accounted, the buffer drops the batch
 	};
 
 	//! The decision for batch `index` of `stream`, `bytes` large. `budget` (0 = none) bounds what the streams hold
@@ -55,6 +58,9 @@ public:
 		lock_guard<mutex> guard(lock);
 		if (stream.pending.count(index) > 0) {
 			return Admit::AGAIN;
+		}
+		if (stream.closed) {
+			return Admit::CLOSED;
 		}
 		bool in_budget = budget == 0 || held + bytes <= budget;
 		Admit answer;
@@ -105,6 +111,18 @@ public:
 		Wake(wakes);
 	}
 
+	//! `stream` was aborted: whoever waits is woken - a producer of this stream finds it closed, the others wait again.
+	//! Under one lock with the parking, so no producer parks behind a close it did not see
+	void Close(Stream &stream) {
+		vector<InterruptState> wakes;
+		{
+			lock_guard<mutex> guard(lock);
+			stream.closed = true;
+			wakes = TakeWaitersLocked();
+		}
+		Wake(wakes);
+	}
+
 	//! A batch being built grew by `bytes` (accounted without asking: the builder cannot wait) - it counts against
 	//! the budget like a sealed one, so the producers park sooner
 	void Grow(idx_t bytes) {
@@ -121,6 +139,13 @@ public:
 			wakes = TakeWaitersLocked();
 		}
 		Wake(wakes);
+	}
+
+	//! A batch gave back its build's `bytes` for its own decision, which takes them again or parks: no room was made,
+	//! so nobody is woken (spec 230 - parked producers retrying woke each other without end)
+	void StepAside(idx_t bytes) {
+		lock_guard<mutex> guard(lock);
+		held = held >= bytes ? held - bytes : 0;
 	}
 
 	bool ShortOfRoom(const Stream &stream) const {

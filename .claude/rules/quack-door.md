@@ -107,3 +107,8 @@ them. Test knobs (GLOBAL): `acl_quack_debug_heartbeats_ignored` (a heartbeat cou
 `acl_quack_debug_statement_delay_ms` (a fixed wait in `AclQuackStatementStarting`, the connection ACTIVE). Test
 `test_acl_quack_embed.cpp` (a 1 s timeout, sweeps during a 3 s statement: closed with the bound at 1, completed with the
 default; an idle connection still closes).
+
+**Spec 230 - parked producers wait**: a batch steps aside from its own build account for the pool's decision without
+waking anybody (`StreamPool::StepAside`, `AclQuackPoolGrowth::StepAside`), so producers without room do not wake each
+other; an abort closes the stream for the pool (`StreamPool::Close` by `AclQuackPoolClosed`, a `sync.py` patch of
+`AbortDetachedStatement`), its producers woken and their batches dropped (`Admit::CLOSED`). Test `test_acl_stream_pool.cpp`.

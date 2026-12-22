@@ -64,6 +64,16 @@ RENAMES = {
 # patched site is re-audited rather than silently dropped. Keep these few and small.
 PATCHES = {
     "quack_server.cpp": [
+        # spec 230: an abort wakes the producers that wait for the pool's room too (SetError wakes the buffer's)
+        (
+            "\t\tif (!was_finished && connection.duckdb_connection) {\n"
+            "\t\t\tconnection.duckdb_connection->Interrupt();\n",
+            "\t\tif (connection.duckdb_connection) {\n"
+            "\t\t\tacl::AclQuackPoolClosed(*connection.duckdb_connection->context, detached.stream);\n"
+            "\t\t}\n"
+            "\t\tif (!was_finished && connection.duckdb_connection) {\n"
+            "\t\t\tconnection.duckdb_connection->Interrupt();\n",
+        ),
         (
             '#include "duckdb/main/client_config.hpp"\n',
             '#include "duckdb/main/client_config.hpp"\n'

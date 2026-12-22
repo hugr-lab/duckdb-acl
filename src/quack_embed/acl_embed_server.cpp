@@ -74,6 +74,9 @@ static void AbortDetachedStatement(QuackConnection &connection, DetachedResultSt
 	if (detached.stream) {
 		auto was_finished = detached.stream->buffer.Finished();
 		detached.stream->buffer.SetError(ErrorData(ExceptionType::INTERRUPT, reason));
+		if (connection.duckdb_connection) {
+			acl::AclQuackPoolClosed(*connection.duckdb_connection->context, detached.stream);
+		}
 		if (!was_finished && connection.duckdb_connection) {
 			connection.duckdb_connection->Interrupt();
 		}

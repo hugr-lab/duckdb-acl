@@ -522,10 +522,8 @@ bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStrea
 		}
 		auto ledger = LedgerOf(context, stream);
 		auto bytes = payload->GetCapacity();
-		if (growth) {
-			// the batch is judged by its own bytes once, not by them and by its build's account too
-			growth->Track(0);
-		}
+		// the batch is judged by its own bytes once, not by them and by its build's account too
+		idx_t built = growth ? growth->StepAside() : 0;
 		auto answer = store->stream_pool->Decide(
 		    *ledger, dense_index, bytes, AclNodeStreamBudget(db), [&db](idx_t n) { return PoolReserve(db, n); },
 		    [&db](idx_t n) { PoolForce(db, n); }, interrupt);
@@ -535,7 +533,11 @@ bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStrea
 			}
 			return false;
 		}
-		if (answer == StreamPool::Admit::AGAIN) {
+		bool takes_nothing = answer == StreamPool::Admit::AGAIN || answer == StreamPool::Admit::CLOSED;
+		if (built > (takes_nothing ? 0 : bytes)) {
+			store->stream_pool->Shrink(0); // the build's account held more than the batch takes: room for a waiter
+		}
+		if (takes_nothing) {
 			return true;
 		}
 		payload = make_uniq<AclPooledPayload>(std::move(*payload), store->stream_pool, std::move(ledger),
@@ -554,6 +556,16 @@ void AclQuackPoolPopped(ClientContext &context, const shared_ptr<QuackResultStre
 			return;
 		}
 		store->stream_pool->Popped(*LedgerOf(context, stream), dense_index);
+	} catch (std::exception &) {
+	}
+}
+
+void AclQuackPoolClosed(ClientContext &context, const shared_ptr<QuackResultStream> &stream) {
+	try {
+		auto store = PolicyStore::Of(*context.db);
+		if (store && stream) {
+			store->stream_pool->Close(*LedgerOf(context, stream));
+		}
 	} catch (std::exception &) {
 	}
 }
@@ -585,6 +597,18 @@ void AclQuackPoolGrowth::Track(idx_t allocated) {
 		pool->Shrink(delta);
 	}
 	bytes = allocated;
+}
+
+idx_t AclQuackPoolGrowth::StepAside() {
+	auto stepped = bytes;
+	if (stepped > 0) {
+		if (auto instance = db.lock()) {
+			PoolFree(*instance, stepped);
+		}
+		pool->StepAside(stepped);
+		bytes = 0;
+	}
+	return stepped;
 }
 
 unique_ptr<AclQuackPoolGrowth> AclQuackPoolGrowthFor(ClientContext &context) {

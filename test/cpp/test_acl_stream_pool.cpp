@@ -162,6 +162,32 @@ int main(int argc, char *argv[]) {
 			Check(pool.Now().held == 0 && stream.pending.empty(), "all freed");
 		});
 
+		Scenario("a parked producer's retry wakes nobody: no room was made (spec 230)", [] {
+			StreamPool pool;
+			StreamPool::Stream stream;
+			FakePool fake;
+			auto signal = make_shared_ptr<InterruptDoneSignalState>();
+			InterruptState interrupt {weak_ptr<InterruptDoneSignalState>(signal)};
+			Check(pool.Decide(stream, 1, 10, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::FORCED, "head in");
+			Check(pool.Decide(stream, 2, 10, 0, fake.Reserve(), fake.Force(), interrupt) == Admit::PARKED, "2 parks");
+			pool.Grow(10); // batch 3's build
+			std::atomic<bool> woken {false};
+			std::thread waiter([&] {
+				signal->Await();
+				woken = true;
+			});
+			pool.StepAside(10);
+			Check(pool.Decide(stream, 3, 10, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::PARKED, "3 parks");
+			pool.Grow(10);
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			Check(!woken, "3's try did not wake 2");
+			Check(pool.Now().held == 20, "3's build counted as before its try");
+			pool.Close(stream);
+			waiter.join();
+			Check(pool.Decide(stream, 2, 10, 0, fake.Reserve(), fake.Force(), nullptr) == Admit::CLOSED,
+			      "the abort woke 2, and nothing parks on a closed stream");
+		});
+
 		// --- the door ------------------------------------------------------------------------------
 		auto quack_ext = std::string("build/release/extension/quack/quack.duckdb_extension");
 		auto httpfs_ext = std::string("build/release/extension/httpfs/httpfs.duckdb_extension");
@@ -253,6 +279,52 @@ int main(int argc, char *argv[]) {
 				          (extension_bytes->RowCount() ? extension_bytes->Collection().GetValue(0, 0).ToString()
 				                                       : std::string("no row")));
 			}
+		});
+
+		Scenario("the door: a stream nobody reads waits still, and its abort ends it (spec 230)", [&] {
+			auto number = [&](const std::string &key) -> int64_t {
+				auto load = con.Query("SELECT acl_node_load()::VARCHAR");
+				auto json = load->HasError() ? std::string() : load->Collection().GetValue(0, 0).ToString();
+				auto at = json.find("\"" + key + "\":");
+				return at == std::string::npos ? -1 : std::stoll(json.substr(at + key.size() + 3));
+			};
+			// room for several streams to produce at once, and far less than their results
+			Exec(con, "SET GLOBAL acl_node_stream_budget = 33554432");
+			// several streams: the producers of one wake the others' (one stream's single producer has nobody to wake)
+			vector<unique_ptr<Connection>> readers;
+			vector<unique_ptr<QueryResultStream<>>> streams;
+			for (int r = 0; r < 4; r++) {
+				readers.push_back(make_uniq<Connection>(db));
+				streams.push_back(make_uniq<QueryResultStream<>>(readers.back()->Submit(
+				    "SELECT i, h FROM quack_query('quack:localhost:31599', 'SELECT * FROM big', token := '" +
+				    std::string(TOKEN) + "')")));
+				auto first = streams.back()->Fetch();
+				Check(first && first->size() > 0, "the first rows came");
+			}
+			// the readers stop here: the producers fill the budget and park
+			std::this_thread::sleep_for(std::chrono::seconds(2));
+			auto before = number("parked");
+			std::this_thread::sleep_for(std::chrono::seconds(1));
+			auto after = number("parked");
+			// a producer parks again only when a batch left: some thousands here, tens of thousands when they wake each
+			// other
+			Check(before > 0 && before < 15000,
+			      "the producers parked, each try for room made: " + std::to_string(before));
+			Check(after - before < 1000, "and wait without retrying: " + std::to_string(before) + " -> " +
+			                                 std::to_string(after) + " in a second");
+			for (auto &reader : readers) {
+				reader->Interrupt();
+			}
+			for (auto &stream : streams) {
+				stream->Close();
+			}
+			streams.clear();
+			int64_t held = -1;
+			for (int i = 0; i < 100 && held != 0; i++) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+				held = number("held_bytes");
+			}
+			Check(held == 0, "the abandoned stream gave its bytes back: " + std::to_string(held));
 		});
 		Exec(con, "SELECT acl_quack_stop('quack:localhost:31599')");
 	});

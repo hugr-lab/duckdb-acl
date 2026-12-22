@@ -146,6 +146,9 @@ bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStrea
 //! spec 187: the server took batch `dense_index` off `stream`'s buffer (a FETCH, PREPARE's inline drain), or the
 //! buffer dropped it: it blocks no later batch any more. Never throws.
 void AclQuackPoolPopped(ClientContext &context, const shared_ptr<QuackResultStream> &stream, idx_t dense_index);
+//! spec 230: `stream` was aborted (its client left, a cancel): the producers waiting for the pool's room are woken and
+//! end, as SetError wakes those waiting for the buffer's. Never throws.
+void AclQuackPoolClosed(ClientContext &context, const shared_ptr<QuackResultStream> &stream);
 //! spec 187: the last batch of `stream` found no room in the pool - the FETCH handler keeps its window at one
 //! batch (AclFetchWindowPlan::Squeeze) until a batch finds room again. Never throws.
 bool AclQuackPoolShort(ClientContext &context, const shared_ptr<QuackResultStream> &stream);
@@ -160,6 +163,9 @@ public:
 	AclQuackPoolGrowth &operator=(const AclQuackPoolGrowth &) = delete;
 	//! The batch's memory now (its writer's allocation). Never throws.
 	void Track(idx_t allocated);
+	//! The bytes leave the account for the batch's own decision, nobody woken: no room was made (spec 230). Returns
+	//! them. Never throws.
+	idx_t StepAside();
 
 private:
 	shared_ptr<StreamPool> pool;
