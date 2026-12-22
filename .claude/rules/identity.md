@@ -69,8 +69,9 @@ last attempt and a `keys` event `location_refused` / `policy_error`, floored); `
 location (issuer, location, allowed, fetched/tried, error, key count, kids - never keys), `acl_jwks_refresh([issuer])`
 drops what an issuer read so the next token re-reads (a read in flight cannot write the old document back).
 
-**Spec 101**: a remote document is read WHOLE (`ReadDocumentText` sets `force_download` on its own connection): Entra
-ID's HEAD answers another page (HTML) than its GET, and httpfs's ranged read refused the size mismatch.
+**Spec 101**: a remote document is read WHOLE: `ReadDocumentText` puts `force_download` on its own connection - as a
+value, not a `SET`, which a locked instance (hugr_node's `lock_configuration`) refuses. Entra ID's HEAD answers another
+page (HTML) than its GET, and httpfs's ranged read refused the size mismatch.
 
 **Spec 225 — the cluster's own issuer**: `KUBERNETES` on an issuer (`CREATE ISSUER … KUBERNETES`, `ALTER ISSUER … SET |
 DROP KUBERNETES`; JSON `"kubernetes"`, `issuers.kubernetes` of schema v35, a function driver's optional fifth column)

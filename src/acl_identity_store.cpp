@@ -409,7 +409,14 @@ bool PolicyStore::ReadDocumentText(const string &uri, string &out, string &error
 	// read forces one full download, on this connection only. A local location never needs it (and its
 	// SET could autoload httpfs for nothing); a remote one without httpfs fails at the read, as before.
 	if (uri.find("://") != string::npos && !StringUtil::StartsWith(StringUtil::Lower(uri), "file://")) {
-		con.Query("SET SESSION force_download = true");
+		// put on the connection, not SET: lock_configuration (a hugr_node's) refuses the statement
+		optional_ptr<const ConfigurationOption> option;
+		auto index = DBConfig::GetConfig(*db).TryGetSettingIndex(Identifier("force_download"), option);
+		if (index.IsValid()) {
+			con.context->config.user_settings.SetUserSetting(index.GetIndex(), Value::BOOLEAN(true));
+		} else {
+			con.Query("SET SESSION force_download = true"); // httpfs is not loaded: the statement autoloads it
+		}
 	}
 	auto result = con.Query("SELECT content FROM read_text(" + Value(uri).ToSQLString() + ")");
 	if (result->HasError()) {
