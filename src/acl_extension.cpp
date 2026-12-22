@@ -557,6 +557,7 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 				       : what == "queued"    ? NumericCast<int64_t>(line.queued)
 				       : what == "parked"    ? pool.parked
 				       : what == "forced"    ? pool.forced
+				       : what == "released"  ? pool.released
 				                             : line.refused;
 			};
 		};
@@ -575,6 +576,9 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		hooks->Gauges().Register("acl.streams.forced", {}, "{batch}",
 		                         "stream batches admitted over the pool as their stream's head (spec 187)",
 		                         streams("forced"));
+		hooks->Gauges().Register("acl.streams.released", {}, "{result}",
+		                         "unread results released because their client went silent (spec 230)",
+		                         streams("released"));
 		// spec 188: the Flight ingests' received batches in the pool
 		auto ingest = [weak_store](bool forced) {
 			return [weak_store, forced]() -> int64_t {

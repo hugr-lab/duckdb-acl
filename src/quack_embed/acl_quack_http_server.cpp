@@ -25,6 +25,7 @@
 
 #include "quack_server.hpp"
 #include "quack_message.hpp"
+#include "quack_periodic_worker.hpp"
 #include "quack_uri.hpp"
 
 #include "acl_quack_server.hpp"
@@ -292,6 +293,8 @@ public:
 
 private:
 	static void ListenThread(AclQuackServer *self);
+	//! spec 230: release what clients that went silent left unread
+	void ReleaseUnread();
 	//! spec 140: hand the TLS context a renewed pair (already judged whole by the watcher)
 	bool UpdateCertificate(const string &cert_pem, const string &key_pem);
 
@@ -308,6 +311,8 @@ private:
 	std::function<bool()> draining;
 	ObservedRoute metrics;
 	ObservedRoute node_load;
+	//! spec 230: judges the silent clients' results - nothing else does while no message comes
+	QuackPeriodicWorker unread_sweep;
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
 	X509 *tls_cert = nullptr;
 	EVP_PKEY *tls_key = nullptr;
@@ -574,6 +579,24 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 
 	server_state = AclServerState::WAITING_TO_START;
 	listen_threads.emplace_back(ListenThread, this);
+	unread_sweep.Start([this] { return milliseconds(AclQuackUnreadSweepMs(db_ptr)); }, [this] { ReleaseUnread(); });
+}
+
+void AclQuackServer::ReleaseUnread() {
+	auto db = db_ptr.lock();
+	if (!db) {
+		return;
+	}
+	vector<shared_ptr<QuackConnection>> connections;
+	{
+		std::lock_guard<std::mutex> guard(active_connections_mutex);
+		for (auto &entry : active_connections) {
+			connections.push_back(entry.second);
+		}
+	}
+	for (auto &connection : connections) {
+		AclQuackReleaseUnread(*db, *connection);
+	}
 }
 
 void AclQuackServer::ListenThread(AclQuackServer *self) {
@@ -615,13 +638,16 @@ void AclQuackServer::StopAccepting() {
 		certificate_forget = nullptr;
 		forget();
 	}
-	std::lock_guard<std::mutex> guard(state_lock);
-	if (server_state == AclServerState::RUNNING) {
-		server->wait_until_ready();
-		server->stop();
-		server->decommission();
+	{
+		std::lock_guard<std::mutex> guard(state_lock);
+		if (server_state == AclServerState::RUNNING) {
+			server->wait_until_ready();
+			server->stop();
+			server->decommission();
+		}
+		server_state = AclServerState::CLOSED;
 	}
-	server_state = AclServerState::CLOSED;
+	unread_sweep.Stop(); // after the listener: a release that waits for its statement's end holds no port
 }
 
 void AclQuackServer::Close() {

@@ -38,6 +38,8 @@ namespace acl {
 static constexpr idx_t ACL_QUACK_CLIENT_DEPTH_DEFAULT = 64;
 //! spec 217: seconds a running statement keeps its connection while the client stays silent (an hour)
 static constexpr idx_t ACL_QUACK_RUNNING_SILENCE_MAX_DEFAULT = 3600;
+//! `acl_quack_unread_silence_max`'s default (spec 230): seconds a silent client's unread result is kept
+static constexpr idx_t ACL_QUACK_UNREAD_SILENCE_MAX_DEFAULT = 300;
 
 //! Register the embedded server's SQL surface: the acl_quack_* server settings the embedded graph
 //! reads, and the acl_quack_scan_data drain table function.
@@ -146,6 +148,18 @@ bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStrea
 //! spec 187: the server took batch `dense_index` off `stream`'s buffer (a FETCH, PREPARE's inline drain), or the
 //! buffer dropped it: it blocks no later batch any more. Never throws.
 void AclQuackPoolPopped(ClientContext &context, const shared_ptr<QuackResultStream> &stream, idx_t dense_index);
+//! spec 230: `stream` was aborted (its client left, a cancel): the producers waiting for the pool's room are woken and
+//! end, as SetError wakes those waiting for the buffer's. Never throws.
+void AclQuackPoolClosed(ClientContext &context, const shared_ptr<QuackResultStream> &stream);
+//! spec 230: abort `stream` as a cancel does, unless a new statement took its place on the connection (false). The
+//! session and the connection stay; a FETCH that comes for it is answered with `reason`. (Defined in the generated
+//! acl_embed_server.cpp, beside the abort it uses.)
+bool AclQuackAbortStream(QuackConnection &connection, QuackResultStream &stream, const string &reason);
+//! spec 230: abort the connection's stream when batches of it wait for a client that has sent nothing - no message, no
+//! heartbeat - for `acl_quack_unread_silence_max` seconds. Never throws.
+void AclQuackReleaseUnread(DatabaseInstance &db, QuackConnection &connection);
+//! How long the door waits before it looks again: a quarter of the bound, 5 s at most
+idx_t AclQuackUnreadSweepMs(const weak_ptr<DatabaseInstance> &db);
 //! spec 187: the last batch of `stream` found no room in the pool - the FETCH handler keeps its window at one
 //! batch (AclFetchWindowPlan::Squeeze) until a batch finds room again. Never throws.
 bool AclQuackPoolShort(ClientContext &context, const shared_ptr<QuackResultStream> &stream);
@@ -160,6 +174,9 @@ public:
 	AclQuackPoolGrowth &operator=(const AclQuackPoolGrowth &) = delete;
 	//! The batch's memory now (its writer's allocation). Never throws.
 	void Track(idx_t allocated);
+	//! The bytes leave the account for the batch's own decision, nobody woken: no room was made (spec 230). Returns
+	//! them. Never throws.
+	idx_t StepAside();
 
 private:
 	shared_ptr<StreamPool> pool;

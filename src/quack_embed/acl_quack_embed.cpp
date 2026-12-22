@@ -97,6 +97,12 @@ void RegisterAclQuackEmbed(ExtensionLoader &loader) {
 	                          "sends nothing (0 = as long as it runs)",
 	                          LogicalType::UBIGINT, Value::UBIGINT(acl::ACL_QUACK_RUNNING_SILENCE_MAX_DEFAULT), nullptr,
 	                          SetScope::GLOBAL);
+	// spec 230: a client that died mid-read leaves its result in the node's memory - released after this silence
+	config.AddExtensionOption("acl_quack_unread_silence_max",
+	                          "acl embedded door: seconds a silent client's unread result is kept; its connection "
+	                          "stays (0 = as long as the connection)",
+	                          LogicalType::UBIGINT, Value::UBIGINT(acl::ACL_QUACK_UNREAD_SILENCE_MAX_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
 	config.AddExtensionOption("acl_quack_debug_statement_delay_ms",
 	                          "acl embedded door, for tests: milliseconds a statement waits before it runs, its "
 	                          "connection active meanwhile",

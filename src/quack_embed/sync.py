@@ -64,6 +64,42 @@ RENAMES = {
 # patched site is re-audited rather than silently dropped. Keep these few and small.
 PATCHES = {
     "quack_server.cpp": [
+        # spec 230: the door's sweep aborts one stream by name - not the one a new statement put in its place - with the
+        # abort every other path takes
+        (
+            "static void AbortStatement(QuackConnection &connection, const string &reason) {\n"
+            "\tDetachedResultStream detached;\n"
+            "\t{\n"
+            "\t\tannotated_lock_guard<annotated_mutex> guard(connection.statement.lock);\n",
+            "static bool AbortStatement(QuackConnection &connection, const string &reason,\n"
+            "                           optional_ptr<QuackResultStream> only = nullptr) {\n"
+            "\tDetachedResultStream detached;\n"
+            "\t{\n"
+            "\t\tannotated_lock_guard<annotated_mutex> guard(connection.statement.lock);\n"
+            "\t\tif (only && connection.statement.stream.get() != only.get()) {\n"
+            "\t\t\treturn false;\n"
+            "\t\t}\n",
+        ),
+        (
+            "\tAbortDetachedStatement(connection, std::move(detached), reason);\n"
+            "}\n",
+            "\tAbortDetachedStatement(connection, std::move(detached), reason);\n"
+            "\treturn true;\n"
+            "}\n\n"
+            "bool acl::AclQuackAbortStream(QuackConnection &connection, QuackResultStream &stream, const string &reason) {\n"
+            "\treturn AbortStatement(connection, reason, &stream);\n"
+            "}\n",
+        ),
+        # spec 230: an abort wakes the producers that wait for the pool's room too (SetError wakes the buffer's)
+        (
+            "\t\tif (!was_finished && connection.duckdb_connection) {\n"
+            "\t\t\tconnection.duckdb_connection->Interrupt();\n",
+            "\t\tif (connection.duckdb_connection) {\n"
+            "\t\t\tacl::AclQuackPoolClosed(*connection.duckdb_connection->context, detached.stream);\n"
+            "\t\t}\n"
+            "\t\tif (!was_finished && connection.duckdb_connection) {\n"
+            "\t\t\tconnection.duckdb_connection->Interrupt();\n",
+        ),
         (
             '#include "duckdb/main/client_config.hpp"\n',
             '#include "duckdb/main/client_config.hpp"\n'

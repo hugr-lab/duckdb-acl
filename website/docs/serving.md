@@ -530,6 +530,13 @@ statement ends `connection heartbeat lease expired`). While the connection's sta
 end - it may stay silent up to `acl_quack_running_silence_max` (an hour; `0` = as long as it runs), so a statement on a
 node too busy to answer heartbeats in time is not closed under it (spec 217).
 
+A client that is gone in the middle of a read leaves the rest of its result in the node's memory. After
+`acl_quack_unread_silence_max` seconds (300; `0` = off) without any message from it, heartbeats included, the node releases
+that result (`acl.streams.released` counts them). Only the read ends: the session and the connection stay as long as they
+would have (`acl_quack_running_silence_max`). A client that comes back reads `acl: the client was silent for 300 s, so the
+rest of its result was released` and may run its next statement. A client that reads slowly is not affected: its heartbeats
+arrive while it pauses. One that asked for a longer timeout of its own is given that long.
+
 Clients that set `quack_fetch_read_ahead = 8` let a node seat eight times as many. Setting
 `acl_quack_client_depth = 8` to match makes the door count them that way.
 
@@ -610,7 +617,8 @@ pool (specs 080, 187), so `memory_limit` bounds them with everything else.
   `acl.streams.*` gauges:
   - `held_bytes`: what the streams hold;
   - `parked`: batches that waited for room;
-  - `forced`: batches admitted over the room as their stream's next one.
+  - `forced`: batches admitted over the room as their stream's next one;
+  - `released`: results released because their client went silent.
 - **Reconnects.** With `acl_quack_enable_reconnects`, a result whose stream ran out of room is not kept for a
   reconnect.
 

@@ -522,10 +522,8 @@ bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStrea
 		}
 		auto ledger = LedgerOf(context, stream);
 		auto bytes = payload->GetCapacity();
-		if (growth) {
-			// the batch is judged by its own bytes once, not by them and by its build's account too
-			growth->Track(0);
-		}
+		// the batch is judged by its own bytes once, not by them and by its build's account too
+		idx_t built = growth ? growth->StepAside() : 0;
 		auto answer = store->stream_pool->Decide(
 		    *ledger, dense_index, bytes, AclNodeStreamBudget(db), [&db](idx_t n) { return PoolReserve(db, n); },
 		    [&db](idx_t n) { PoolForce(db, n); }, interrupt);
@@ -535,7 +533,11 @@ bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStrea
 			}
 			return false;
 		}
-		if (answer == StreamPool::Admit::AGAIN) {
+		bool takes_nothing = answer == StreamPool::Admit::AGAIN || answer == StreamPool::Admit::CLOSED;
+		if (built > (takes_nothing ? 0 : bytes)) {
+			store->stream_pool->Shrink(0); // the build's account held more than the batch takes: room for a waiter
+		}
+		if (takes_nothing) {
 			return true;
 		}
 		payload = make_uniq<AclPooledPayload>(std::move(*payload), store->stream_pool, std::move(ledger),
@@ -555,6 +557,71 @@ void AclQuackPoolPopped(ClientContext &context, const shared_ptr<QuackResultStre
 		}
 		store->stream_pool->Popped(*LedgerOf(context, stream), dense_index);
 	} catch (std::exception &) {
+	}
+}
+
+void AclQuackPoolClosed(ClientContext &context, const shared_ptr<QuackResultStream> &stream) {
+	try {
+		auto store = PolicyStore::Of(*context.db);
+		if (store && stream) {
+			store->stream_pool->Close(*LedgerOf(context, stream));
+		}
+	} catch (std::exception &) {
+	}
+}
+
+idx_t AclQuackUnreadSweepMs(const weak_ptr<DatabaseInstance> &db) {
+	static constexpr idx_t LONGEST_MS = 5000;
+	try {
+		auto instance = db.lock();
+		auto bound =
+		    instance ? SettingOr(*instance, "acl_quack_unread_silence_max", ACL_QUACK_UNREAD_SILENCE_MAX_DEFAULT) : 0;
+		return bound == 0 || bound >= LONGEST_MS / 250 ? LONGEST_MS : bound * 250;
+	} catch (...) {
+		return LONGEST_MS;
+	}
+}
+
+void AclQuackReleaseUnread(DatabaseInstance &db, QuackConnection &connection) {
+	try {
+		auto bound = SettingOr(db, "acl_quack_unread_silence_max", ACL_QUACK_UNREAD_SILENCE_MAX_DEFAULT);
+		auto store = PolicyStore::Of(db);
+		if (bound == 0 || !store || !connection.duckdb_connection) {
+			return;
+		}
+		// a client that asked for a longer silence of its own heartbeats less often: it is not gone before that
+		auto silence = MaxValue(bound, connection.heartbeat_timeout_seconds);
+		// the stream first, the silence after: a client that starts a new statement in between has put another stream
+		// in this one's place
+		shared_ptr<QuackResultStream> stream;
+		{
+			annotated_lock_guard<annotated_mutex> guard(connection.statement.lock);
+			stream = connection.statement.stream;
+		}
+		if (!stream) {
+			return;
+		}
+		{
+			annotated_lock_guard<annotated_mutex> guard(connection.lease_lock);
+			if (steady_clock::now() - connection.lease_last_renewed_at < std::chrono::seconds(silence)) {
+				return;
+			}
+		}
+		bool unread = store->stream_pool->Unread(*LedgerOf(*connection.duckdb_connection->context, stream));
+		{
+			lock_guard<mutex> guard(stream->serve_lock);
+			if (stream->retain_all) {
+				return; // a result kept for a reconnect has a bound of its own (acl_quack_result_ttl)
+			}
+			unread = unread || !stream->served.empty(); // sent, never acknowledged
+		}
+		// the connection's state stays: a client that comes back finds its session, as before the release (spec 217)
+		if (unread && AclQuackAbortStream(connection, *stream,
+		                                  "acl: the client was silent for " + to_string(silence) +
+		                                      " s, so the rest of its result was released")) {
+			store->stream_pool->Released();
+		}
+	} catch (...) { // the next sweep judges it again
 	}
 }
 
@@ -585,6 +652,18 @@ void AclQuackPoolGrowth::Track(idx_t allocated) {
 		pool->Shrink(delta);
 	}
 	bytes = allocated;
+}
+
+idx_t AclQuackPoolGrowth::StepAside() {
+	auto stepped = bytes;
+	if (stepped > 0) {
+		if (auto instance = db.lock()) {
+			PoolFree(*instance, stepped);
+		}
+		pool->StepAside(stepped);
+		bytes = 0;
+	}
+	return stepped;
 }
 
 unique_ptr<AclQuackPoolGrowth> AclQuackPoolGrowthFor(ClientContext &context) {
