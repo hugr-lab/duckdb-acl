@@ -135,14 +135,14 @@ echo "$got" | grep -q "unknown transaction" || fail "a foreign transaction id wa
 
 # --- a token nobody can verify does not get in -----------------------------------------------------
 got="$(ask "SELECT 1" "not-a-jwt")"
-echo "$got" | grep -q "authentication failed" || fail "an unverifiable token was admitted: $got"
+echo "$got" | grep -q "FlightUnauthenticatedError.*acl: authentication failed" || fail "an unverifiable token was admitted: $got"
 
 # --- and neither does a call carrying no credentials at all -------------------------------------------
 # An earlier cut remembered the session against the Flight peer, so a call without a token was answered
 # from whatever had authenticated from that address and port before. Ports are reused; this is the
 # assertion that keeps that from coming back.
 got="$(ask "SELECT 1" "-")"
-echo "$got" | grep -q "authentication failed" || fail "a call with no token was admitted: $got"
+echo "$got" | grep -q "FlightUnauthenticatedError.*acl: authentication failed" || fail "a call with no token was admitted: $got"
 
 # --- the catalog RPCs answer the principal's catalog, not the instance's (spec 046) --------------
 # Everything below is a listing composed as SQL and run through the same prefix, so what is really
@@ -414,16 +414,17 @@ done
 # --- a failure under the door's own authentication is a named refusal, and leaves no session behind
 # The second issuer's keys cannot be read and a failed read is fatal (acl_jwks_max_stale = 0), so the
 # verification fails from under the door's authentication - the review's case. gRPC would report an
-# escaped exception as "Unexpected error in RPC handling", which says nothing. Since spec 069 the
-# client is told no more than "authentication failed" (a token is refused the same way whatever the
-# cause - spec 040), and the REASON goes where the operator reads it: a `session` event `refused`
+# escaped exception as "Unexpected error in RPC handling", which says nothing. The client is told the
+# node cannot decide now (UNAVAILABLE, spec 227: its token is not what failed), never of what, and the REASON goes where the operator reads it: a `session` event `refused`
 # with reason_code `source_error` (the keys' source failed, not the principal) and the policy's text -
 # a refusal is recorded at every audit level but `off`.
 FILE_TOKEN='eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9ub2ZpbGUiLCJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwic3ViIjoidSIsInJvbGVzIjpbImFuYWx5c3QiXX0.ZkEmtRT1TgFENMZbLY-eOR8PLbnzeOmzSDBwQg11JwYp2Ulqllk_eNxQa6TPRGBC68Tr4V83dFlRy6UpnZKeS-f11c1Mj_MorrJbBUsVcTYj1J7aMN755RHC1wY-fnpv3l8C4VlqmOI3TPlrEbk3cOOxRSK_k03tjJ-m_qno6apOqaKA8Hy8ozRO3nt1ZJhM5An8_GUS01e98PmRxK__3BivNzq_swkFSGbt9Rd3C-oZ8fKKO_uDY5c48Dk3xSkZUCox85Mnz4Ikz9iZEmiz53tbLsRtBQp-niKemQpTgCDVTOTMY-Mha0bQJVv-igdc34fkJSC65sjS4Wrnc-ky_Q'
 for probe in "SELECT 1" "@tables" "@imported:orders"; do
 	got="$(ask "$probe" "$FILE_TOKEN")"
 	case "$got" in *"Unexpected error in RPC handling"*) fail "$probe: the exception reached gRPC unnamed: $got";; esac
-	echo "$got" | grep -q "authentication failed" || fail "$probe: the refusal was not the named one: $got"
+	echo "$got" | grep -q "FlightUnavailableError.*acl: the node cannot decide now - try again" ||
+		fail "$probe: the refusal was not the named one: $got"
+	echo "$got" | grep -qi "nofile\|issuer\|keys" && fail "$probe: the refusal named what could not be read: $got"
 	echo "$got" | grep -q "could not read" && fail "$probe: the refusal told the client why (the operator's, not the client's): $got"
 done
 echo "SELECT acl_audit_flush();" >&3
@@ -628,6 +629,9 @@ jar["acl_session_state"] = base64.urlsafe_b64encode(json.dumps(s, separators=(",
 open(path, "w").write("; ".join(f"{k}={v}" for k, v in jar.items()))
 PY
 }
+# spec 227: a stale bearer is on record whether it came with a new cookie or on a seated session (both above)
+stale="$(server_says stalebearer "SELECT count(*) FROM acl_audit_events() WHERE kind = 'session' AND detail = 'refused' AND reason_code = 'principal' AND reason LIKE '%expired%'")"
+[ "${stale:-0}" -ge 2 ] || fail "a seated session's refused bearer left no event: $stale"
 # the moves' events are recorded at level all (a refusal at any level)
 echo "SET GLOBAL acl_audit_level = 'all';" >&3
 
@@ -969,7 +973,8 @@ expect pool_temp "\[1\]"
 expect pool_temp_own "\[7\]"
 expect a_pool_temp "refused"
 expect a_pool_temp_qualified "refused"
-expect a_create_temp "refused"
+expect a_create_temp "refused: .*acl: act_as - a statement run for a user makes no temporary table"
+expect a_temp_ingest "refused: .*acl: act_as - a statement run for a user makes no temporary table"
 expect a_use "refused"
 expect a_set "refused"
 expect a_trace "refused: .*act_as"
@@ -993,6 +998,7 @@ expect cut_reads "\['acme'\]"
 expect none "refused: .*act_as"
 expect admin_kept "refused: .*act_as"
 expect expired "refused: .*act_as"
+expect forged "refused: .*act_as"
 expect with_view_as "refused: .*act_as"
 expect with_native "refused: .*act_as"
 expect two_users "refused: .*act_as"
@@ -1007,6 +1013,19 @@ acted="$(server_says actaud "SELECT count(*) FROM acl_audit_events() WHERE kind 
 [ "${acted:-0}" -ge 1 ] || fail "act_as: no statement event names the pool: $acted"
 refusals="$(server_says actref "SELECT count(*) FROM acl_audit_events() WHERE reason_code = 'act_as'")"
 [ "${refusals:-0}" -ge 3 ] || fail "act_as: the refusals are not act_as events: $refusals"
+# spec 227: every refusal names the pool that asked - a user it may not act for, one whose role administers, and a
+# token that did not verify (expired, forged), whose event has no user
+refused_event() { # <tag> <condition>: act_as refusals of a session that name the pool's session and match
+	server_says "$1" "SELECT count(*) FROM acl_audit_events() WHERE kind = 'session' AND detail = 'refused' AND reason_code = 'act_as' AND actor_subject = 'svc-mcp' AND $2"
+}
+[ "$(refused_event actwhonone "subject = 'u-none'")" = 1 ] || fail "act_as: the refusal of a role outside ACT FOR names no pool"
+[ "$(refused_event actwhoadmin "subject = 'u-admin'")" = 1 ] || fail "act_as: the refusal of an administering role names no pool"
+[ "$(refused_event actwhoexp "coalesce(subject, '') = '' AND reason LIKE '%expired%'")" = 1 ] ||
+	fail "act_as: an expired token's refusal does not name the pool alone"
+[ "$(refused_event actwhoforged "coalesce(subject, '') = '' AND reason LIKE '%signature%'")" = 1 ] ||
+	fail "act_as: a forged token's refusal does not name the pool alone"
+nameless="$(server_says actnameless "SELECT count(*) FROM acl_audit_events() WHERE detail = 'refused' AND reason_code = 'act_as' AND coalesce(actor_subject, '') = '' AND coalesce(subject, '') != 'svc-mcp'")"
+[ "$nameless" = 0 ] || fail "act_as: a refusal names nobody who asked: $nameless"
 # the records' lives: a cap of one record per pool (the pool's own oldest idle ends), a record that ends at its token's
 # exp (the next token opens the next one), and a pool session whose end ends its records
 cat >&3 <<'SQL'
@@ -1038,6 +1057,75 @@ killed="$(server_says actkill "SELECT count(*) FROM (SELECT acl_session_kill(id)
 records="$(server_says actgone "SELECT count(*) FROM (SELECT unnest(regexp_extract_all(acl_sessions(), '\"actor_session\":\"[^\"]+\"')))")"
 [ "${records:-1}" -eq 0 ] || fail "act_as: a pool's records outlived its session: $records"
 echo "ok: a pool acted for its users one statement at a time - their slices, writes, prepared statements and tickets; the pool's variables, temps, USE, settings and transaction never reached them; roles cut to ACT FOR; every other way refused"
+
+# --- spec 227: a principal is known with its issuer -------------------------------------------------------------
+# A second issuer (test/idp/two) with the first one's mapping, and a token with the first one's subject, roles and claims:
+# another person. What leaves the first session alive is asked first; the swap, which ends it, last.
+cat >&3 <<'SQL'
+SET GLOBAL acl_allow_anonymous_admin=true;
+SELECT acl_define_issuer('test/idp/two', '{"url": "test/idp/two", "client": {"audiences": ["api://acl-test"], "roles_from": ["roles"], "attributes": {"tid": "tenant"}}}');
+SET GLOBAL acl_allow_anonymous_admin=false;
+SELECT 'twoready' AS s;
+SQL
+for _ in $(seq 1 40); do grep -q "twoready" "$TMP/server.log" && break; sleep 0.25; done
+TWIN="$(mint '{"iss": "test/idp/two", "aud": "api://acl-test", "exp": 4102444800, "sub": "u-acme", "roles": ["analyst"], "tid": "acme"}')"
+got="$(ask "SELECT count(*) AS n FROM customers" "$TWIN")"
+echo "$got" | grep -q "'n': \[3\]" || fail "issuers: the second issuer's token does not work by itself: $got"
+IJ2="$TMP/issuerjar"
+ACL_COOKIE_JAR="$IJ2" ask "SELECT 1" >/dev/null
+got="$(ACL_COOKIE_JAR="$IJ2" ask "@update:CREATE TEMP TABLE firsts AS SELECT 5 AS x")"
+echo "$got" | grep -q "'count':" || fail "issuers: the first one's temp table was not created: $got"
+out_of() { sed -n "s/.*'$1': '\([0-9a-f]*\)'.*/\1/p"; }
+held="$(ACL_COOKIE_JAR="$IJ2" ask "@prepare_out:SELECT x FROM firsts" | out_of prepared)"
+[ -n "$held" ] || fail "issuers: no prepared statement to hold"
+ticket="$(ask "@ticket_out:SELECT 6 AS six" | out_of ticket)"
+[ -n "$ticket" ] || fail "issuers: no ticket to hold"
+got="$(ask "@prepared_run:$held" "$TWIN")"
+echo "$got" | grep -q "'x':" && fail "issuers: the other issuer's user ran the first one's prepared statement: $got"
+echo "$got" | grep -qi "unknown" || fail "issuers: a foreign prepared statement is not refused as an unknown one: $got"
+got="$(ask "@redeem:$ticket" "$TWIN")"
+echo "$got" | grep -q "unknown or already fetched ticket" || fail "issuers: a foreign ticket is not refused as an unknown one: $got"
+got="$(ask "@redeem:$ticket")"
+echo "$got" | grep -q "'six': \[6\]" || fail "issuers: the ticket is gone for its own principal: $got"
+cp "$IJ2" "$TMP/twinclose"
+ACL_COOKIE_JAR="$TMP/twinclose" ask "@close_session" "$TWIN" >/dev/null
+got="$(ACL_COOKIE_JAR="$IJ2" ask "SELECT x FROM firsts")"
+echo "$got" | grep -q "'x': \[5\]" || fail "issuers: the other issuer's CloseSession ended the first one's session: $got"
+# the swap: a session of its own, never the first one's
+cp "$IJ2" "$TMP/twinjar"
+got="$(ACL_COOKIE_JAR="$TMP/twinjar" ask "SELECT x FROM firsts" "$TWIN")"
+echo "$got" | grep -q "no access to object" || fail "issuers: the cookie gave the other issuer's user the first one's session: $got"
+# a moved session's state: the first one's USE does not carry over to the other
+TMJ="$TMP/twinmovejar"
+ACL_COOKIE_JAR="$TMJ" ask "SELECT 1" >/dev/null
+ACL_COOKIE_JAR="$TMJ" ask 'USE c.stage' >/dev/null
+cp "$TMJ" "$TMP/twinmoved"
+kill_sessions ownmove
+got="$(ACL_COOKIE_JAR="$TMJ" ask 'SELECT x FROM moved_t')"
+echo "$got" | grep -q "'x': \[42" || fail "issuers: the first one's own move lost its USE: $got"
+kill_sessions twinmove
+got="$(ACL_COOKIE_JAR="$TMP/twinmoved" ask 'SELECT x FROM moved_t' "$TWIN")"
+echo "$got" | grep -q "no access to object" || fail "issuers: the first one's USE moved to the other issuer's user: $got"
+echo "ok: two issuers' users with one subject, roles and claims are two - session, prepared statement, ticket, close and moved state"
+
+# --- spec 227: a full node says so, to a caller whose token verified ------------------------------------------------
+kill_sessions capclear
+CAPJ="$TMP/capjar"
+ACL_COOKIE_JAR="$CAPJ" ask "SELECT 1" >/dev/null
+ACL_COOKIE_JAR="$CAPJ" ask "SELECT 1" >/dev/null
+echo "SET GLOBAL acl_max_sessions = 1; SELECT 'capset' AS s;" >&3
+for _ in $(seq 1 40); do grep -q "capset" "$TMP/server.log" && break; sleep 0.25; done
+got="$(ask "SELECT 1")"
+echo "$got" | grep -q "FlightUnavailableError.*acl: node at capacity" || fail "a full node did not say so: $got"
+for bad in "not-a-jwt" "-" "$EXPIRED"; do
+	got="$(ask "SELECT 1" "$bad")"
+	echo "$got" | grep -q "FlightUnauthenticatedError.*acl: authentication failed" || fail "a full node told a caller without a valid token more: $got"
+done
+got="$(ACL_COOKIE_JAR="$CAPJ" ask "SELECT 1 AS seated")"
+echo "$got" | grep -q "'seated': \[1\]" || fail "a full node refused the session it seats: $got"
+echo "RESET GLOBAL acl_max_sessions; SELECT 'capreset' AS s;" >&3
+for _ in $(seq 1 40); do grep -q "capreset" "$TMP/server.log" && break; sleep 0.25; done
+echo "ok: a node at its cap answers UNAVAILABLE to a principal and UNAUTHENTICATED to a token that does not verify"
 
 # --- and the door closes ------------------------------------------------------------------------------
 echo "SELECT acl_flight_stop('$URI');" >&3

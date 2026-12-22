@@ -476,7 +476,7 @@ struct FlightDoorState {
 		//! redemption - the shared_ptr is what bridges GetFlightInfo to DoGet.
 		shared_ptr<SessionConn> conn;
 		unique_ptr<PreparedStatement> stmt;
-		string owner; // the creating principal's fingerprint (roles + claims)
+		string owner; // the creating principal's identity (PrincipalIdentity)
 		int64_t last_used = 0;
 		bool single_use = false;
 		vector<vector<Value>> parameter_rows;
@@ -553,7 +553,7 @@ struct FlightDoorState {
 		return id;
 	}
 
-	//! The owner is the principal's fingerprint and, after `\x1c`, the session's view-as mode (spec 120.3). The
+	//! The owner is the principal's identity and, after `\x1c`, the session's view-as mode (spec 120.3). The
 	//! principal must be the same; the mode too, for a statement still to run - one prepared with the session's own
 	//! rights never runs inside the metadata-only view, nor one prepared in the view outside it - while a result
 	//! already kept (spec 111: the SET of the mode itself ran at GetFlightInfo) is answered whatever the mode now is
@@ -961,26 +961,24 @@ private:
 	std::shared_ptr<PullWatch::Pull> pull; // spec 226
 };
 
-//! Who a principal *is*, for owning door state across calls: the sorted roles and claims. Two tokens
-//! of the same principal (a reconnect, a refresh) fingerprint alike; two principals never do.
-string PrincipalFingerprint(const Principal &principal) {
-	auto roles = principal.roles;
-	std::sort(roles.begin(), roles.end());
-	vector<string> claims;
-	for (auto &entry : principal.claims) {
-		claims.push_back(entry.first + "\x1e" + entry.second);
+//! spec 227: a call without a session answers its cause: UNAUTHENTICATED - bring another token, and not why (spec 040);
+//! UNAVAILABLE - the node is full, or cannot read its policy or an issuer's keys: another node, or later. `code` is the
+//! audit's, which has the reason
+arrow::Status SessionRefused(const string &code) {
+	if (code == "at_capacity") {
+		return flight::MakeFlightError(flight::FlightStatusCode::Unavailable,
+		                               "acl: node at capacity - it seats no new session now; try another node");
 	}
-	std::sort(claims.begin(), claims.end());
-	string out;
-	out += principal.subject + "\x1d"; // identity within the issuer (spec 050 F5), before roles/claims
-	for (auto &role : roles) {
-		out += role + "\x1f";
+	if (code == "source_error" || code == "unavailable") {
+		return flight::MakeFlightError(flight::FlightStatusCode::Unavailable,
+		                               "acl: the node cannot decide now - try again");
 	}
-	out += "\x1f";
-	for (auto &claim : claims) {
-		out += claim + "\x1f";
-	}
-	return out;
+	return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated, "acl: authentication failed");
+}
+
+//! The session a call was seated in ended while the call was on its way
+arrow::Status SessionGone() {
+	return arrow::Status::Invalid("acl: this session is no longer usable - reconnect");
 }
 
 //! The token a call carries, or "" - read from the headers on every call rather than only at a
@@ -1495,11 +1493,12 @@ public:
 				return arrow::Status::OK();
 			}
 			if (native.outcome != "unknown") {
-				// the sign-in's refusal is audited as a session's; the client hears one sentence for every cause
-				return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated,
-				                               native.outcome == "throttled" || native.outcome == "at_capacity"
-				                                   ? native.refusal
-				                                   : "acl: authentication failed");
+				// the sign-in's refusal is audited as a session's; the client hears one sentence for every cause of its
+				// own, and that the node could not judge when it could not
+				if (native.outcome == "throttled" || native.outcome == "at_capacity") {
+					return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated, native.refusal);
+				}
+				return SessionRefused(native.outcome);
 			}
 			string refusal;
 			if (candidates.empty() && (!account.issuer.empty() || !account.client.empty())) {
@@ -1536,17 +1535,17 @@ public:
 						refusal = "acl: the IdP at " + candidate.url + " refused the password grant: " + tokens.error;
 					} else {
 						Principal principal;
-						bool verified = false;
-						try {
-							verified = state->store->VerifyPrincipal(true, tokens.access_token, principal);
-						} catch (std::exception &) {
-							verified = false;
-						}
-						if (verified) {
+						string why;
+						auto code = state->store->JudgeToken(tokens.access_token, principal, why);
+						if (code.empty()) {
 							*middleware = std::make_shared<PasswordHandshakeMiddleware>(tokens.access_token);
 							state->store->AuditDoor("flight", "handshake", true, string(), string(), string(),
 							                        &principal);
 							return arrow::Status::OK();
+						}
+						if (code == "source_error" || code == "unavailable") {
+							state->store->AuditDoor("flight", "handshake", false, code, why);
+							return SessionRefused(code);
 						}
 						refusal = "acl: the token the IdP at " + candidate.url +
 						          " answered does not verify against this door's issuers";
@@ -1557,7 +1556,7 @@ public:
 			return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated, refusal);
 		} catch (std::exception &ex) {
 			state->store->AuditDoor("flight", "handshake", false, "source_error", ErrorData(ex).RawMessage());
-			return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated, "acl: authentication failed");
+			return SessionRefused("source_error");
 		}
 	}
 
@@ -2234,6 +2233,11 @@ public:
 				return arrow::Status::Invalid(
 				    "acl: bulk ingest runs in its own transaction - do not run it inside one");
 			}
+			if (command.temporary && !state->ActingPoolOf(handle).empty()) {
+				// spec 227: said here - an append composed below would answer "no access" to a table nobody named
+				state->store->AuditSessionRefused("flight", handle, "act_as", "act_as: a temporary ingest target");
+				return arrow::Status::Invalid(ACT_AS_NO_TEMP);
+			}
 			using NotExist = flightsql::TableDefinitionOptionsTableNotExistOption;
 			using Exists = flightsql::TableDefinitionOptionsTableExistsOption;
 			auto not_exist = command.table_definition_options.if_not_exist;
@@ -2405,7 +2409,7 @@ public:
 			ARROW_RETURN_NOT_OK(LineageOfCall(context, *conn->con->context, prefixed.call.lineage_parent,
 			                                  prefixed.call.lineage_root, prefixed.call.lineage_job, acting));
 			if (!state->store->SessionUse(handle)) {
-				return arrow::Status::Invalid("acl: this session is no longer usable - reconnect");
+				return SessionGone();
 			}
 			auto execution = state->LockForStatement(*conn);
 			ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*conn, string())); // a load is no ROLLBACK
@@ -2831,7 +2835,7 @@ public:
 		Principal principal;
 		string reason;
 		if (!state->store->SessionPrincipal(session_handle, principal, reason)) {
-			return arrow::Status::UnknownError("acl: authentication failed");
+			return SessionGone();
 		}
 		// spec 120.3: the session's view-as mode rides on the owner - see FlightDoorState::Owns
 		PolicyStore::SessionRef ref;
@@ -2846,14 +2850,15 @@ public:
 		}
 		if (!principal.actor.Empty()) {
 			// spec 223: the user (with its issuer) on this pool, acting - not the user's own session, not another pool,
-			// not the pool without the header; the same across the records of one user
-			return PrincipalFingerprint(principal) + "\x1c" + mode +
+			// not the pool without the header; the same across the records of one user. Before the mode, which Owns
+			// takes for the last part
+			return PrincipalIdentity(principal) +
 			       "\x1c"
 			       "act_as"
 			       "\x1c" +
-			       principal.issuer + "\x1c" + principal.actor.session;
+			       principal.actor.session + "\x1c" + mode;
 		}
-		return PrincipalFingerprint(principal) + "\x1c" + mode;
+		return PrincipalIdentity(principal) + "\x1c" + mode;
 	}
 
 	//! spec 223: a call on a pool's record of a user - its statements are decided as the user's (`acting`), keyed by
@@ -3139,7 +3144,7 @@ public:
 		                                  result.call.lineage_root, result.call.lineage_job, acting));
 		ARROW_RETURN_NOT_OK(StatementModeOfCall(context, result.call.native));
 		if (!state->store->SessionUse(handle)) {
-			return arrow::Status::Invalid("acl: this session is no longer usable - reconnect");
+			return SessionGone();
 		}
 		return result;
 	}
@@ -3756,7 +3761,7 @@ private:
 	//! spec 135: whose a session's state is - a tag of the principal's fingerprint (sha-256, 16 hex digits),
 	//! never the fingerprint: a state carries over only to a session of the same principal
 	static string PrincipalTag(const Principal &principal) {
-		auto fingerprint = PrincipalFingerprint(principal);
+		auto fingerprint = PrincipalIdentity(principal);
 		unsigned char hash[32];
 		if (mbedtls_sha256(reinterpret_cast<const unsigned char *>(fingerprint.data()), fingerprint.size(), hash, 0) !=
 		    0) {
@@ -3981,12 +3986,9 @@ private:
 	//! audience, nbf and roles are still enforced, so the token remains the cryptographic proof of
 	//! identity F9 asks for - only its staleness is forgiven, and only against a live session of the
 	//! same fingerprint. Establishment (SessionOpen) never ignores exp, under either binding.
-	bool VerifyQuietly(const string &token, Principal &out, bool ignore_exp = false) {
-		try {
-			return state->store->VerifyPrincipal(true, token, out, ignore_exp);
-		} catch (std::exception &) {
-			return false;
-		}
+	//! "" = verified; else the refusal's code (spec 227): the token was refused, or could not be judged.
+	string VerifyQuietly(const string &token, Principal &out, string &reason, bool ignore_exp = false) {
+		return state->store->JudgeToken(token, out, reason, ignore_exp);
 	}
 
 	//! The role a call declares (x-acl-view-as, percent-encoded): the last non-empty value; empty = none. The one
@@ -4014,7 +4016,7 @@ private:
 		string reason;
 		PolicyStore::SessionRef ref;
 		if (!state->store->SessionPrincipal(handle, viewer, reason) || !state->store->SessionRefOf(handle, ref)) {
-			return arrow::Status::UnknownError("acl: authentication failed");
+			return SessionGone();
 		}
 		auto why = state->store->ViewAsRefusal(state->store->AdminRightsOf(viewer), role);
 		if (!why.empty()) {
@@ -4041,7 +4043,7 @@ private:
 		Principal principal;
 		string reason;
 		if (!state->store->SessionPrincipal(handle, principal, reason)) {
-			return arrow::Status::UnknownError("acl: authentication failed");
+			return SessionGone();
 		}
 		if (!state->store->AdminRightsOf(principal).passthrough) {
 			state->store->AuditSessionRefused("flight", handle, "native", "x-acl-statement-mode refused");
@@ -4070,7 +4072,7 @@ private:
 	                                 bool redeems = false) {
 		auto token = TokenFromHeaders(context);
 		if (token.empty()) {
-			return arrow::Status::UnknownError("acl: authentication failed");
+			return SessionRefused("principal");
 		}
 		auto cookie = CookieOf(context);
 		transient = !ClientSentCookie(context);
@@ -4081,13 +4083,16 @@ private:
 				Principal caller;
 				// under 'connect' the existing session's bearer may be stale; everything else about
 				// it must still verify, and the fingerprint match below still gates (spec 059)
-				if (!VerifyQuietly(token, caller, !state->store->SessionExpEveryUse())) {
-					return arrow::Status::UnknownError("acl: authentication failed");
+				string why;
+				auto refused = VerifyQuietly(token, caller, why, !state->store->SessionExpEveryUse());
+				if (!refused.empty()) {
+					state->store->AuditSessionRefused("flight", refused.c_str(), why);
+					return SessionRefused(refused);
 				}
 				Principal current;
 				string reason;
 				if (state->store->SessionPrincipal(handle, current, reason)) {
-					if (PrincipalFingerprint(caller) == PrincipalFingerprint(current)) {
+					if (PrincipalIdentity(caller) == PrincipalIdentity(current)) {
 						return handle; // the connection's own live session, same principal
 					}
 					// Re-authenticating as somebody else is a SWAP: open the new session FIRST, then
@@ -4122,8 +4127,11 @@ private:
 			moving.read = DecodeSessionState(StateCookieFromHeaders(CookieHeadersOf(context)), moving.carried);
 			if (moving.read == SessionStateRead::OK) {
 				Principal caller;
-				if (!VerifyQuietly(token, caller)) {
-					return arrow::Status::UnknownError("acl: authentication failed");
+				string why;
+				auto refused = VerifyQuietly(token, caller, why);
+				if (!refused.empty()) {
+					state->store->AuditSessionRefused("flight", refused.c_str(), why);
+					return SessionRefused(refused);
 				}
 				auto &pins = moving.carried.pinned;
 				if (moving.carried.principal != PrincipalTag(caller)) {
@@ -4154,9 +4162,10 @@ private:
 		// statement was minted here before the drain, and a connection-long session would keep working too
 		auto despite_drain = transient && redeems;
 		string placement;
+		string refusal;
 		vector<string> placement_groups;
 		auto handle = state->store->SessionOpen(token, "flight", replacing, &placement, &placement_groups,
-		                                        despite_drain, transient);
+		                                        despite_drain, transient, &refusal);
 		if (handle.empty()) {
 			if (placement.empty() && state->store->Draining() && !despite_drain) {
 				// what a draining node refuses answers as the drain: a connection-long session, a cookie-less call of a
@@ -4175,8 +4184,7 @@ private:
 				}
 				return flight::MakeFlightError(flight::FlightStatusCode::Unavailable, placement);
 			}
-			// what refuses a token in the prefix refuses it here, and says no more (spec 040)
-			return arrow::Status::UnknownError("acl: authentication failed");
+			return SessionRefused(refusal);
 		}
 		// until the session is bound, a throw (ConnFor, the scripts, the bind) or a refusal leaves no session behind -
 		// nobody else holds the handle, and the idle sweep would be its only end
@@ -4302,8 +4310,8 @@ private:
 					Principal current, caller;
 					string reason;
 					if (state->store->SessionPrincipal(handle, current, reason) &&
-					    VerifyQuietly(token, caller, !state->store->SessionExpEveryUse()) &&
-					    PrincipalFingerprint(caller) == PrincipalFingerprint(current)) {
+					    VerifyQuietly(token, caller, reason, !state->store->SessionExpEveryUse()).empty() &&
+					    PrincipalIdentity(caller) == PrincipalIdentity(current)) {
 						state->store->SessionClose(handle); // also drops the cookie binding
 						state->DropConn(handle);
 					}

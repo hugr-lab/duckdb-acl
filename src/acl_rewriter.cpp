@@ -878,6 +878,11 @@ private:
 	//! catalog, because nothing outlives the connection or is visible beyond it.
 	void RewriteCreateTempTable(CreateStatement &stmt) {
 		auto &info = *stmt.info;
+		if (!principal.actor.Empty()) {
+			// spec 227: no grant changes it - the session is the pool's
+			NoteDenyReason(Reason::CAPABILITY);
+			throw BinderException(ACT_AS_NO_TEMP);
+		}
 		if (!TempAllowed()) {
 			Deny(Reason::CAPABILITY, "temporary objects need the temp capability on the MAIN catalog grant");
 		}

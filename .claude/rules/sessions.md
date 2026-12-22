@@ -127,12 +127,13 @@ node too (`UnderSession(…, redeems)`).
 
 **Spec 135 — a session moves between nodes**: the Flight door sets `acl_session_state` (base64url JSON, codec
 `acl_session_state.{hpp,cpp}`, ≤ 1 KiB written - past it the principal + pins + `context` - ≤ 4 KiB read, keys once, no
-NUL): a principal tag (`p`, sha-256 of `PrincipalFingerprint`, required), the session's USE (spec 114), the client's own
+NUL): a principal tag (`p`, sha-256 of `PrincipalIdentity`, required), the session's USE (spec 114), the client's own
 spec 068 SETs (LOCAL and not what a fresh session of the node reads - `PORTABLE_SETTINGS` is THE list,
 `ClientSettingAllowed` reads it) and `pinned` (`!IsAutoCommit()`, a temp table, view-as) - from `UnderSession`'s end
 (and after a throw) by `ServerCallContext::AddHeader` (a middleware's headers go out BEFORE the handler runs); nothing
 is sent when the session vanished mid-call, ran nothing here, or `exec` is busy (`try_lock`). A cookie this node does
-not know (`SessionFor`, not a swap): a token that does not verify = `authentication failed`; another principal's tag =
+not know (`SessionFor`, not a swap): a token that does not verify = `authentication failed`, one that cannot be judged = `the node
+cannot decide now` (spec 227); another principal's tag =
 nothing carried, its pins refuse once (a transaction aborted); an undeclared view-as pin = never seated (no node
 record - the pin in the jar refuses); otherwise the new session's `exec` is taken BEFORE `SessionBind` and held through
 `TakeOverState` (after `DeclaredViewAs`; an unfinished takeover ends the session - `AbandonTakeover`), which restores
@@ -249,7 +250,7 @@ from the call's headers only (`TraceOfCall` / `LineageOfCall` `headers_only`); r
 `SET SESSION TRACE` / `VIEW AS`, a pool's open transaction, temps (`TempAllowed` false under an actor - the rewriter's
 temp fallback answers yes), `getvariable` / `current_setting` anywhere in the rewritten statement
 (`RefuseConnectionReads` on duckdb's tokens; acl's own `current_setting('acl_metadata_max_rows')` passes); reason
-`ACT_AS` (`act_as`). The decided-text gate keys by `acting_key`; `OwnerOf` adds issuer + the pool's ops id +
+`ACT_AS` (`act_as`). The decided-text gate keys by `acting_key`; `OwnerOf` adds the pool's ops id +
 `act_as`; the session RPCs refuse the header (`RefuseActingSessionRpc`); a per-call session, view-as / native with it,
 two users - refused; quack refuses a request carrying it (`AclQuackActAsRefused`). A user call under a record carries
 only the budget (`CarrySessionState(…, acting)`) and the caller's `statement` (`BindUserCall(…, statement)`,
@@ -258,3 +259,18 @@ only the budget (`CarrySessionState(…, acting)`) and the caller's `statement` 
 `acl.sessions.acting`. Tests `acl_act_for.test`, e2e `test/e2e/flight/run.sh` (`act_as_client.py`: two users on one
 pool connection, the pool's temps / variables / transaction unreachable, prepared and tickets per user, the cut, every
 refusal, the records' cap, a token's expiry, the pool's end).
+
+**Spec 227 — who a caller is, and what a refusal says**: `PrincipalIdentity(principal)` (`acl_policy.hpp`) is the ONE
+answer to "is this the same caller": issuer, subject, sorted roles and claims, each after its length - a session behind
+a cookie (find, `CloseSession`), a reservation's owner (`OwnerOf`: then `act_as` + the pool's ops id, the view-as mode
+LAST - `Owns` splits it off), a moved state's tag, a pool's record. A call the Flight door seats no session for answers
+by its cause (`SessionRefused(code)`): `principal` / `policy_error` = UNAUTHENTICATED `authentication failed`;
+`at_capacity` = UNAVAILABLE `node at capacity` (a front reroutes on it); `source_error` / `unavailable` = UNAVAILABLE
+`the node cannot decide now` (the password handshake too); drain and wrong group first, as before; a session gone
+mid-call = `SessionGone()`. The code: `SessionOpen(…, refusal)`, or `PolicyStore::JudgeToken` for a token on a known
+cookie; `TokenRefusalCode` reads the note, else takes any text but `token rejected` for the node's own failure (the
+load report's rule too). The token is verified before the cap is looked at. quack keeps one flat refusal.
+`SessionActing` puts the actor on the user before its first refusal, so every `act_as` refusal names the pool (a token
+that does not verify: the pool alone). A temp table under an actor - `CREATE TEMP`, a temporary ingest - is
+`ACT_AS_NO_TEMP`; acl-clients types that text as the session's, not the user's. Tests
+`test/cpp/test_acl_principal_identity.cpp`, `test/e2e/flight/run.sh` (two issuers, the cap, the codes), `auth.sh`.

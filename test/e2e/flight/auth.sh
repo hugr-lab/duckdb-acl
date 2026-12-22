@@ -238,7 +238,7 @@ echo "$got" | grep -q "'n': \[3\]" || fail "the plain bearer path regressed: $go
 # spec 040 addendum: the handshake and the bearer path both read the source before anyone is
 # authenticated, and a source fails with a message that can name a DSN or a catalog. Break it under
 # the live door - the version check at zero, the meta table renamed away - and read what crosses the
-# wire. The reason belongs to the operator's audit; the client gets the flat refusal.
+# wire. The reason belongs to the operator's audit; the client hears that the node cannot decide now (spec 227).
 cat >&3 <<SQL
 SET GLOBAL acl_version_check_interval=0;
 SET GLOBAL acl_allow_anonymous_admin=true;
@@ -250,7 +250,7 @@ SQL
 broken=""
 for _ in $(seq 1 40); do
 	got="$(ask "$URI" bearer "$TOKEN" "SELECT 1" --tls-roots "$TMP/cert.pem")"
-	case "$got" in *"authentication failed"*) broken=1; break;; esac
+	case "$got" in *FlightUnavailableError*"acl: the node cannot decide now - try again"*) broken=1; break;; esac
 	sleep 0.5
 done
 [ -n "$broken" ] || fail "the bearer path did not refuse once the source was broken: $got"
@@ -259,7 +259,7 @@ case "$got" in
 esac
 
 got="$(ask "$URI" password alice wonder "SELECT 1" --tls-roots "$TMP/cert.pem")"
-case "$got" in *"authentication failed"*) ;; *) fail "the handshake did not refuse on a broken source: $got";; esac
+case "$got" in *FlightUnavailableError*"acl: the node cannot decide now - try again"*) ;; *) fail "the handshake did not refuse on a broken source: $got";; esac
 case "$got" in
 *meta_gone* | *"Catalog Error"* | *"acl catalog"*) fail "the handshake leaked the source's own error: $got";;
 esac
