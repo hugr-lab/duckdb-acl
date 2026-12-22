@@ -40,6 +40,8 @@ service account token, over TLS verified by the cluster's CA alone.
   - `Authorization: Bearer <token>` - the node's service account token, read from
     `acl_kubernetes_token_file` (GLOBAL, default `/var/run/secrets/kubernetes.io/serviceaccount/token`) at each
     read: the kubelet renews it, nothing keeps it;
+  - `Accept: application/json, application/jwk-set+json` - the API server writes the discovery document as the first
+    and its keys as the second, and answers 406 to a request that does not accept the one it writes;
   - the cluster's CA **alone** as the trust bundle (`acl_kubernetes_ca_file`, default `…/serviceaccount/ca.crt`), set
     for that request only (the core's scoped bundle).
   The settings are the node's own, like `acl_jwks_locations`: a policy shared by a fleet cannot point a node's token

@@ -225,6 +225,12 @@ struct FakeServer {
 				                "application/json");
 				return;
 			}
+			// the API server's keys are application/jwk-set+json alone: 406 to who accepts only application/json
+			auto accept = req.get_header_value("Accept");
+			if (accept.find("application/jwk-set+json") == string::npos && accept.find("*/*") == string::npos) {
+				res.status = 406;
+				return;
+			}
 			res.set_content(jwks, "application/jwk-set+json");
 		});
 		port = server->bind_to_any_port("127.0.0.1");
