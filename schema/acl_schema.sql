@@ -69,8 +69,9 @@ CREATE TABLE IF NOT EXISTS acl."function_grants"("role" VARCHAR, "category" VARC
 -- spec 095: an issuer is the trust anchor (its URL, or an oidc_issuer secret of the secrets service
 -- carrying it); its keys come from OIDC discovery or that secret - never from here. A client is what of
 -- its tokens counts and what they become; the list-valued columns are JSON arrays. No credential and
--- no key material is ever stored in this schema.
-CREATE TABLE IF NOT EXISTS acl."issuers"("name" VARCHAR PRIMARY KEY, "url" VARCHAR, "secret_service" VARCHAR, "secret" VARCHAR);
+-- no key material is ever stored in this schema. kubernetes (v35, spec 225): its documents are read with the
+-- node's own service account.
+CREATE TABLE IF NOT EXISTS acl."issuers"("name" VARCHAR PRIMARY KEY, "url" VARCHAR, "secret_service" VARCHAR, "secret" VARCHAR, "kubernetes" BOOLEAN);
 
 CREATE TABLE IF NOT EXISTS acl."clients"("name" VARCHAR PRIMARY KEY, "issuer" VARCHAR, "audiences" VARCHAR, "azp" VARCHAR, "requires" VARCHAR, "roles_from" VARCHAR, "roles_constant" VARCHAR, "unmapped" VARCHAR, "attributes" VARCHAR, "subject" VARCHAR, "token_type" VARCHAR, "client_id" VARCHAR, "flows" VARCHAR, "secret_service" VARCHAR, "secret" VARCHAR, "implicit" BOOLEAN);
 
@@ -171,7 +172,7 @@ INSERT INTO acl."function_grants"("role", "category", "database", "schema", "nam
 
 INSERT INTO acl."meta" SELECT 'function_seed', '1' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'function_seed');
 
-INSERT INTO acl."meta" SELECT 'schema_version', '34' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'schema_version');
+INSERT INTO acl."meta" SELECT 'schema_version', '35' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'schema_version');
 
 INSERT INTO acl."meta" SELECT 'policy_version', '1' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'policy_version');
 

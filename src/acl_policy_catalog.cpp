@@ -3002,6 +3002,11 @@ IdentityModel CatalogBackend::IdentityFromRows(QueryResult *issuers, QueryResult
 			issuer.url = Cell(rows, 1, row);
 			issuer.secret_service = Cell(rows, 2, row);
 			issuer.secret = Cell(rows, 3, row);
+			if (issuers->ColumnCount() > 4) { // a function driver's slot written before spec 225 has four columns
+				auto kubernetes = rows.GetValue(4, row);
+				issuer.kubernetes =
+				    !kubernetes.IsNull() && BooleanValue::Get(kubernetes.DefaultCastAs(LogicalType::BOOLEAN));
+			}
 			model.issuers.push_back(std::move(issuer));
 		}
 	}
@@ -3067,8 +3072,8 @@ shared_ptr<const IdentityModel> CatalogBackend::Identity() {
 			mappings = Query("SELECT * FROM " + Slot("role_mappings") + "()");
 		}
 	} else {
-		issuers = Query("SELECT \"name\", \"url\", \"secret_service\", \"secret\" FROM " + Tbl("issuers") +
-		                " ORDER BY \"name\"");
+		issuers = Query("SELECT \"name\", \"url\", \"secret_service\", \"secret\", \"kubernetes\" FROM " +
+		                Tbl("issuers") + " ORDER BY \"name\"");
 		clients = Query("SELECT \"name\", \"issuer\", \"audiences\", \"azp\", \"requires\", \"roles_from\","
 		                " \"roles_constant\", \"unmapped\", \"attributes\", \"subject\", \"token_type\","
 		                " \"client_id\", \"flows\", \"secret_service\", \"secret\", \"implicit\" FROM " +
@@ -4073,6 +4078,13 @@ string PolicyStore::JwksLocations() {
 		return InstanceSetting(instance, "acl_jwks_locations", value) ? value.ToString() : "https://";
 	}
 	return catalog->SettingString("acl_jwks_locations", "https://");
+}
+
+string PolicyStore::KubernetesFile(const char *setting, const char *name) {
+	Value value;
+	// the instance's, with a catalog too: which file this node's token is in is never the policy's to say
+	return InstanceSetting(instance, setting, value) ? value.ToString()
+	                                                 : string("/var/run/secrets/kubernetes.io/serviceaccount/") + name;
 }
 
 string PolicyStore::CaBundle() {

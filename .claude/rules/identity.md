@@ -20,7 +20,9 @@ paths:
   - "test/sql/**/acl_jwks*.test"
   - "test/sql/**/acl_native_users.test"
   - "test/sql/**/acl_role_claims_values.test"
+  - "test/sql/**/acl_kubernetes_issuer.test"
   - "test/cpp/test_acl_identity_*.cpp"
+  - "test/cpp/test_acl_cluster_issuer.cpp"
   - "test/cpp/test_acl_native_users.cpp"
   - "test/cpp/test_acl_oidc_provider.cpp"
 ---
@@ -69,6 +71,18 @@ drops what an issuer read so the next token re-reads (a read in flight cannot wr
 
 **Spec 101**: a remote document is read WHOLE (`ReadDocumentText` sets `force_download` on its own connection): Entra
 ID's HEAD answers another page (HTML) than its GET, and httpfs's ranged read refused the size mismatch.
+
+**Spec 225 — the cluster's own issuer**: `KUBERNETES` on an issuer (`CREATE ISSUER … KUBERNETES`, `ALTER ISSUER … SET |
+DROP KUBERNETES`; JSON `"kubernetes"`, `issuers.kubernetes` of schema v35, a function driver's optional fifth column)
+says how this node reads its documents: `PolicyStore::ReadClusterDocument` - `oidc::HttpSend` with the core's own client
+(an empty `TransportScope`), the bearer from `acl_kubernetes_token_file` read at each use from the local filesystem, TLS
+trusting `acl_kubernetes_ca_file` ALONE (`CaTrust::BUNDLE_ONLY`, ext-common spec 024), no redirect, https only (the URL
+at the write, a `jwks_uri` / `KEYS_FROM` at the read). Never httpfs, never a fallback; `jwks_cache` keys such a read apart from
+an ordinary one of the same location. Both settings are GLOBAL and the
+instance's. The error names the setting and the path, never the token. The flag is in the connection's fingerprint, which
+an issuer without a secret has too. The doors' discovery document skips such an issuer's endpoints. Refused with a
+secret's `KEYS`. Tests: `test_acl_cluster_issuer.cpp` (a fake API server; needs the build's OpenSSL, else the refusal
+alone), `acl_kubernetes_issuer.test`.
 
 **Spec 130**: the OIDC core's own client (a door's discovery, the Flight password grant, the quack provider secret's
 flows) trusts `ca_cert_file` BESIDE the system's roots - ext-common v0.13.0's `oidc::CaBundleScope` around each call,

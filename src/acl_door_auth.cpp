@@ -78,8 +78,9 @@ static string DoorAuthDocument(PolicyStore &store) {
 			json += ",";
 		}
 		json += "{\"name\":" + JsonQuote(issuer.name) + ",\"issuer\":" + JsonQuote(issuer.url);
-		auto ep = DiscoverEndpointsCached(store, issuer.url);
-		if (ep.Ok()) {
+		// a cluster's own issuer (spec 225) runs no flow a driver could use, and answers only a service account
+		auto ep = issuer.kubernetes ? oidc::Endpoints() : DiscoverEndpointsCached(store, issuer.url);
+		if (!issuer.kubernetes && ep.Ok()) {
 			json += ",\"token_endpoint\":" + JsonQuote(ep.token_endpoint);
 			if (!ep.device_authorization_endpoint.empty()) {
 				json += ",\"device_authorization_endpoint\":" + JsonQuote(ep.device_authorization_endpoint);

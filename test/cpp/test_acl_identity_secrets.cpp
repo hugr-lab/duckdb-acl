@@ -211,6 +211,28 @@ int main(int argc, char *argv[]) {
 			Refused(con, "ACL ADMIN CREATE ISSUER both_keys FROM SECRET both_keys", "carries both KEYS and KEYS_FROM");
 		});
 
+		Scenario(
+		    "a cluster's own issuer reads its keys (spec 225): pasted ones contradict it, at the write and at use",
+		    [&] {
+			    Refused(con, "ACL ADMIN ALTER ISSUER hs SET KUBERNETES", "is KUBERNETES and its secret carries KEYS");
+			    Exec(con, IssuerSecret("k8s_conn", "corp", "URL 'https://issuer.test/k8s'"));
+			    Exec(con, "ACL ADMIN CREATE ISSUER k8s FROM SECRET k8s_conn KUBERNETES");
+			    Exec(con,
+			         "ACL ADMIN CREATE CLIENT k8s_app ISSUER k8s AUDIENCES ('api://acl-test') ROLES FROM ('roles')");
+			    Exec(con, IssuerSecret("k8s_conn", "corp",
+			                           "URL 'https://issuer.test/hs2', " + OctKeys(OCT_OK) + ", ALGS 'HS256'", true));
+			    // {"alg":"HS256"} . {"iss":"https://issuer.test/hs2","aud":"api://acl-test","exp":4102444800}
+			    Refused(con,
+			            Token("eyJhbGciOiJIUzI1NiJ9."
+			                  "eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0L2hzMiIsImF1ZCI6ImFwaTovL2FjbC10ZXN0IiwiZXhwIjo0MTAy"
+			                  "NDQ0ODAwfQ."
+			                  "AAAA",
+			                  "SELECT 1"),
+			            "is KUBERNETES and its secret carries KEYS");
+			    Exec(con, "ACL ADMIN DROP CLIENT k8s_app");
+			    Exec(con, "ACL ADMIN DROP ISSUER k8s");
+		    });
+
 		Scenario("the node's own memory secrets are never read", [&] {
 			Exec(con, "CREATE SECRET local_conn (TYPE oidc_issuer, URL 'https://issuer.test/local', " +
 			              OctKeys(OCT_OK) + ", ALGS 'HS256')");

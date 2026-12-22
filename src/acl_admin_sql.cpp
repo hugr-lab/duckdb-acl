@@ -145,7 +145,7 @@ const char *FormUsage(const string &form) {
 	                            "SECRET <secret> [IN <service>]] [<client clause> ...]"},
 	    {"AclFormCreateIssuer",
 	     "write CREATE [OR REPLACE] ISSUER [IF NOT EXISTS] <issuer> | '<url>' [URL '<url>'] [FROM SECRET <secret> [IN "
-	     "<service>]] [CLIENT FROM SECRET <secret> [IN <service>]] [<client clause> ...]"},
+	     "<service>]] [KUBERNETES] [CLIENT FROM SECRET <secret> [IN <service>]] [<client clause> ...]"},
 	    {"AclFormAddView", "write ADD VIEW <catalog>.<name> [(<columns>)] AS <sql>"},
 	    {"AclFormAddSchema", "write ADD SCHEMA <physical schema> AS <catalog>.<alias>"},
 	    {"AclFormAddFunction", "write ADD SCALAR | TABLE FUNCTION <catalog>.<name>[(<parameters>)] [RETURNS <type> | "
@@ -195,7 +195,8 @@ const char *FormUsage(const string &form) {
 	    {"AclFormAlterUser", "write ALTER USER <login> SET ROLES (<role>, ...) | SET CLAIMS (name = 'value', ...) | "
 	                         "SET COMMENT '<text>' | SET PASSWORD '<password>' | SET VERIFIER '<verifier>'"},
 	    {"AclFormAlterIssuer", "write ALTER ISSUER <issuer> SET URL '<url>' | [CLIENT] FROM SECRET <secret> [IN "
-	                           "<service>] | <client clause> ... | DROP [CLIENT] FROM SECRET"},
+	                           "<service>] | KUBERNETES | <client clause> ... | DROP [CLIENT] FROM SECRET | DROP "
+	                           "KUBERNETES"},
 	    {"AclFormAlterClient", "write ALTER CLIENT <client> SET FROM SECRET <secret> [IN <service>] | <client clause> "
 	                           "... | DROP FROM SECRET"},
 	    {"AclFormAlterGrant", "write ALTER GRANT CATALOG <catalog> TO ROLE <role> SET CAPS '<json>' | SET RLS "
