@@ -580,6 +580,9 @@ an open the server allowed. A value that is a file carrying
 its own metadata (`file_size`, `etag`, `last_modified`, `validate_external_file_cache`) - which would skip that
 request and be served what another reader cached - is refused. A call needs a session: under a gateway's prefix it is
 refused. Whose secrets it reads is the node's configuration - with no secrets service acting for sessions, the node's.
+The user's secrets are served as long as the user's token proves who they are (spec 229): a Flight client that sends its
+renewed token on the same connection keeps them, the service being told of each newer token of the same principal. A
+quack connection sends its token once, so its user's secrets end with that token - attach again.
 
 **What a call's connection starts with** (spec 212). It carries a fixed list from the session's connection: the memory
 budget (`operator_memory_limit`), the portable settings set there (`TimeZone`, `Calendar`, the trace and lineage ids)

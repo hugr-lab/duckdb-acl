@@ -114,6 +114,10 @@ $(TEST_CPP_DIR)/test_acl_identity_routing: TEST_CPP_EXTRA := src/acl_identity.cp
 $(TEST_CPP_DIR)/test_acl_session_state: src/acl_session_state.cpp src/include/acl_session_state.hpp
 $(TEST_CPP_DIR)/test_acl_session_state: TEST_CPP_EXTRA := src/acl_session_state.cpp duckdb/third_party/yyjson/yyjson.cpp
 
+# spec 229: the session notifier's turns, run without a door
+$(TEST_CPP_DIR)/test_acl_session_renewed: src/acl_session_hooks.cpp src/include/acl_session_hooks.hpp
+$(TEST_CPP_DIR)/test_acl_session_renewed: TEST_CPP_EXTRA := src/acl_session_hooks.cpp
+
 # specs 150 4e / 195: the list readers and duckdb's tokens, run beside duckdb's parser
 $(TEST_CPP_DIR)/test_acl_list_items: src/acl_list_items.cpp src/include/acl_list_items.hpp
 $(TEST_CPP_DIR)/test_acl_list_items: TEST_CPP_EXTRA := src/acl_list_items.cpp

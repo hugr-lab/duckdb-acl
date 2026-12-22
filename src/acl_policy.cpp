@@ -415,10 +415,11 @@ string TokenRefusalCode(const string &message) {
 	return StringUtil::StartsWith(message, "acl_rewrite: token rejected") ? "principal" : "source_error";
 }
 
-string PolicyStore::JudgeToken(const string &token, Principal &out, string &reason, bool ignore_exp) {
+string PolicyStore::JudgeToken(const string &token, Principal &out, string &reason, bool ignore_exp,
+                               int64_t *expires_at) {
 	TakeDenyReason(); // a note nobody audited must not name this refusal
 	try {
-		if (VerifyPrincipal(true, token, out, ignore_exp)) {
+		if (VerifyPrincipal(true, token, out, ignore_exp, expires_at)) {
 			return string();
 		}
 		reason = "acl_rewrite: token verification failed";
@@ -973,6 +974,42 @@ bool PolicyStore::SessionPrincipal(const string &handle, Principal &out, string 
 	TouchPoolLocked(entry->second, now); // spec 223: a record in use keeps its pool's session alive
 	out = entry->second.principal;
 	return true;
+}
+
+void PolicyStore::SessionRenewed(const string &handle, const string &token, int64_t expires_at) {
+	string issuer;
+	if (expires_at <= NowSeconds() || session_notices.ObserverCount() <= 0 || LooksLikeTicket(token) ||
+	    !LooksLikeJwt(token, issuer)) {
+		return; // under 'connect' (spec 059) a live session is served on a lapsed token: never announced
+	}
+	SessionOpenInfo info;
+	idx_t turn = 0;
+	bool newer = false;
+	{
+		lock_guard<mutex> guard(lock);
+		auto entry = sessions.find(handle);
+		if (entry == sessions.end()) {
+			return;
+		}
+		auto &session = entry->second;
+		info.session_id = session.id;
+		newer = session.expires_at > 0 && expires_at > MaxValue(session.expires_at, session.renewed_until);
+		if (newer) {
+			session.renewed_until = expires_at;
+			info.principal = session.principal;
+			info.door = session.door;
+			info.token_issuer = issuer;
+			info.opened_at = session.opened_at;
+			info.expires_at = expires_at;
+			// in this critical section: the turns follow the order of the tokens, and a close comes after
+			turn = session_notices.BeginRenewal(session.id);
+		}
+	}
+	if (newer) {
+		session_notices.Renewed(info, token, turn);
+	} else {
+		session_notices.AwaitRenewals(info.session_id);
+	}
 }
 
 bool PolicyStore::SessionAlive(const string &handle) {
@@ -2080,18 +2117,19 @@ vector<std::pair<string, int64_t>> PolicyStore::JwksAges() {
 	return out;
 }
 
-bool PolicyStore::VerifyPrincipal(bool is_token, const string &value, Principal &out, bool ignore_exp) {
+bool PolicyStore::VerifyPrincipal(bool is_token, const string &value, Principal &out, bool ignore_exp,
+                                  int64_t *expires_at) {
 	if (is_token) {
 		string issuer;
 		if (LooksLikeTicket(value)) {
 			// spec 192: a native user's ticket - never a JWT, never the dev stub; throws as a JWT's check does
-			VerifyTicketPrincipal(value, out, ignore_exp);
+			VerifyTicketPrincipal(value, out, ignore_exp, expires_at);
 		} else if (LooksLikeJwt(value, issuer)) {
 			// the real path (spec 007): signature + claims against the issuer registry; throws on
 			// failure, so a bad JWT can never fall back to the dev stub below. Counted either way
 			// (spec 069): a verification is not an event, but its rate is a state of the node.
 			try {
-				VerifyJwtPrincipal(value, issuer, out, ignore_exp);
+				VerifyJwtPrincipal(value, issuer, out, ignore_exp, expires_at);
 			} catch (...) {
 				CountJwt(audit.get(), "failed");
 				throw;

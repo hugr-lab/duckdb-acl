@@ -623,6 +623,9 @@ struct PolicyStore {
 		//! Which door opened it (spec 069: on every event about it) and when - the close event's duration
 		string door;
 		int64_t opened_at = 0;
+		//! spec 229: the `exp` of the last token announced to the session observers after the opening one's (0 =
+		//! none yet). It judges nothing: the session ends as `expires_at` says
+		int64_t renewed_until = 0;
 		//! The session's own audit level (spec 069): -1 inherits the instance's; set by the door's
 		//! SessionPolicy at open or by the operator afterwards, never by the principal
 		int8_t audit_level = -1;
@@ -1353,10 +1356,13 @@ struct PolicyStore {
 	//! Verify a principal offline. A JWT-shaped token goes through real signature verification against
 	//! the issuer registry (spec 007, throws with a specific reason on failure); a non-JWT token is a
 	//! dev-stub lookup in the in-memory map; the ROLE form trusts the gateway.
-	bool VerifyPrincipal(bool is_token, const string &value, Principal &out, bool ignore_exp = false);
+	//! `expires_at` (a token's alone): its `exp`, 0 when it has none (the dev stub)
+	bool VerifyPrincipal(bool is_token, const string &value, Principal &out, bool ignore_exp = false,
+	                     int64_t *expires_at = nullptr);
 	//! spec 227: a token verified for a caller who must not learn why it failed: "" = verified, else the refusal's code
 	//! (TokenRefusalCode) - whether the token was refused or could not be judged - with the audit's text in `reason`
-	string JudgeToken(const string &token, Principal &out, string &reason, bool ignore_exp = false);
+	string JudgeToken(const string &token, Principal &out, string &reason, bool ignore_exp = false,
+	                  int64_t *expires_at = nullptr);
 	//! Verify a token and mint an opaque handle for it (spec 040). Empty when the token does not
 	//! verify: a door refuses rather than learning why, and the reason belongs to whoever verified.
 	//!
@@ -1424,6 +1430,10 @@ struct PolicyStore {
 	//! The principal behind a handle, or false with `reason` saying which of "unknown" / "expired" it
 	//! is - a client that reconnects needs to tell those apart.
 	bool SessionPrincipal(const string &handle, Principal &out, string &reason);
+	//! spec 229: a call on this live session came with `token`, just verified as the session's own principal, whose
+	//! `exp` is `expires_at`. The session observers hear of it when it is newer than what they have and not past;
+	//! returns once they did, also when another call is announcing it - before the caller runs anything.
+	void SessionRenewed(const string &handle, const string &token, int64_t expires_at);
 	//! Is this session live right now, without touching its idle clock. The door's connection sweep
 	//! asks this for every held connection, and an observer must not keep the observed alive.
 	bool SessionAlive(const string &handle);
