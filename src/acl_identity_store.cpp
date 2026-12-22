@@ -484,8 +484,11 @@ bool PolicyStore::ReadClusterDocument(const string &uri, string &out, string &er
 	auto ca_file = KubernetesFile("acl_kubernetes_ca_file", "ca.crt");
 	oidc::TransportScope built_in {oidc::Transport()};
 	oidc::CaBundleScope trust(ca_file, oidc::CaTrust::BUNDLE_ONLY);
-	auto response =
-	    oidc::HttpSend("GET", uri, {{"Authorization", "Bearer " + token}, {"Accept", "application/json"}}, "", "", 10);
+	// both types: the API server writes its discovery document as application/json and its keys as
+	// application/jwk-set+json, and answers 406 to a request that does not accept the one it writes
+	auto response = oidc::HttpSend(
+	    "GET", uri, {{"Authorization", "Bearer " + token}, {"Accept", "application/json, application/jwk-set+json"}},
+	    "", "", 10);
 	if (!response.error.empty()) {
 		error = response.error + " (the cluster's CA is acl_kubernetes_ca_file = \"" + ca_file + "\")";
 		return false;
