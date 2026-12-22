@@ -5,7 +5,8 @@
 // it answers a lookup with the user's token only where the connection is marked the user's context. An httplib server
 // serves one file to that token only. So the file is read through the call, and refused to the same principal reading
 // it directly on the session's own connection. Spec 212: what the call's connection carries from the session's, and a
-// user context script run there before the call.
+// user context script run there before the call. Spec 228: a bucket a user may list and not read - every file opened by
+// a mask is asked of the server, whatever the listing said of it and whatever another reader left in the node's caches.
 #include "acl_test_util.hpp"
 #include "acl_connection.hpp"
 
@@ -17,6 +18,7 @@
 
 #include "httplib.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -31,13 +33,56 @@ using namespace acl_test;
 
 namespace {
 
-//! Serves `/x.parquet` to "Authorization: Bearer good" only
+//! Serves `/x.parquet` to "Authorization: Bearer good" only, and the bucket `lake` as S3 does: the key READER lists and
+//! reads `d/a.parquet` and `d/f.parquet`, LISTER lists both and reads the first only
 struct GuardedFileServer {
 	duckdb_httplib::Server server;
 	std::thread thread;
 	int port = 0;
 	std::string body;
 	std::atomic<int> refused {0};
+	std::mutex lake_lock;
+	std::vector<std::string> lake; // "<key> LIST|HEAD|GET" of every request for the listing or `d/f.parquet`
+
+	std::vector<std::string> TakeLake() {
+		std::lock_guard<std::mutex> guard(lake_lock);
+		return std::move(lake);
+	}
+	void ServeLake(const duckdb_httplib::Request &req, duckdb_httplib::Response &res) {
+		auto authorization = req.get_header_value("Authorization");
+		bool reader = authorization.find("Credential=READER/") != std::string::npos;
+		bool lister = authorization.find("Credential=LISTER/") != std::string::npos;
+		bool listing = req.has_param("list-type");
+		bool open_to_both = req.path.find("a.parquet") != std::string::npos;
+		if (!open_to_both) {
+			std::lock_guard<std::mutex> guard(lake_lock);
+			lake.push_back(std::string(reader   ? "READER"
+			                           : lister ? "LISTER"
+			                                    : "nobody") +
+			               " " + (listing ? "LIST" : req.method));
+		}
+		if (!reader && !(lister && (listing || open_to_both))) {
+			res.status = 403;
+			return;
+		}
+		if (listing) {
+			std::string files;
+			for (auto name : {"a", "f"}) {
+				files += "<Contents><Key>d/" + std::string(name) +
+				         ".parquet</Key><LastModified>2026-12-09T10:00:00.000Z</LastModified><ETag>&quot;v1&quot;"
+				         "</ETag><Size>" +
+				         std::to_string(body.size()) + "</Size></Contents>";
+			}
+			res.set_content(
+			    "<?xml version=\"1.0\"?><ListBucketResult><Name>lake</Name><IsTruncated>false</IsTruncated>" + files +
+			        "</ListBucketResult>",
+			    "application/xml");
+			return;
+		}
+		res.set_header("ETag", "\"v1\"");
+		res.set_header("Last-Modified", "Wed, 09 Dec 2026 10:00:00 GMT");
+		res.set_content(body, "application/octet-stream");
+	}
 
 	std::string Url(const std::string &name = "x.parquet") const {
 		return "http://127.0.0.1:" + std::to_string(port) + "/" + name;
@@ -55,6 +100,8 @@ struct GuardedFileServer {
 			res.set_header("Last-Modified", "Wed, 09 Dec 2026 10:00:00 GMT");
 			res.set_content(body, "application/octet-stream");
 		});
+		server.Get(R"(/lake(/.*)?)",
+		           [this](const duckdb_httplib::Request &req, duckdb_httplib::Response &res) { ServeLake(req, res); });
 		port = server.bind_to_any_port("127.0.0.1");
 		thread = std::thread([this] { server.listen_after_bind(); });
 		server.wait_until_ready();
@@ -428,6 +475,91 @@ int main() {
 			    Exec(setup, "ACL ADMIN ALTER ROLE analyst DROP USER CONTEXT SCRIPT");
 			    Exec(setup, "RESET GLOBAL acl_audit_level");
 		    });
+
+		Scenario("spec 228: a file opened by a mask is asked of the server with the user's credentials", [&] {
+			auto act_with = [&](const std::string &key) {
+				Exec(setup, "CREATE OR REPLACE SECRET lake IN users (TYPE s3, KEY_ID '" + key +
+				                "', SECRET 'x', REGION 'us-east-1', ENDPOINT '127.0.0.1:" +
+				                std::to_string(server.port) + "', URL_STYLE 'path', USE_SSL false)");
+			};
+			auto count = [&](const std::vector<std::string> &seen, const std::string &what) {
+				return std::count(seen.begin(), seen.end(), what);
+			};
+			const std::string by_mask = "SELECT sum(id) FROM read_parquet('s3://lake/d/*.parquet')";
+			const std::string by_path = "SELECT sum(id) FROM read_parquet('s3://lake/d/f.parquet')";
+			const std::string rows = "SELECT count(*) FROM read_parquet('s3://lake/d/*.parquet')";
+			const std::string bytes = "SELECT sum(octet_length(content)) FROM read_blob('s3://lake/d/*.parquet')";
+			const std::string both = "9999900000";
+			Exec(setup, "ACL ADMIN GRANT FUNCTION CATEGORY readers TO ROLE analyst AS USER");
+			act_with("LISTER");
+			auto cold = under(by_mask);
+			Check(Has(cold, "403"), "nothing cached: the user may list and not read: " + cold);
+			// a file's columns, and a count an administrator's text makes: duckdb can answer both at the bind
+			const std::string shape = "DESCRIBE SELECT * FROM read_parquet('s3://lake/d/f.parquet')";
+			Exec(setup, "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.rows_f(path VARCHAR) RETURNS TABLE (n BIGINT) AS "
+			            "SELECT * FROM acl_user_call('SELECT count(*) AS n FROM read_parquet($1)', acl_arg(1))");
+			const std::string counted = "SELECT n FROM c.rows_f('s3://lake/d/*.parquet')";
+			auto refused_lister = [&](const std::string &when) {
+				for (auto &query : {by_mask, by_path, rows, bytes, shape, counted}) {
+					auto answer = under(query);
+					Check(Has(answer, "ERROR") && Has(answer, "403"), when + ": " + query + ": " + answer);
+				}
+			};
+
+			act_with("READER");
+			Check(under(by_mask) == both, "the user who may read both files does");
+			Check(!Has(under(bytes), "ERROR"), "...and their bytes");
+			server.TakeLake();
+			Check(under(by_mask) == both, "...and again");
+			auto again = server.TakeLake();
+			Check(count(again, "READER HEAD") > 0 && count(again, "READER GET") == 0,
+			      "the second read asks the server for the file and takes its bytes from the node's cache: " +
+			          std::to_string(count(again, "READER HEAD")) + " HEAD, " +
+			          std::to_string(count(again, "READER GET")) + " GET");
+			act_with("LISTER");
+			refused_lister("the bytes cached by another reader");
+
+			// the node's settings that answer without asking, set for the whole node
+			Exec(setup, "SET GLOBAL parquet_metadata_cache = true");
+			Exec(setup, "SET GLOBAL validate_external_file_cache = 'NO_VALIDATION'");
+			Exec(setup, "SET GLOBAL enable_http_metadata_cache = true");
+			// the node's own read fills them: a secret of the node's, for this read only
+			Exec(setup, "CREATE SECRET node_lake (TYPE s3, KEY_ID 'READER', SECRET 'x', REGION 'us-east-1', ENDPOINT "
+			            "'127.0.0.1:" +
+			                std::to_string(server.port) + "', URL_STYLE 'path', USE_SSL false)");
+			Check(One(setup, by_mask) == both, "the node reads the files itself");
+			server.TakeLake();
+			Check(One(setup, by_mask) == both, "...and again");
+			auto node = server.TakeLake();
+			Check(count(node, "READER HEAD") + count(node, "READER GET") == 0,
+			      "the node's own reads are as they were: no request for the file");
+			Exec(setup, "DROP SECRET node_lake");
+			refused_lister("the node's metadata caches on, its validation off");
+			Exec(setup, "RESET GLOBAL parquet_metadata_cache");
+			Exec(setup, "RESET GLOBAL validate_external_file_cache");
+			Exec(setup, "RESET GLOBAL enable_http_metadata_cache");
+			Exec(setup, "DROP SECRET lake");
+			Exec(setup, "ACL ADMIN GRANT FUNCTION CATEGORY readers TO ROLE analyst");
+			Check(connections() == baseline, "after the reads of the bucket");
+		});
+
+		Scenario("spec 228: the azure settings that carry the node's access are empty in a call", [&] {
+			// no azure in this build: its settings, as the extension registers them
+			auto &config = DBConfig::GetConfig(*db.instance);
+			std::vector<std::string> names {"azure_storage_connection_string", "azure_credential_chain",
+			                                "azure_account_name", "azure_http_proxy"};
+			std::string text;
+			for (auto &name : names) {
+				config.AddExtensionOption(Identifier(name), "", LogicalType::VARCHAR, Value());
+				Exec(setup, "SET GLOBAL " + name + " = 'node'");
+				text += (text.empty() ? "" : ", ") + ("current_setting(''" + name + "'')");
+			}
+			Exec(setup, "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.azure_f() RETURNS TABLE (s VARCHAR) AS SELECT * "
+			            "FROM acl_user_call('SELECT concat_ws(''|'', " +
+			                text + ") AS s')");
+			auto seen = under("SELECT s FROM c.azure_f()");
+			Check(seen == "|||node", "the credentials are empty, the proxy stays: " + seen);
+		});
 
 		Scenario("a session that ends interrupts its running call", [&] {
 			// a long call: three billion rows hashed inside the call, nothing matching
