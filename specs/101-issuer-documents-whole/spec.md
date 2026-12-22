@@ -32,8 +32,16 @@ never autoload httpfs for nothing. A remote location without httpfs fails at the
 
 These documents are a few KB, so a ranged read gains nothing.
 
+## On a locked instance (2026-12-22)
+
+The setting was a `SET SESSION` whose result nobody looked at. An instance with `lock_configuration` (every hugr_node)
+refuses the statement, so its read went by the HEAD again: with Entra no token verified there ("the node cannot decide
+now"). Found on a live AKS cluster. The setting is now put on the read's connection directly, as spec 228 does; the
+statement stays for an instance that has not loaded httpfs, which it autoloads.
+
 ## Testing
 
+- `test/e2e/flight/auth.sh`: a locked instance reads the stub IdP's documents; fails without the fix.
 - `test/e2e/flight/fake_idp.py` answers HEAD the way Entra does: an HTML page of 24541 bytes, while the
   GET serves the JSON. `test/e2e/flight/auth.sh` (in `make test-flight`) fails without the fix ("the load
   report is unavailable": the bearer's issuer cannot be read) and passes with it.

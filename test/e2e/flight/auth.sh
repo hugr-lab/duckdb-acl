@@ -54,6 +54,26 @@ for _ in $(seq 1 40); do
 done
 curl -s "$IDP/.well-known/openid-configuration" | grep -q token_endpoint || fail "the fake IdP never came up"
 
+# spec 101 on a locked instance (hugr_node's): the read's own setting is no SET, which lock_configuration refuses - an
+# IdP whose HEAD answers another page (Entra's, this stub's) is read all the same
+jwt="$(curl -s -d 'grant_type=password&username=alice&password=wonder&client_id=acl-door' "$IDP/token" \
+	| python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')"
+locked="$("$DUCKDB" -unsigned -noheader -list 2>&1 <<SQL
+LOAD '$ACL_EXT';
+LOAD httpfs;
+ATTACH ':memory:' AS store;
+SELECT acl_use_db('store','acl',true);
+SET GLOBAL acl_jwks_locations = 'https://, $IDP/';
+SET GLOBAL acl_allow_anonymous_admin=true;
+ACL ADMIN CREATE ISSUER '$IDP' AUDIENCES 'api://acl-test' ROLE CLAIM 'roles';
+ACL ADMIN CREATE ROLE analyst;
+SET GLOBAL allowed_configs = ['TimeZone'];
+SET GLOBAL lock_configuration = true;
+SELECT 'locked session: ' || (acl_session_open('$jwt') IS NOT NULL);
+SQL
+)" || true
+case "$locked" in *"locked session: true"*) ;; *) fail "a locked instance did not read the IdP's documents: $(echo "$locked" | tail -3)";; esac
+
 openssl req -x509 -newkey rsa:2048 -keyout "$TMP/key.pem" -out "$TMP/cert.pem" -days 2 -nodes \
 	-subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" >/dev/null 2>&1 \
 	|| fail "openssl could not generate a cert"
