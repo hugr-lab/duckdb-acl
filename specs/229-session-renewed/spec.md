@@ -1,6 +1,6 @@
 # Spec 229: a session's renewed token reaches who acts for it
 
-- **Status**: draft
+- **Status**: accepted
 - **Date**: 2026-12-22
 - **Author**: found live by hugr-platform's spec 033; Vladimir Gribanov (the direction), Claude
 - **Builds on**: specs 059 (`exp` judged at the connect), 078 (session observers), 207 (the user's context), 223 (a
