@@ -34,7 +34,11 @@ principal, passes the call's token on: `PolicyStore::SessionRenewed(handle, toke
 
 The verification already made for the call answers `exp` too (`JudgeToken` gets an out parameter), so a call costs one
 comparison under the lock `SessionPrincipal` takes. Two calls with one renewed token: the first moves the session's
-mark under the lock and announces; the second finds nothing newer.
+mark under the lock and announces; the second announces nothing, but waits until that announcement is delivered.
+
+**Before the statement.** A renewal is delivered before the call that brought it runs anything, and before any other
+call with that token does: a statement's lookup then waits for the new grant instead of meeting the ended one (tresor
+relies on it). The wait is the observers' own, short by the contract; the grant itself is asked for on tresor's thread.
 
 **Order.** `SessionNotifier` keeps a session's notices in order: a renewal after its open, one renewal at a time, a
 close that comes meanwhile delivered after it. Observers are called outside the store's lock, on the call's thread,
@@ -65,7 +69,7 @@ headers of the three byte for byte), then hugr-node takes all three in one relea
 
 - `test/cpp/test_acl_session_hooks.cpp`: a newer token is announced once with the session's id and the new `exp`; the
   same token, an older one and an expired one are not; another principal's is not; two threads with one token announce
-  it once; a close during a renewal comes after it; a throwing observer fails no call.
+  it once, and neither goes on before it is delivered; a close during a renewal comes after it; a throwing observer fails no call.
 - `test/e2e/flight`: a client that changes its bearer on a live connection keeps its session, and an observer hears
   it; a client that keeps sending its first token causes nothing.
 - hugr-node with tresor and tresor-server on Keycloak with short tokens: a session reads the user's storage past its
