@@ -765,6 +765,10 @@ struct CatalogBackend {
 	//! spec 213 C: the log's rows of the versions in (from, to] - true when every one of them has rows and all are
 	//! objects' (into `out`); false for anything else, which a node answers with a full flush
 	bool ReadChanges(int64_t from, int64_t to, vector<PolicyChange> &out);
+	//! the most versions a node applies by their log rows
+	static constexpr int64_t TARGETED_MAX = 1000;
+	//! a source's row naming a schema or the whole source: no name's generation covers what it changed
+	static bool WholeSource(const PolicyChange &change);
 	//! spec 213: delete the log's rows older than the current version less `keep` (acl_prune_policy_changes); answers
 	//! how many went. No bump: the policy is untouched
 	int64_t PruneChanges(int64_t keep);
@@ -1224,6 +1228,20 @@ struct CatalogBackend {
 	void StoreMoved();
 	//! `queries` read in ONE transaction with the policy version - the version they were read at
 	int64_t ReadSnapshot(const vector<string> &queries, vector<PolicyRows> &out);
+	//! spec 233: what the versions past a scope's changed, read from the log in the snapshot that read its rows. A row
+	//! no such version touched stands at the scope's version too: it is used and kept, whatever else was written
+	//! meanwhile
+	struct MovedSince {
+		bool known = false; //! the log proves what they changed - else everything counts as touched
+		vector<PolicyChange> changes;
+		//! the rules EnsureFresh moves the keys' generations by
+		bool Role(const string &role) const;
+		bool Object(const string &vcat, const string &vname) const;
+		bool Names() const;
+		bool Functions() const;
+	};
+	//! ReadSnapshot for a scope: what moved between its version and the one the rows were read at
+	MovedSince ReadSnapshotFor(const ChunkScope &scope, const vector<string> &queries, vector<PolicyRows> &out);
 	//! `body` with every Query of this thread on ONE transaction of the store, given the policy version it reads first
 	//! (-1: none); inside one already, the same transaction
 	void InSnapshot(const std::function<void(int64_t version)> &body);

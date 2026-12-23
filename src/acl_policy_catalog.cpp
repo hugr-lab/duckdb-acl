@@ -396,28 +396,74 @@ void CatalogBackend::EnsureFresh() {
 		last_check = now;
 		checked_once = true;
 	}
-	int64_t current;
-	try {
-		auto result = function_mode
-		                  ? Query("SELECT * FROM " + Slot("policy_version") + "()")
-		                  : Query("SELECT \"value\" FROM " + Tbl("meta") + " WHERE \"key\" = 'policy_version'");
-		if (result->RowCount() != 1) {
-			throw BinderException("acl catalog: the policy_version source returned %lld rows, expected 1",
-			                      result->RowCount());
+	int64_t adopted;
+	{
+		lock_guard<mutex> guard(lock);
+		adopted = version;
+	}
+	int64_t current = -1;
+	// spec 213 C: a version the log proves changed only objects - every version past the adopted one has rows, all
+	// objects' (or, spec 214, sources') - drops only what those names shaped; anything else (a version with no row, too
+	// many, an unreadable log, a function driver) is the full flush. Many writers at once (one batch per interval under
+	// notices): up to TARGETED_MAX versions apply targeted - the writer keeps 1024 behind its own
+	vector<PolicyChange> changes;
+	bool read = false;     // the rows of (adopted, current] were read
+	bool lost = false;     // spec 214: some of them were pruned - a source's reset among them, maybe
+	bool targeted = false; // ... and they prove the versions changed objects and sources only
+	auto read_changes = [&]() {
+		if (adopted < 0 || current <= adopted) {
+			return;
 		}
-		current = result->Collection().GetValue(0, 0).GetValue<int64_t>();
-		if (!function_mode) {
-			// spec 094: a catalog migrated under a running node - into its window (served, never
-			// written) or out of it (refused, fail closed)
-			auto stamp = Query("SELECT \"key\", \"value\" FROM " + Tbl("meta") +
-			                   " WHERE \"key\" IN ('schema_version', 'min_reader_version')");
-			int64_t stamped = -1, min_reader = -1;
-			for (idx_t row = 0; row < stamp->RowCount(); row++) {
-				auto key = stamp->Collection().GetValue(0, row).ToString();
-				auto value = std::stoll(stamp->Collection().GetValue(1, row).ToString());
-				(key == "schema_version" ? stamped : min_reader) = value;
+		if (current - adopted > TARGETED_MAX) {
+			lost = true; // too far behind to read the log on a statement's path: flush, and reset every source
+			return;
+		}
+		try {
+			targeted = ReadChanges(adopted, current, changes);
+			// the watermark is read AFTER the rows: a prune between the two shows as lost, never as a quiet gap
+			lost = adopted < PrunedThrough();
+			read = !lost;
+			targeted = targeted && read;
+			for (auto &change : changes) {
+				// acl's own entries for every name under it would have to go - the full flush (an explicit refresh's,
+				// rare); its reset still runs
+				targeted = targeted && !WholeSource(change);
 			}
-			JudgeSchema(stamped, min_reader, "at a freshness check");
+		} catch (...) {
+			lost = true;
+			targeted = false;
+			read = false;
+		}
+	};
+	try {
+		if (function_mode) {
+			auto result = Query("SELECT * FROM " + Slot("policy_version") + "()");
+			if (result->RowCount() != 1) {
+				throw BinderException("acl catalog: the policy_version source returned %lld rows, expected 1",
+				                      result->RowCount());
+			}
+			current = result->Collection().GetValue(0, 0).GetValue<int64_t>();
+		} else {
+			// spec 233: one transaction of the store for all a check reads - over a network each is several round
+			// trips, and the statement that finds a new version pays them
+			InSnapshot([&](int64_t stored) {
+				if (stored < 0) {
+					throw BinderException("acl catalog: the store holds no policy_version");
+				}
+				current = stored;
+				// spec 094: a catalog migrated under a running node - into its window (served, never
+				// written) or out of it (refused, fail closed)
+				auto stamp = Query("SELECT \"key\", \"value\" FROM " + Tbl("meta") +
+				                   " WHERE \"key\" IN ('schema_version', 'min_reader_version')");
+				int64_t stamped = -1, min_reader = -1;
+				for (idx_t row = 0; row < stamp->RowCount(); row++) {
+					auto key = stamp->Collection().GetValue(0, row).ToString();
+					auto value = std::stoll(stamp->Collection().GetValue(1, row).ToString());
+					(key == "schema_version" ? stamped : min_reader) = value;
+				}
+				JudgeSchema(stamped, min_reader, "at a freshness check");
+				read_changes();
+			});
 		}
 	} catch (std::exception &ex) {
 		// the source did not answer: the statement that asked is refused (fail closed), the refusal
@@ -427,48 +473,6 @@ void CatalogBackend::EnsureFresh() {
 			on_policy("source_error", ErrorData(ex).RawMessage());
 		}
 		throw;
-	}
-	// spec 213 C: a version the log proves changed only objects - every version past the adopted one has rows, all
-	// objects' (or, spec 214, sources') - drops only what those names shaped; anything else (a version with no row, too
-	// many, an unreadable log, a function driver) is the full flush. Many writers at once (one batch per interval under
-	// notices): up to 1000 versions apply targeted - the writer keeps 1024 behind its own
-	static constexpr int64_t TARGETED_MAX = 1000;
-	int64_t adopted;
-	{
-		lock_guard<mutex> guard(lock);
-		adopted = version;
-	}
-	vector<PolicyChange> changes;
-	bool read = false;     // the rows of (adopted, current] were read
-	bool lost = false;     // spec 214: some of them were pruned - a source's reset among them, maybe
-	bool targeted = false; // ... and they prove the versions changed objects and sources only
-	if (!function_mode && adopted >= 0 && current > adopted) {
-		try {
-			if (current - adopted > TARGETED_MAX) {
-				lost = true; // too far behind to read the log on a statement's path: flush, and reset every source
-			} else {
-				targeted = ReadChanges(adopted, current, changes);
-				// the watermark is read AFTER the rows: a prune between the two shows as lost, never as a quiet gap
-				lost = adopted < PrunedThrough();
-				read = !lost;
-				targeted = targeted && read;
-				for (auto &change : changes) {
-					// a source's schema or whole source: acl's own entries for every name under it would have to go -
-					// the full flush (an explicit refresh's, rare); its reset still runs
-					if (change.kind == "source") {
-						NamePath named;
-						string why;
-						if (!NamePath::TryFromKey(change.vname, named, why) || named.Size() != 2) {
-							targeted = false;
-						}
-					}
-				}
-			}
-		} catch (...) {
-			lost = true;
-			targeted = false;
-			read = false;
-		}
 	}
 	vector<PolicyChange> resets; // spec 214: the sources' rows this node runs a script for
 	bool reset_every = false;
@@ -815,6 +819,15 @@ int64_t CatalogBackend::WriteSourceChanges(const vector<PolicyChange> &changes, 
 		}
 		throw;
 	}
+}
+
+bool CatalogBackend::WholeSource(const PolicyChange &change) {
+	if (change.kind != "source") {
+		return false;
+	}
+	NamePath named;
+	string why;
+	return !NamePath::TryFromKey(change.vname, named, why) || named.Size() != 2;
 }
 
 bool CatalogBackend::ReadChanges(int64_t from, int64_t to, vector<PolicyChange> &out) {
