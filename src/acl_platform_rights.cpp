@@ -524,6 +524,50 @@ void EffectiveRights(PolicyStore &store, const vector<string> &arguments, Rights
 	}
 }
 
+//! how the node reads a short name: the default database, and each database's default schema (a postgres catalog's is
+//! `public`) - `t` is `<default db>.<its schema>.t`, `x.t` is `x.<x's schema>.t` when x is a database, else
+//! `<default db>.x.t`
+struct SourceNames {
+	explicit SourceNames(acl_detail::CatalogBackend &catalog) {
+		Connection con(*catalog.Db());
+		con.context->RunFunctionInTransaction([&]() {
+			auto &manager = DatabaseManager::Get(*con.context);
+			default_db = DatabaseManager::TryGetDefaultDatabase(*con.context).GetIdentifierName();
+			for (auto &db : manager.GetDatabases(*con.context)) {
+				string schema = "main";
+				try {
+					auto stated = db->GetCatalog().GetDefaultSchema();
+					if (stated) {
+						schema = stated->GetIdentifierName();
+					}
+				} catch (std::exception &) {
+				}
+				default_schema[db->GetName().GetIdentifierName()] = schema;
+			}
+		});
+	}
+
+	vector<string> Normalize(vector<string> parts) const {
+		auto schema_of = [&](const string &db) {
+			auto found = default_schema.find(db);
+			return found == default_schema.end() ? string("main") : found->second;
+		};
+		if (parts.size() == 1) {
+			parts.insert(parts.begin(), {default_db, schema_of(default_db)});
+		} else if (parts.size() == 2) {
+			if (default_schema.count(parts[0])) {
+				parts.insert(parts.begin() + 1, schema_of(parts[0]));
+			} else {
+				parts.insert(parts.begin(), default_db);
+			}
+		}
+		return parts;
+	}
+
+	string default_db;
+	case_insensitive_map_t<string> default_schema;
+};
+
 void Exposures(PolicyStore &store, const vector<string> &arguments, RightsState &state) {
 	if (arguments.empty() || arguments.size() > 3 || arguments[0].empty()) {
 		throw BinderException("acl_exposures(source[, schema[, object]])");
@@ -542,44 +586,9 @@ void Exposures(PolicyStore &store, const vector<string> &arguments, RightsState 
 		leading.push_back(part);
 	}
 	auto prefix = NamePath(leading).ToKey();
-	// how the node reads a short name: the default database, and each database's default schema (a postgres
-	// catalog's is `public`) - `t` is `<default db>.<its schema>.t`, `x.t` is `x.<x's schema>.t` when x is a
-	// database, else `<default db>.x.t`
-	string default_db;
-	case_insensitive_map_t<string> default_schema;
-	{
-		Connection con(*catalog.Db());
-		con.context->RunFunctionInTransaction([&]() {
-			auto &manager = DatabaseManager::Get(*con.context);
-			default_db = DatabaseManager::TryGetDefaultDatabase(*con.context).GetIdentifierName();
-			for (auto &db : manager.GetDatabases(*con.context)) {
-				string schema = "main";
-				try {
-					auto stated = db->GetCatalog().GetDefaultSchema();
-					if (stated) {
-						schema = stated->GetIdentifierName();
-					}
-				} catch (std::exception &) {
-				}
-				default_schema[db->GetName().GetIdentifierName()] = schema;
-			}
-		});
-	}
-	auto schema_of = [&](const string &db) {
-		auto found = default_schema.find(db);
-		return found == default_schema.end() ? string("main") : found->second;
-	};
+	SourceNames names(catalog);
 	auto normalize = [&](vector<string> parts) {
-		if (parts.size() == 1) {
-			parts.insert(parts.begin(), {default_db, schema_of(default_db)});
-		} else if (parts.size() == 2) {
-			if (default_schema.count(parts[0])) {
-				parts.insert(parts.begin() + 1, schema_of(parts[0]));
-			} else {
-				parts.insert(parts.begin(), default_db);
-			}
-		}
-		return parts;
+		return names.Normalize(std::move(parts));
 	};
 	// a physical name within what is asked (or what is asked within a stored schema)
 	auto within_parts = [&](const vector<string> &parts) {
@@ -802,6 +811,240 @@ void Exposures(PolicyStore &store, const vector<string> &arguments, RightsState 
 			     Value(reader.kind), Value(role), Value(level), TextList(decision.caps)});
 		}
 	}
+}
+
+//! spec 231: which of `sources` (attached databases) at least one of `roles` reaches - acl_exposures' rule (a grant's
+//! object, a relation's physical name, a live alias, a body that names it; a capability held on it), asked only as far
+//! as the answer needs: the catalogs these roles hold, and per source no further than the first object a role gets
+//! Each with what proves it - the role, its catalog and the object ('' the catalog's own grant): while those stand, so
+//! does the answer
+struct ReachedSource {
+	string source, role, vcat, vname;
+};
+
+vector<ReachedSource> ReachedSources(PolicyStore &store, const vector<string> &roles, const vector<string> &sources) {
+	auto &catalog = *store.catalog;
+	if (roles.empty() || sources.empty()) {
+		return {};
+	}
+	vector<string> role_items;
+	for (auto &role : roles) {
+		role_items.push_back(Lit(role));
+	}
+	auto held_by = " WHERE \"role\" IN (" + StringUtil::Join(role_items, ", ") + ")";
+	map<string, vector<string>> holders; // catalog -> the asked roles granted it
+	auto held = catalog.Query("SELECT DISTINCT \"vcat\", \"role\" FROM " + catalog.Tbl("role_catalogs") + held_by +
+	                          " ORDER BY 1, 2");
+	ResultRows held_rows(*held);
+	for (idx_t i = 0; i < held_rows.Count(); i++) {
+		holders[held_rows.GetValue(0, i).ToString()].push_back(held_rows.GetValue(1, i).ToString());
+	}
+	if (holders.empty()) {
+		return {};
+	}
+	vector<string> catalog_items;
+	for (auto &entry : holders) {
+		catalog_items.push_back(Lit(entry.first));
+	}
+	auto of_catalogs = " WHERE \"vcat\" IN (" + StringUtil::Join(catalog_items, ", ") + ")";
+	SourceNames names(catalog);
+	// what reads each source, by catalog: the name the resolver decides on, and whether it is a view
+	struct Readers {
+		vector<std::pair<string, bool>> objects;
+		vector<std::pair<string, string>> grants; // a grant's own body: its role, its object ('' the catalog's)
+	};
+	map<string, vector<Readers>> by_catalog; // catalog -> per source, in `sources`' order
+	for (auto &entry : holders) {
+		by_catalog[entry.first].resize(sources.size());
+	}
+	auto text = [](const Value &value) {
+		return value.IsNull() ? string() : value.ToString();
+	};
+	auto mark = [&](const vector<string> &parts, vector<bool> &reads) {
+		for (idx_t s = 0; s < sources.size(); s++) {
+			reads[s] = reads[s] || (!parts.empty() && StringUtil::CIEquals(parts[0], sources[s]));
+		}
+	};
+	auto mark_key = [&](const string &key, bool normalize, vector<bool> &reads) {
+		NamePath path;
+		string error;
+		if (!key.empty() && NamePath::TryFromKey(key, path, error)) {
+			mark(normalize ? names.Normalize(path.Parts()) : path.Parts(), reads);
+		}
+	};
+	auto mark_body = [&](const string &body, bool expression, vector<bool> &reads) {
+		if (body.empty()) {
+			return;
+		}
+		vector<vector<string>> tables;
+		try {
+			BodyTables(body, expression, tables);
+		} catch (std::exception &) {
+			for (idx_t s = 0; s < sources.size(); s++) { // a body that does not parse is judged by its text
+				reads[s] = reads[s] || SqlNamesSource(body, sources[s]);
+			}
+			return;
+		}
+		for (auto &table : tables) {
+			mark(names.Normalize(table), reads);
+		}
+	};
+	auto add_object = [&](const string &vcat, const string &vname, bool view, const vector<bool> &reads) {
+		auto &per_source = by_catalog[vcat];
+		for (idx_t s = 0; s < sources.size(); s++) {
+			if (reads[s]) {
+				per_source[s].objects.emplace_back(vname, view);
+			}
+		}
+	};
+	auto relations = catalog.Query("SELECT \"vcat\", \"vname\", \"phys\", \"view_sql\", \"rls\" FROM " +
+	                               catalog.Tbl("relations") + of_catalogs);
+	ResultRows relation_rows(*relations);
+	for (idx_t i = 0; i < relation_rows.Count(); i++) {
+		vector<bool> reads(sources.size(), false);
+		auto view_sql = text(relation_rows.GetValue(3, i));
+		mark_key(text(relation_rows.GetValue(2, i)), true, reads);
+		mark_body(view_sql, false, reads);
+		mark_body(text(relation_rows.GetValue(4, i)), true, reads);
+		add_object(relation_rows.GetValue(0, i).ToString(), relation_rows.GetValue(1, i).ToString(), !view_sql.empty(),
+		           reads);
+	}
+	auto columns =
+	    catalog.Query("SELECT \"vcat\", \"vname\", \"expr\" FROM " + catalog.Tbl("relation_columns") + of_catalogs +
+	                  " AND \"expr\" IS NOT NULL AND trim(\"expr\") <> '' AND \"name\" IS NOT NULL");
+	ResultRows column_rows(*columns);
+	for (idx_t i = 0; i < column_rows.Count(); i++) {
+		vector<bool> reads(sources.size(), false);
+		mark_body(column_rows.GetValue(2, i).ToString(), true, reads);
+		add_object(column_rows.GetValue(0, i).ToString(), column_rows.GetValue(1, i).ToString(), false, reads);
+	}
+	auto schemas = catalog.Query("SELECT \"vcat\", \"path\", \"phys_path\" FROM " + catalog.Tbl("schemas") +
+	                             of_catalogs + " AND \"phys_path\" IS NOT NULL AND \"phys_path\" <> ''");
+	ResultRows schema_rows(*schemas);
+	for (idx_t i = 0; i < schema_rows.Count(); i++) {
+		vector<bool> reads(sources.size(), false);
+		mark_key(schema_rows.GetValue(2, i).ToString(), false, reads);
+		add_object(schema_rows.GetValue(0, i).ToString(), schema_rows.GetValue(1, i).ToString(), false, reads);
+	}
+	auto functions = catalog.Query("SELECT \"vcat\", \"vname\", \"target\", \"template\", \"kind\" FROM " +
+	                               catalog.Tbl("functions") + of_catalogs);
+	ResultRows function_rows(*functions);
+	for (idx_t i = 0; i < function_rows.Count(); i++) {
+		vector<bool> reads(sources.size(), false);
+		mark_key(text(function_rows.GetValue(2, i)), true, reads);
+		mark_body(text(function_rows.GetValue(3, i)), text(function_rows.GetValue(4, i)) == "scalar", reads);
+		add_object(function_rows.GetValue(0, i).ToString(), function_rows.GetValue(1, i).ToString(), false, reads);
+	}
+	for (auto object_level : {false, true}) {
+		auto grants = catalog.Query(string("SELECT \"role\", \"vcat\", ") + (object_level ? "\"vname\"" : "NULL") +
+		                            ", \"rls\", " + (object_level ? "\"masks\"" : "NULL") + " FROM " +
+		                            catalog.Tbl(object_level ? "role_object_caps" : "role_catalogs") + held_by);
+		ResultRows grant_rows(*grants);
+		for (idx_t i = 0; i < grant_rows.Count(); i++) {
+			auto found = by_catalog.find(grant_rows.GetValue(1, i).ToString());
+			if (found == by_catalog.end()) {
+				continue; // an object grant with no catalog grant gives nothing
+			}
+			vector<bool> reads(sources.size(), false);
+			mark_body(text(grant_rows.GetValue(3, i)), true, reads);
+			for (auto &expression : ColumnExpressions(text(grant_rows.GetValue(4, i)))) {
+				mark_body(expression, true, reads);
+			}
+			for (idx_t s = 0; s < sources.size(); s++) {
+				if (reads[s]) {
+					found->second[s].grants.emplace_back(grant_rows.GetValue(0, i).ToString(),
+					                                     text(grant_rows.GetValue(2, i)));
+				}
+			}
+		}
+	}
+	// the decisions are the resolver's own (GrantDecisions). A role that holds a catalog mostly gets its first object:
+	// few names are asked first, more only while the source is not reached
+	vector<ReachedSource> proofs(sources.size()); // no role: not reached
+	auto ask = [&](idx_t s, const string &role, const string &vcat, const vector<std::pair<string, bool>> &objects) {
+		idx_t step = 4;
+		for (idx_t from = 0; from < objects.size(); step = MinValue<idx_t>(step * 16, 4096)) {
+			auto to = MinValue<idx_t>(from + step, objects.size());
+			vector<string> asked;
+			for (idx_t i = from; i < to; i++) {
+				asked.push_back(objects[i].first);
+			}
+			auto rows = catalog.GrantDecisions(role, vcat, asked);
+			for (idx_t i = from; i < to; i++) {
+				if (!Decide(rows[i - from], objects[i].second).caps.empty()) {
+					proofs[s] = {sources[s], role, vcat, objects[i].first};
+					return;
+				}
+			}
+			from = to;
+		}
+	};
+	for (auto &entry : by_catalog) {
+		for (idx_t s = 0; s < sources.size(); s++) {
+			auto &readers = entry.second[s];
+			for (auto &grant : readers.grants) {
+				if (proofs[s].role.empty()) {
+					ask(s, grant.first, entry.first, {{grant.second, false}});
+				}
+			}
+			for (auto &role : holders[entry.first]) {
+				if (!proofs[s].role.empty() || readers.objects.empty()) {
+					break;
+				}
+				ask(s, role, entry.first, readers.objects);
+			}
+		}
+	}
+	vector<ReachedSource> out;
+	for (auto &proof : proofs) {
+		if (!proof.role.empty()) {
+			out.push_back(std::move(proof));
+		}
+	}
+	return out;
+}
+
+struct ReachBind : TableFunctionData {
+	shared_ptr<PolicyStore> store;
+	vector<string> roles;
+	vector<string> sources;
+};
+
+unique_ptr<FunctionData> ReachBindFn(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                     vector<Identifier> &names) {
+	auto bind = make_uniq<ReachBind>();
+	bind->store = input.info->Cast<RightsInfo>().store;
+	auto list = [&](idx_t index, vector<string> &into) {
+		if (input.inputs[index].IsNull()) {
+			return;
+		}
+		for (auto &item : ListValue::GetChildren(input.inputs[index])) {
+			if (!item.IsNull()) {
+				into.push_back(item.ToString());
+			}
+		}
+	};
+	list(0, bind->roles);
+	list(1, bind->sources);
+	for (auto name : {"source", "role", "catalog", "object"}) {
+		names.push_back(Identifier(name));
+		types.push_back(LogicalType::VARCHAR);
+	}
+	return std::move(bind);
+}
+
+unique_ptr<GlobalTableFunctionState> ReachInit(ClientContext &, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<ReachBind>();
+	if (!bind.store->catalog || bind.store->catalog->FunctionMode()) {
+		throw BinderException("acl: acl_reached_sources needs a policy catalog (acl_use_db)");
+	}
+	auto state = make_uniq<RightsState>();
+	for (auto &reached : ReachedSources(*bind.store, bind.roles, bind.sources)) {
+		state->rows.push_back(
+		    {Value(reached.source), Value(reached.role), Value(NamePath::Display(reached.vcat)),
+		     reached.vname.empty() ? Value(LogicalType::VARCHAR) : Value(NamePath::Display(reached.vname))});
+	}
+	return std::move(state);
 }
 
 unique_ptr<GlobalTableFunctionState> RightsInit(ClientContext &, TableFunctionInitInput &input) {
@@ -1156,6 +1399,10 @@ void RegisterAclPlatformRights(ExtensionLoader &loader, const shared_ptr<PolicyS
 		}
 		loader.RegisterFunction(set);
 	}
+	auto names = LogicalType::LIST(v);
+	TableFunction reach(Identifier("acl_reached_sources"), {names, names}, RightsScan, ReachBindFn, ReachInit);
+	reach.function_info = make_shared_ptr<RightsInfo>(store, true);
+	loader.RegisterFunction(reach);
 	TableFunctionSet check((Identifier("acl_check_grant")));
 	for (idx_t arity : {5, 6, 7}) {
 		TableFunction function(Identifier("acl_check_grant"), vector<LogicalType>(arity, v), RightsScan,

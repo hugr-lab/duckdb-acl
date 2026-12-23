@@ -1,0 +1,200 @@
+# name: test/sql/acl_reached_sources.test
+# description: spec 231 - acl_reached_sources(roles, sources): the sources at least one of the roles reaches, by
+#   acl_exposures' own rule (a capability held on an object, a live alias, a body or a grant that names the source).
+#   Every (role, source) pair is compared with acl_exposures here
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+foreach db s_plain s_view s_alias s_rls s_mask s_denied s_func s_free s_expr s_deep
+
+statement ok
+ATTACH ':memory:' AS {db};
+
+statement ok
+CREATE TABLE {db}.main.t AS SELECT 1 AS id, 'a' AS name;
+
+endloop
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.plain AS s_plain.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW c.v AS SELECT p.id FROM s_plain.main.t p JOIN s_view.main.t q USING (id);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.live AS s_alias.main;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.denied AS s_denied.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.f() AS 'SELECT id FROM s_func.main.t';
+
+# a computed column's subquery
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.calc AS s_plain.main.t COLUMNS (id, (SELECT max(id) FROM s_expr.main.t) AS top);
+
+# many names over one source, the only one a role gets the last of them: asked past the first few
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG deep;
+
+loop i 0 40
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE deep.t{i} AS s_deep.main.t;
+
+endloop
+
+foreach role whole nothing rls masked denied last none
+
+statement ok
+ACL ADMIN CREATE ROLE {role};
+
+endloop
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE whole WITH (select) MAIN;
+
+# the catalog and no capability on it: nothing is read
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE nothing WITH ();
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE rls WITH ();
+
+statement ok
+ACL ADMIN GRANT TABLE c.plain TO ROLE rls WITH (select) RLS (id IN (SELECT id FROM s_rls.main.t));
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE masked WITH ();
+
+statement ok
+ACL ADMIN GRANT TABLE c.plain TO ROLE masked WITH (select) COLUMNS (id, name) MASK (name AS (SELECT max(name) FROM s_mask.main.t));
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE denied WITH (select);
+
+statement ok
+ACL ADMIN GRANT TABLE c.denied TO ROLE denied WITH ();
+
+statement ok
+ACL ADMIN GRANT CATALOG deep TO ROLE last WITH ();
+
+statement ok
+ACL ADMIN GRANT TABLE deep.t39 TO ROLE last WITH (select);
+
+# --- every role and source: as acl_exposures answers ----------------------------------------------------------------
+
+foreach role whole nothing rls masked denied last none
+
+foreach db s_plain s_view s_alias s_rls s_mask s_denied s_func s_free s_expr s_deep
+
+query I
+SELECT (SELECT count(*) FROM acl_reached_sources(['{role}'], ['{db}'])) =
+       (SELECT least(count(*), 1) FROM acl_exposures('{db}') WHERE "role" = '{role}' AND len(caps) > 0);
+----
+true
+
+endloop
+
+endloop
+
+# --- and said out, all sources in one call ---------------------------------------------------------------------------
+
+query I
+SELECT string_agg(source, ',' ORDER BY source) FROM acl_reached_sources(['whole'], ['s_plain', 's_view', 's_alias', 's_rls', 's_mask', 's_denied', 's_func', 's_free', 's_expr', 's_deep']);
+----
+s_alias,s_denied,s_expr,s_func,s_plain,s_view
+
+query I
+SELECT string_agg(source, ',' ORDER BY source) FROM acl_reached_sources(['rls'], ['s_plain', 's_view', 's_rls', 's_mask']);
+----
+s_plain,s_rls
+
+query I
+SELECT string_agg(source, ',' ORDER BY source) FROM acl_reached_sources(['masked'], ['s_plain', 's_view', 's_rls', 's_mask']);
+----
+s_mask,s_plain
+
+query I
+SELECT string_agg(source, ',' ORDER BY source) FROM acl_reached_sources(['denied'], ['s_plain', 's_denied']);
+----
+s_plain
+
+query I
+SELECT source FROM acl_reached_sources(['last'], ['s_deep', 's_plain']);
+----
+s_deep
+
+# several roles: what any of them reaches; a source is answered as it was asked
+query I
+SELECT string_agg(source, ',' ORDER BY source) FROM acl_reached_sources(['last', 'rls', 'none'], ['S_Deep', 's_plain', 's_rls', 's_view']);
+----
+S_Deep,s_plain,s_rls
+
+# nobody, nothing asked
+query I
+SELECT count(*) FROM acl_reached_sources([]::VARCHAR[], ['s_plain']);
+----
+0
+
+query I
+SELECT count(*) FROM acl_reached_sources(['whole'], []::VARCHAR[]);
+----
+0
+
+query I
+SELECT count(*) FROM acl_reached_sources(NULL, ['s_plain']);
+----
+0
+
+# what proves each: the role, its catalog, the object
+query TTTT
+SELECT * FROM acl_reached_sources(['none', 'last'], ['s_deep']);
+----
+s_deep	last	deep	t39
+
+# a catalog grant's own RLS: no object
+statement ok
+ACL ADMIN CREATE ROLE sliced;
+
+statement ok
+ACL ADMIN GRANT CATALOG deep TO ROLE sliced WITH (select) RLS (id IN (SELECT id FROM s_free.main.t));
+
+query TTTT
+SELECT * FROM acl_reached_sources(['sliced'], ['s_free']);
+----
+s_free	sliced	deep	NULL
+
+# --- after a revoke ---------------------------------------------------------------------------------------------------
+
+statement ok
+ACL ADMIN REVOKE TABLE deep.t39 FROM ROLE last;
+
+query I
+SELECT count(*) FROM acl_reached_sources(['last'], ['s_deep']);
+----
+0
+
+# --- the policy's facts are the operator's: no principal calls it, no grant by name opens it ---------------------------
+
+statement error
+ACL ROLE "whole" SELECT * FROM acl_reached_sources(['whole'], ['s_plain']);
+----
+
+statement error
+ACL ADMIN GRANT FUNCTION acl_reached_sources TO ROLE whole;
+----

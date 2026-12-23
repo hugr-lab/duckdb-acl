@@ -658,10 +658,10 @@ role	rg9	r9
 statement ok
 ACL ADMIN ALTER RESOURCE GROUP rg9 SET SESSION SCRIPT 'SET VARIABLE g9 = 1';
 
-query I
-SELECT count(*) FROM last_changes();
+query TTT
+SELECT * FROM last_changes();
 ----
-0
+group	(empty)	rg9
 
 # its drop: the role's - unknown at once
 statement ok
@@ -922,3 +922,225 @@ query TTT
 SELECT * FROM last_changes() WHERE kind = 'catalog';
 ----
 catalog	c	(empty)
+
+# --- spec 231: a resource group's own row - no role, no object, no name is read again ----------------------------------
+
+statement ok
+CREATE MACRO all_loads() AS (SELECT coalesce(sum(value), 0) FROM acl_metrics() WHERE name = 'acl.policy.cache_loads');
+
+statement ok
+ACL ADMIN CREATE ROLE grouped;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE grouped WITH (select) MAIN;
+
+query I
+ACL ROLE "grouped" SELECT count(*) FROM c.orders;
+----
+1
+
+statement ok
+SET VARIABLE loads = all_loads();
+
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP g WITH (max_sessions 3);
+
+query TTT
+SELECT * FROM last_changes();
+----
+group	(empty)	g
+
+query I
+ACL ROLE "grouped" SELECT count(*) FROM c.orders;
+----
+1
+
+query I
+SELECT all_loads() - getvariable('loads');
+----
+0
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP g SET (max_sessions 5);
+
+query TTT
+SELECT * FROM last_changes();
+----
+group	(empty)	g
+
+query I
+ACL ROLE "grouped" SELECT count(*) FROM c.orders;
+----
+1
+
+query I
+SELECT all_loads() - getvariable('loads');
+----
+0
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP g SET DEFAULT;
+
+query TTT
+SELECT * FROM last_changes();
+----
+group	(empty)	g
+
+query I
+ACL ROLE "grouped" SELECT count(*) FROM c.orders;
+----
+1
+
+query I
+SELECT all_loads() - getvariable('loads');
+----
+0
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP g DROP DEFAULT;
+
+query TTT
+SELECT * FROM last_changes();
+----
+group	(empty)	g
+
+query I
+ACL ROLE "grouped" SELECT count(*) FROM c.orders;
+----
+1
+
+query I
+SELECT all_loads() - getvariable('loads');
+----
+0
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP g SET COMMENT 'the group';
+
+query TTT
+SELECT * FROM last_changes();
+----
+group	(empty)	g
+
+query I
+ACL ROLE "grouped" SELECT count(*) FROM c.orders;
+----
+1
+
+query I
+SELECT all_loads() - getvariable('loads');
+----
+0
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP g SET SESSION SCRIPT 'SELECT 1';
+
+query TTT
+SELECT * FROM last_changes();
+----
+group	(empty)	g
+
+query I
+ACL ROLE "grouped" SELECT count(*) FROM c.orders;
+----
+1
+
+query I
+SELECT all_loads() - getvariable('loads');
+----
+0
+
+statement ok
+ACL ADMIN CREATE OR REPLACE RESOURCE GROUP g WITH (max_sessions 4);
+
+query TTT
+SELECT * FROM last_changes();
+----
+group	(empty)	g
+
+query I
+ACL ROLE "grouped" SELECT count(*) FROM c.orders;
+----
+1
+
+query I
+SELECT all_loads() - getvariable('loads');
+----
+0
+
+# ... but the group's script is: kept per role set and group, answered as written at once
+statement ok
+ACL ADMIN GRANT RESOURCE GROUP g TO ROLE grouped;
+
+query T
+SELECT sql FROM acl_session_scripts('grouped', 'g');
+----
+SELECT 1
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP g SET SESSION SCRIPT 'SELECT 2';
+
+query T
+SELECT sql FROM acl_session_scripts('grouped', 'g');
+----
+SELECT 2
+
+# another node's write of it, read from the log
+statement ok
+SET VARIABLE loads = all_loads();
+
+statement ok
+BEGIN;
+
+statement ok
+UPDATE store.acl.resource_groups SET session_script = 'SELECT 3' WHERE "group" = 'g';
+
+statement ok
+INSERT INTO store.acl.policy_changes VALUES (stored_version() + 1, 'group', '', 'g');
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+statement ok
+COMMIT;
+
+query T
+SELECT sql FROM acl_session_scripts('grouped', 'g');
+----
+SELECT 3
+
+statement ok
+ACL ADMIN DROP RESOURCE GROUP g;
+
+query TTT
+SELECT * FROM last_changes();
+----
+group	(empty)	g
+
+query I
+SELECT count(*) FROM acl_session_scripts('grouped', 'g');
+----
+0
+
+# a row that names no group: the full flush
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO store.acl.policy_changes VALUES (stored_version() + 1, 'group', '', '');
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST(stored_version() + 1 AS VARCHAR) WHERE "key" = 'policy_version';
+
+statement ok
+COMMIT;
+
+query I
+ACL ROLE "grouped" SELECT count(*) FROM c.orders;
+----
+1
+
+query I
+SELECT all_loads() > getvariable('loads');
+----
+true

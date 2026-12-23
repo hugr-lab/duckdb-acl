@@ -3977,13 +3977,15 @@ static void RequireNoOtherDefault(CatalogBackend &catalog, const ReadFn &read, c
 void PolicyStore::CatalogCreateResourceGroup(const string &name, const case_insensitive_map_t<int64_t> &limits,
                                              const string &comment, const string &is_default) {
 	RequireCatalog(catalog, "acl_create_resource_group");
+	// spec 231: the group's own row - nothing a role or an object shaped goes
+	vector<CatalogBackend::PolicyChange> changes {{string(), name, "group"}};
 	vector<string> values {Lit(name)};
 	for (auto limit : RESOURCE_LIMIT_NAMES) {
 		auto it = limits.find(limit);
 		values.push_back(it == limits.end() ? string("NULL") : std::to_string(it->second));
 	}
 	values.push_back(Lit(comment));
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		// a re-create replaces the limits and the comment; the roles bound to it stay bound, and it stays
 		// the default (or not) unless the statement says DEFAULT (spec 096)
 		string marked = is_default;
@@ -4010,12 +4012,15 @@ void PolicyStore::CatalogCreateResourceGroup(const string &name, const case_inse
 		                     "\"queue_priority\", \"max_sessions\", \"comment\", \"is_default\", \"session_script\", "
 		                     "\"session_on_error\", \"call_script\", \"call_on_error\") VALUES (" +
 		                     StringUtil::Join(values, ", ") + ")");
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogSetDefaultResourceGroup(const string &name, bool is_default) {
 	RequireCatalog(catalog, "acl_alter_resource_group");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 231: the group's own row - nothing a role or an object shaped goes
+	vector<CatalogBackend::PolicyChange> changes {{string(), name, "group"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto exists = read("SELECT 1 FROM " + catalog->Tbl("resource_groups") + " WHERE \"group\" = " + Lit(name));
 		if (exists->RowCount() == 0) {
 			throw BinderException("acl admin: resource group \"%s\" does not exist", name);
@@ -4025,12 +4030,15 @@ void PolicyStore::CatalogSetDefaultResourceGroup(const string &name, bool is_def
 		}
 		statements.push_back("UPDATE " + catalog->Tbl("resource_groups") + " SET \"is_default\" = " +
 		                     (is_default ? "true" : "NULL") + " WHERE \"group\" = " + Lit(name));
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogDropResourceGroup(const string &name, bool if_exists) {
 	RequireCatalog(catalog, "acl_drop_resource_group");
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	// spec 231: the group's own row - nothing a role or an object shaped goes
+	vector<CatalogBackend::PolicyChange> changes {{string(), name, "group"}};
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto exists = read("SELECT 1 FROM " + catalog->Tbl("resource_groups") + " WHERE \"group\" = " + Lit(name));
 		if (exists->RowCount() == 0) {
 			if (if_exists) {
@@ -4058,7 +4066,8 @@ void PolicyStore::CatalogDropResourceGroup(const string &name, bool if_exists) {
 		// its bindings go with it: a role bound to a group that is gone would be a row nothing reads
 		statements.push_back("DELETE FROM " + catalog->Tbl("role_resource_groups") + " WHERE \"group\" = " + Lit(name));
 		statements.push_back("DELETE FROM " + catalog->Tbl("resource_groups") + " WHERE \"group\" = " + Lit(name));
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogSetActFor(const string &role, const vector<string> &targets, bool remove) {
@@ -4534,9 +4543,11 @@ void PolicyStore::CatalogSessionScript(const string &group, const string &role, 
 		throw InvalidInputException("%s: the script is empty - DROP SESSION SCRIPT removes one", fn);
 	}
 	// spec 220: a role's script or a role's grant of a group - that role's (its role sets' scripts); a group's own
-	// script is every role set's on the group - anything
+	// script is the group's (spec 231)
 	vector<CatalogBackend::PolicyChange> changes;
-	if (!role.empty()) {
+	if (role.empty()) {
+		changes.push_back({string(), group, "group"});
+	} else {
 		changes.push_back({group, role, "role"});
 	}
 	auto write = [&](const ReadFn &read, vector<string> &statements) {
@@ -4567,11 +4578,13 @@ void PolicyStore::CatalogRequireScriptOwner(const string &group, const string &r
 
 void PolicyStore::CatalogAlterResourceGroup(const string &name, const case_insensitive_map_t<int64_t> &limits) {
 	RequireCatalog(catalog, "acl_alter_resource_group");
+	// spec 231: the group's own row - nothing a role or an object shaped goes
+	vector<CatalogBackend::PolicyChange> changes {{string(), name, "group"}};
 	if (limits.empty()) {
 		throw InvalidInputException("acl_alter_resource_group: name at least one limit");
 	}
 	auto where = " WHERE \"group\" = " + Lit(name);
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		auto current = read("SELECT \"window_start\", \"window_max\" FROM " + catalog->Tbl("resource_groups") + where);
 		if (current->RowCount() == 0) {
 			throw BinderException("acl admin: resource group \"%s\" does not exist", name);
@@ -4598,18 +4611,22 @@ void PolicyStore::CatalogAlterResourceGroup(const string &name, const case_insen
 		}
 		statements.push_back("UPDATE " + catalog->Tbl("resource_groups") + " SET " + StringUtil::Join(sets, ", ") +
 		                     where);
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogCommentResourceGroup(const string &name, const string &comment) {
 	RequireCatalog(catalog, "acl_alter_resource_group");
+	// spec 231: the group's own row - nothing a role or an object shaped goes
+	vector<CatalogBackend::PolicyChange> changes {{string(), name, "group"}};
 	auto where = " WHERE \"group\" = " + Lit(name);
-	catalog->WriteWithReads([&](const ReadFn &read, vector<string> &statements) {
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		RequireExisting(read, "SELECT 1 FROM " + catalog->Tbl("resource_groups") + where,
 		                "resource group \"" + name + "\"");
 		statements.push_back("UPDATE " + catalog->Tbl("resource_groups") + " SET \"comment\" = " + Lit(comment) +
 		                     where);
-	});
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
 }
 
 void PolicyStore::CatalogAlterGrant(const string &role, const string &vcat, const string &field, const string &value) {
