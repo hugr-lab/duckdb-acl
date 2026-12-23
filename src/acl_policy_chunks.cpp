@@ -405,6 +405,87 @@ int64_t CatalogBackend::ReadSnapshot(const vector<string> &queries, vector<Polic
 	return read_at;
 }
 
+CatalogBackend::MovedSince CatalogBackend::ReadSnapshotFor(const ChunkScope &scope, const vector<string> &queries,
+                                                           vector<PolicyRows> &out) {
+	// spec 233: under a policy that is written all the time the store is ahead of the adopted version at nearly every
+	// read. Refusing such a read made each statement read all its roles again, and keep nothing, until the next check
+	MovedSince moved;
+	int64_t at = -1;
+	bool known = true;
+	InSnapshot([&](int64_t before) {
+		for (auto &sql : queries) {
+			out.emplace_back(*Query(sql));
+		}
+		if (before > scope.version && scope.version >= 0 && before - scope.version <= TARGETED_MAX) {
+			known = ReadChanges(scope.version, before, moved.changes);
+			for (auto &change : moved.changes) {
+				known = known && !WholeSource(change);
+			}
+		} else {
+			known = before == scope.version;
+		}
+		at = before == StoredVersion() ? before : -1;
+	});
+	moved.known = known && at >= 0;
+	return moved;
+}
+
+bool CatalogBackend::MovedSince::Role(const string &role) const {
+	if (!known) {
+		return true;
+	}
+	for (auto &change : changes) {
+		if ((change.kind == "role" || change.kind == "function_grants") && change.vname == role) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool CatalogBackend::MovedSince::Object(const string &vcat, const string &vname) const {
+	if (!known) {
+		return true;
+	}
+	auto catalog_fold = KeyFold(vcat);
+	auto leaf = NameLeaf(vname);
+	for (auto &change : changes) {
+		if (change.kind == "source" && NameLeaf(change.vname) == leaf) {
+			return true; // a physical table's: every catalog over it
+		}
+		if (change.kind == "catalog" && KeyFold(change.vcat) == catalog_fold) {
+			return true;
+		}
+		if (change.kind == "object" && KeyFold(change.vcat) == catalog_fold && NameLeaf(change.vname) == leaf) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool CatalogBackend::MovedSince::Names() const {
+	if (!known) {
+		return true;
+	}
+	for (auto &change : changes) {
+		if (change.kind == "object" || change.kind == "catalog" || change.kind == "function") {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool CatalogBackend::MovedSince::Functions() const {
+	if (!known) {
+		return true;
+	}
+	for (auto &change : changes) {
+		if (change.kind == "function" || (change.kind == "function_grants" && change.vname.empty())) {
+			return true;
+		}
+	}
+	return false;
+}
+
 vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<string> &roles, ChunkScope &scope) {
 	vector<shared_ptr<const RoleChunk>> out(roles.size());
 	if (scope.driver) {
@@ -449,7 +530,8 @@ vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<stri
 		CountLoad("role", NumericCast<int64_t>(names.size()));
 		auto in = " WHERE \"role\" IN (" + LitList(names) + ")";
 		vector<PolicyRows> read;
-		auto read_at = ReadSnapshot(
+		auto moved = ReadSnapshotFor(
+		    scope,
 		    {"SELECT \"role\", \"vcat\", \"is_main\", \"caps\", \"rls\", \"columns\", \"rls_checked\", \"versions\" "
 		     "FROM " +
 		         Tbl("role_catalogs") + in,
@@ -504,10 +586,11 @@ vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<stri
 				chunk->objects.push_back(std::move(object));
 			}
 		}
-		if (read_at < 0 || read_at != scope.version) {
-			scope.consistent = false; // a write since the scope's version: neither kept nor used
-		}
 		for (auto &name : names) {
+			auto stands = !moved.Role(name);
+			if (!stands) {
+				scope.consistent = false; // written since the scope's version: neither kept nor used
+			}
 			auto entry = missing.find(name);
 			auto &chunk = *entry->second;
 			idx_t bytes = sizeof(RoleChunk) + entry->first.size();
@@ -526,7 +609,7 @@ vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<stri
 				         ValueBytes(object.versions);
 			}
 			chunk.bytes = bytes;
-			if (scope.cached && scope.consistent) {
+			if (scope.cached && stands) {
 				Keep<RoleChunk>("acl_role_chunk", key_of(entry->first), scope.epoch, entry->second, bytes);
 			}
 		}
@@ -578,11 +661,12 @@ shared_ptr<const NameIndex> CatalogBackend::Names(ChunkScope &scope) {
 shared_ptr<const NameIndex> CatalogBackend::LoadNames(ChunkScope &scope, const string &cache_key) {
 	CountLoad("names");
 	vector<PolicyRows> read;
-	auto read_at = ReadSnapshot({"SELECT \"vcat\", \"vname\" FROM " + Tbl("relations"),
-	                             "SELECT \"vcat\", \"vname\", \"kind\" FROM " + Tbl("functions"),
-	                             "SELECT \"vcat\", \"path\", length(\"path\"), \"phys_path\" FROM " + Tbl("schemas") +
-	                                 " WHERE \"phys_path\" IS NOT NULL"},
-	                            read);
+	auto moved = ReadSnapshotFor(scope,
+	                             {"SELECT \"vcat\", \"vname\" FROM " + Tbl("relations"),
+	                              "SELECT \"vcat\", \"vname\", \"kind\" FROM " + Tbl("functions"),
+	                              "SELECT \"vcat\", \"path\", length(\"path\"), \"phys_path\" FROM " + Tbl("schemas") +
+	                                  " WHERE \"phys_path\" IS NOT NULL"},
+	                             read);
 	auto index = make_shared_ptr<NameIndex>();
 	idx_t bytes = sizeof(NameIndex);
 	for (auto &row : read[0].rows) {
@@ -608,7 +692,7 @@ shared_ptr<const NameIndex> CatalogBackend::LoadNames(ChunkScope &scope, const s
 		index->aliases.push_back(std::move(alias));
 	}
 	index->bytes = bytes;
-	if (read_at < 0 || read_at != scope.version) {
+	if (moved.Names()) {
 		scope.consistent = false;
 	} else if (scope.cached) {
 		Keep<NameIndex>("acl_name_index", cache_key, scope.epoch, index, bytes);
@@ -662,33 +746,50 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 		CountLoad("object", NumericCast<int64_t>(asked.size()));
 		string where;
 		std::set<string> loading;
+		std::set<string> vcats;
+		std::set<string> vnames;
 		for (auto &key : asked) {
 			loading.insert(ChunkKey(key.first, key.second));
+			vcats.insert(key.first);
+			vnames.insert(key.second);
 			where += (where.empty() ? "" : " OR ") + string("(r.\"vcat\" = ") + Lit(key.first) +
 			         " AND r.\"vname\" = " + Lit(key.second) + ")";
 		}
+		// spec 233: the asked names said to each table by themselves - a correlation or an OR of pairs is no filter a
+		// scanner sends, and the tables were read whole for every object. A listing's thousands are read as before
+		static constexpr idx_t NAMED_MAX = 64;
+		auto named = [&](const string &alias) {
+			if (asked.size() > NAMED_MAX) {
+				return string();
+			}
+			return " AND " + alias + ".\"vcat\" IN (" + LitList(vector<string>(vcats.begin(), vcats.end())) + ") AND " +
+			       alias + ".\"vname\" IN (" + LitList(vector<string>(vnames.begin(), vnames.end())) + ")";
+		};
 		// LookupRelation's object columns, the same expressions (the type facts ordered here: the SQL's list is not)
 		auto sql =
 		    "SELECT r.\"form\", r.\"phys\", r.\"view_sql\", r.\"rls\","
 		    " (SELECT list(struct_pack(cname := c.\"name\", cexpr := c.\"expr\") ORDER BY c.\"pos\") FROM " +
-		    Tbl("relation_columns") +
-		    " c WHERE c.\"vcat\" = r.\"vcat\" AND c.\"vname\" = r.\"vname\"),"
+		    Tbl("relation_columns") + " c WHERE c.\"vcat\" = r.\"vcat\" AND c.\"vname\" = r.\"vname\"" + named("c") +
+		    "),"
 		    " r.\"rls_checked\", r.\"alias_types\", r.\"enum_types\","
 		    " (SELECT list(struct_pack(tcol := t.\"column\", tbase := t.\"as_base\", tvarchar := t.\"as_varchar\","
 		    " tboth := t.\"as_both\") ORDER BY t.\"column\") FROM " +
-		    Tbl("relation_types") +
-		    " t WHERE t.\"vcat\" = r.\"vcat\" AND t.\"vname\" = r.\"vname\"),"
+		    Tbl("relation_types") + " t WHERE t.\"vcat\" = r.\"vcat\" AND t.\"vname\" = r.\"vname\"" + named("t") +
+		    "),"
 		    " r.\"query\", r.\"vcat\", r.\"vname\","
 		    // ReadWriteValueRows' rows: the object's computed values, matched as names compare
 		    " (SELECT list(struct_pack(verb := w.\"verb\", wcol := w.\"column\", wexpr := w.\"expr\") ORDER BY "
 		    "w.\"verb\","
 		    " w.\"pos\") FROM " +
 		    Tbl("relation_write_values") + " w WHERE " + KeyEqSql("w.\"vcat\"", "r.\"vcat\"") + " AND " +
-		    KeyEqSql("w.\"vname\"", "r.\"vname\"") + ") FROM " + Tbl("relations") + " r WHERE " + where;
+		    KeyEqSql("w.\"vname\"", "r.\"vname\"") + ") FROM " + Tbl("relations") + " r WHERE (" + where + ")" +
+		    named("r");
 		vector<PolicyRows> read;
-		auto read_at = ReadSnapshot({sql}, read);
-		if (read_at < 0 || read_at != scope.version) {
-			scope.consistent = false;
+		auto moved = ReadSnapshotFor(scope, {sql}, read);
+		for (auto &key : asked) {
+			if (moved.Object(key.first, key.second)) {
+				scope.consistent = false; // one of them gone or written since: read again
+			}
 		}
 		for (auto &row : read[0].rows) {
 			auto row_vcat = Text(row[ObjectChunk::VCAT]);
@@ -703,7 +804,7 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 				chunk->bytes += ValueBytes(value);
 			}
 			chunk->row = std::move(row);
-			if (scope.cached && scope.consistent) {
+			if (scope.cached && !moved.Object(row_vcat, row_vname)) {
 				Keep<ObjectChunk>("acl_object_chunk", key_of(row_vcat, row_vname), scope.epoch, chunk, chunk->bytes);
 			}
 			out[object] = chunk;
@@ -790,8 +891,9 @@ CatalogBackend::FunctionChunks(const vector<std::pair<string, string>> &keys, co
 			queries.push_back(select + " AND (" + wheres[0] + ")");
 		}
 		vector<PolicyRows> read;
-		auto read_at = ReadSnapshot(queries, read);
-		if (read_at < 0 || read_at != scope.version) {
+		auto moved = ReadSnapshotFor(scope, queries, read);
+		auto stands = !moved.Functions();
+		if (!stands) {
 			scope.consistent = false;
 		}
 		vector<vector<Value>> rows;
@@ -811,7 +913,7 @@ CatalogBackend::FunctionChunks(const vector<std::pair<string, string>> &keys, co
 				chunk->bytes += ValueBytes(value);
 			}
 			chunk->row = std::move(row);
-			if (scope.cached && scope.consistent) {
+			if (scope.cached && stands) {
 				Keep<FunctionChunk>("acl_function_chunk", key_of(function), scope.epoch, chunk, chunk->bytes);
 			}
 			out[function] = chunk;

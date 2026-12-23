@@ -104,3 +104,11 @@ waits for nothing; `acl.policy.cache_loads{kind}`; test `test_acl_single_flight.
 runs `test/sql/*` and the integration scenarios with it. An operator's raw SQL into the policy tables must bump `policy_version` (else it is read piecemeal).
 Tests `acl_policy_chunks.test`, `acl_policy_chunks_driver.test`, `test_acl_pool_cache.cpp`; bench `catalog_scale.py`'s
 memory section.
+
+**Spec 233 - rights while the policy changes**: a chunk read past the adopted version is used and kept when the change
+log proves no version since touched it - `ReadSnapshotFor(scope, …)` reads `policy_changes` in the same snapshot and
+answers `MovedSince` (`Role` / `Object` / `Names` / `Functions`: `EnsureFresh`'s rules for the generations; a new
+`PolicyChange` kind is added to both); touched, or not `known` (a version without rows, a whole source, more than
+`TARGETED_MAX`): not kept, one snapshot as above. `EnsureFresh` reads all it needs in one `InSnapshot`. An object's rows
+are asked by name of each table (`IN`, up to 64 objects; a correlation is no filter a scanner sends). Listings read
+again as before. Test `acl_rights_under_change.test`.

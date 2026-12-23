@@ -1,0 +1,184 @@
+# name: test/sql/acl_rights_under_change.test
+# description: spec 233 - a node checks its principals' rights at the version it adopted; another node's writes put the
+#   store ahead of it until the next check. What such a read brings is used and kept when the change log proves that
+#   nothing written since touched it - else a policy written all the time made every statement read all its roles again
+#   and keep nothing. What was touched, and anything the log does not prove, is read again and never kept.
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT * FROM (VALUES (1, 'acme'), (2, 'globex')) t(id, tenant);
+
+statement ok
+CREATE TABLE phys.main.one AS SELECT * FROM phys.main.orders WHERE id = 1;
+
+statement ok
+CREATE TABLE phys.main.none AS SELECT * FROM phys.main.orders WHERE id = 5;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+foreach t warm a b d e f
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.{t} AS phys.main.orders;
+
+endloop
+
+foreach r reader other late
+
+statement ok
+ACL ADMIN CREATE ROLE {r};
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE {r} WITH (select) MAIN;
+
+endloop
+
+statement ok
+CREATE MACRO loads(k) AS (SELECT coalesce(sum(value), 0)::BIGINT FROM acl_metrics() WHERE name = 'acl.policy.cache_loads' AND attributes LIKE '%"' || k || '"%');
+
+# the node adopts the version and looks no more for the test's time
+statement ok
+SET GLOBAL acl_version_check_interval = 3600000;
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM warm;
+----
+2
+
+statement ok
+CREATE TABLE seen AS SELECT loads('role') AS roles, loads('object') AS objects;
+
+# --- another node grants to a role this principal does not hold ------------------------------------------------------
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST("value" AS BIGINT) + 1 WHERE "key" = 'policy_version';
+
+statement ok
+INSERT INTO store.acl.policy_changes ("version", "kind", "vcat", "name") SELECT CAST("value" AS BIGINT), 'role', 'c', 'other' FROM store.acl.meta WHERE "key" = 'policy_version';
+
+# an object read for the first time: one load of it, kept, and the principal's roles not read again
+loop i 0 3
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM a;
+----
+2
+
+endloop
+
+query II
+SELECT loads('role') - roles, loads('object') - objects FROM seen;
+----
+0	1
+
+# --- it changes another object ---------------------------------------------------------------------------------------
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST("value" AS BIGINT) + 1 WHERE "key" = 'policy_version';
+
+statement ok
+INSERT INTO store.acl.policy_changes ("version", "kind", "vcat", "name") SELECT CAST("value" AS BIGINT), 'object', 'c', 'd' FROM store.acl.meta WHERE "key" = 'policy_version';
+
+loop i 0 3
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM b;
+----
+2
+
+endloop
+
+query II
+SELECT loads('role') - roles, loads('object') - objects FROM seen;
+----
+0	2
+
+# --- the object it changed: answered as it stands now, and not kept ---------------------------------------------------
+
+statement ok
+UPDATE store.acl.relations SET "phys" = 'phys.main.one' WHERE "vname" = 'd';
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM d;
+----
+1
+
+statement ok
+UPDATE store.acl.relations SET "phys" = 'phys.main.none' WHERE "vname" = 'd';
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM d;
+----
+0
+
+# --- a role whose grant went, read for the first time after it went: refused, whatever is kept ------------------------
+
+statement ok
+DELETE FROM store.acl.role_catalogs WHERE "role" = 'late';
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST("value" AS BIGINT) + 1 WHERE "key" = 'policy_version';
+
+statement ok
+INSERT INTO store.acl.policy_changes ("version", "kind", "vcat", "name") SELECT CAST("value" AS BIGINT), 'role', 'c', 'late' FROM store.acl.meta WHERE "key" = 'policy_version';
+
+statement error
+ACL ROLE "late" SELECT count(*) FROM warm;
+----
+no access to object
+
+# --- a version the log says nothing of: nothing read past it is kept --------------------------------------------------
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST("value" AS BIGINT) + 1 WHERE "key" = 'policy_version';
+
+statement ok
+UPDATE store.acl.relations SET "phys" = 'phys.main.one' WHERE "vname" = 'e';
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM e;
+----
+1
+
+statement ok
+UPDATE store.acl.relations SET "phys" = 'phys.main.none' WHERE "vname" = 'e';
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM e;
+----
+0
+
+# --- the next check adopts them all ----------------------------------------------------------------------------------
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM a;
+----
+2
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM d;
+----
+0
+
+statement error
+ACL ROLE "late" SELECT count(*) FROM a;
+----
+no access to object
