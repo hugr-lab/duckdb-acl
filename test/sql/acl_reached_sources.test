@@ -161,6 +161,24 @@ SELECT count(*) FROM acl_reached_sources(NULL, ['s_plain']);
 ----
 0
 
+# what proves each: the role, its catalog, the object
+query TTTT
+SELECT * FROM acl_reached_sources(['none', 'last'], ['s_deep']);
+----
+s_deep	last	deep	t39
+
+# a catalog grant's own RLS: no object
+statement ok
+ACL ADMIN CREATE ROLE sliced;
+
+statement ok
+ACL ADMIN GRANT CATALOG deep TO ROLE sliced WITH (select) RLS (id IN (SELECT id FROM s_free.main.t));
+
+query TTTT
+SELECT * FROM acl_reached_sources(['sliced'], ['s_free']);
+----
+s_free	sliced	deep	NULL
+
 # --- after a revoke ---------------------------------------------------------------------------------------------------
 
 statement ok

@@ -33,8 +33,10 @@ open. That key now carries the group's generation (`GroupGeneration`), as it car
 A node of an earlier build does not know the kind and takes the full flush, as spec 220 has it for any unknown row: no
 schema step.
 
-**`acl_reached_sources(roles VARCHAR[], sources VARCHAR[])`** -> `source`: the asked sources (names of attached
-databases) that at least one of the roles reaches. The rule is `acl_exposures`' own:
+**`acl_reached_sources(roles VARCHAR[], sources VARCHAR[])`** -> `source, role, catalog, object`: the asked sources (names
+of attached databases) that at least one of the roles reaches, one row each, with the first grant found that proves it
+(`object` NULL: the catalog grant's own RLS). A caller that keeps the answer can tell from `policy_changes` whether a
+later write touched its proof (hugr-node spec 071). The rule is `acl_exposures`' own:
 
 - a source is read by a relation's physical name, a live alias, a view's body, a relation's RLS, a computed column, a
   function's target or template, and a grant's own RLS and masks; a body that does not parse is judged by its text;
@@ -57,7 +59,7 @@ nothing of it (every name is asked).
 
 - `acl_policy_changes_targeted.test`: what each group write declares, no cache read again after any of them, the script
   at once (this node's write and another's), a row with no name.
-- `acl_reached_sources.test`: every pair of seven roles and ten sources compared with `acl_exposures`; then the answers
+- `acl_reached_sources.test`: the proofs (a relation, a grant's RLS on a catalog); every pair of seven roles and ten sources compared with `acl_exposures`; then the answers
   said out, a role that gets only the last of 40 names, an empty and a NULL list, a revoke, the refusals.
 
 ## Alternatives considered

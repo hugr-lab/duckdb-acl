@@ -816,7 +816,13 @@ void Exposures(PolicyStore &store, const vector<string> &arguments, RightsState 
 //! spec 231: which of `sources` (attached databases) at least one of `roles` reaches - acl_exposures' rule (a grant's
 //! object, a relation's physical name, a live alias, a body that names it; a capability held on it), asked only as far
 //! as the answer needs: the catalogs these roles hold, and per source no further than the first object a role gets
-vector<string> ReachedSources(PolicyStore &store, const vector<string> &roles, const vector<string> &sources) {
+//! Each with what proves it - the role, its catalog and the object ('' the catalog's own grant): while those stand, so
+//! does the answer
+struct ReachedSource {
+	string source, role, vcat, vname;
+};
+
+vector<ReachedSource> ReachedSources(PolicyStore &store, const vector<string> &roles, const vector<string> &sources) {
 	auto &catalog = *store.catalog;
 	if (roles.empty() || sources.empty()) {
 		return {};
@@ -954,8 +960,8 @@ vector<string> ReachedSources(PolicyStore &store, const vector<string> &roles, c
 	}
 	// the decisions are the resolver's own (GrantDecisions). A role that holds a catalog mostly gets its first object:
 	// few names are asked first, more only while the source is not reached
-	vector<bool> reached(sources.size(), false);
-	auto gets_one = [&](const string &role, const string &vcat, const vector<std::pair<string, bool>> &objects) {
+	vector<ReachedSource> proofs(sources.size()); // no role: not reached
+	auto ask = [&](idx_t s, const string &role, const string &vcat, const vector<std::pair<string, bool>> &objects) {
 		idx_t step = 4;
 		for (idx_t from = 0; from < objects.size(); step = MinValue<idx_t>(step * 16, 4096)) {
 			auto to = MinValue<idx_t>(from + step, objects.size());
@@ -966,31 +972,33 @@ vector<string> ReachedSources(PolicyStore &store, const vector<string> &roles, c
 			auto rows = catalog.GrantDecisions(role, vcat, asked);
 			for (idx_t i = from; i < to; i++) {
 				if (!Decide(rows[i - from], objects[i].second).caps.empty()) {
-					return true;
+					proofs[s] = {sources[s], role, vcat, objects[i].first};
+					return;
 				}
 			}
 			from = to;
 		}
-		return false;
 	};
 	for (auto &entry : by_catalog) {
 		for (idx_t s = 0; s < sources.size(); s++) {
 			auto &readers = entry.second[s];
 			for (auto &grant : readers.grants) {
-				reached[s] = reached[s] || gets_one(grant.first, entry.first, {{grant.second, false}});
+				if (proofs[s].role.empty()) {
+					ask(s, grant.first, entry.first, {{grant.second, false}});
+				}
 			}
 			for (auto &role : holders[entry.first]) {
-				if (reached[s] || readers.objects.empty()) {
+				if (!proofs[s].role.empty() || readers.objects.empty()) {
 					break;
 				}
-				reached[s] = gets_one(role, entry.first, readers.objects);
+				ask(s, role, entry.first, readers.objects);
 			}
 		}
 	}
-	vector<string> out;
-	for (idx_t s = 0; s < sources.size(); s++) {
-		if (reached[s]) {
-			out.push_back(sources[s]);
+	vector<ReachedSource> out;
+	for (auto &proof : proofs) {
+		if (!proof.role.empty()) {
+			out.push_back(std::move(proof));
 		}
 	}
 	return out;
@@ -1018,8 +1026,10 @@ unique_ptr<FunctionData> ReachBindFn(ClientContext &, TableFunctionBindInput &in
 	};
 	list(0, bind->roles);
 	list(1, bind->sources);
-	names.push_back(Identifier("source"));
-	types.push_back(LogicalType::VARCHAR);
+	for (auto name : {"source", "role", "catalog", "object"}) {
+		names.push_back(Identifier(name));
+		types.push_back(LogicalType::VARCHAR);
+	}
 	return std::move(bind);
 }
 
@@ -1029,8 +1039,10 @@ unique_ptr<GlobalTableFunctionState> ReachInit(ClientContext &, TableFunctionIni
 		throw BinderException("acl: acl_reached_sources needs a policy catalog (acl_use_db)");
 	}
 	auto state = make_uniq<RightsState>();
-	for (auto &source : ReachedSources(*bind.store, bind.roles, bind.sources)) {
-		state->rows.push_back({Value(source)});
+	for (auto &reached : ReachedSources(*bind.store, bind.roles, bind.sources)) {
+		state->rows.push_back(
+		    {Value(reached.source), Value(reached.role), Value(NamePath::Display(reached.vcat)),
+		     reached.vname.empty() ? Value(LogicalType::VARCHAR) : Value(NamePath::Display(reached.vname))});
 	}
 	return std::move(state);
 }
