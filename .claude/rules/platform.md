@@ -224,9 +224,17 @@ error class). While there are any, the rewrite attaches the lazy ones a statemen
 `StatementDatabases` (tables of two parts or more, an INSERT's node name, a CREATE / DROP / ALTER target, EXPLAIN) and
 its guards - a policy text's tables included, a principal's own names being virtual; the principal text and the profile
 note keep them and `QueryBegin` asks again (a prepared statement, a source idle since); an authorized management call
-that probes the sources wakes every lazy source before its bodies are probed (`WakeLazySourcesForCalls`), and
-`acl_check_catalog` / `acl_check_grant` wake them themselves; a listing never wakes one. Test
-`test_acl_lazy_sources.cpp`.
+that probes the sources wakes the lazy sources it may probe before its bodies are (`WakeLazySourcesForCalls`, spec 232:
+those an argument contains by name, and those the grant's object - else anything in the call's catalog - reads,
+`SourcesRead`; every one where that cannot be told), and `acl_check_catalog` / `acl_check_grant` wake every one
+themselves; a listing never wakes one. Test `test_acl_lazy_sources.cpp`.
+
+**Spec 232 — the platform hears what a policy version changed**: `NodeTraits::policy_adopted(changes, everything)`, called
+once `EnsureFresh` adopted a later version, outside the lock: the `policy_changes` rows it read (`PolicyTouched`), or
+`everything` where acl flushes every cache. The hook notes and returns. `EachSourceReader` is the one reader of what
+in the policy reads a source (`acl_reached_sources`, `SourcesRead`); an asked source is a database whether attached or
+not. `ReachDecider` asks `GrantDecisions` once per what a role's own rows (object, deepest schema, catalog) say, never a
+name at a time. Tests `test_acl_policy_version_writes.cpp`, `test_acl_lazy_sources.cpp`, `test_acl_reached_sources.cpp`.
 
 **Spec 210 — a client attaches the lazy sources behind a catalog**: `attach_lazy_sources('<catalog>')` (a scalar of
 acl's, no `acl_` name - those are never a principal's; in the `node` category, granted by name). Under a principal the

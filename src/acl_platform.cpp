@@ -2420,7 +2420,60 @@ void RefuseWritesOnPartialNode(const vector<unique_ptr<SQLStatement>> &statement
 	}
 }
 
+namespace {
+
+//! spec 232: the lazy sources a management call may probe - those its own arguments name (a physical name, a body), and
+//! those under what it is about: the object of a grant, else its whole catalog. False: a call this cannot say of
+bool SourcesOfCall(FunctionExpression &call, const PlatformFunction &function, PolicyStore &store,
+                   const vector<string> &lazy, case_insensitive_set_t &wake) {
+	vector<string> arguments;
+	for (auto &child : call.GetArguments()) {
+		auto &expression = child.GetExpression();
+		if (expression.GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return false;
+		}
+		auto value = expression.Cast<ConstantExpression>().GetLiteral().ToValue();
+		arguments.push_back(value.IsNull() ? string() : value.ToString());
+	}
+	for (auto &alias : lazy) {
+		// the text as it is, never read as a name: an argument may be JSON, whose quotes are escaped. Over-reading
+		// attaches a source for nothing; an alias that JSON itself would escape is always attached
+		auto folded = StringUtil::Lower(alias);
+		bool named = folded.find_first_of("\"\\") != string::npos;
+		for (auto &argument : arguments) {
+			named = named || StringUtil::Lower(argument).find(folded) != string::npos;
+		}
+		if (named) {
+			wake.insert(alias);
+		}
+	}
+	if (function.catalog_arg < 0) {
+		return true;
+	}
+	auto at = NumericCast<idx_t>(function.catalog_arg);
+	if (at >= arguments.size() || arguments[at].empty()) {
+		return false; // no catalog named: every catalog
+	}
+	auto vcat = store.SpellCatalog(CatalogKey(arguments[at], function.name, "catalog"));
+	auto target = string(function.target);
+	string object;
+	if ((target == "acl_grant_object" || target == "acl_revoke_object") && at + 1 < arguments.size()) {
+		object = store.SpellName(vcat, NameKey(arguments[at + 1], function.name, "object"));
+	}
+	for (auto &alias : SourcesRead(store, vcat, object, lazy)) {
+		wake.insert(alias);
+	}
+	return true;
+}
+
+} // namespace
+
 void WakeLazySourcesForCalls(const vector<unique_ptr<SQLStatement>> &statements, PolicyStore &store) {
+	auto lazy = store.LazySources();
+	if (lazy.empty()) {
+		return;
+	}
+	case_insensitive_set_t wake;
 	for (auto &statement : statements) {
 		if (CallIsExempt(*statement)) {
 			continue;
@@ -2428,9 +2481,24 @@ void WakeLazySourcesForCalls(const vector<unique_ptr<SQLStatement>> &statements,
 		auto function =
 		    PlatformFunctionByTarget(StringUtil::Lower(CompiledCall(*statement).FunctionName().GetIdentifierName()));
 		// the profile's writes (INFRASTRUCTURE) judge no stored fact against a source
-		if (!function || function->right != PlatformRight::INFRASTRUCTURE) {
+		if (function && function->right == PlatformRight::INFRASTRUCTURE) {
+			continue;
+		}
+		bool known = false;
+		try {
+			known = function && store.catalog && !store.catalog->FunctionMode() &&
+			        SourcesOfCall(CompiledCall(*statement), *function, store, lazy, wake);
+		} catch (std::exception &) { // NOLINT: what cannot be read here is the call's own to refuse
+		}
+		if (!known) {
 			WakeLazySources(store);
 			return;
+		}
+	}
+	for (auto &alias : wake) {
+		try {
+			store.node_traits.attach_on_demand(alias);
+		} catch (std::exception &) { // NOLINT: the probe names what it could not read
 		}
 	}
 }

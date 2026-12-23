@@ -8,6 +8,7 @@
 
 #include "acl_policy.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 #include <thread>
@@ -89,6 +90,44 @@ int main(int argc, char *argv[]) {
 			    Check(seen.size() == told + 3 && seen.back() == stored(), "a view's record told its version");
 			    store->node_traits.policy_written = nullptr;
 		    });
+
+		Scenario("NodeTraits::policy_adopted: what an adopted version changed, or everything", [&]() {
+			auto store = acl::PolicyStore::Of(*db.instance);
+			std::vector<std::string> seen;
+			auto statement = [&]() {
+				Exec(bound, "SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'c'");
+			};
+			Exec(con, "SET GLOBAL acl_version_check_interval = 0");
+			Exec(con, "ACL ADMIN CREATE ROLE adopted_role");
+			statement();
+			store->node_traits.policy_adopted = [&](const vector<acl::PolicyStore::PolicyTouched> &changes,
+			                                        bool everything) {
+				if (everything) {
+					seen.push_back("everything");
+				}
+				for (auto &change : changes) {
+					seen.push_back(change.kind + ":" + change.vcat + ":" + change.name);
+				}
+			};
+			auto holds = [&](const std::string &what) {
+				return std::find(seen.begin(), seen.end(), what) != seen.end();
+			};
+			statement();
+			Check(seen.empty(), "no new version, nothing told");
+			Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE adopted_role WITH (select)");
+			statement();
+			Check(holds("role:c:adopted_role") && !holds("everything"), "a grant names its role");
+			seen.clear();
+			Exec(con, "ACL ADMIN CREATE RESOURCE GROUP adopted_group (max_sessions 1)");
+			statement();
+			Check(holds("group::adopted_group") && !holds("everything"), "a group's row names the group");
+			seen.clear();
+			Exec(con, "UPDATE store.acl.meta SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR) WHERE "
+			          "\"key\" = 'policy_version'");
+			statement();
+			Check(seen == std::vector<std::string> {"everything"}, "a version with no row is everything");
+			store->node_traits.policy_adopted = nullptr;
+		});
 
 		Scenario("acl_policy_notices: no poll - a notice applies, the versions told within an interval at once", [&]() {
 			auto store = acl::PolicyStore::Of(*db.instance);

@@ -9,6 +9,7 @@
 
 #include "acl_policy.hpp"
 
+#include <algorithm>
 #include <cstdio>
 
 using namespace duckdb;
@@ -193,6 +194,84 @@ int main(int argc, char *argv[]) {
 			auto own = con.Query("SELECT count(*) FROM acl_check_catalog('c') WHERE kind = 'source_missing'");
 			CheckColumn(*own, {0}, "the operator's own call of the check finds no source missing");
 			Check(Attached(con, "lazy"), "the operator's own check had the source attached");
+		});
+
+		Scenario("spec 232: a policy write attaches the lazy sources it may probe, no other", [&] {
+			const std::string other = "build/test_acl_lazy_sources_other.duckdb";
+			std::remove(other.c_str());
+			Exec(con, "ATTACH '" + other + "' AS other");
+			Exec(con, "CREATE TABLE other.main.o AS SELECT 6 AS e");
+			store->node_traits.lazy_sources = [] {
+				return vector<string> {"lazy", "other"};
+			};
+			auto attach = store->node_traits.attach_on_demand;
+			store->node_traits.attach_on_demand = [&](const string &alias) {
+				if (alias != "other") {
+					attach(alias);
+					return;
+				}
+				calls.push_back(alias);
+				Connection own(db);
+				own.Query("ATTACH IF NOT EXISTS '" + other + "' AS other");
+			};
+			auto detach_both = [&] {
+				detach();
+				Exec(con, "DETACH DATABASE IF EXISTS other");
+				calls.clear();
+			};
+			auto woken = [&](const std::string &sql) {
+				detach_both();
+				auto error = ErrorOf(con, sql);
+				Check(error.empty(), sql + ": " + error);
+				std::string names;
+				for (auto name : {"lazy", "other"}) {
+					if (std::find(calls.begin(), calls.end(), name) != calls.end()) {
+						names += names.empty() ? name : std::string("+") + name;
+					}
+				}
+				return names;
+			};
+			auto expect = [&](const std::string &sql, const std::string &wanted) {
+				auto got = woken(sql);
+				Check(got == wanted, sql + " attaches [" + wanted + "], got [" + got + "]");
+			};
+			Exec(con, "ACL ADMIN CREATE ROLE reader");
+			expect("ACL ADMIN CREATE ROLE clerk", "");
+			expect("ACL ADMIN CREATE VIRTUAL CATALOG d", "");
+			expect("ACL ADMIN CREATE VIRTUAL TABLE d.o AS other.main.o", "other");
+			// a body whose only mention of the source is a two-part name, the source detached
+			expect("ACL ADMIN CREATE VIRTUAL VIEW d.two AS 'SELECT e FROM other.o'", "other");
+			expect("ACL ADMIN GRANT CATALOG d TO ROLE reader WITH (select) MAIN", "other");
+			expect("ACL ADMIN GRANT TABLE c.t TO ROLE reader WITH (select)", "lazy");
+			expect("ACL ADMIN GRANT TABLE c.arch.w TO ROLE reader WITH (select)", "lazy"); // the live alias it is under
+			expect("ACL ADMIN GRANT TABLE c.s TO ROLE reader WITH (select)", "");
+			expect("ACL ADMIN GRANT TABLE c.s TO ROLE reader WITH (select) RLS (d IN (SELECT e FROM \"other\".main.o))",
+			       "other");
+			// the grant's own body is now on the object: the next write about it probes that source
+			expect("ACL ADMIN GRANT TABLE c.s TO ROLE analyst WITH (select)", "other");
+			expect("ACL ADMIN GRANT CATALOG c TO ROLE reader WITH (select)", "lazy+other");
+
+			// what the policy reads of a source does not depend on the source being attached
+			auto reached = [&](const std::string &what) {
+				auto rows = con.Query("SELECT count(DISTINCT source) FROM acl_reached_sources(['reader'], ['other'])");
+				CheckColumn(*rows, {1}, what);
+			};
+			Exec(con, "ACL ADMIN DROP VIRTUAL TABLE d.o");
+			// the operator's own call stores the text as it is; ACL ADMIN's is stored with the full name
+			Exec(con, "ACL ADMIN DROP VIRTUAL VIEW d.two");
+			Exec(con, "SELECT acl_register_view('d', 'two', 'SELECT e FROM other.o')");
+			Exec(con, "ACL ADMIN REVOKE CATALOG c FROM ROLE reader");
+			detach_both();
+			reached("a detached source is reached through a two-part name in a view");
+			Exec(con, "ATTACH '" + other + "' AS other");
+			reached("... and attached, the same");
+			detach_both();
+			store->node_traits.attach_on_demand = attach;
+			store->node_traits.lazy_sources = [] {
+				return vector<string> {"lazy"};
+			};
+			std::remove(other.c_str());
+			std::remove((other + ".wal").c_str());
 		});
 
 		Scenario("spec 210: attach_lazy_sources attaches the lazy sources behind a catalog, by a grant on it", [&] {

@@ -472,6 +472,7 @@ void CatalogBackend::EnsureFresh() {
 	}
 	vector<PolicyChange> resets; // spec 214: the sources' rows this node runs a script for
 	bool reset_every = false;
+	bool precise = false; // spec 232: `changes` are all the adopted versions changed
 	{
 		lock_guard<mutex> guard(lock);
 		if (current == version) {
@@ -487,7 +488,8 @@ void CatalogBackend::EnsureFresh() {
 		}
 		reset_every = lost && version != -1; // a first load has no source cache to keep
 		own_source_versions.erase(own_source_versions.begin(), own_source_versions.upper_bound(current));
-		if (targeted && version == adopted) {
+		precise = targeted && version == adopted;
+		if (precise) {
 			bool objects = false;
 			for (auto &change : changes) {
 				if (change.kind == "role") {
@@ -577,6 +579,9 @@ void CatalogBackend::EnsureFresh() {
 			fn_grants.clear();
 			fn_grants_loaded.clear();
 		}
+	}
+	if (on_adopted) {
+		on_adopted(precise ? changes : vector<PolicyChange>(), !precise);
 	}
 	if (!resets.empty() || reset_every) {
 		RunSourceResets(resets, reset_every); // outside the lock: the scripts are SQL
@@ -3540,6 +3545,16 @@ void PolicyStore::EnableCatalog(DatabaseInstance &db, const string &db_name, con
 		if (node_traits.policy_written) {
 			node_traits.policy_written(version); // spec 213 D
 		}
+	};
+	backend->on_adopted = [this](const vector<CatalogBackend::PolicyChange> &changes, bool everything) {
+		if (!node_traits.policy_adopted) {
+			return;
+		}
+		vector<PolicyTouched> touched;
+		for (auto &change : changes) {
+			touched.push_back({change.kind, change.vcat, change.vname});
+		}
+		node_traits.policy_adopted(touched, everything); // spec 232
 	};
 	backend->on_source_reset = [this](const string &database, const string &level, const string &outcome) {
 		CountSourceReset(database, level, outcome);
