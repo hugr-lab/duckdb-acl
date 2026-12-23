@@ -137,6 +137,9 @@ void AuthorizeMgmt(vector<unique_ptr<SQLStatement>> &statements, const PolicySto
 void RefuseWritesOnPartialNode(const vector<unique_ptr<SQLStatement>> &statements, PolicyStore &store);
 //! spec 177: attach every source the node keeps lazy (best effort) - what the policy's probes and the check read
 void WakeLazySources(PolicyStore &store);
+//! spec 232: which of `sources` an object of a virtual catalog reads (its relation, body, columns, the alias it is
+//! under, the grants' bodies on it); `vname` '' - anything in the catalog
+vector<string> SourcesRead(PolicyStore &store, const string &vcat, const string &vname, const vector<string> &sources);
 //! spec 177: ...for a batch holding a call that probes the sources (a policy write: not the profile's, not the node's
 //! operation) - run once the calls are authorized, before the bodies are qualified and probed
 void WakeLazySourcesForCalls(const vector<unique_ptr<SQLStatement>> &statements, PolicyStore &store);

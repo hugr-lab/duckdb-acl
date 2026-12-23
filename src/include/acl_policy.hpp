@@ -1147,6 +1147,11 @@ struct PolicyStore {
 	//! spec 175: when the node last had a session end (unix seconds; the store's creation before any) - with the
 	//! records' own `last_used`, the load report's `sessions.idle_since`
 	std::atomic<int64_t> sessions_quiet_since {0};
+	//! spec 232: one row of what a policy version changed: `kind` object | role | catalog | function | function_grants
+	//! | group | source, `vcat` and `name` as keys (which is empty is the kind's: specs 214, 220, 231)
+	struct PolicyTouched {
+		string kind, vcat, name;
+	};
 	//! spec 126: what the platform's part says about this node, set at load by the module that knows it. An open
 	//! node has none of it: standalone, no group (serves everyone), no profile to target
 	struct NodeTraits {
@@ -1173,6 +1178,10 @@ struct PolicyStore {
 		//! call PolicyNotice. The version only, never what changed: a node reads that from the store's log. On the
 		//! writer's thread, under acl's write lock: it queues and returns, it never blocks or writes the policy
 		std::function<void(int64_t version)> policy_written;
+		//! spec 232: this node adopted a later policy version - what it changed, as `policy_changes` says it (the rows
+		//! that drop acl's own caches), or `everything` (the first version read, a version with no rows, too many). On
+		//! the thread of the statement that read the version: it notes and returns, it never blocks, queries or throws
+		std::function<void(const vector<PolicyTouched> &changes, bool everything)> policy_adopted;
 	};
 	NodeTraits node_traits;
 	//! spec 213 D: the platform tells this node a policy write made `version` (hugr-node calls it per notice). Noted,
