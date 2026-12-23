@@ -523,6 +523,12 @@ void CatalogBackend::EnsureFresh() {
 				if (change.vname.empty()) {
 					continue;
 				}
+				if (change.kind == "group") {
+					// spec 231: a resource group's own row - only its scripts are kept (placement and the limits are
+					// read at every open)
+					group_generations[change.vname]++;
+					continue;
+				}
 				if (change.kind == "object") {
 					// spec 220: an object's name in its catalog - acl's own entries for the name there go ("not found"
 					// too); a role set reading no such catalog keeps what it read
@@ -559,6 +565,7 @@ void CatalogBackend::EnsureFresh() {
 			cache_epoch = NewCacheEpoch(); // spec 189: the old version's entries are never read again
 			name_generations.clear();      // spec 213: the new epoch's keys start over
 			role_generations.clear();      // spec 220: the same
+			group_generations.clear();     // spec 231: the same
 			catalog_name_generations.clear();
 			catalog_generations.clear();
 			schema_generations.clear(); // spec 224 B: the same
@@ -718,6 +725,12 @@ uint64_t CatalogBackend::CatalogObjectsGeneration(const string &catalog_fold) {
 	return generation;
 }
 
+uint64_t CatalogBackend::GroupGeneration(const string &group) {
+	lock_guard<mutex> guard(lock);
+	auto found = group_generations.find(group);
+	return found == group_generations.end() ? 0 : found->second;
+}
+
 uint64_t CatalogBackend::FunctionsGeneration() {
 	lock_guard<mutex> guard(lock);
 	return functions_generation;
@@ -817,8 +830,9 @@ bool CatalogBackend::ReadChanges(int64_t from, int64_t to, vector<PolicyChange> 
 		// spec 220: a role's grants (`name` the role, `vcat` the catalog they are on) and a catalog's own row (`vcat`)
 		// are targetable too; a row of anything else is the full flush - the sources' rows still run (spec 214)
 		bool known = kind_text == "object" || kind_text == "source" || kind_text == "role" || kind_text == "catalog" ||
-		             kind_text == "function" || kind_text == "function_grants";
-		if (!known || vcat.IsNull() || name.IsNull() || (kind_text == "role" && name.ToString().empty()) ||
+		             kind_text == "function" || kind_text == "function_grants" || kind_text == "group";
+		if (!known || vcat.IsNull() || name.IsNull() ||
+		    ((kind_text == "role" || kind_text == "group") && name.ToString().empty()) ||
 		    ((kind_text == "catalog" || kind_text == "function") && vcat.ToString().empty()) ||
 		    (kind_text == "object" && (vcat.ToString().empty() || name.ToString().empty()))) {
 			targetable = false;
@@ -3751,7 +3765,8 @@ vector<SessionScript> CatalogBackend::SessionScripts(const vector<string> &roles
 	sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
 	// spec 220: each role with its generation - a role's script, or its grant's, is the role's change
 	string key = RoleSetSig(sorted);
-	key += "\x1f" + group +
+	// spec 231: and the group with its own - its script is the group's change
+	key += "\x1f" + group + "@" + std::to_string(GroupGeneration(group)) +
 	       (call ? "\x1f"
 	               "call"
 	             : "");

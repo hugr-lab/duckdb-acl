@@ -455,6 +455,8 @@ struct CatalogBackend {
 	uint64_t objects_generation = 0;
 	//! spec 220: see RoleGeneration (under `lock`; a full flush clears them) - by the role's name, exactly
 	std::unordered_map<string, uint64_t> role_generations;
+	//! spec 231: see GroupGeneration (under `lock`; a full flush clears them) - by the group's name, exactly
+	std::unordered_map<string, uint64_t> group_generations;
 	//! spec 220: an object's change counted by its catalog (folded) and its leaf - `name_generations` keeps a source's
 	//! (spec 214: a physical table's change reaches every catalog over it). Under `lock`; a full flush clears it
 	std::unordered_map<string, uint64_t> catalog_name_generations;
@@ -699,7 +701,9 @@ struct CatalogBackend {
 		string vcat;
 		string vname;
 		//! 'object' - an object of a virtual catalog, `vcat` / `vname`; spec 214's 'source' - an attached physical
-		//! catalog's metadata changed: `vcat` the database, `vname` the key of `schema[.table]` ('' = the whole source)
+		//! catalog's metadata changed: `vcat` the database, `vname` the key of `schema[.table]` ('' = the whole
+		//! source); spec 220's 'role', 'catalog', 'function', 'function_grants'; spec 231's 'group' - a resource
+		//! group's row, `vname` the group
 		string kind = "object";
 		int64_t version = -1; //! the version that wrote it (ReadChanges)
 	};
@@ -739,6 +743,8 @@ struct CatalogBackend {
 	//! (each only grows within an epoch); and the catalog's objects' (its own and every object change in it)
 	uint64_t SchemaGeneration(const string &catalog_fold, const string &schema_fold);
 	uint64_t CatalogObjectsGeneration(const string &catalog_fold);
+	//! spec 231: a resource group's own row (limits, comment, default, scripts) - in `acl_session_scripts` keys
+	uint64_t GroupGeneration(const string &group);
 	//! spec 220: see functions_generation - in `acl_functions`, `acl_callable` and `acl_function_chunk` keys
 	uint64_t FunctionsGeneration();
 	//! spec 220: a role's generation - counted up when the log proves a version changed that role's grants (and the

@@ -246,7 +246,7 @@ row while this node writes, `concurrentforeach`).
 
 **Spec 220 — a management write says what it touched**: `PolicyChange` kinds `object` (c, n), `role` (c or '', r),
 `catalog` (c, '' - anything in c), `function` (c, f or ''), `function_grants` ('', r or '' - the function model),
-`source` (spec 214). Declared by: `CatalogCreate` (catalog), the relation writers / key / comment /
+`source` (spec 214), `group` ('', g - spec 231). Declared by: `CatalogCreate` (catalog), the relation writers / key / comment /
 `CatalogRefreshSchema` for a name (object; ANALYZE + the roles it re-judged, a catalog-wide refresh: catalog),
 `CatalogDropRelation` (object + roles whose grants go), `CatalogDropCatalog` (`DroppedCatalogChanges`: catalog, function
 when it holds one, roles), catalog / object / schema grants and revokes (role; `CatalogRematerializeSchemaCaps`: the
@@ -267,3 +267,10 @@ vname)` over `ReadingCatalogs(principal, sig, vname)` (`acl_objects`: the catalo
 per RoleSig in `held_catalogs` ≤ 4096, plus the first part; not kept past the adopted version). Chunk, known-role and
 claims keys are taken once, before the read. Tests `acl_policy_changes_targeted.test`, `acl_policy_changes.test`,
 `acl_role_union_audit.test`, `acl_source_cache_reset.test`, `test_acl_view_as.cpp`.
+
+**Spec 231 — a resource group's own row**: `CREATE | ALTER | DROP RESOURCE GROUP`, its default, comment and own script
+declare `group` ('', g); `EnsureFresh` → `group_generations[g]`, only in the `acl_session_scripts` key (placement and
+limits are read at every open). Also `acl_reached_sources(roles[], sources[])` (`ReachedSources`,
+acl_platform_rights.cpp): the asked databases any of the roles reaches, `acl_exposures`' rule bounded by the catalogs the
+roles hold, `GrantDecisions` asked in growing steps to the first yes; hugr-node's caller. Tests
+`acl_policy_changes_targeted.test`, `acl_reached_sources.test`.
