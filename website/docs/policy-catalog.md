@@ -85,9 +85,9 @@ object of booleans (`{"select": true, "manage": true}`), extensible without a mi
 | `schema_dropped` | records dropped on purpose from an expanded schema, so a `REFRESH` does not bring them back |
 | `roles` | the roles and their comments, a role's session script (`session_script`, `session_on_error`; spec 181) |
 | `role_claims` | a role's default claims (`role, claim, value`) |
-| `role_catalogs` | catalog grants: `is_main`, caps, RLS, `rls_checked`, `versions` (a column list is no longer written, spec 158) |
+| `role_catalogs` | catalog grants: `is_main`, caps, RLS, `rls_checked`, `versions`, `comment` (a column list is no longer written, spec 158) |
 | `role_schemas` | schema grants: caps, whether inherited, `into` (the physical home for `create`), `virtual_only` |
-| `role_object_caps` | object grants: caps, RLS, `columns` (the test: names, `*`, `* EXCLUDE (…)`), `masks`, `versions` (spec 158) |
+| `role_object_caps` | object grants: caps, RLS, `columns` (the test: names, `*`, `* EXCLUDE (…)`), `masks`, `versions` (spec 158), `comment` |
 | `function_categories` | the function categories (spec 072): name, comment, `builtin` (seeded at creation - never touched by the extension again) |
 | `function_category_members` | a category's keys: `database, schema, name, kind` (`scalar` / `table`) |
 | `function_grants` | per-role or every role's (`role = ''`) grants and denies on a category (key columns `''`) or on a function by name (category `''`); a deny anywhere wins |
@@ -175,6 +175,7 @@ another engine. The shipped steps are:
 | `v28` | 172 | adds `relation_write_values` (values an object computes on a write); stamps `min_reader_version` 28 |
 | `v29` | 181 | adds `session_script` / `session_on_error` to `roles`, `resource_groups`, `role_resource_groups`; keeps `min_reader_version` 28 |
 | `v35` | 225 | adds `kubernetes` to `issuers` (an older build reads such an issuer without the service account, so it trusts no token of it); keeps `min_reader_version` 34 |
+| `v36` | 234 | adds `comment` to `role_catalogs` and `role_object_caps` (no right reads it); keeps `min_reader_version` 34 |
 
 **The platform catalog needs v21 or later** (spec 117): `admins` is keyed `(role, scope, vcat)` - a role holds
 several bundles - and `platform_grants` is new. The v21 step reads the rows spec 009 wrote as bundles (`manage` →

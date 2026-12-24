@@ -195,7 +195,13 @@ ACL ROLE "helper" SELECT * FROM platform.roles;
 query T
 ACL ROLE "helper" SELECT list(function_name ORDER BY function_name) FROM duckdb_functions() WHERE database_name = 'platform';
 ----
-[console_info, create_role]
+[check_policy_load, console_info, create_role, load_policy]
+
+# spec 234: a load judges each entry as the statement it stands for - the point right writes a role, and no catalog
+query TITTTT
+ACL ROLE "helper" CHECK POLICY LOAD '[{"kind": "role", "name": "by_load"}, {"kind": "catalog", "name": "by_load"}]';
+----
+refused	2	catalog	by_load	NULL	<REGEX>:.*manage scope.*
 
 # a deny wins over a bundle - but not over the break-glass
 statement ok
@@ -499,7 +505,7 @@ UPDATE old.acl.meta SET "value" = '20' WHERE "key" IN ('schema_version', 'min_re
 statement error
 SELECT acl_use_db('old', 'acl', false);
 ----
-<REGEX>:.*schema version 20 and this build reads 35 - migrate it first.*
+<REGEX>:.*schema version 20 and this build reads 36 - migrate it first.*
 
 # the reserved name: the step refuses while a catalog carries it
 statement ok
@@ -516,7 +522,7 @@ DELETE FROM old.acl.catalogs WHERE vcat = 'Platform';
 query T
 SELECT acl_migrate_catalog('old', 'acl');
 ----
-"old"."acl" migrated from schema version 20 to 35 (readable from build 34 on)
+"old"."acl" migrated from schema version 20 to 36 (readable from build 34 on)
 
 statement ok
 SELECT acl_use_db('old', 'acl', false);

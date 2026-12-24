@@ -29,9 +29,6 @@
 namespace duckdb {
 namespace acl {
 
-//! spec 220: how many names a write declares at most - past it, nothing (the full flush): a node reads them on a
-//! statement's path
-constexpr idx_t DECLARED_CHANGES_MAX = 1000;
 namespace acl_detail {
 
 vector<string> CatalogBackend::KeyStatements(const string &vcat, const string &vname, const string &kind,
@@ -105,6 +102,7 @@ vector<string> CatalogBackend::ColumnSchemaStatements(const string &vcat, const 
 } // namespace acl_detail
 
 using acl_detail::CatalogBackend;
+using acl_detail::DECLARED_CHANGES_MAX;
 using acl_detail::Lit;
 using acl_detail::OneExpression;
 using acl_detail::RequireOneExpression;
@@ -207,10 +205,21 @@ vector<string> FirstColumn(QueryResult &result) {
 	return out;
 }
 
+//! Whether a row holds the name exactly: compared here, a store may compare in a collation of its own
+bool HoldsAsWritten(CatalogBackend &catalog, const string &sql, const string &name) {
+	auto held = FirstColumn(*catalog.Query(sql));
+	return std::find(held.begin(), held.end(), name) != held.end();
+}
+
 } // namespace
 
 string CatalogBackend::StoredCatalog(const string &vcat, bool creating) {
 	if (vcat.empty() || function_mode) {
+		return vcat;
+	}
+	// spec 234: as written first - a fold is no filter a scanner sends, so the search reads every name. Two spellings
+	// of one name are refused where written, and by the migration that brought the rule (spec 116)
+	if (HoldsAsWritten(*this, "SELECT \"vcat\" FROM " + Tbl("catalogs") + " WHERE \"vcat\" = " + Lit(vcat), vcat)) {
 		return vcat;
 	}
 	vector<string> sources;
@@ -228,6 +237,12 @@ string CatalogBackend::StoredName(const string &vcat, const string &key, bool cr
 	NamePath path;
 	string error;
 	if (!NamePath::TryFromKey(key, path, error)) {
+		return key;
+	}
+	if (HoldsAsWritten(*this,
+	                   "SELECT \"vname\" FROM " + Tbl("relations") + " WHERE \"vcat\" = " + Lit(vcat) +
+	                       " AND \"vname\" = " + Lit(key),
+	                   key)) {
 		return key;
 	}
 	return Spell(key, NamesUnder(vcat, NamePath::QuotePart(path.Head())), creating, "name");
@@ -432,6 +447,14 @@ string PolicyStore::SpellPhysical(const string &key) {
 	bool found = false;
 	auto parts = LookupPhysical(*db, path.Parts(), found);
 	return NamePath(std::move(parts)).ToKey();
+}
+
+void PolicyStore::ReadTogether(const std::function<void()> &body) {
+	if (!catalog || catalog->FunctionMode()) {
+		body();
+		return;
+	}
+	catalog->ReadTogether(body);
 }
 
 string PolicyStore::SpellCatalog(const string &vcat, bool creating) {
@@ -840,11 +863,38 @@ string DeclaredListSql(CatalogBackend &catalog, const string &vcat, const string
 	       " AND \"vname\" = " + Lit(vname) + " ORDER BY \"pos\"";
 }
 
+//! The relation a grant is on, read once for every check of the grant (spec 234)
+struct GrantedRelation {
+	bool exists = false;
+	string form;
+	string source;                     // what a probe reads: the physical name, or the view's query in parentheses
+	acl_detail::DeclaredList declared; // its own list
+	bool binds = false;                // a check has bound the source already: the next one does not ask again
+};
+
+GrantedRelation ReadGrantedRelation(CatalogBackend &catalog, const ReadFn &read, const string &vcat,
+                                    const string &vname) {
+	GrantedRelation relation;
+	auto shape = read("SELECT \"form\", \"phys\", \"view_sql\" FROM " + catalog.Tbl("relations") +
+	                  " WHERE \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(vname));
+	if (shape->RowCount() == 0) {
+		return relation;
+	}
+	auto text = [&](idx_t column) {
+		auto value = shape->Collection().GetValue(column, 0);
+		return value.IsNull() ? string() : value.ToString();
+	};
+	relation.exists = true;
+	relation.form = text(0);
+	relation.source = relation.form == "view" ? "(" + text(2) + ")" : NamePath::KeyToSql(text(1));
+	relation.declared = acl_detail::DeclaredListFrom(*read(DeclaredListSql(catalog, vcat, vname)));
+	return relation;
+}
+
 //! The types of the columns an object exposes (what a grant's mask is cast to, spec 158): its declared projection,
 //! or the source's own columns. Empty when it does not bind here - the read path decides then.
-vector<std::pair<string, LogicalType>> ExposedTypes(CatalogBackend &catalog, const ReadFn &read, const string &vcat,
-                                                    const string &vname, const string &source) {
-	auto declared = acl_detail::DeclaredListFrom(*read(DeclaredListSql(catalog, vcat, vname)));
+vector<std::pair<string, LogicalType>> ExposedTypes(CatalogBackend &catalog, const string &source,
+                                                    const acl_detail::DeclaredList &declared) {
 	vector<std::pair<string, LogicalType>> types;
 	if (!acl_detail::StoredListOk(*catalog.Db(), declared)) {
 		return types; // spec 148: not pasted - unknown here, the read refuses it
@@ -865,7 +915,8 @@ struct NormalisedGrant {
 //! is). An object this cannot be judged against (not written yet, or a source that does not bind here) keeps the
 //! grant as written; the read path still refuses what does not apply.
 NormalisedGrant NormaliseObjectGrant(CatalogBackend &catalog, const ReadFn &read, const string &vcat,
-                                     const string &vname, const string &columns, const string &masks) {
+                                     const string &vname, GrantedRelation &relation, const string &columns,
+                                     const string &masks) {
 	auto test = ReadColumnTest(columns);
 	auto mask_items = ReadMasks(masks);
 	NormalisedGrant out;
@@ -884,20 +935,13 @@ NormalisedGrant NormaliseObjectGrant(CatalogBackend &catalog, const ReadFn &read
 	vector<std::pair<string, LogicalType>> types;
 	vector<string> type_texts; // a table function's declared result types, as written (`types` then names only)
 	string probe;
-	auto shape = read("SELECT \"form\", \"phys\", \"view_sql\" FROM " + catalog.Tbl("relations") +
-	                  " WHERE \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(vname));
-	if (shape->RowCount() > 0) {
-		auto text = [&](idx_t column) {
-			auto value = shape->Collection().GetValue(column, 0);
-			return value.IsNull() ? string() : value.ToString();
-		};
-		auto form = text(0);
-		string source = form == "view" ? "(" + text(2) + ")" : NamePath::KeyToSql(text(1));
+	if (relation.exists) {
+		auto &source = relation.source;
+		auto &declared = relation.declared;
 		if (source.empty()) {
 			return stored();
 		}
-		auto declared = acl_detail::DeclaredListFrom(*read(DeclaredListSql(catalog, vcat, vname)));
-		if (!declared.empty() && form != "view") {
+		if (!declared.empty() && relation.form != "view") {
 			// spec 158 review: over an object's own list a mask reads those columns by name (it is substituted onto
 			// the object's expressions; a subquery, a star or a field path would read the physical row)
 			for (auto &mask : mask_items) {
@@ -907,11 +951,16 @@ NormalisedGrant NormaliseObjectGrant(CatalogBackend &catalog, const ReadFn &read
 				}
 			}
 		}
-		if (!catalog.ExposedColumns(source, declared, exposed)) {
-			return stored();
-		}
 		if (!mask_items.empty()) {
-			types = ExposedTypes(catalog, read, vcat, vname, source);
+			types = ExposedTypes(catalog, source, declared);
+			relation.binds = relation.binds || !types.empty();
+		}
+		if (!types.empty() && (declared.empty() || acl_detail::HoldsStar(declared))) {
+			for (auto &type : types) {
+				exposed.push_back(type.first); // the types' probe answers the names too
+			}
+		} else if (!catalog.ExposedColumns(source, declared, exposed)) {
+			return stored();
 		}
 	} else {
 		auto function =
@@ -1022,39 +1071,25 @@ NormalisedGrant NormaliseObjectGrant(CatalogBackend &catalog, const ReadFn &read
 
 //! Whether a grant's projection binds over its object (spec 026, 158): refused on the write path (`strict`), only a
 //! fact not true yet for `acl_refresh_schema` (spec 027); nothing is stored per grant
-void CheckGrantProjection(CatalogBackend &catalog, const ReadFn &read, const string &role, const string &vcat,
-                          const string &vname, const string &columns, const string &masks, vector<string> &statements,
-                          bool strict, vector<std::pair<string, string>> *probed_out = nullptr) {
+void CheckGrantProjection(CatalogBackend &catalog, const string &vname, const GrantedRelation &relation,
+                          const string &columns, const string &masks, bool strict,
+                          vector<std::pair<string, string>> *probed_out = nullptr) {
 	if (columns.empty() && masks.empty()) {
 		return;
 	}
-	auto shape = read("SELECT \"form\", \"phys\", \"view_sql\" FROM " + catalog.Tbl("relations") +
-	                  " WHERE \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(vname));
-	if (shape->RowCount() == 0) {
+	if (!relation.exists || relation.source.empty()) {
 		return;
 	}
-	auto text = [&](idx_t column) {
-		auto value = shape->Collection().GetValue(column, 0);
-		return value.IsNull() ? string() : value.ToString();
-	};
-	auto form = text(0);
 	// What the role actually gets is the two levels folded together, the way the resolver folds them:
 	// a grant's *expression* is evaluated over the physical row, while a bare name in it refers to the
 	// object's own column - which a rename may have moved.
-	string source = form == "view" ? "(" + text(2) + ")" : NamePath::KeyToSql(text(1));
-	acl_detail::DeclaredList own;
-	if (form != "view") {
-		own = acl_detail::DeclaredListFrom(*read(DeclaredListSql(catalog, vcat, vname)));
-	}
+	auto own = relation.form == "view" ? acl_detail::DeclaredList() : relation.declared;
 	vector<std::pair<string, string>> derived;
-	if (source.empty()) {
-		return;
-	}
 	bool probed = false;
 	acl_detail::RoleColumns granted;
 	granted.test = ReadColumnTest(columns);
 	granted.masks = ReadMasks(masks);
-	auto error = catalog.ProjectionSchema(source, granted, own, derived, &probed);
+	auto error = catalog.ProjectionSchema(relation.source, granted, own, derived, &probed, relation.binds);
 	if (!error.empty() || !probed) {
 		if (!strict) {
 			return; // the object still cannot judge it; leave what an earlier probe found in place
@@ -1155,13 +1190,14 @@ void DefaultPath(CatalogBackend &catalog, string &database, string &schema) {
 //! admins when the policy lives in `store.main`): `<db>.<schema>.<t>`, `<db>.<t>` (the database's default
 //! schema `main`), `<schema>.<t>` (in the default database), `<t>` (in the default database and schema).
 //! Over-reading refuses a definition, never admits one.
-bool NamesPolicyStore(CatalogBackend &catalog, const vector<string> &parts, bool schema_path) {
+bool NamesPolicyStore(CatalogBackend &catalog, const string &policy_db, const string &policy_schema,
+                      const vector<string> &parts, bool schema_path) {
 	string default_db, default_schema;
 	DefaultPath(catalog, default_db, default_schema);
 	auto is = [](const string &a, const string &b) {
 		return StringUtil::CIEquals(a, b);
 	};
-	bool db_main = is(catalog.schema, "main");
+	bool db_main = is(policy_schema, "main");
 	if (schema_path) {
 		// a schema alias / expansion reaches everything below its target: refuse a target that is the policy
 		// store's schema, anything below it, or the database that holds it (spec 117 verification - an
@@ -1170,32 +1206,42 @@ bool NamesPolicyStore(CatalogBackend &catalog, const vector<string> &parts, bool
 		if (parts.empty()) {
 			return false;
 		}
-		if (is(parts[0], catalog.db_name) && (parts.size() == 1 || is(parts[1], catalog.schema))) {
+		if (is(parts[0], policy_db) && (parts.size() == 1 || is(parts[1], policy_schema))) {
 			return true;
 		}
-		return is(parts[0], catalog.schema) && is(default_db, catalog.db_name);
+		return is(parts[0], policy_schema) && is(default_db, policy_db);
 	}
 	if (parts.empty() || !IsPolicyTable(parts.back())) {
 		return false;
 	}
 	if (parts.size() >= 3) {
-		return is(parts[parts.size() - 3], catalog.db_name) && is(parts[parts.size() - 2], catalog.schema);
+		return is(parts[parts.size() - 3], policy_db) && is(parts[parts.size() - 2], policy_schema);
 	}
 	if (parts.size() == 2) {
-		return (is(parts[0], catalog.db_name) && db_main) ||
-		       (is(parts[0], catalog.schema) && is(default_db, catalog.db_name));
+		return (is(parts[0], policy_db) && db_main) || (is(parts[0], policy_schema) && is(default_db, policy_db));
 	}
-	return is(default_db, catalog.db_name) && is(default_schema, catalog.schema);
+	return is(default_db, policy_db) && is(default_schema, policy_schema);
 }
+
+//! This store - and, on a load's copy (spec 234), the store it is a copy of
+bool NamesPolicyStore(CatalogBackend &catalog, const vector<string> &parts, bool schema_path) {
+	return NamesPolicyStore(catalog, catalog.db_name, catalog.schema, parts, schema_path) ||
+	       (!catalog.origin_db_name.empty() &&
+	        NamesPolicyStore(catalog, catalog.origin_db_name, catalog.origin_schema, parts, schema_path));
+}
+
+bool TextNamesPolicyStore(const CatalogBackend &catalog, const string &text, const string &qualifier);
 
 //! The text names a table of the policy store: `<schema>.<table>` with a policy table, any quoting, any
 //! spacing - the fallback where a body cannot be bound, and the check of an expression (a mask, an RLS)
-bool TextNamesPolicyStore(const CatalogBackend &catalog, const string &text, const string &qualifier);
-
 bool TextNamesPolicyStore(const CatalogBackend &catalog, const string &text) {
 	// `<schema>.<table>`, and `<db>.<table>` where the policy lives in the database's main schema
-	return TextNamesPolicyStore(catalog, text, catalog.schema) ||
-	       (StringUtil::CIEquals(catalog.schema, "main") && TextNamesPolicyStore(catalog, text, catalog.db_name));
+	auto names = [&](const string &policy_db, const string &policy_schema) {
+		return TextNamesPolicyStore(catalog, text, policy_schema) ||
+		       (StringUtil::CIEquals(policy_schema, "main") && TextNamesPolicyStore(catalog, text, policy_db));
+	};
+	return names(catalog.db_name, catalog.schema) ||
+	       (!catalog.origin_db_name.empty() && names(catalog.origin_db_name, catalog.origin_schema));
 }
 
 bool TextNamesPolicyStore(const CatalogBackend &catalog, const string &text, const string &qualifier) {
@@ -2493,8 +2539,26 @@ bool PolicyStore::CatalogRenameRelation(const string &vcat, const string &vname,
 	return had_record;
 }
 
+namespace {
+
+//! spec 234: the comment a grant row keeps - as written ('' takes it off), else what the row stored
+string GrantCommentSql(const ReadFn &read, const string &table, const string &where,
+                       optional_ptr<const string> comment) {
+	if (comment) {
+		return comment->empty() ? string("NULL") : Lit(*comment);
+	}
+	auto stored = read("SELECT \"comment\" FROM " + table + " WHERE " + where);
+	if (stored->RowCount() == 0) {
+		return "NULL";
+	}
+	auto held = stored->Collection().GetValue(0, 0);
+	return held.IsNull() ? string("NULL") : Lit(held.ToString());
+}
+
+} // namespace
+
 void PolicyStore::CatalogGrantSchema(const string &role, const string &vcat, const string &path,
-                                     const string &caps_json, const string &comment, const string &into,
+                                     const string &caps_json, optional_ptr<const string> comment, const string &into,
                                      bool virtual_only, bool ensure_grant) {
 	RequireCatalog(catalog, "acl_grant_schema");
 	if (acl_detail::ParseCaps(caps_json, true).count("manage")) {
@@ -2521,20 +2585,22 @@ void PolicyStore::CatalogGrantSchema(const string &role, const string &vcat, con
 		throw BinderException("acl admin: INTO and VIRTUAL ONLY are opposites - one names where the role creates, "
 		                      "the other says it never does");
 	}
-	vector<string> statements;
-	if (ensure_grant) {
-		statements.push_back(EnsureGrantSql(role, vcat, false));
-	}
-	statements.push_back("DELETE FROM " + catalog->Tbl("role_schemas") + " WHERE \"role\" = " + Lit(role) +
-	                     " AND \"vcat\" = " + Lit(vcat) + " AND \"schema_path\" = " + Lit(path));
-	statements.push_back("INSERT INTO " + catalog->Tbl("role_schemas") +
-	                     "(\"role\", \"vcat\", \"schema_path\", \"caps\", \"inherited\", \"comment\", \"into\","
-	                     " \"virtual_only\") VALUES (" +
-	                     Lit(role) + ", " + Lit(vcat) + ", " + Lit(path) + ", " + Lit(caps_json) + ", false, " +
-	                     (comment.empty() ? "NULL" : Lit(comment)) + ", " + (into.empty() ? "NULL" : Lit(into)) + ", " +
-	                     (virtual_only ? "true" : "false") + ")");
+	auto where = "\"role\" = " + Lit(role) + " AND \"vcat\" = " + Lit(vcat) + " AND \"schema_path\" = " + Lit(path);
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
+		if (ensure_grant) {
+			statements.push_back(EnsureGrantSql(role, vcat, false));
+		}
+		auto said = GrantCommentSql(read, catalog->Tbl("role_schemas"), where, comment);
+		statements.push_back("DELETE FROM " + catalog->Tbl("role_schemas") + " WHERE " + where);
+		statements.push_back("INSERT INTO " + catalog->Tbl("role_schemas") +
+		                     "(\"role\", \"vcat\", \"schema_path\", \"caps\", \"inherited\", \"comment\", \"into\","
+		                     " \"virtual_only\") VALUES (" +
+		                     Lit(role) + ", " + Lit(vcat) + ", " + Lit(path) + ", " + Lit(caps_json) + ", false, " +
+		                     said + ", " + (into.empty() ? "NULL" : Lit(into)) + ", " +
+		                     (virtual_only ? "true" : "false") + ")");
+	};
 	vector<CatalogBackend::PolicyChange> changes {{vcat, role, "role"}}; // spec 220: the role's grants
-	catalog->WriteWithReads([&](const ReadFn &, vector<string> &out) { out = statements; }, nullptr, &changes);
+	catalog->WriteWithReads(write, nullptr, &changes);
 	CatalogRematerializeSchemaCaps(vcat, path);
 }
 
@@ -2946,7 +3012,7 @@ string GrantVersionsSql(const ReadFn &read, const string &table, const string &w
 
 void PolicyStore::CatalogGrant(const string &role, const string &vcat, const string &caps_json, bool is_main,
                                const string &rls, const string &written_columns, bool judge_columns, bool judge_caps,
-                               optional_ptr<const string> versions) {
+                               optional_ptr<const string> versions, optional_ptr<const string> comment) {
 	RequireCatalog(catalog, "acl_grant_catalog");
 	// spec 158: a catalog grant states no columns - which columns a role sees, and masked how, is the object grant's;
 	// a row rebuilt from a stored one keeps what it has (the read refuses it)
@@ -2975,14 +3041,15 @@ void PolicyStore::CatalogGrant(const string &role, const string &vcat, const str
 		auto where = "\"role\" = " + Lit(role) + " AND \"vcat\" = " + Lit(vcat);
 		auto kept = GrantVersionsSql(read, catalog->Tbl("role_catalogs"), where,
 		                             versions ? optional_ptr<const string>(&normalized) : nullptr);
+		auto said = GrantCommentSql(read, catalog->Tbl("role_catalogs"), where, comment);
 		statements.push_back("DELETE FROM " + catalog->Tbl("role_catalogs") + " WHERE " + where);
 		statements.push_back(
 		    "INSERT INTO " + catalog->Tbl("role_catalogs") +
-		    "(\"role\", \"vcat\", \"is_main\", \"caps\", \"rls\", \"columns\", \"rls_checked\", \"versions\")"
-		    " VALUES (" +
+		    "(\"role\", \"vcat\", \"is_main\", \"caps\", \"rls\", \"columns\", \"rls_checked\", \"versions\","
+		    " \"comment\") VALUES (" +
 		    Lit(role) + ", " + Lit(vcat) + ", " + (is_main ? "true" : "false") + ", " + Lit(caps_json) + ", " +
 		    Lit(rls) + ", " + Lit(columns) + ", " + (rls.empty() ? "NULL" : (checked ? "true" : "false")) + ", " +
-		    kept + ")");
+		    kept + ", " + said + ")");
 	};
 	catalog->WriteWithReads(write, nullptr, &changes);
 	NoteGrantLineage(vcat); // spec 107: what the role sees changed
@@ -3604,9 +3671,10 @@ idx_t PolicyStore::CatalogRefreshSchema(const string &vcat, const string &vname)
 			auto masks = text(4);
 			if (!columns.empty() || !masks.empty()) {
 				try {
-					CheckGrantProjection(*catalog, read, role, vcat, object, columns, masks, statements, false);
+					auto relation = ReadGrantedRelation(*catalog, read, vcat, object);
+					CheckGrantProjection(*catalog, object, relation, columns, masks, false);
 					// spec 158: a mask written while its object could not be judged is cast to its column's type now
-					auto normalised = NormaliseObjectGrant(*catalog, read, vcat, object, columns, masks);
+					auto normalised = NormaliseObjectGrant(*catalog, read, vcat, object, relation, columns, masks);
 					if (normalised.masks != masks) {
 						role_changed(role);
 						statements.push_back("UPDATE " + catalog->Tbl("role_object_caps") + " SET \"masks\" = " +
@@ -4930,37 +4998,29 @@ struct ObjectGrantPlan {
 	vector<std::pair<string, string>> probed; // what the role reads: name, exposed type (a listed grant only)
 };
 
-ObjectGrantPlan PlanObjectGrant(CatalogBackend &catalog, const ReadFn &read, const string &role, const string &vcat,
-                                const string &vname, const string &rls, const string &columns, const string &masks,
-                                vector<string> &statements) {
+ObjectGrantPlan PlanObjectGrant(CatalogBackend &catalog, const ReadFn &read, const string &vcat, const string &vname,
+                                const string &rls, const string &columns, const string &masks) {
 	ObjectGrantPlan plan;
+	if (rls.empty() && columns.empty() && masks.empty()) {
+		return plan; // capabilities alone: nothing of the object to check
+	}
+	auto relation = ReadGrantedRelation(catalog, read, vcat, vname);
 	// the grant's predicate is checked against the object it filters, here rather than at query
 	// time (spec 021) - a predicate that cannot bind is a mistake, whoever eventually runs into it
-	if (!rls.empty()) {
-		auto shape = read("SELECT \"form\", \"phys\", \"view_sql\" FROM " + catalog.Tbl("relations") +
-		                  " WHERE \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(vname));
-		if (shape->RowCount() > 0) {
-			auto form =
-			    shape->Collection().GetValue(0, 0).IsNull() ? string() : shape->Collection().GetValue(0, 0).ToString();
-			auto phys =
-			    shape->Collection().GetValue(1, 0).IsNull() ? string() : shape->Collection().GetValue(1, 0).ToString();
-			auto view_sql =
-			    shape->Collection().GetValue(2, 0).IsNull() ? string() : shape->Collection().GetValue(2, 0).ToString();
-			auto source = form == "view" ? "(" + view_sql + ")" : NamePath::KeyToSql(phys);
-			auto error = catalog.PredicateError(source, rls, &plan.checked);
-			if (!error.empty()) {
-				throw InvalidInputException("acl: the predicate of the grant on \"%s\" does not bind "
-				                            "against it: %s",
-				                            vname, error);
-			}
+	if (!rls.empty() && relation.exists) {
+		auto error = catalog.PredicateError(relation.source, rls, &plan.checked);
+		relation.binds = plan.checked;
+		if (!error.empty()) {
+			throw InvalidInputException("acl: the predicate of the grant on \"%s\" does not bind against it: %s", vname,
+			                            error);
 		}
 	}
 	// spec 037 / 158: what the grant may say at all, and in whose order it is kept; its projection must bind over the
 	// object (CheckGrantProjection below) - nothing of it is stored
-	auto normalised = NormaliseObjectGrant(catalog, read, vcat, vname, columns, masks);
+	auto normalised = NormaliseObjectGrant(catalog, read, vcat, vname, relation, columns, masks);
 	plan.listed = normalised.columns;
 	plan.masks = normalised.masks;
-	CheckGrantProjection(catalog, read, role, vcat, vname, plan.listed, plan.masks, statements, true, &plan.probed);
+	CheckGrantProjection(catalog, vname, relation, plan.listed, plan.masks, true, &plan.probed);
 	return plan;
 }
 
@@ -4971,22 +5031,9 @@ namespace {
 //! spec 122: every column the object exposes (its declared list, else its source's), as a COLUMNS list - what a
 //! grant without a list lets the role read; empty when the object cannot be judged here
 string ExposedColumnList(CatalogBackend &catalog, const ReadFn &read, const string &vcat, const string &vname) {
-	auto shape = read("SELECT \"form\", \"phys\", \"view_sql\" FROM " + catalog.Tbl("relations") +
-	                  " WHERE \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(vname));
-	if (shape->RowCount() == 0) {
-		return string();
-	}
-	auto text = [&](idx_t column) {
-		auto value = shape->Collection().GetValue(column, 0);
-		return value.IsNull() ? string() : value.ToString();
-	};
-	string source = text(0) == "view" ? "(" + text(2) + ")" : NamePath::KeyToSql(text(1));
-	if (source.empty()) {
-		return string();
-	}
-	auto declared = acl_detail::DeclaredListFrom(*read(DeclaredListSql(catalog, vcat, vname)));
+	auto relation = ReadGrantedRelation(catalog, read, vcat, vname);
 	vector<string> exposed;
-	if (!catalog.ExposedColumns(source, declared, exposed)) {
+	if (relation.source.empty() || !catalog.ExposedColumns(relation.source, relation.declared, exposed)) {
 		return string();
 	}
 	vector<string> items;
@@ -5001,7 +5048,8 @@ string ExposedColumnList(CatalogBackend &catalog, const ReadFn &read, const stri
 void PolicyStore::CatalogSetObjectCaps(const string &role, const string &vcat, const string &vname,
                                        const string &caps_json, const string &rls, const string &columns,
                                        bool judge_caps, bool ensure_grant, bool written_list,
-                                       optional_ptr<const string> versions, optional_ptr<const string> masks) {
+                                       optional_ptr<const string> versions, optional_ptr<const string> masks,
+                                       optional_ptr<const string> comment) {
 	RequireCatalog(catalog, "acl catalog");
 	string normalized;
 	if (versions) {
@@ -5040,17 +5088,18 @@ void PolicyStore::CatalogSetObjectCaps(const string &role, const string &vcat, c
 		if (ensure_grant) {
 			statements.push_back(EnsureGrantSql(role, vcat, false));
 		}
-		auto plan = PlanObjectGrant(*catalog, read, role, vcat, vname, rls, columns, mask_text, statements);
+		auto plan = PlanObjectGrant(*catalog, read, vcat, vname, rls, columns, mask_text);
 		auto kept = GrantVersionsSql(read, catalog->Tbl("role_object_caps"), where,
 		                             versions ? optional_ptr<const string>(&normalized) : nullptr);
+		auto said = GrantCommentSql(read, catalog->Tbl("role_object_caps"), where, comment);
 		statements.push_back("DELETE FROM " + catalog->Tbl("role_object_caps") + " WHERE " + where);
 		statements.push_back("INSERT INTO " + catalog->Tbl("role_object_caps") +
 		                     "(\"role\", \"vcat\", \"vname\", \"caps\", \"rls\", \"columns\", \"rls_checked\", "
-		                     "\"versions\", \"masks\") VALUES (" +
+		                     "\"versions\", \"masks\", \"comment\") VALUES (" +
 		                     Lit(role) + ", " + Lit(vcat) + ", " + Lit(vname) + ", " + Lit(caps_json) + ", " +
 		                     Lit(rls) + ", " + Lit(plan.listed) + ", " +
 		                     (rls.empty() ? "NULL" : (plan.checked ? "true" : "false")) + ", " + kept + ", " +
-		                     (plan.masks.empty() ? string("NULL") : Lit(plan.masks)) + ")");
+		                     (plan.masks.empty() ? string("NULL") : Lit(plan.masks)) + ", " + said + ")");
 	};
 	catalog->WriteWithReads(write, nullptr, &changes);
 	NoteGrantLineage(vcat, vname); // spec 107
@@ -5119,10 +5168,9 @@ vector<PolicyStore::GrantCheckRow> PolicyStore::CatalogCheckGrant(const string &
 		}
 		return out;
 	}
-	vector<string> discarded; // a check writes nothing
 	ObjectGrantPlan plan;
 	try {
-		plan = PlanObjectGrant(*catalog, read, role, vcat, vname, rls, columns, masks, discarded);
+		plan = PlanObjectGrant(*catalog, read, vcat, vname, rls, columns, masks);
 	} catch (std::exception &error) {
 		// the plan binds the predicate first, then the columns: its refusal names which
 		refused(StringUtil::Contains(ErrorData(error).RawMessage(), "the predicate of the grant") ? "rls" : "columns",
@@ -5138,7 +5186,7 @@ vector<PolicyStore::GrantCheckRow> PolicyStore::CatalogCheckGrant(const string &
 		auto all = ExposedColumnList(*catalog, read, vcat, vname);
 		if (!all.empty()) {
 			try {
-				auto whole = PlanObjectGrant(*catalog, read, role, vcat, vname, string(), all, string(), discarded);
+				auto whole = PlanObjectGrant(*catalog, read, vcat, vname, string(), all, string());
 				for (auto &column : whole.probed) {
 					out.push_back({"column", column.first, column.second, "ok", string()});
 				}
@@ -5193,6 +5241,12 @@ bool PolicyStore::CatalogObjectExists(const string &vcat, const string &vname, c
 void PolicyStore::CatalogRequireGrantTarget(const string &vcat, const string &vname, bool with_policy,
                                             const string &caps_json) {
 	RequireCatalog(catalog, "acl_grant_object");
+	if (HoldsAsWritten(*catalog,
+	                   "SELECT \"vname\" FROM " + catalog->Tbl("relations") + " WHERE \"vcat\" = " + Lit(vcat) +
+	                       " AND \"vname\" = " + Lit(vname),
+	                   vname)) {
+		return; // a relation of the catalog's own: rows to narrow, whatever else holds the name
+	}
 	// what the name is, in the terms resolution uses: a relation, a table reached through a schema
 	// alias, a function - or the bare alias path, which resolution never looks up by itself
 	auto result = catalog->Query(

@@ -451,7 +451,7 @@ bool CatalogBackend::ExposedColumns(const string &source, const DeclaredList &de
 }
 
 string CatalogBackend::ProjectionSchema(const string &source, const RoleColumns &columns, const DeclaredList &own,
-                                        vector<std::pair<string, string>> &out, bool *checked) {
+                                        vector<std::pair<string, string>> &out, bool *checked, bool binds) {
 	if (checked) {
 		*checked = false;
 	}
@@ -485,7 +485,7 @@ string CatalogBackend::ProjectionSchema(const string &source, const RoleColumns 
 	}
 	auto instance = Db();
 	Connection con(*instance);
-	if (con.Query("SELECT * FROM " + source + " WHERE false")->HasError()) {
+	if (!binds && con.Query("SELECT * FROM " + source + " WHERE false")->HasError()) {
 		return string(); // the object does not bind here; not the projection's fault
 	}
 	if (checked) {

@@ -712,7 +712,7 @@ Functions: `acl_map_role(scope_kind, scope, source, external_value, role)` and
 ```
 GRANT CATALOG <catalog> TO ROLE <role>
     [WITH (<capability>, …) | CAPS '<json>'] [MAIN] [RLS (<predicate>) | RLS '<predicate>']
-    [VERSIONS <versions> | VERSIONS '<versions>']
+    [VERSIONS <versions> | VERSIONS '<versions>'] [COMMENT '<text>']
 ALTER GRANT CATALOG <catalog> TO ROLE <role>
     SET CAPS '<json>' | SET RLS '<predicate>' | SET MAIN true | false
 REVOKE CATALOG <catalog> FROM ROLE <role>
@@ -762,6 +762,8 @@ an object grant that states none takes the catalog grant's, and `ALTER GRANT` ke
   management grammar over this catalog's content (and only that - see [Statements and
   authorization](#statements-and-authorization)).
   Managing a catalog does not imply reading it.
+- **`COMMENT`** (of a catalog's, a schema's and an object's grant) says why the grant is there, and comes last. A grant
+  written again without one keeps it; `COMMENT ''` takes it off. No right reads it.
 - `ALTER GRANT` changes one property and keeps the rest; its values are always quoted strings, and
   `MAIN` takes `true` or `false` only.
 
@@ -773,7 +775,7 @@ ACL ADMIN ALTER GRANT CATALOG sales TO ROLE analyst SET CAPS '{"select": true, "
 ACL ADMIN REVOKE CATALOG sales FROM ROLE auditor;
 ```
 
-Functions: `acl_grant_catalog(role, vcat, caps_json[, is_main[, rls, columns[, versions]]])` (`columns` empty, spec
+Functions: `acl_grant_catalog(role, vcat, caps_json[, is_main[, rls, columns[, versions[, comment]]]])` (`columns` empty, spec
 158), `acl_alter_grant(role, vcat, field, value)` with `field` = `caps` | `rls` | `main` (and `columns` to clear a
 stored list),
 `acl_revoke_catalog(role, vcat)` - the revoke also removes the role's object grants in that catalog. A role that holds no grant there is refused (`holds no grant on catalog`), as
@@ -877,7 +879,7 @@ statement is no record: it commits at once, whatever the operator's transaction 
 GRANT TABLE | VIEW | OBJECT <catalog>.<name> TO ROLE <role>
     [WITH (<capability>, …) | CAPS '<json>'] [RLS (<predicate>)]
     [COLUMNS (<name>, … | * | * EXCLUDE (<name>, …))] [MASK (<column> AS <expression>, …) | MASK '<items>']
-    [VERSIONS <versions> | VERSIONS '<versions>']
+    [VERSIONS <versions> | VERSIONS '<versions>'] [COMMENT '<text>']
 ```
 
 The three keywords are the same statement: the name may be a table, a view, a table function or a
@@ -918,7 +920,7 @@ sees and what it reads in place of some:
   a write statement reads what the role reads, a masked column as its mask. `RETURNING` reads only visible unmasked
   columns.
 
-Writing the grant again replaces it whole (caps, `RLS`, `COLUMNS`, `MASK`, `VERSIONS`). `REVOKE TABLE | VIEW | OBJECT <catalog>.<name> FROM ROLE <role>` takes it away (spec 120), and the
+Writing the grant again replaces it whole (caps, `RLS`, `COLUMNS`, `MASK`, `VERSIONS`), but its `COMMENT`. `REVOKE TABLE | VIEW | OBJECT <catalog>.<name> FROM ROLE <role>` takes it away (spec 120), and the
 catalog's or a schema's grant decides the object again.
 
 ```sql
@@ -935,7 +937,8 @@ ACL ADMIN GRANT TABLE sales.shout TO ROLE ingest CAPS '{"select": true}';   -- r
 A struct's fields are masked by an expression over the column (`struct_update`, `struct_pack`) or exposed as columns
 of the object (`address.city` in its list); spec 102's field paths are gone.
 
-Function: `acl_grant_object(role, vcat, vname, caps_json[, rls, columns[, versions[, masks]]])`. The platform's
+Function: `acl_grant_object(role, vcat, vname, caps_json[, rls, columns[, versions[, masks[, comment]]]])`. In a grant's function a NULL `comment` is one not
+said, and any other NULL is refused. The platform's
 `object_grants` view shows `columns` as `STRUCT(mode, names)` (`all` | `only` | `except`) and `masks` as
 `LIST(STRUCT(column, mask))`, for an editor.
 
@@ -1627,6 +1630,94 @@ once the source dropped its column or the table came to declare its columns (`CH
 
 Function: `acl_comment(vcat, vname, kind, column, comment)` with `kind` = `relation` (table or view)
 | `schema` | `table` (table function) | `scalar`; `column` empty for the object itself.
+
+## Loading a policy
+
+```text
+LOAD POLICY '<json>'
+LOAD POLICY FROM (<query>)
+CHECK POLICY LOAD '<json>' | FROM (<query>)
+```
+
+Writes many objects, roles and grants as **one policy version**. Each entry is judged as the statement it stands for, by
+the same rules and with the rights of whoever loads. One refusal and nothing is written.
+
+```sql
+ACL ADMIN LOAD POLICY '[
+  {"kind": "role", "name": "analyst", "comment": "reads sales",
+   "grants": [{"catalog": "sales", "caps": ["select"], "main": true}]},
+  {"kind": "catalog", "name": "sales", "comment": "what is sold"},
+  {"kind": "table", "catalog": "sales", "name": "eu.orders", "source": "pg.public.orders",
+   "comment": "orders of the EU",
+   "columns": [{"name": "id"}, {"name": "total", "expr": "amount * 1.2", "comment": "with VAT"}, {"name": "email"}],
+   "grants": [{"role": "analyst", "caps": ["select"], "masks": {"email": "NULL"}}]}
+]';
+```
+
+A document is one entry or a list of them, in any order.
+
+| `kind` | Fields, beside `name`, `comment` and `note` | Stands for |
+| --- | --- | --- |
+| `function_category` | `functions`: `{name, table}` | `CREATE FUNCTION CATEGORY` and its members |
+| `resource_group` | the limits by name, `default`, `session_script`, `user_context_script` | `CREATE OR REPLACE RESOURCE GROUP` |
+| `role` | `claims`, `session_script`, `user_context_script`, `grants`, and its links below | `CREATE OR REPLACE ROLE` |
+| `catalog` | - | `CREATE VIRTUAL CATALOG IF NOT EXISTS` |
+| `schema` | `catalog`, `source`, `grants` | `CREATE OR REPLACE VIRTUAL SCHEMA … AS` |
+| `table` | `catalog`, `source`, `columns` or `column_comments`, `rls`, `primary_key`, `types`, `on_insert`, `on_update`, `grants` | `CREATE OR REPLACE VIRTUAL TABLE` |
+| `view` | `catalog`, `query`, `columns`, `primary_key`, `types`, `grants` | `CREATE OR REPLACE VIRTUAL VIEW` |
+| `table_function`, `scalar_function` | `catalog`, `macro` with `params`, `returns` and `primary_key`, or `source`; `grants` | `CREATE OR REPLACE VIRTUAL TABLE FUNCTION`, `SCALAR` |
+| `reference` | `catalog`, `from`, `to` or `to_function` with `args`, `on` or `expression`, `cardinality`, `join`, `optional` | `CREATE OR REPLACE VIRTUAL REFERENCE` |
+| `grant` (no `name`) | `role`, `catalog`, and for less than a catalog `schema` or `name` | `GRANT … TO ROLE` |
+| `everyone` (no `name`) | `functions` | `GRANT FUNCTION … TO ALL ROLES` |
+
+- A **grant** has `caps`, a list of capabilities. On a catalog also `rls`, `versions`, `main`. On a schema `into`,
+  `virtual_only`. On an object `rls`, `versions`, `columns` or `exclude`, and `masks` by column. On each `comment`. Inside a
+  `role` it names the catalog; inside a schema's or an object's entry only the role.
+- A **role's links** add to what it holds:
+
+  | Field | Items |
+  | --- | --- |
+  | `resource_groups` | `{group}`, with the scripts of the role in that group |
+  | `functions` | `{category}` or `{function, table}`, with `deny` or `as_user` |
+  | `sources` | the names, as in `GRANT SOURCE` |
+  | `mapped_from` | `{group}` or `{claim}`, with its `client` or `issuer` |
+  | `act_for` | role names; the one set, as written |
+
+- A table's **column** is `name`, `expr`, `comment`, or `{"expr": "*"}` with `exclude`, `replace`, `rename`. A view's
+  and a function's result's is `name`, `type`, `nullable`, `comment`; a scalar's `returns` is one type.
+- A **script** is `{sql, on_error}`; `on_error` is `continue`, `fail_session` or, for a user context script, `fail_call`.
+- `on` and `args` of a reference are objects: `{"customer_id": "id"}`, `{"<parameter>": "<column>"}`.
+- A field left out, or `null`, is a clause left out: what the statement does without it. **Comments, scripts, `default`,
+  `types`, a category's `functions` and `act_for`** left out stay as they are; `""`, `{}` or `[]` takes them off.
+- A misspelt field is refused, and so are two entries for one thing.
+- `note` is for the file's readers and is not stored.
+- A role that holds an administration bundle or a grant on the `platform` catalog is refused. A catalog's `manage` is a
+  grant like the others.
+
+**Loaded again**, the same document writes nothing and makes no version. A load creates and replaces; it drops and
+revokes nothing.
+
+`CHECK POLICY LOAD` writes nothing and answers a row for every refusal:
+
+| `outcome` | `entry` | `kind` | `name` | `role` | `message` |
+| --- | --- | --- | --- | --- | --- |
+| `refused` | `3` | `grant` | `sales.eu.orders` | `analyst` | `… lists "emial", which the object does not have …` |
+
+With nothing refused it answers one row, `would write` with the counts or `unchanged`. After the counts it says how many
+of the document's objects and of their listed columns the policy holds no comment for. `LOAD POLICY` answers `written` or
+`unchanged`; its refusals are an error that names the first ten.
+
+`FROM (<query>)` runs the query as the node, so it needs `passthrough`. A row of one JSON or text column is a document,
+any other row an entry with the columns as its fields:
+
+```sql
+ACL ADMIN LOAD POLICY FROM (SELECT * FROM read_json_objects('policy/**/*.json', format = 'auto'));
+ACL ADMIN LOAD POLICY FROM (SELECT 'table' AS kind, 'sales' AS catalog, table_name AS name,
+                                   'pg.public.' || table_name AS source FROM memory.main.wanted);
+```
+
+If another write changes the policy while a load is judged, the load is judged again; after five times it gives up and
+writes nothing.
 
 ## Refreshing stored schemas
 

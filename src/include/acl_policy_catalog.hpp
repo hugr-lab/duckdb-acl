@@ -411,6 +411,10 @@ inline case_insensitive_map_t<string> ParseStringMap(const string &json) {
 	return map;
 }
 
+//! spec 220: how many names a write declares at most - past it, nothing (the full flush): a node reads them on a
+//! statement's path
+constexpr idx_t DECLARED_CHANGES_MAX = 1000;
+
 struct CatalogBackend {
 	CatalogBackend(DatabaseInstance &db_p, string db_name_p, string schema_p)
 	    : db(db_p.shared_from_this()), db_name(std::move(db_name_p)), schema(std::move(schema_p)) {
@@ -423,6 +427,9 @@ struct CatalogBackend {
 	weak_ptr<DatabaseInstance> db;
 	string db_name;
 	string schema;
+	//! spec 234: on a load's copy of the policy, where the policy itself is - refused as a source beside this one
+	string origin_db_name;
+	string origin_schema;
 	bool function_mode = false;
 	case_insensitive_map_t<string> slots; // contract slot -> registered function name
 
@@ -1196,7 +1203,7 @@ struct CatalogBackend {
 	//! spec 158: the grant's `columns` (test and masks) over the object's read - its own list (none = every column of
 	//! the source)
 	string ProjectionSchema(const string &source, const RoleColumns &columns, const DeclaredList &own,
-	                        vector<std::pair<string, string>> &out, bool *checked = nullptr);
+	                        vector<std::pair<string, string>> &out, bool *checked = nullptr, bool binds = false);
 	//! spec 158 stage 2: a name a list holding a star reads twice over `source` (the first such), '' when none or the
 	//! source does not bind here; `error` gets why the list did not bind over a source that does
 	string DuplicateName(const string &source, const DeclaredList &list, string *error = nullptr);
@@ -1248,6 +1255,8 @@ struct CatalogBackend {
 	//! `body` with every Query of this thread on ONE transaction of the store, given the policy version it reads first
 	//! (-1: none); inside one already, the same transaction
 	void InSnapshot(const std::function<void(int64_t version)> &body);
+	//! ... without asking for the version: this thread's `Query`s inside are one connection's one transaction
+	void ReadTogether(const std::function<void()> &body);
 	//! the stored policy version (-1: none), read with Query
 	int64_t StoredVersion();
 	//! The loaders: in a cached scope, what its epoch keeps, and what is missing read in one snapshot - kept only when

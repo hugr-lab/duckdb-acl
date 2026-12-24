@@ -178,3 +178,8 @@ list's blockers: docs → 087 (website/docs), audit → 069, v13 (one-transactio
 2026-09-03, e2e and harness in CI, the release job. Flight streaming and `acl_max_result_rows` → 070;
 a cancelled ingest rolls back → 070; the JWKS allowlist → 071; types under the ACL → 099; fields of
 structured types → 102; `duckdb_types()` → 099.
+
+## The catalog and its grants as code
+
+The owner's idea (2026-12-23), after specs 234 (the load) and 235 (a repository followed): export in the load's JSON, and
+import / update from the GraphQL schemas of hugr classic.

@@ -14,6 +14,7 @@
 #include "acl_audit_pipeline.hpp"
 #include "acl_list_items.hpp"
 #include "acl_policy.hpp"
+#include "acl_policy_load.hpp"
 
 #include "duckdb/common/enums/physical_operator_type.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -1588,6 +1589,10 @@ bool StatementDecided(ClientContext &context) {
 }
 
 bool StatementPrincipal(ClientContext &context, Principal &out) {
+	if (auto copy = WorkingCopyState::Of(context)) { // spec 234: a load's statements are its principal's
+		out = copy->principal;
+		return copy->has_principal;
+	}
 	auto state = context.registered_state->Get<AclProfileState>(STATE_KEY);
 	if (!state || !state->has_note || state->note.proto.detail == "anonymous") {
 		return false;
@@ -1597,6 +1602,9 @@ bool StatementPrincipal(ClientContext &context, Principal &out) {
 }
 
 string StatementAuthor(ClientContext &context) {
+	if (auto copy = WorkingCopyState::Of(context)) {
+		return copy->has_principal ? AuthorOf(copy->principal) : string();
+	}
 	auto state = context.registered_state->Get<AclProfileState>(STATE_KEY);
 	if (!state || !state->has_note || state->note.proto.detail == "anonymous") {
 		return string();

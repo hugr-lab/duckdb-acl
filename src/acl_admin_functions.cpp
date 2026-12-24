@@ -580,6 +580,21 @@ void AclRegisterExistingFunc(DataChunk &args, ExpressionState &state, Vector &re
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
 
+//! A grant's comment argument (spec 234): false when the call gives none, or NULL - the grant keeps the one it has.
+//! The grant functions see their NULLs for that; any other is refused, where duckdb would answer NULL and grant nothing
+bool WrittenComment(DataChunk &args, idx_t col, idx_t row, const char *function, string &comment) {
+	for (idx_t arg = 0; arg < args.ColumnCount(); arg++) {
+		if (arg != col && args.GetValue(arg, row).IsNull()) {
+			throw BinderException("%s: argument %s is NULL", function, std::to_string(arg + 1));
+		}
+	}
+	if (col >= args.ColumnCount() || args.GetValue(col, row).IsNull()) {
+		return false;
+	}
+	comment = args.GetValue(col, row).ToString();
+	return true;
+}
+
 //! acl_grant_schema(role, vcat, path, caps_json[, comment]) / acl_revoke_schema(role, vcat, path):
 //! the middle level of the grant chain (spec 015) - capabilities only, materialised down the subtree
 void AclGrantSchemaFunc(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -594,8 +609,10 @@ void AclGrantSchemaFunc(DataChunk &args, ExpressionState &state, Vector &result)
 			virtual_only = !value.IsNull() && value.GetValue<bool>();
 		}
 		// the role's catalog grant is ensured in the schema grant's own write: a refused grant leaves none behind
+		string comment;
+		auto said = WrittenComment(args, 4, row, "acl_grant_schema", comment);
 		store.CatalogGrantSchema(
-		    role, vcat, path, OptionalArg(args, 3, row, ""), OptionalArg(args, 4, row, ""),
+		    role, vcat, path, OptionalArg(args, 3, row, ""), said ? optional_ptr<const string>(&comment) : nullptr,
 		    store.SpellPhysical(NameKey(OptionalArg(args, 5, row, ""), "acl_grant_schema", "into")), virtual_only,
 		    true);
 	}
@@ -713,10 +730,10 @@ void AclAddScalarAliasCatalogFunc(DataChunk &args, ExpressionState &state, Vecto
 	AddFunction(args, state, result, "acl_add_scalar_alias", "scalar", "alias");
 }
 
-//! acl_grant_catalog(role, vcat, caps_json, is_main[, rls, columns[, versions]]): grant a virtual catalog to a
-//! role. rls/columns are the grant's own policy (spec 011): they narrow every object of the catalog
-//! for this role - the predicate is AND-ed onto the objects', the column list intersects theirs; versions (spec 167)
-//! the versions of a time-travel table it reads ('' = not stated: the current version, spec 168).
+//! acl_grant_catalog(role, vcat, caps_json, is_main[, rls, columns[, versions[, comment]]]): grant a virtual catalog to
+//! a role. rls/columns are the grant's own policy (spec 011): they narrow every object of the catalog for this role -
+//! the predicate is AND-ed onto the objects', the column list intersects theirs; versions (spec 167) the versions of a
+//! time-travel table it reads ('' = not stated: the current version, spec 168).
 void AclGrantCatalogFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto role = RoleArg(args, 0, row, "acl_grant_catalog");
@@ -730,30 +747,39 @@ void AclGrantCatalogFunc(DataChunk &args, ExpressionState &state, Vector &result
 			is_main = !value.IsNull() && value.GetValue<bool>();
 		}
 		auto versions = OptionalArg(args, 6, row, "");
+		string comment;
+		auto said = WrittenComment(args, 7, row, "acl_grant_catalog", comment);
 		StoreOf(state).CatalogGrant(role, vcat, caps, is_main, OptionalArg(args, 4, row, ""),
-		                            OptionalArg(args, 5, row, ""), true, true, &versions);
+		                            OptionalArg(args, 5, row, ""), true, true, &versions,
+		                            said ? optional_ptr<const string>(&comment) : nullptr);
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
 
-//! acl_grant_object(role, vcat, vname, caps_json[, rls, columns[, versions[, masks]]]): grant one object of a catalog,
-//! with the capabilities and the policy this role gets on it (spec 011); versions (spec 167) '' = the catalog grant's;
-//! columns (spec 158) `name, …` / `*` / `* EXCLUDE (name, …)`, masks `<column> AS <expression>, …`
+//! acl_grant_object(role, vcat, vname, caps_json[, rls, columns[, versions[, masks[, comment]]]]): grant one object of
+//! a catalog, with the capabilities and the policy this role gets on it (spec 011); versions (spec 167) '' = the
+//! catalog grant's; columns (spec 158) `name, …` / `*` / `* EXCLUDE (name, …)`, masks `<column> AS <expression>, …`
 void AclGrantObjectFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto role = RoleArg(args, 0, row, "acl_grant_object");
-		auto vcat = StoreOf(state).SpellCatalog(CatalogArg(args, 1, row, "acl_grant_object", "catalog"));
-		auto vname = StoreOf(state).SpellName(vcat, KeyArg(args, 2, row, "acl_grant_object", "name"));
 		auto caps = OptionalArg(args, 3, row, "");
 		auto rls = OptionalArg(args, 4, row, "");
 		auto columns = OptionalArg(args, 5, row, "");
 		auto versions = OptionalArg(args, 6, row, "");
 		auto masks = OptionalArg(args, 7, row, "");
 		auto &store = StoreOf(state);
-		// a grant on an object nobody defined is a policy that never applies: refuse it now
-		store.CatalogRequireGrantTarget(vcat, vname, !rls.empty() || !columns.empty() || !masks.empty(), caps);
+		string vcat, vname;
+		store.ReadTogether([&]() {
+			vcat = store.SpellCatalog(CatalogArg(args, 1, row, "acl_grant_object", "catalog"));
+			vname = store.SpellName(vcat, KeyArg(args, 2, row, "acl_grant_object", "name"));
+			// a grant on an object nobody defined is a policy that never applies: refuse it now
+			store.CatalogRequireGrantTarget(vcat, vname, !rls.empty() || !columns.empty() || !masks.empty(), caps);
+		});
 		// the role's catalog grant is ensured in the object grant's own write: a refused grant leaves none behind
-		store.CatalogSetObjectCaps(role, vcat, vname, caps, rls, columns, true, true, true, &versions, &masks);
+		string comment;
+		auto said = WrittenComment(args, 8, row, "acl_grant_object", comment);
+		store.CatalogSetObjectCaps(role, vcat, vname, caps, rls, columns, true, true, true, &versions, &masks,
+		                           said ? optional_ptr<const string>(&comment) : nullptr);
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
@@ -2876,11 +2902,14 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 
 	// overloaded admin functions register as one set under the shared store
 	auto register_admin_set = [&](const string &name, vector<vector<LogicalType>> signatures,
-	                              const scalar_function_t &fn) {
+	                              const scalar_function_t &fn, bool sees_nulls = false) {
 		ScalarFunctionSet set((Identifier(name)));
 		for (auto &arguments : signatures) {
 			ScalarFunction function(Identifier(name), std::move(arguments), LogicalType::BOOLEAN, fn);
 			MarkAclScalar(function, store);
+			if (sees_nulls) {
+				function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			}
 			set.AddFunction(function);
 		}
 		loader.RegisterFunction(set);
@@ -2907,7 +2936,8 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	                   AclAddViewFunc);
 	register_admin_set("acl_add_schema_alias", {{v, v, v}, {v, v, v, v}, {v, v, v, v, v}}, AclAddSchemaAliasFunc);
 	register_admin_set("acl_expand_schema", {{v, v, v}, {v, v, v, v}, {v, v, v, v, v}}, AclExpandSchemaFunc);
-	register_admin_set("acl_grant_schema", {{v, v, v, v}, {v, v, v, v, v}, {v, v, v, v, v, v, b}}, AclGrantSchemaFunc);
+	register_admin_set("acl_grant_schema", {{v, v, v, v}, {v, v, v, v, v}, {v, v, v, v, v, v, b}}, AclGrantSchemaFunc,
+	                   true);
 	register_admin_set("acl_register_created", {{v, v, v}, {v, v, v, v}, {v, v, v, v, v}}, AclRegisterCreatedFunc);
 	register_admin_set("acl_register_existing", {{v, v, v}, {v, v, v, v}, {v, v, v, v, v}}, AclRegisterExistingFunc);
 	register_admin_set("acl_rename_relation", {{v, v, v}, {v, v, v, v}}, AclRenameRelationFunc);
@@ -2924,11 +2954,16 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	                   AclAddScalarCatalogFunc);
 	register_admin_set("acl_add_scalar_alias", {{v, v, v}, {v, v, v, v, v, v}, {v, v, v, v, v, v, v}},
 	                   AclAddScalarAliasCatalogFunc);
-	register_admin_set("acl_grant_catalog", {{v, v, v}, {v, v, v, b}, {v, v, v, b, v, v}, {v, v, v, b, v, v, v}},
-	                   AclGrantCatalogFunc);
+	register_admin_set("acl_grant_catalog",
+	                   {{v, v, v}, {v, v, v, b}, {v, v, v, b, v, v}, {v, v, v, b, v, v, v}, {v, v, v, b, v, v, v, v}},
+	                   AclGrantCatalogFunc, true);
 	register_admin_set("acl_grant_object",
-	                   {{v, v, v, v}, {v, v, v, v, v, v}, {v, v, v, v, v, v, v}, {v, v, v, v, v, v, v, v}},
-	                   AclGrantObjectFunc);
+	                   {{v, v, v, v},
+	                    {v, v, v, v, v, v},
+	                    {v, v, v, v, v, v, v},
+	                    {v, v, v, v, v, v, v, v},
+	                    {v, v, v, v, v, v, v, v, v}},
+	                   AclGrantObjectFunc, true);
 	register_admin("acl_revoke_catalog", {v, v}, AclRevokeCatalogFunc);
 	register_admin_set("acl_drop_relation", {{v, v}, {v, v, v}}, AclDropRelationFunc);
 	// metadata (spec 010)

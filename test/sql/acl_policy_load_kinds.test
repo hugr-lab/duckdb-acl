@@ -1,0 +1,346 @@
+# name: test/sql/acl_policy_load_kinds.test
+# description: spec 234 stage 2 - functions, references, categories, resource groups, scripts and a role's links as entries
+# group: [acl]
+
+require acl
+
+require json
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS one;
+
+statement ok
+ATTACH ':memory:' AS many;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT range AS id, range % 3 AS customer, range * 10 AS amount FROM range(6);
+
+statement ok
+CREATE TABLE phys.main.customers AS SELECT range AS id, 'c' || range AS name FROM range(3);
+
+statement ok
+CREATE TYPE phys.main.mood AS ENUM ('sad', 'glad');
+
+statement ok
+CREATE TABLE phys.main.moods AS SELECT 'sad'::phys.main.mood AS mood;
+
+# --- the single statements
+
+statement ok
+SELECT acl_use_db('one', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE ISSUER kc URL 'https://kc.example/realm';
+
+statement ok
+ACL ADMIN CREATE FUNCTION CATEGORY sequences COMMENT 'read a sequence';
+
+statement ok
+ACL ADMIN ALTER FUNCTION CATEGORY sequences ADD (nextval, currval, read_text TABLE);
+
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP etl (window_max 8, batch_bytes '32MiB') COMMENT 'loads';
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl SET DEFAULT;
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl SET SESSION SCRIPT 'SET operator_memory_limit = ''2GB''';
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE ROLE pool;
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET SESSION SCRIPT 'SET VARIABLE a = 1' ON ERROR CONTINUE;
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SET VARIABLE b = 1';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG sales;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE sales.orders COLUMN amount IS 'in euro';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.customers AS phys.main.customers;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.moods AS phys.main.moods;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE sales.moods SET TYPES (enums = varchar);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION sales.big(threshold INTEGER) RETURNS TABLE (id BIGINT NOT NULL, amount BIGINT) PRIMARY KEY (id) COMMENT 'big orders' AS SELECT id, amount FROM phys.main.orders WHERE amount >= acl_arg(1);
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE FUNCTION sales.big COLUMN amount IS 'in euro';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION sales.numbers ALIAS OF range;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCALAR sales.shout(t VARCHAR) RETURNS VARCHAR COMMENT 'loud' AS upper(acl_arg(1));
+
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE sales.ordered_by FROM sales.orders TO sales.customers ON (customer = id) CARDINALITY many_to_one OPTIONAL COMMENT 'who ordered';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE sales.bigger FROM sales.orders TO FUNCTION sales.big (threshold => amount) CARDINALITY one_to_many;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE analyst CAPS '{"select": true}' MAIN;
+
+statement ok
+ACL ADMIN GRANT OBJECT sales.big TO ROLE analyst CAPS '{"select": true}';
+
+statement ok
+ACL ADMIN GRANT RESOURCE GROUP etl TO ROLE analyst;
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl FOR ROLE analyst SET SESSION SCRIPT 'SET VARIABLE c = 1';
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY sequences TO ROLE analyst;
+
+statement ok
+ACL ADMIN DENY FUNCTION read_text TABLE TO ROLE analyst;
+
+statement ok
+ACL ADMIN GRANT FUNCTION read_parquet TABLE TO ROLE analyst AS USER;
+
+statement ok
+ACL ADMIN CREATE ROLE builder;
+
+statement ok
+ACL ADMIN GRANT SOURCE phys TO ROLE builder;
+
+statement ok
+ACL ADMIN MAP GROUP 'g-1' FROM ISSUER kc TO ROLE analyst;
+
+statement ok
+ACL ADMIN ALTER ROLE pool SET ACT FOR ROLES (analyst);
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY meta TO ALL ROLES;
+
+# --- the same as one load, the entries in no order
+
+statement ok
+SELECT acl_use_db('many', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE ISSUER kc URL 'https://kc.example/realm';
+
+statement ok
+CREATE TABLE document AS SELECT '[
+ {"kind": "everyone", "functions": [{"category": "meta"}]},
+ {"kind": "role", "name": "pool", "act_for": ["analyst"]}, {"kind": "role", "name": "builder", "sources": ["phys"]},
+ {"kind": "reference", "catalog": "sales", "name": "ordered_by", "from": "sales.orders", "to": "sales.customers",
+  "on": {"customer": "id"}, "cardinality": "many_to_one", "optional": true, "comment": "who ordered"},
+ {"kind": "reference", "catalog": "sales", "name": "bigger", "from": "sales.orders", "to_function": "sales.big",
+  "args": {"threshold": "amount"}, "cardinality": "one_to_many"},
+ {"kind": "role", "name": "analyst",
+  "session_script": {"sql": "SET VARIABLE a = 1", "on_error": "continue"}, "user_context_script": {"sql": "SET VARIABLE b = 1"},
+  "grants": [{"catalog": "sales", "caps": ["select"], "main": true}],
+  "resource_groups": [{"group": "etl", "session_script": {"sql": "SET VARIABLE c = 1"}}],
+  "functions": [{"category": "sequences"}, {"function": "read_text", "table": true, "deny": true},
+                {"function": "read_parquet", "table": true, "as_user": true}],
+  "mapped_from": [{"group": "g-1", "issuer": "kc"}]},
+ {"kind": "table_function", "catalog": "sales", "name": "big", "params": [{"name": "threshold", "type": "INTEGER"}],
+  "returns": [{"name": "id", "type": "BIGINT", "nullable": false}, {"name": "amount", "type": "BIGINT", "comment": "in euro"}],
+  "primary_key": ["id"], "comment": "big orders", "grants": [{"role": "analyst", "caps": ["select"]}],
+  "macro": "SELECT id, amount FROM phys.main.orders WHERE amount >= acl_arg(1)"},
+ {"kind": "table_function", "catalog": "sales", "name": "numbers", "source": "range"},
+ {"kind": "scalar_function", "catalog": "sales", "name": "shout", "params": [{"name": "t", "type": "VARCHAR"}],
+  "returns": "VARCHAR", "macro": "upper(acl_arg(1))", "comment": "loud"},
+ {"kind": "table", "catalog": "sales", "name": "orders", "source": "phys.main.orders", "column_comments": {"amount": "in euro"}},
+ {"kind": "table", "catalog": "sales", "name": "customers", "source": "phys.main.customers"},
+ {"kind": "table", "catalog": "sales", "name": "moods", "source": "phys.main.moods", "types": {"enums": "varchar"}},
+ {"kind": "catalog", "name": "sales"},
+ {"kind": "resource_group", "name": "etl", "window_max": 8, "batch_bytes": "32MiB", "default": true, "comment": "loads",
+  "session_script": {"sql": "SET operator_memory_limit = ''2GB''"}},
+ {"kind": "function_category", "name": "sequences", "comment": "read a sequence",
+  "functions": [{"name": "nextval"}, {"name": "currval"}, {"name": "read_text", "table": true}]}]' AS entries;
+
+query TT
+SELECT outcome, message FROM acl_load_policy('', 'SELECT entries FROM memory.document');
+----
+written	<REGEX>:.*policy version 3
+
+foreach table functions object_columns keys references reference_columns function_categories function_category_members function_grants resource_groups role_resource_groups role_act_for role_mappings platform_grants roles role_catalogs role_object_caps relation_types column_comments
+
+query I
+SELECT count(*) FROM ((FROM one.acl."{table}" EXCEPT FROM many.acl."{table}") UNION ALL (FROM many.acl."{table}" EXCEPT FROM one.acl."{table}"));
+----
+0
+
+endloop
+
+query IIII
+SELECT (SELECT count(*) FROM many.acl.functions), (SELECT count(*) FROM many.acl.references), (SELECT count(*) FROM many.acl.role_act_for), (SELECT count(*) FROM many.acl.role_mappings);
+----
+3	2	1	1
+
+query II
+ACL ROLE "analyst" SELECT * FROM sales.big(40) ORDER BY id;
+----
+4	40
+5	50
+
+query T
+SELECT outcome FROM acl_load_policy('', 'SELECT entries FROM memory.document');
+----
+unchanged
+
+# --- without a mapping the version names what it changed: the nodes drop only that
+
+statement ok
+CREATE TABLE held AS SELECT value::BIGINT AS v FROM many.acl.meta WHERE key = 'policy_version';
+
+query T
+SELECT outcome FROM acl_load_policy('[
+ {"kind": "scalar_function", "catalog": "sales", "name": "quiet", "params": [{"name": "t"}], "returns": "VARCHAR", "macro": "lower(acl_arg(1))"},
+ {"kind": "resource_group", "name": "etl", "window_max": 4},
+ {"kind": "role", "name": "pool", "functions": [{"function": "lower"}], "resource_groups": [{"group": "etl"}]}]');
+----
+written
+
+query TTT
+SELECT kind, vcat, name FROM many.acl.policy_changes WHERE version > (SELECT v FROM held) ORDER BY ALL;
+----
+function	sales	quiet
+function_grants	(empty)	pool
+group	(empty)	etl
+role	etl	pool
+
+# --- a field left out stays, an empty one goes: comments, scripts, the default, what a role acts for
+
+query TTTTT
+SELECT "comment", is_default, session_script, window_max, batch_bytes FROM many.acl.resource_groups WHERE "group" = 'etl';
+----
+loads	true	SET operator_memory_limit = '2GB'	4	NULL
+
+query T
+SELECT outcome FROM acl_load_policy('[
+ {"kind": "resource_group", "name": "etl", "default": false, "session_script": {}, "comment": ""},
+ {"kind": "role", "name": "analyst", "session_script": {}, "resource_groups": [{"group": "etl", "session_script": {}, "user_context_script": {}}]},
+ {"kind": "role", "name": "pool", "act_for": []},
+ {"kind": "table_function", "catalog": "sales", "name": "big", "params": [{"name": "threshold", "type": "INTEGER"}],
+  "macro": "SELECT id, amount, customer FROM phys.main.orders WHERE amount > acl_arg(1)"},
+ {"kind": "reference", "catalog": "sales", "name": "ordered_by", "from": "sales.orders", "to": "sales.customers", "expression": "orders.customer = customers.id"},
+ {"kind": "function_category", "name": "sequences", "functions": [{"name": "nextval"}]}]');
+----
+written
+
+query TTT
+SELECT nullif("comment", ''), is_default, session_script FROM many.acl.resource_groups WHERE "group" = 'etl';
+----
+NULL	NULL	NULL
+
+query TT
+SELECT session_script, call_script FROM many.acl.roles WHERE role = 'analyst';
+----
+NULL	SET VARIABLE b = 1
+
+query I
+SELECT count(*) FROM many.acl.role_act_for;
+----
+0
+
+query TT
+SELECT "comment", (SELECT string_agg(name || ' ' || coalesce("comment", '-'), ', ' ORDER BY pos) FROM many.acl.object_columns WHERE vname = 'big') FROM many.acl.functions WHERE vname = 'big';
+----
+big orders	id -, amount in euro, customer -
+
+query TT
+SELECT "comment", cardinality FROM many.acl.references WHERE name = 'ordered_by';
+----
+who ordered	NULL
+
+query TT
+SELECT "comment", (SELECT string_agg(name, ', ') FROM many.acl.function_category_members WHERE category = 'sequences') FROM many.acl.function_categories WHERE category = 'sequences';
+----
+read a sequence	nextval
+
+# the grants a file does not name stay
+query I
+SELECT count(*) FROM many.acl.function_grants WHERE role = 'analyst';
+----
+3
+
+# --- refusals
+
+query TITTTT
+ACL ADMIN CHECK POLICY LOAD '[
+ {"kind": "function_category", "name": "bad", "functions": [{"name": "acl_use_db"}]},
+ {"kind": "scalar_function", "catalog": "sales", "name": "s1", "macro": "1", "source": "lower"},
+ {"kind": "scalar_function", "catalog": "sales", "name": "s2", "source": "lower", "params": [{"name": "x"}]},
+ {"kind": "role", "name": "r1", "functions": [{"category": "nosuch"}]},
+ {"kind": "role", "name": "r2", "resource_groups": [{"group": "nosuch"}]},
+ {"kind": "role", "name": "r3", "session_script": {"on_error": "continue"}},
+ {"kind": "role", "name": "r4", "mapped_from": [{"group": "g"}]},
+ {"kind": "resource_group", "name": "g1", "window_max": 1.5},
+ {"kind": "table", "catalog": "sales", "name": "orders", "source": "phys.main.orders", "column_comments": {"nosuch": "x"}},
+ {"kind": "reference", "catalog": "sales", "name": "w1", "from": "sales.orders", "to": "sales.customers", "on": {"nosuch": "id"}},
+ {"kind": "reference", "catalog": "sales", "name": "w2", "from": "sales.orders", "to": "sales.customers", "on": {"customer": "id"}, "join": "asof COMMENT"}]';
+----
+refused	1	function_category	bad	NULL	<REGEX>:.*acl_use_db.*
+refused	2	scalar_function	sales.s1	NULL	the entry has a "macro" or a "source", the physical function
+refused	3	scalar_function	sales.s2	NULL	a function with a "source" has that function's own parameters and result
+refused	4	role	function CATEGORY "nosuch"	r1	<REGEX>:.*does not exist.*
+refused	5	role	resource group nosuch	r2	<REGEX>:.*does not exist.*
+refused	6	role	r3	NULL	the entry's "session_script" has "on_error" and no "sql"
+refused	7	role	r4	NULL	mapping 1 names its "client" or its "issuer"
+refused	8	resource_group	g1	NULL	the entry's "window_max" is a whole number or a text ('32MiB')
+refused	9	table	sales.orders	NULL	<REGEX>:.*nosuch.*
+refused	10	reference	sales.w1	NULL	<REGEX>:.*nosuch.*
+refused	11	reference	sales.w2	NULL	the entry's "join" is one word
+
+# --- who: a script, a mapping, a function's grant reach past one catalog
+
+statement ok
+ACL ADMIN CREATE ROLE keeper;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE keeper CAPS '{"select": true, "manage": true}' MAIN;
+
+query TIT
+SELECT outcome, entry, name FROM acl_check_policy_load('[{"kind": "role", "name": "keeper", "comment": "x"}]');
+----
+would write	NULL	NULL
+
+query TITTTT
+ACL ROLE "keeper" CHECK POLICY LOAD '[
+ {"kind": "role", "name": "analyst", "session_script": {"sql": "SELECT 1"}},
+ {"kind": "resource_group", "name": "etl"}, {"kind": "function_category", "name": "sequences"},
+ {"kind": "everyone", "functions": [{"category": "readers"}]},
+ {"kind": "scalar_function", "catalog": "sales", "name": "fine", "macro": "1 + 1"}]';
+----
+refused	1	role	analyst	NULL	<REGEX>:.*manage scope.*
+refused	2	resource_group	etl	NULL	<REGEX>:.*manage scope.*
+refused	3	function_category	sequences	NULL	<REGEX>:.*manage scope.*
+refused	4	everyone	function CATEGORY "readers"	NULL	<REGEX>:.*manage scope.*
+
+# a role that administers is refused by every entry of it, its links too
+statement ok
+ACL ADMIN GRANT ADMIN observe TO ROLE keeper;
+
+query TITT
+SELECT outcome, entry, name, role FROM acl_check_policy_load('{"kind": "role", "name": "keeper", "sources": ["phys"]}');
+----
+refused	1	keeper	NULL
+refused	1	source phys	keeper

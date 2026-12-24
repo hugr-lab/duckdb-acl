@@ -1,0 +1,174 @@
+# name: test/sql/integration/acl_policy_load_sqlserver.test
+# description: spec 234 - a policy load over a policy kept in SQL Server: the difference is written there, as one version
+# group: [integration]
+
+require acl
+
+require json
+
+require mssql
+
+require-env ACL_MSSQL_DSN
+
+statement ok
+ATTACH '${ACL_MSSQL_DSN}' AS ms (TYPE mssql);
+
+statement ok
+DROP SCHEMA IF EXISTS ms.acl_load CASCADE;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT range AS id, 't' || (range % 2) AS tenant, 'n' || range AS note FROM range(4);
+
+statement ok
+SELECT acl_use_db('ms', 'acl_load', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+CREATE TABLE wanted AS SELECT 'table' AS kind, 'sales' AS catalog, 't' || range AS name, 'phys.main.orders' AS source, 'it''s ' || range AS comment, [{'role': 'analyst', 'caps': ['select'], 'columns': ['id', 'note'], 'masks': {'note': 'left(note, 1)'}}] AS grants FROM range(20);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG sales;
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+query TITTTT
+ACL ADMIN LOAD POLICY FROM (FROM memory.wanted);
+----
+written	NULL	NULL	NULL	NULL	20 objects, 1 role, policy version 4
+
+query IT
+ACL ROLE "analyst" SELECT * FROM sales.t7 ORDER BY id LIMIT 1;
+----
+0	n
+
+query T
+SELECT comment FROM ms.acl_load.relations WHERE vname = 't7';
+----
+it's 7
+
+# the same again: nothing to write
+query TITTTT
+ACL ADMIN LOAD POLICY FROM (FROM memory.wanted);
+----
+unchanged	NULL	NULL	NULL	NULL	the policy holds all of it
+
+# a changed row is replaced, and only it
+query TITTTT
+ACL ADMIN LOAD POLICY '{"kind": "grant", "catalog": "sales", "name": "t7", "role": "analyst", "caps": ["select"], "columns": ["id"]}';
+----
+written	NULL	NULL	NULL	NULL	1 role, policy version 5
+
+query II
+SELECT count(*), count(DISTINCT columns) FROM ms.acl_load.role_object_caps WHERE "role" = 'analyst';
+----
+20	2
+
+query I
+ACL ROLE "analyst" SELECT * FROM sales.t7 ORDER BY id LIMIT 1;
+----
+0
+
+# --- every kind (stage 2): written, answered, and nothing to write the second time
+
+statement ok
+DROP SCHEMA IF EXISTS ms.acl_load_kinds CASCADE;
+
+statement ok
+DROP TABLE phys.main.orders;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT range AS id, range % 3 AS customer, range * 10 AS amount FROM range(6);
+
+statement ok
+CREATE TABLE phys.main.customers AS SELECT range AS id, 'c' || range AS name FROM range(3);
+
+statement ok
+CREATE TYPE phys.main.mood AS ENUM ('sad', 'glad');
+
+statement ok
+CREATE TABLE phys.main.moods AS SELECT 'sad'::phys.main.mood AS mood;
+
+statement ok
+SELECT acl_use_db('ms', 'acl_load_kinds', true);
+
+statement ok
+ACL ADMIN CREATE ISSUER kc URL 'https://kc.example/realm';
+
+statement ok
+CREATE TABLE document AS SELECT '[
+ {"kind": "everyone", "functions": [{"category": "meta"}]},
+ {"kind": "role", "name": "pool", "act_for": ["analyst"]}, {"kind": "role", "name": "builder", "sources": ["phys"]},
+ {"kind": "reference", "catalog": "sales", "name": "ordered_by", "from": "sales.orders", "to": "sales.customers",
+  "on": {"customer": "id"}, "cardinality": "many_to_one", "optional": true, "comment": "who ordered"},
+ {"kind": "reference", "catalog": "sales", "name": "bigger", "from": "sales.orders", "to_function": "sales.big",
+  "args": {"threshold": "amount"}, "cardinality": "one_to_many"},
+ {"kind": "role", "name": "analyst",
+  "session_script": {"sql": "SET VARIABLE a = 1", "on_error": "continue"}, "user_context_script": {"sql": "SET VARIABLE b = 1"},
+  "grants": [{"catalog": "sales", "caps": ["select"], "main": true}],
+  "resource_groups": [{"group": "etl", "session_script": {"sql": "SET VARIABLE c = 1"}}],
+  "functions": [{"category": "sequences"}, {"function": "read_text", "table": true, "deny": true},
+                {"function": "read_parquet", "table": true, "as_user": true}],
+  "mapped_from": [{"group": "g-1", "issuer": "kc"}]},
+ {"kind": "table_function", "catalog": "sales", "name": "big", "params": [{"name": "threshold", "type": "INTEGER"}],
+  "returns": [{"name": "id", "type": "BIGINT", "nullable": false}, {"name": "amount", "type": "BIGINT", "comment": "in euro"}],
+  "primary_key": ["id"], "comment": "big orders", "grants": [{"role": "analyst", "caps": ["select"]}],
+  "macro": "SELECT id, amount FROM phys.main.orders WHERE amount >= acl_arg(1)"},
+ {"kind": "table_function", "catalog": "sales", "name": "numbers", "source": "range"},
+ {"kind": "scalar_function", "catalog": "sales", "name": "shout", "params": [{"name": "t", "type": "VARCHAR"}],
+  "returns": "VARCHAR", "macro": "upper(acl_arg(1))", "comment": "loud"},
+ {"kind": "table", "catalog": "sales", "name": "orders", "source": "phys.main.orders", "column_comments": {"amount": "in euro"}},
+ {"kind": "table", "catalog": "sales", "name": "customers", "source": "phys.main.customers"},
+ {"kind": "table", "catalog": "sales", "name": "moods", "source": "phys.main.moods", "types": {"enums": "varchar"}},
+ {"kind": "catalog", "name": "sales"},
+ {"kind": "resource_group", "name": "etl", "window_max": 8, "batch_bytes": "32MiB", "default": true, "comment": "loads",
+  "session_script": {"sql": "SET operator_memory_limit = ''2GB''"}},
+ {"kind": "function_category", "name": "sequences", "comment": "read a sequence",
+  "functions": [{"name": "nextval"}, {"name": "currval"}, {"name": "read_text", "table": true}]}]' AS entries;
+
+query T
+SELECT outcome FROM acl_load_policy('', 'SELECT entries FROM memory.document');
+----
+written
+
+query II
+ACL ROLE "analyst" SELECT * FROM sales.big(40) ORDER BY id;
+----
+4	40
+5	50
+
+query IIIII
+SELECT (SELECT count(*) FROM ms.acl_load_kinds.functions), (SELECT count(*) FROM ms.acl_load_kinds.references), (SELECT count(*) FROM ms.acl_load_kinds.role_act_for), (SELECT count(*) FROM ms.acl_load_kinds.role_mappings), (SELECT count(*) FROM ms.acl_load_kinds.role_resource_groups);
+----
+3	2	1	1	1
+
+query T
+SELECT outcome FROM acl_load_policy('', 'SELECT entries FROM memory.document');
+----
+unchanged
+
+# --- a grant's comment (stage 3): left out it stays, '' takes it off
+
+statement ok
+ACL ADMIN GRANT TABLE sales.orders TO ROLE analyst WITH (select) COMMENT 'ticket 7';
+
+statement ok
+ACL ADMIN GRANT TABLE sales.ORDERS TO ROLE analyst WITH (select) RLS (id < 100);
+
+query T
+SELECT comment FROM ms.acl_load_kinds.role_object_caps WHERE "role" = 'analyst' AND vname = 'orders';
+----
+ticket 7
+
+statement ok
+ACL ADMIN LOAD POLICY '{"kind": "grant", "catalog": "sales", "name": "orders", "role": "analyst", "caps": ["select"], "comment": ""}';
+
+query T
+SELECT comment FROM ms.acl_load_kinds.role_object_caps WHERE "role" = 'analyst' AND vname = 'orders';
+----
+NULL

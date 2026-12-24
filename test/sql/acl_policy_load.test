@@ -1,0 +1,391 @@
+# name: test/sql/acl_policy_load.test
+# description: spec 234 - many objects, roles and grants written as one policy version: LOAD POLICY / CHECK POLICY LOAD
+# group: [acl]
+
+require acl
+
+require json
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT range AS id, range * 10 AS amount, 't' || (range % 2) AS tenant, 'n' || range AS note FROM range(6);
+
+statement ok
+CREATE SCHEMA phys.raw;
+
+statement ok
+CREATE TABLE phys.raw.live AS SELECT 7 AS x;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+# --- one load writes a role, a catalog, a live schema, a table, a view and their grants, as one version
+
+statement ok
+CREATE TABLE versions AS SELECT value::BIGINT AS v FROM store.acl.meta WHERE key = 'policy_version';
+
+query TITTT
+SELECT outcome, entry, kind, role, message FROM acl_load_policy('[]');
+----
+unchanged	NULL	NULL	NULL	the policy holds all of it
+
+query I
+SELECT value::BIGINT - (SELECT v FROM versions) FROM store.acl.meta WHERE key = 'policy_version';
+----
+0
+
+# the grants come before what they are on: the order is by kind, never the document's
+query TITTTT
+ACL ADMIN CHECK POLICY LOAD '[
+ {"kind": "grant", "catalog": "sales", "schema": "live", "role": "analyst", "caps": ["select"], "comment": "raw data", "note": "ticket 1"},
+ {"kind": "table", "catalog": "sales", "name": "eu.orders", "source": "phys.main.orders", "comment": "orders of the EU",
+  "columns": [{"name": "id"}, {"name": "total", "expr": "amount * 2", "comment": "with VAT"}, {"name": "tenant"}, {"name": "note"}],
+  "grants": [{"role": "analyst", "columns": ["id", "total", "note"], "masks": {"note": "left(note, 1)"}}]},
+ {"kind": "view", "catalog": "sales", "name": "totals", "query": "SELECT tenant, sum(amount) AS total FROM phys.main.orders GROUP BY ALL"},
+ {"kind": "schema", "catalog": "sales", "name": "live", "source": "phys.raw"},
+ {"kind": "catalog", "name": "sales", "comment": "what is sold"},
+ {"kind": "role", "name": "analyst", "comment": "reads sales", "claims": {"tenant": "t1"},
+  "grants": [{"catalog": "sales", "caps": ["select"], "main": true}]}]';
+----
+would write	NULL	NULL	NULL	NULL	1 catalog, 2 objects, 1 role; without a comment in the policy: 1 of its objects, 5 of their listed columns
+
+query I
+SELECT count(*) FROM store.acl.catalogs;
+----
+0
+
+query I
+SELECT value::BIGINT - (SELECT v FROM versions) FROM store.acl.meta WHERE key = 'policy_version';
+----
+0
+
+query T
+SELECT outcome FROM acl_load_policy('[
+ {"kind": "grant", "catalog": "sales", "schema": "live", "role": "analyst", "caps": ["select"], "comment": "raw data", "note": "ticket 1"},
+ {"kind": "table", "catalog": "sales", "name": "eu.orders", "source": "phys.main.orders", "comment": "orders of the EU",
+  "columns": [{"name": "id"}, {"name": "total", "expr": "amount * 2", "comment": "with VAT"}, {"name": "tenant"}, {"name": "note"}],
+  "grants": [{"role": "analyst", "columns": ["id", "total", "note"], "masks": {"note": "left(note, 1)"}}]},
+ {"kind": "view", "catalog": "sales", "name": "totals", "query": "SELECT tenant, sum(amount) AS total FROM phys.main.orders GROUP BY ALL"},
+ {"kind": "schema", "catalog": "sales", "name": "live", "source": "phys.raw"},
+ {"kind": "catalog", "name": "sales", "comment": "what is sold"},
+ {"kind": "role", "name": "analyst", "comment": "reads sales", "claims": {"tenant": "t1"},
+  "grants": [{"catalog": "sales", "caps": ["select"], "main": true}]}]');
+----
+written
+
+query I
+SELECT value::BIGINT - (SELECT v FROM versions) FROM store.acl.meta WHERE key = 'policy_version';
+----
+1
+
+query TTT
+SELECT kind, vcat, name FROM store.acl.policy_changes WHERE version > (SELECT v FROM versions) ORDER BY ALL;
+----
+catalog	sales	(empty)
+function	sales	(empty)
+object	sales	eu.orders
+object	sales	totals
+role	(empty)	analyst
+role	sales	analyst
+
+query IIT
+ACL ROLE "analyst" SELECT * FROM sales.eu.orders ORDER BY id LIMIT 2;
+----
+0	0	n
+1	20	n
+
+query I
+ACL ROLE "analyst" SELECT x FROM sales.live.live;
+----
+7
+
+query TI
+ACL ROLE "analyst" SELECT tenant, total FROM sales.totals ORDER BY ALL;
+----
+t0	60
+t1	90
+
+query TT
+ACL ROLE "analyst" SELECT table_name, comment FROM duckdb_tables() WHERE table_name = 'orders';
+----
+orders	orders of the EU
+
+query TT
+SELECT comment, session_script FROM store.acl.roles WHERE role = 'analyst';
+----
+reads sales	NULL
+
+# --- the same document again writes nothing and makes no version; one changed entry is one change
+
+query T
+SELECT outcome FROM acl_load_policy('[
+ {"kind": "table", "catalog": "sales", "name": "eu.orders", "source": "phys.main.orders", "comment": "orders of the EU",
+  "columns": [{"name": "id"}, {"name": "total", "expr": "amount * 2", "comment": "with VAT"}, {"name": "tenant"}, {"name": "note"}],
+  "grants": [{"role": "analyst", "columns": ["id", "total", "note"], "masks": {"note": "left(note, 1)"}}]},
+ {"kind": "catalog", "name": "sales"},
+ {"kind": "role", "name": "analyst", "claims": {"tenant": "t1"}}]');
+----
+unchanged
+
+query I
+SELECT value::BIGINT - (SELECT v FROM versions) FROM store.acl.meta WHERE key = 'policy_version';
+----
+1
+
+query TITTTT
+ACL ADMIN LOAD POLICY '{"kind": "grant", "catalog": "sales", "name": "eu.orders", "role": "analyst", "exclude": ["tenant", "note"]}';
+----
+written	NULL	NULL	NULL	NULL	1 role, policy version 3
+
+query TTT
+SELECT kind, vcat, name FROM store.acl.policy_changes WHERE version = (SELECT v + 2 FROM versions) ORDER BY ALL;
+----
+role	sales	analyst
+
+query II
+ACL ROLE "analyst" SELECT * FROM sales.eu.orders ORDER BY id LIMIT 1;
+----
+0	0
+
+# --- a refusal: every one is answered by the check, a load writes nothing and is an error
+
+query TITTTT
+ACL ADMIN CHECK POLICY LOAD '[
+ {"kind": "table", "catalog": "sales", "name": "a", "source": "phys.main.orders", "masks": {"note": "NULL"}},
+ {"kind": "table", "catalog": "sales", "name": "b", "source": "phys.main.orders", "rls": "nosuch = 1"},
+ {"kind": "tabel", "catalog": "sales", "name": "c"},
+ {"kind": "table", "catalog": "sales", "name": "d", "source": "phys.main.orders", "grants": [{"role": "analyst", "columns": ["id"], "masks": {"id": "1", "id": "2"}}]},
+ {"kind": "table", "catalog": "sales", "name": "e", "source": "phys.main.orders", "grants": [{"role": "analyst", "columns": ["nosuch"]}]},
+ {"kind": "table", "catalog": "sales", "name": "f", "source": "phys.main.orders"},
+ {"kind": "view", "catalog": "SALES", "name": "F", "query": "SELECT 1 AS one"},
+ {"kind": "table", "catalog": "sales", "name": "g", "columns": [{"name": "x", "expr": "id, amount"}], "source": "phys.main.orders"},
+ {"kind": "view", "catalog": "sales", "name": "h", "query": "SELECT 1 AS one; DROP ROLE analyst"},
+ {"kind": "table", "catalog": "sales", "name": "i", "source": "store.acl.roles"},
+ {"kind": "schema", "catalog": "sales", "name": "j", "source": "store.acl"},
+ {"kind": "view", "catalog": "sales", "name": "k", "query": "SELECT * FROM store.acl.admins"},
+ {"kind": "grant", "catalog": "sales", "name": "f", "role": "analyst", "caps": ["sel ect"]},
+ 7]';
+----
+refused	1	table	sales.a	NULL	the entry has no field "masks"
+refused	2	table	sales.b	NULL	<REGEX>:.*nosuch.*
+refused	3	tabel	NULL	NULL	<REGEX>:there is no kind "tabel" - role, catalog, .*
+refused	4	grant	sales.d	analyst	<REGEX>:.*masks "id" twice.*
+refused	5	grant	sales.e	analyst	<REGEX>:.*nosuch.*
+refused	7	view	SALES.F	NULL	entry 6 writes it too
+refused	8	table	sales.g	NULL	column 1's "expr" is one expression
+refused	9	view	sales.h	NULL	it reads as 2 statements, not one
+refused	10	table	sales.i	NULL	<REGEX>:.*policy.*
+refused	11	schema	sales.j	NULL	<REGEX>:.*policy.*
+refused	12	view	sales.k	NULL	<REGEX>:.*policy.*
+refused	13	grant	NULL	NULL	<REGEX>:.*capability "sel ect".*
+refused	14	NULL	NULL	NULL	the entry is not a JSON object
+
+statement ok
+CREATE TABLE held AS SELECT (SELECT count(*) FROM store.acl.relations) AS relations, value AS version FROM store.acl.meta WHERE key = 'policy_version';
+
+statement error
+ACL ADMIN LOAD POLICY '[{"kind": "table", "catalog": "sales", "name": "good", "source": "phys.main.orders"},
+ {"kind": "table", "catalog": "sales", "name": "bad", "source": "phys.main.orders", "rls": "nosuch = 1"}]';
+----
+<REGEX>:.*nothing is written, 1 refused.*entry 2, table sales.bad: .*
+
+query II
+SELECT (SELECT count(*) FROM store.acl.relations) = relations, version = (SELECT value FROM store.acl.meta WHERE key = 'policy_version') FROM held;
+----
+1	1
+
+statement error
+ACL ADMIN LOAD POLICY '[{"kind": ';
+----
+<REGEX>:.*the policy document is no JSON.*
+
+statement error
+ACL ADMIN LOAD POLICY sales;
+----
+<REGEX>:.*expected a policy document, quoted.*
+
+# nothing of a copy stays
+query I
+SELECT count(*) FROM duckdb_databases() WHERE database_name LIKE 'acl_load%';
+----
+0
+
+# duckdb's own LOAD is duckdb's
+statement ok
+LOAD json;
+
+# --- a comment left out stays, '' takes it off; a query answers entries as rows (a null field is one left out)
+
+statement ok
+CREATE TABLE wanted AS SELECT 'table' AS kind, 'sales' AS catalog, 'q' || range AS name, 'phys.main.orders' AS source, CASE WHEN range = 0 THEN 'the first' END AS comment, [{'role': 'analyst', 'columns': ['id', 'amount']}] AS grants FROM range(3);
+
+query TITTTT
+ACL ADMIN LOAD POLICY FROM (SELECT * FROM memory.wanted ORDER BY name);
+----
+written	NULL	NULL	NULL	NULL	3 objects, 1 role, policy version 4
+
+query TT
+SELECT vname, comment FROM store.acl.relations WHERE vname LIKE 'q%' ORDER BY ALL;
+----
+q0	the first
+q1	NULL
+q2	NULL
+
+query II
+ACL ROLE "analyst" SELECT count(COLUMNS(*)) FROM sales.q1;
+----
+6	6
+
+query T
+SELECT outcome FROM acl_load_policy('', 'SELECT * EXCLUDE (comment) FROM memory.wanted');
+----
+unchanged
+
+query T
+SELECT outcome FROM acl_load_policy('{"kind": "table", "catalog": "sales", "name": "q0", "source": "phys.main.orders", "comment": ""}');
+----
+written
+
+query TT
+SELECT vname, comment FROM store.acl.relations WHERE vname = 'q0';
+----
+q0	NULL
+
+# --- who loads: each entry is judged as the statement it stands for, as the loading principal
+
+statement ok
+ACL ADMIN CREATE ROLE boss;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE boss;
+
+statement ok
+ACL ADMIN CREATE ROLE pol;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE pol;
+
+statement ok
+ACL ADMIN CREATE ROLE keeper;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE keeper CAPS '{"select": true, "manage": true}' MAIN;
+
+statement ok
+ACL ADMIN GRANT SOURCE phys TO ROLE keeper;
+
+statement error
+ACL ROLE "analyst" LOAD POLICY '[]';
+----
+<REGEX>:.*no ACL administration scope.*
+
+# a catalog's administrator: an object of the catalog and nothing else
+query TITTTT
+ACL ROLE "keeper" LOAD POLICY '{"kind": "table", "catalog": "sales", "name": "kept", "source": "phys.main.orders"}';
+----
+written	NULL	NULL	NULL	NULL	1 object, policy version 13
+
+query TITTTT
+ACL ROLE "keeper" CHECK POLICY LOAD '[{"kind": "role", "name": "mine"}, {"kind": "catalog", "name": "other"},
+ {"kind": "table", "catalog": "other", "name": "t", "source": "phys.main.orders"},
+ {"kind": "table", "catalog": "sales", "name": "t", "source": "store.main.t"},
+ {"kind": "grant", "catalog": "sales", "role": "analyst"}]';
+----
+refused	1	role	mine	NULL	<REGEX>:.*needs an unrestricted manage scope.*
+refused	2	catalog	other	NULL	<REGEX>:.*manage scope.*
+refused	3	table	other.t	NULL	<REGEX>:.*no manage scope for catalog "other".*
+refused	4	table	sales.t	NULL	<REGEX>:.*outside the sources granted.*
+refused	5	grant	sales	analyst	<REGEX>:.*unrestricted manage.*
+
+# who wrote it, as the single statement signs it
+query I
+SELECT count(*) FROM store.acl.relations WHERE vname = 'kept' AND created_by IS NOT NULL AND created_roles LIKE '%keeper%';
+----
+1
+
+# a role that administers is no file's, whoever loads
+query TITTTT
+ACL ROLE "boss" CHECK POLICY LOAD '{"kind": "role", "name": "pol"}';
+----
+refused	1	role	pol	NULL	the role holds administration, and who administers is not a file's to say
+
+# a body calls only what its author may call
+query TITTTT
+ACL ROLE "pol" CHECK POLICY LOAD '{"kind": "view", "catalog": "sales", "name": "files", "query": "SELECT * FROM read_csv(''x.csv'')"}';
+----
+refused	1	view	sales.files	NULL	<REGEX>:.*may not call.*
+
+# the query runs as the node: the break-glass alone
+statement error
+ACL ROLE "pol" LOAD POLICY FROM (SELECT * FROM memory.wanted);
+----
+<REGEX>:.*requires a passthrough scope.*
+
+query TITTTT
+ACL ROLE "boss" CHECK POLICY LOAD FROM (SELECT * FROM memory.wanted);
+----
+would write	NULL	NULL	NULL	NULL	1 object; without a comment in the policy: 2 of its objects, 0 of their listed columns
+
+# never part of a query, and never a principal's call
+statement error
+ACL ROLE "boss" SELECT count(*) FROM (SELECT * FROM platform.load_policy('[]'));
+----
+<REGEX>:.*management statement of its own.*
+
+statement error
+ACL ROLE "pol" SELECT * FROM acl_load_policy('[]');
+----
+<REGEX>:.*acl_load_policy.*
+
+# the platform's function is the same call, judged the same
+query TITTTT
+ACL ROLE "keeper" SELECT * FROM platform.check_policy_load('{"kind": "role", "name": "mine"}');
+----
+refused	1	role	mine	NULL	<REGEX>:.*needs an unrestricted manage scope.*
+
+# --- files: entries, lists of them, read as objects, as rows or as texts
+
+statement ok
+COPY (SELECT '[{"kind": "role", "name": "f1"}, {"kind": "role", "name": "f2", "comment": "two"}]' AS t) TO '{TEST_DIR}/load_a.json' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '|');
+
+statement ok
+COPY (SELECT '{"kind": "catalog", "name": "from_files"}' AS t) TO '{TEST_DIR}/load_b.json' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '|');
+
+foreach reader read_json_objects('{TEST_DIR}/load_*.json',format='auto') read_json('{TEST_DIR}/load_*.json',union_by_name=true)
+
+query TITTTT
+ACL ADMIN CHECK POLICY LOAD FROM (SELECT * FROM {reader});
+----
+would write	NULL	NULL	NULL	NULL	1 catalog, 2 roles
+
+endloop
+
+query TITTTT
+ACL ADMIN CHECK POLICY LOAD FROM (SELECT content FROM read_text('{TEST_DIR}/load_*.json'));
+----
+would write	NULL	NULL	NULL	NULL	1 catalog, 2 roles
+
+# a catalog's manage is a grant the file holds: such a role is loaded again
+query T
+SELECT outcome FROM acl_load_policy('{"kind": "role", "name": "steward", "sources": ["phys"], "grants": [{"catalog": "sales", "caps": ["select", "manage"]}]}');
+----
+written
+
+query T
+SELECT outcome FROM acl_load_policy('{"kind": "role", "name": "steward", "sources": ["phys"], "grants": [{"catalog": "sales", "caps": ["select", "manage"]}]}');
+----
+unchanged
+
+# a role is named exactly, a catalog's object in any spelling: two roles, one table
+query TITTTT
+ACL ADMIN CHECK POLICY LOAD '[{"kind": "role", "name": "Dev"}, {"kind": "role", "name": "dev"}]';
+----
+would write	NULL	NULL	NULL	NULL	2 roles

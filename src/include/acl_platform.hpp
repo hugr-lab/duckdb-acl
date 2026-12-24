@@ -50,7 +50,8 @@ enum class PlatformRight : uint8_t {
 	ESCALATES,      //! passthrough only: the admin scopes and the grants on `platform`
 	INFRASTRUCTURE, //! the cluster bundle (spec 118): the cluster profile (spec 093) - never a point grant
 	OPERATE,        //! the operate bundle (spec 118): the node's runtime - sessions, drain / resume
-	OPEN            //! every principal holding anything on `platform` (console_info)
+	OPEN,           //! every principal holding anything on `platform` (console_info)
+	EACH_ENTRY //! spec 234: whoever administers anything - what is loaded is judged entry by entry, as it is written
 };
 
 struct PlatformColumn {

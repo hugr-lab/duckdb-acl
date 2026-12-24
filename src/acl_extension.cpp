@@ -24,6 +24,7 @@
 #include "acl_types.hpp"
 #include "acl_parser_override.hpp"
 #include "acl_policy.hpp"
+#include "acl_policy_load.hpp"
 #include "acl_profile.hpp"
 #include "acl_node_label.hpp"
 #include "acl_node_load.hpp"
@@ -481,6 +482,7 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	acl::RegisterIdentitySecretTypes(loader); // spec 095: the oidc_issuer / oidc_client secret types
 	acl::RegisterAclParser(loader, store);
 	acl::RegisterAclIntrospection(loader, store);
+	acl::RegisterAclPolicyLoad(loader, store);  // spec 234: LOAD POLICY / CHECK POLICY LOAD
 	acl::RegisterAclMaintenance(loader, store); // spec 039: acl_check_catalog / acl_repair_relation
 	// the platform part (the cluster profile, node groups, drift, the deployment, the cluster bundle - specs 093 /
 	// 096 / 118) is hugr-node's: it builds acl in and registers its part after LoadAclCore (specs 126 / 127)

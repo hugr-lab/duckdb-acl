@@ -49,9 +49,9 @@ CREATE TABLE IF NOT EXISTS acl."roles"("role" VARCHAR PRIMARY KEY, "comment" VAR
 
 CREATE TABLE IF NOT EXISTS acl."role_claims"("role" VARCHAR, "claim" VARCHAR, "value" VARCHAR, PRIMARY KEY ("role", "claim"));
 
-CREATE TABLE IF NOT EXISTS acl."role_catalogs"("role" VARCHAR, "vcat" VARCHAR, "is_main" BOOLEAN, "caps" VARCHAR, "rls" VARCHAR, "columns" VARCHAR, "rls_checked" BOOLEAN, "versions" VARCHAR, PRIMARY KEY ("role", "vcat"));
+CREATE TABLE IF NOT EXISTS acl."role_catalogs"("role" VARCHAR, "vcat" VARCHAR, "is_main" BOOLEAN, "caps" VARCHAR, "rls" VARCHAR, "columns" VARCHAR, "rls_checked" BOOLEAN, "versions" VARCHAR, "comment" VARCHAR, PRIMARY KEY ("role", "vcat"));
 
-CREATE TABLE IF NOT EXISTS acl."role_object_caps"("role" VARCHAR, "vcat" VARCHAR, "vname" VARCHAR, "caps" VARCHAR, "rls" VARCHAR, "columns" VARCHAR, "rls_checked" BOOLEAN, "versions" VARCHAR, "masks" VARCHAR, PRIMARY KEY ("role", "vcat", "vname"));
+CREATE TABLE IF NOT EXISTS acl."role_object_caps"("role" VARCHAR, "vcat" VARCHAR, "vname" VARCHAR, "caps" VARCHAR, "rls" VARCHAR, "columns" VARCHAR, "rls_checked" BOOLEAN, "versions" VARCHAR, "masks" VARCHAR, "comment" VARCHAR, PRIMARY KEY ("role", "vcat", "vname"));
 
 -- spec 072: what a principal may call. A function's key is (database, schema, name, kind) - kind is
 -- 'scalar' or 'table', what the rewriter knows before bind - and a category is a named set of keys.
@@ -172,7 +172,7 @@ INSERT INTO acl."function_grants"("role", "category", "database", "schema", "nam
 
 INSERT INTO acl."meta" SELECT 'function_seed', '1' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'function_seed');
 
-INSERT INTO acl."meta" SELECT 'schema_version', '35' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'schema_version');
+INSERT INTO acl."meta" SELECT 'schema_version', '36' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'schema_version');
 
 INSERT INTO acl."meta" SELECT 'policy_version', '1' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'policy_version');
 
