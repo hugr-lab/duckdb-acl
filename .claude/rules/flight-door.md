@@ -133,8 +133,8 @@ the answer is CANCELLED. `ObjectTags` (its own connection) is not. Tests: stream
 notes `ResultOrigin`s (with each item's name) off a copy of the statement as written, after the rewrite decided it
 (`ResultOrigins`, a Flight batch only - `AuditTrail::origins`; a column reference to one virtual relation, a star = a
 span, never an expression / CTE / union / a second star) onto the profile note; the door reads
-`PolicyStore::DescribeObject` (those surfaces narrowed to the object, cached per role set + object, policy version, ≤ 10
-min, none kept too) at Prepare onto the reservation, and `WithOrigins` writes CATALOG_NAME / SCHEMA_NAME / TABLE_NAME +
+`PolicyStore::DescribeObject` (spec 242 below) at Prepare onto the reservation, and `WithOrigins`
+writes CATALOG_NAME / SCHEMA_NAME / TABLE_NAME +
 `duckdb:comment` (never REMARKS on a result) + tags - only when every item lands on its named field, a star's span is
 its object's columns (a star over no virtual object only beside plain references), and the description lists the column
 (labelled with its spelling). A grant's column list is split as the read splits it (`ParseColumnList`, constants per
@@ -145,6 +145,16 @@ a live alias schema; a declared column by the spec 039 read-by-name rule; none f
 columns), in the duckdb_* surfaces, never information_schema (hidden `acl_tags`, EXCLUDEd). A grant's projection keeps
 the column's comment and tags. No SQL sets a tag: tests make them through the catalog API (`test_acl_physical_tags.cpp`)
 or DuckLake's metadata.
+
+**Spec 242 — a description is no listing** (`PolicyStore::DescribeObject`, `acl_metadata_listing.cpp`): what an object
+is said to be - its row, its columns' snapshot, its source's comments and tags - is read by its key
+(`CatalogBackend::DescribeRelation` / `DescribePhysical`: the policy's rows of one name, the physical readers with one
+key) and kept per OBJECT (`acl_description`: epoch + the name's generation, `KeptOnce`, `acl_policy_cache_ttl`), so a
+role's grant describes nothing again. What the principal sees of it is asked at each call from the kept listing rows
+(`ListingObjectRows` / `ListingAliasRows`): no row - no description, and `AdmittedColumns` drops the columns no reading
+grant's list admits - never skip it: a lateral alias may carry a hidden column's name. `DescribeListed` is the old way
+through the listing: the platform catalog's views, and the parity test's other side (`test_acl_physical_tags.cpp`). The
+rule of a column read by name is one SQL text for both (`ReadsByNameSql`, `ReadNameSql`).
 
 **Spec 153 — a client's DDL over Flight runs as text**: `acl::ClientTextIsDdl` (acl_admin_sql, beside
 `ClientTextIsMgmt`: past the client's markers, ONE CREATE - not a SECRET, which answers a row -, DROP or ALTER, no

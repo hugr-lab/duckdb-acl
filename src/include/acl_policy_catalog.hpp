@@ -512,6 +512,9 @@ struct CatalogBackend {
 	uint64_t cache_epoch = NewCacheEpoch();
 	using CachedPolicy = std::pair<bool, TablePolicy>;
 	//! this version's object-cache key for `key`; `epoch` is what a later Keep compares
+	//! spec 242: an object of the policy, a physical object - its comment, its tags, its columns'
+	shared_ptr<PolicyStore::ObjectDescription> DescribeRelation(const string &vcat, const string &vname);
+	bool DescribePhysical(const string &key, PolicyStore::ObjectDescription &out);
 	string CacheKey(const string &key, uint64_t &epoch);
 	//! keep `value` under the key CacheKey made, unless the version changed since (computed across it: answered,
 	//! not kept)

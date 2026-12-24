@@ -1,6 +1,6 @@
 # Spec 242: a read does not pay for a listing to describe its columns
 
-- **Status**: draft
+- **Status**: implemented
 - **Date**: 2026-12-24
 - **Author**: hugr-lab
 
@@ -8,7 +8,7 @@
 
 The Flight door puts the comments and tags of the read objects into the Arrow schema of a result (spec 143). For each
 object it asks two listings narrowed to that object, and their planning is most of what a first read costs. The
-description should be made of what the statement's decision already holds.
+description is now read by the object's key, and kept for every role at once.
 
 ## Problem
 
@@ -27,17 +27,45 @@ On the load stand (18,000 objects, 3 cores a node) the slow reads spend 3-4 s of
 made (0-220 ms), on a node at its CPU limit; a read of `sales` has a p95 of 0.41 s with a policy at rest and of 4.5 s
 under changes. The description fits both; how much of the stand's seconds it is has not been measured.
 
-## Design (to be decided)
+## Design
 
-- The object's row, its declared columns and their comments come from the policy's chunks; the source's comments and
-  tags from the one catalog entry the bind has just resolved. No listing SQL.
-- What does not depend on the roles (the object's and its columns' comments and tags) is kept per object, by its name's
-  generation; a role's grant only selects columns, and the result's own columns are already that selection.
-- One load at a time per object (`SingleFlight`).
+`PolicyStore::DescribeObject` has two parts:
 
-The rule that must hold: the description says what the principal's own listing says - an existing test compares them.
+- **What the object is said to be** is no role's. `DescribeRelation` reads the policy's rows of that one name (its row,
+  its declared list, the stored snapshot of its columns, its virtual column comments), `DescribePhysical` the source's
+  comments and tags by the physical readers with one key. Small queries by a key, no listing SQL. Kept per object by its
+  name's generation, one load at a time (`KeptOnce`), and built again past `acl_policy_cache_ttl` (a source's own
+  comment changes without the policy).
+- **What the principal sees of it** is asked at each call from the listing's own rows, which the store keeps
+  (`ListingObjectRows`, `ListingAliasRows`): no row, no description; and only the columns that a reading grant's list
+  admits (`AdmittedColumns`).
+
+The platform catalog's views are still described by the listing (`DescribeListed`): they are no rows of the policy.
+
+A draft of this put the source's comments off the catalog entry the bind resolved. The physical readers with one key
+were enough, and they already spell the names, the types of failure and the hidden databases one way.
+
+## Security
+
+A first version returned every column of the object, on the thought that a result only has columns the role reads. That
+is wrong: `SELECT 'x' AS ssn, ssn FROM customers` names its second column by a lateral alias, the origin says `ssn` of
+`customers`, and the role would have been told the comment and tags of a column hidden from it. Found in review before
+the PR; hence `AdmittedColumns`, a check in `test_acl_physical_tags.cpp` and one through the door in `run.sh`.
 
 ## Testing
 
-To write: parity with the listing over every form (alias, declared list, live schema alias, view, masked, hidden); a
-role's change loads no description again (`acl.policy.cache_loads`); the table above measured again, then on the stand.
+- `test/cpp/test_acl_physical_tags.cpp`: `DescribeObject` equals `DescribeListed` (names, comments, tags, the set of
+  columns) for two roles over an alias, a declared list, a view, an RLS relation, stars, a renamed and commented column,
+  a nested quoted name, a live alias, another case; hidden columns; two roles united; a grant under a live alias; an
+  alias under an alias; a stranger; a role's grant keeps the description, the object's change does not.
+- `test/e2e/flight/run.sh`: the origins of spec 143, and the lateral alias above.
+
+The table above after the change (same catalog, same machine):
+
+| first reads | before | after |
+| --- | --- | --- |
+| one client, p50 | 48 ms | 8 ms |
+| 8 clients, p50 | 68 ms | 13 ms |
+| 8 clients, a second | 116 | 575 |
+
+Not measured: the stand's share. The next load run says it.

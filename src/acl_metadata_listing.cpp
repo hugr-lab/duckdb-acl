@@ -97,6 +97,28 @@ vector<CatalogBackend::VisibleFunction> CatalogBackend::VisibleFunctions(const P
 	return out;
 }
 
+//! a declared column that reads one source column by name - no expression, or a bare (spec 150 4a: what duckdb's
+//! tokenizer keeps in a word - no ASCII punctuation but `_`, and `$` not first) or quoted identifier (either quote)
+//! that is no special value - and the name it reads (ReadNameSql): spec 039's broken mark and spec 143's tags alike
+static string ReadsByNameSql(const string &c) {
+	return "(" + c + ".\"expr\" IS NULL OR " + c + ".\"expr\" = '' OR regexp_matches(" + c +
+	       ".\"expr\", '^[^\\x00\\t-\\r !-@\\[-^`{-~]([^\\x00\\t-\\r !-/:-@\\[-^`{-~]|\\$)*$') OR "
+	       "regexp_matches(" +
+	       c + ".\"expr\", '^\"[^\"]+\"$') OR regexp_matches(" + c +
+	       ".\"expr\", '^`[^`]+`$'))"
+	       " AND " +
+	       KeyFoldSql("coalesce(" + c + ".\"expr\", '')") +
+	       " NOT IN ('null', 'true', 'false', 'current_catalog',"
+	       " 'current_date', 'current_role', 'current_schema', 'current_time', 'current_timestamp',"
+	       " 'current_user', 'localtime', 'localtimestamp', 'session_user', 'user')";
+}
+
+static string ReadNameSql(const string &c) {
+	return "CASE WHEN " + c + ".\"expr\" IS NULL OR " + c + ".\"expr\" = '' THEN " + c + ".\"name\" WHEN " + c +
+	       ".\"expr\" LIKE '\"%\"' OR " + c + ".\"expr\" LIKE '`%`' THEN substr(" + c + ".\"expr\", 2, length(" + c +
+	       ".\"expr\") - 2) ELSE " + c + ".\"expr\" END";
+}
+
 //! spec 224 A: past this many relations of one physical schema in a scope, the schema is read whole
 static constexpr idx_t LISTING_OBJECT_KEYS_MAX = 50000;
 
@@ -452,30 +474,10 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    " is_generated, generation_expression, NULL::BOOL is_updatable, comment AS COLUMN_COMMENT,"
 	    " tags AS acl_tags FROM acl_physical_columns(" +
 	    sources + "))";
-	// a declared column that reads one source column by name - no expression, or a bare (spec 150 4a: what duckdb's
-	// tokenizer keeps in a word - no ASCII punctuation but `_`, and `$` not first) or quoted identifier (either quote)
-	// that is no special value - and the name it reads: spec 039's broken mark and spec 143's tags alike
-	auto reads_by_name = [](const string &c) {
-		return "(" + c + ".\"expr\" IS NULL OR " + c + ".\"expr\" = '' OR regexp_matches(" + c +
-		       ".\"expr\", '^[^\\x00\\t-\\r !-@\\[-^`{-~]([^\\x00\\t-\\r !-/:-@\\[-^`{-~]|\\$)*$') OR "
-		       "regexp_matches(" +
-		       c + ".\"expr\", '^\"[^\"]+\"$') OR regexp_matches(" + c +
-		       ".\"expr\", '^`[^`]+`$'))"
-		       " AND " +
-		       KeyFoldSql("coalesce(" + c + ".\"expr\", '')") +
-		       " NOT IN ('null', 'true', 'false', 'current_catalog',"
-		       " 'current_date', 'current_role', 'current_schema', 'current_time', 'current_timestamp',"
-		       " 'current_user', 'localtime', 'localtimestamp', 'session_user', 'user')";
-	};
-	auto read_name = [](const string &c) {
-		return "CASE WHEN " + c + ".\"expr\" IS NULL OR " + c + ".\"expr\" = '' THEN " + c + ".\"name\" WHEN " + c +
-		       ".\"expr\" LIKE '\"%\"' OR " + c + ".\"expr\" LIKE '`%`' THEN substr(" + c + ".\"expr\", 2, length(" +
-		       c + ".\"expr\") - 2) ELSE " + c + ".\"expr\" END";
-	};
 	string declared = "declared AS (SELECT dc.\"vcat\" AS vcat, dc.\"vname\" AS vname,"
 	                  " list(dc.\"name\" ORDER BY dc.\"pos\") AS names, list(" +
-	                  KeyFoldSql(read_name("dc")) + " ORDER BY dc.\"pos\") AS reads FROM " + Tbl("relation_columns") +
-	                  " dc WHERE " + reads_by_name("dc") +
+	                  KeyFoldSql(ReadNameSql("dc")) + " ORDER BY dc.\"pos\") AS reads FROM " + Tbl("relation_columns") +
+	                  " dc WHERE " + ReadsByNameSql("dc") +
 	                  " AND EXISTS (SELECT 1 FROM prel p WHERE p.vcat = dc.\"vcat\" AND p.vname = dc.\"vname\")"
 	                  " GROUP BY 1, 2)";
 	string missing =
@@ -979,7 +981,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    // spec 143: a declared list's column carries its source column's tags - a column it reads by name
 	    " LEFT JOIN " +
 	    Tbl("relation_columns") + " rc ON o.form <> 'view' AND rc.\"vcat\" = o.vcat AND rc.\"vname\" = " + alias_vname +
-	    " AND rc.\"name\" = oc.\"name\" AND " + reads_by_name("rc") +
+	    " AND rc.\"name\" = oc.\"name\" AND " + ReadsByNameSql("rc") +
 	    // spec 158 stage 2: a column a star passes (no named item of its name) carries its source column's by name
 	    " LEFT JOIN " + Tbl("relation_columns") + " rs ON o.form <> 'view' AND rc.\"name\" IS NULL AND rs.\"vcat\" = " +
 	    "o.vcat AND rs.\"vname\" = " + alias_vname + " AND rs.\"name\" IS NULL AND NOT EXISTS (SELECT 1 FROM " +
@@ -987,7 +989,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    KeyFoldSql("rn.\"name\"") + " = " + KeyFoldSql("oc.\"name\"") + ") LEFT JOIN " + icolumns +
 	    " ip ON (rc.\"name\" IS NOT NULL OR rs.\"expr\" IS NOT NULL) AND len(o.parts) = 3 AND ip.\"table_catalog\" = "
 	    "o.parts[1] AND ip.\"table_schema\" = o.parts[2] AND ip.\"table_name\" = o.parts[3] AND " +
-	    KeyFoldSql("ip.\"column_name\"") + " = " + KeyFoldSql("coalesce(" + read_name("rc") + ", oc.\"name\")") +
+	    KeyFoldSql("ip.\"column_name\"") + " = " + KeyFoldSql("coalesce(" + ReadNameSql("rc") + ", oc.\"name\")") +
 	    " WHERE o.form <> 'alias' OR EXISTS (SELECT 1 FROM " + Tbl("relation_columns") +
 	    " c4 WHERE c4.\"vcat\" = o.vcat AND c4.\"vname\" = " + alias_vname +
 	    ")"
@@ -1468,13 +1470,28 @@ Principal Listed(const Principal &principal) {
 
 } // namespace
 
-shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(const Principal &principal,
+namespace {
+
+idx_t DescriptionBytes(const string &key, optional_ptr<const PolicyStore::ObjectDescription> description) {
+	idx_t bytes = TextBytes(key) + sizeof(PolicyStore::CachedDescription);
+	if (description) {
+		bytes += sizeof(PolicyStore::ObjectDescription) + TextBytes(description->catalog) +
+		         TextBytes(description->schema) + TextBytes(description->table) + ValueBytes(description->comment) +
+		         ValueBytes(description->tags);
+		for (auto &column : description->columns) {
+			bytes += TextBytes(column.first) + ValueBytes(column.second.comment) + ValueBytes(column.second.tags) + 40;
+		}
+	}
+	return bytes;
+}
+
+} // namespace
+
+//! spec 143: an object as the principal's listing describes it (the platform catalog's views, spec 242)
+shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeListed(const Principal &principal,
                                                                              const string &catalog_name,
                                                                              const string &schema,
                                                                              const string &table) {
-	if (!catalog) {
-		return nullptr; // the memory store lists nothing
-	}
 	uint64_t read_at; // spec 189: the key carries the policy version's epoch
 	// spec 213 C: the table's name generation - a change the log proves is this name's describes it again
 	// spec 220: the role set as RoleSig writes it - each role with its generation
@@ -1518,24 +1535,291 @@ shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(con
 		ResultRows column_rows(*columns);
 		for (idx_t i = 0; i < column_rows.Count(); i++) {
 			description->columns.emplace(column_rows.GetValue(0, i).ToString(),
-			                             std::make_pair(column_rows.GetValue(1, i), column_rows.GetValue(2, i)));
+			                             ColumnDescription {column_rows.GetValue(1, i), column_rows.GetValue(2, i)});
 		}
 	}
 	// kept whatever it says - none (an object the listings do not show) included, so a statement over one does not
 	// pay for the listing again; weighed into the pool, which evicts it when it needs room (spec 189)
-	idx_t bytes = TextBytes(key) + sizeof(CachedDescription);
-	if (description) {
-		bytes += sizeof(ObjectDescription) + TextBytes(description->catalog) + TextBytes(description->schema) +
-		         TextBytes(description->table) + ValueBytes(description->comment) + ValueBytes(description->tags);
-		for (auto &column : description->columns) {
-			bytes += TextBytes(column.first) + ValueBytes(column.second.first) + ValueBytes(column.second.second) + 32;
-		}
-	}
 	catalog->Keep(
 	    "acl_description", key, read_at,
 	    make_shared_ptr<const CachedDescription>(CachedDescription {std::chrono::steady_clock::now(), description}),
-	    bytes);
+	    DescriptionBytes(key, description.get()));
 	return description;
+}
+
+//! spec 242: what a description of one object is made of, in one narrow read of the policy's tables: its row, its
+//! declared columns (with the source column each reads by name, the listing's rule), its columns' snapshot, its
+//! virtual column comments
+shared_ptr<PolicyStore::ObjectDescription> CatalogBackend::DescribeRelation(const string &vcat, const string &vname) {
+	auto of = [&](const string &alias) {
+		return alias + ".\"vcat\" = " + Lit(vcat) + " AND " + alias + ".\"vname\" = " + Lit(vname);
+	};
+	auto relation =
+	    Query("SELECT r.\"form\", r.\"phys\", r.\"comment\" FROM " + Tbl("relations") + " r WHERE " + of("r"));
+	ResultRows relation_rows(*relation);
+	if (relation_rows.Count() != 1) {
+		return nullptr;
+	}
+	auto form = relation_rows.GetValue(0, 0).ToString();
+	auto phys = relation_rows.GetValue(1, 0);
+	auto out = make_shared_ptr<PolicyStore::ObjectDescription>();
+	string parent, leaf;
+	out->catalog = vcat;
+	out->schema = NamePath::SplitLeaf(vname, parent, leaf) && !parent.empty() ? NamePath::Display(parent) : "main";
+	out->table = leaf;
+	out->comment = relation_rows.GetValue(2, 0);
+
+	PolicyStore::ObjectDescription source; // the physical object's own, when the relation reads one
+	if (form != "view" && !phys.IsNull()) {
+		NamePath path;
+		string error;
+		if (NamePath::TryFromKey(phys.ToString(), path, error) && path.Parts().size() == 3) {
+			DescribePhysical(phys.ToString(), source);
+			out->tags = source.tags;
+		}
+	}
+	// the declared columns: name, whether it reads a source column by name, the name it reads
+	struct Declared {
+		bool by_name;
+		string reads;
+	};
+	std::unordered_map<string, Declared> declared; // by the name as stored
+	std::set<string> named;                        // folded
+	bool star = false;                             // an item with no name: the source's other columns pass
+	auto list = Query("SELECT c.\"name\", " + ReadsByNameSql("c") + ", " + ReadNameSql("c") + ", c.\"expr\" FROM " +
+	                  Tbl("relation_columns") + " c WHERE " + of("c"));
+	ResultRows list_rows(*list);
+	for (idx_t i = 0; i < list_rows.Count(); i++) {
+		auto name = list_rows.GetValue(0, i);
+		if (name.IsNull()) {
+			star = star || !list_rows.GetValue(3, i).IsNull();
+			continue;
+		}
+		auto by_name = list_rows.GetValue(1, i);
+		auto reads = list_rows.GetValue(2, i);
+		declared[name.ToString()] = {!by_name.IsNull() && by_name.GetValue<bool>() && !reads.IsNull(),
+		                             reads.IsNull() ? string() : reads.ToString()};
+		named.insert(KeyFold(name.ToString()));
+	}
+	if (list_rows.Count() == 0 && form != "view") {
+		// no list of its own: the source's columns, a virtual comment over the source's
+		auto comments =
+		    Query("SELECT c.\"column_name\", c.\"comment\" FROM " + Tbl("column_comments") + " c WHERE " + of("c"));
+		ResultRows comment_rows(*comments);
+		std::unordered_map<string, Value> own;
+		for (idx_t i = 0; i < comment_rows.Count(); i++) {
+			own[comment_rows.GetValue(0, i).ToString()] = comment_rows.GetValue(1, i);
+		}
+		out->columns = std::move(source.columns);
+		for (auto &column : out->columns) {
+			auto found = own.find(column.first);
+			if (found != own.end() && !found->second.IsNull()) {
+				column.second.comment = found->second;
+			}
+		}
+		if (form == "alias") {
+			return out;
+		}
+	}
+	// a list or a view: the stored snapshot of its columns; one that reads a source column by name takes that one's
+	// tags, and its comment where it has none of its own
+	auto snapshot = Query("SELECT c.\"name\", c.\"comment\", c.\"pos\" FROM " + Tbl("object_columns") +
+	                      " c WHERE c.\"kind\" = 'relation' AND " + of("c") + " ORDER BY c.\"pos\"");
+	ResultRows columns(*snapshot);
+	for (idx_t i = 0; i < columns.Count(); i++) {
+		auto name = columns.GetValue(0, i).ToString();
+		PolicyStore::ColumnDescription column;
+		column.comment = columns.GetValue(1, i);
+		auto item = declared.find(name);
+		string reads;
+		if (item != declared.end()) {
+			reads = item->second.by_name ? item->second.reads : string();
+		} else if (star && !named.count(KeyFold(name))) {
+			reads = name;
+		}
+		auto read = reads.empty() || form == "view" ? source.columns.end() : source.columns.find(reads);
+		if (read != source.columns.end()) {
+			column.tags = read->second.tags;
+			if (column.comment.IsNull()) {
+				column.comment = read->second.comment;
+			}
+		}
+		out->columns.emplace(name, std::move(column));
+	}
+	return out;
+}
+
+//! spec 242: a physical object's comment and tags, and its columns' - the listing's own readers, asked for one key
+bool CatalogBackend::DescribePhysical(const string &key, PolicyStore::ObjectDescription &out) {
+	auto objects = Query("SELECT table_name, comment, tags FROM acl_physical_tables([" + Lit(key) + "]::VARCHAR[])");
+	ResultRows object_rows(*objects);
+	if (object_rows.Count() != 1) {
+		return false;
+	}
+	out.table = object_rows.GetValue(0, 0).ToString();
+	out.comment = object_rows.GetValue(1, 0);
+	out.tags = object_rows.GetValue(2, 0);
+	auto columns = Query("SELECT column_name, comment, tags FROM acl_physical_columns([" + Lit(key) +
+	                     "]::VARCHAR[]) ORDER BY column_index");
+	ResultRows column_rows(*columns);
+	for (idx_t i = 0; i < column_rows.Count(); i++) {
+		PolicyStore::ColumnDescription column;
+		column.comment = column_rows.GetValue(1, i);
+		column.tags = column_rows.GetValue(2, i);
+		out.columns.emplace(column_rows.GetValue(0, i).ToString(), std::move(column));
+	}
+	return true;
+}
+
+namespace {
+
+//! a grant's stored list as written, empty where it states none
+string StatedList(const Value &value) {
+	auto out = value.IsNull() ? string() : value.ToString();
+	auto bare = out;
+	StringUtil::Trim(bare);
+	return bare.empty() ? string() : out;
+}
+
+//! spec 242: the live alias `scope` names (one schema, one table) as the listing's alias leg sees the table under it:
+//! per role its object grant on `<alias>.<table>` where one names it, else the alias's own row; the rows that read it,
+//! else - a write-only principal - every row that shows it. False: no alias, or no row of the principal's shows it
+bool DescribedAlias(CatalogBackend &catalog, const vector<string> &roles, const ListingScope &scope, string &vcat,
+                    string &alias, string &phys, std::set<std::pair<string, string>> &lists) {
+	auto asked = KeyFold(NamePath::FromDisplay(scope.schemas[0]));
+	auto rows = catalog.ListingAliasRows(roles, scope, -1);
+	auto flag = [](const Value &value) {
+		return !value.IsNull() && value.GetValue<bool>();
+	};
+	struct Seen {
+		bool shown, reads;
+		std::pair<string, string> lists;
+	};
+	vector<Seen> seen;
+	bool any_reads = false;
+	for (auto &row : rows) {
+		if (row[0].ToString() != "alias" || row[3].IsNull() || KeyFold(row[2].ToString()) != asked) {
+			continue; // the scope takes a schema's descendants too
+		}
+		vcat = row[1].ToString();
+		alias = row[2].ToString();
+		phys = row[3].ToString();
+		auto object = KeyFold(NamePath::ChildKey(alias, scope.tables[0]));
+		bool own = false;
+		for (auto &grant : rows) {
+			if (grant[0].ToString() == "object" && grant[1] == row[1] && grant[5] == row[5] && !grant[4].IsNull() &&
+			    grant[4].ToString() == object) {
+				own = true;
+				seen.push_back({flag(grant[8]), flag(grant[9]), {StatedList(row[6]), StatedList(grant[7])}});
+			}
+		}
+		if (!own) {
+			seen.push_back({flag(row[8]), flag(row[9]), {StatedList(row[6]), string()}});
+		}
+	}
+	NamePath path;
+	string error;
+	if (phys.empty() || !NamePath::TryFromKey(phys, path, error) || path.Parts().size() != 2) {
+		return false;
+	}
+	for (auto &row : seen) {
+		any_reads = any_reads || row.reads;
+	}
+	for (auto &row : seen) {
+		if (row.reads || (!any_reads && row.shown)) {
+			lists.insert(row.lists);
+		}
+	}
+	phys = NamePath::ChildKey(phys, scope.tables[0]);
+	return !lists.empty();
+}
+
+//! spec 242: a description as a principal may have it - the columns some of its grants' lists admit (the listing's
+//! column_visible): a hidden column's comment and tags are never said, whatever name a result gives its columns. The
+//! kept one itself where a grant states no list
+shared_ptr<const PolicyStore::ObjectDescription>
+AdmittedColumns(const shared_ptr<const PolicyStore::ObjectDescription> &description,
+                const std::set<std::pair<string, string>> &lists) {
+	if (!description || lists.count({string(), string()})) {
+		return description;
+	}
+	vector<acl_detail::ColumnTest> tests;
+	for (auto &list : lists) {
+		if (!list.first.empty()) {
+			continue; // spec 158: a catalog grant states no columns - one stored refuses every read under it
+		}
+		try {
+			tests.push_back(ReadColumnTest(list.second));
+		} catch (std::exception &) { // NOLINT: a list that does not read refuses the read - it admits nothing here
+		}
+	}
+	auto out = make_shared_ptr<PolicyStore::ObjectDescription>(*description);
+	for (auto column = out->columns.begin(); column != out->columns.end();) {
+		bool admitted = false;
+		for (auto &test : tests) {
+			admitted = admitted || test.Admits(column->first);
+		}
+		column = admitted ? std::next(column) : out->columns.erase(column);
+	}
+	return out;
+}
+
+} // namespace
+
+shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(const Principal &principal,
+                                                                             const string &catalog_name,
+                                                                             const string &schema,
+                                                                             const string &table) {
+	if (!catalog || catalog->FunctionMode()) {
+		return nullptr; // the memory store and a function driver list nothing
+	}
+	if (StringUtil::CIEquals(catalog_name, "platform")) {
+		return DescribeListed(principal, catalog_name, schema, table); // the node's own views: the listing knows them
+	}
+	// spec 242: whether the principal sees the object, and which of its columns, is the resolver's rule over the chunks
+	// (the listing's own rows); what the object is said to be is no role's - kept per object, so a role's grant
+	// describes nothing again
+	ListingScope scope;
+	scope.catalogs = {catalog_name};
+	scope.schemas = {schema};
+	scope.tables = {table};
+	auto listed = Listed(principal);
+	string vcat, vname, alias, phys;
+	std::set<std::pair<string, string>> lists; // the grants' column lists that read it: a catalog's, an object's
+	for (auto &row : *catalog->ListingObjectRows(listed.roles, scope, -1, false)) {
+		vcat = row[0].ToString();
+		vname = row[1].ToString();
+		lists.insert({StatedList(row[6]), StatedList(row[7])});
+	}
+	if (vname.empty() && !DescribedAlias(*catalog, listed.roles, scope, vcat, alias, phys, lists)) {
+		return nullptr;
+	}
+	uint64_t read_at; // spec 189: the key carries the policy version's epoch
+	// spec 213 C: the table's name generation - a change the log proves is this name's describes it again
+	auto key = catalog->CacheKey("object\x1e" + vcat + "\x1e" + (vname.empty() ? alias + "\x1e" + phys : vname) +
+	                                 "\x1e" + std::to_string(catalog->NameGeneration(vcat, NamePath::QuotePart(table))),
+	                             read_at);
+	// spec 203: the source's comments and tags - built again past acl_policy_cache_ttl
+	auto kept = catalog->KeptOnce<CachedDescription>("acl_description", key, catalog->CacheTtlMs(), [&]() {
+		catalog->CountLoad("description");
+		shared_ptr<ObjectDescription> description;
+		if (!vname.empty()) {
+			description = catalog->DescribeRelation(vcat, vname);
+		} else {
+			description = make_shared_ptr<ObjectDescription>();
+			description->catalog = vcat;
+			description->schema = alias;
+			if (!catalog->DescribePhysical(phys, *description)) {
+				description = nullptr;
+			}
+		}
+		// kept whatever it says; weighed into the pool, which evicts it when it needs room (spec 189)
+		auto entry =
+		    make_shared_ptr<const CachedDescription>(CachedDescription {std::chrono::steady_clock::now(), description});
+		catalog->Keep("acl_description", key, read_at, entry, DescriptionBytes(key, description.get()));
+		return shared_ptr<const CachedDescription>(entry);
+	});
+	return AdmittedColumns(kept->description, lists);
 }
 
 std::map<std::tuple<string, string, string>, Value>
