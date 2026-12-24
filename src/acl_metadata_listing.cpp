@@ -1553,7 +1553,12 @@ PolicyStore::ObjectTags(const Principal &principal, const vector<std::tuple<stri
 	}
 	scope.catalogs.assign(catalogs.begin(), catalogs.end());
 	scope.schemas.assign(schemas.begin(), schemas.end());
-	scope.tables.assign(tables.begin(), tables.end());
+	// spec 241: names narrow a listing while they are few; thousands cost more than the listing of their schemas, whose
+	// other rows nobody looks up
+	static constexpr idx_t NAMES_MAX = 256;
+	if (tables.size() <= NAMES_MAX) {
+		scope.tables.assign(tables.begin(), tables.end());
+	}
 	string sql;
 	MetadataListing(Listed(principal), "tables_tagged", sql, scope);
 	auto rows = catalog->Query("SELECT table_catalog, table_schema, table_name, acl_tags FROM (" + sql +

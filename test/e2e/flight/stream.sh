@@ -231,6 +231,25 @@ got="$(tail -1 "$TMP/compute.out")"
 echo "$got" | grep -q "the session ended" || fail "a killed session's computation ran on: $got"
 echo "  pass a killed session's computation ends with it"
 
+# --- GetTables with schemas over a big catalog (spec 241) -------------------------------------------
+# 20,000 relations of 25 columns, as a bulk load writes them. The door asks the listed objects' tags by name: an OR
+# of 20,000 pairs ran for minutes or past the thread's stack. And the call of a client that left is interrupted: its
+# session's next statement waits for nothing
+echo "CREATE TABLE memory.main.wide AS SELECT $(seq -s, -f '1 AS c%g' 1 25 | sed 's/,$//');" >&3
+echo "INSERT INTO store.acl.relations (\"vcat\", \"vname\", \"form\", \"phys\") SELECT 'c', 'wide.n' || i, 'alias', 'memory.main.wide' FROM range(20000) r(i);" >&3
+echo "UPDATE store.acl.meta SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR) WHERE \"key\" = 'policy_version';" >&3
+seeded="$(server_says "SELECT count(*) FROM store.acl.relations WHERE vname LIKE 'wide.%'")"
+[ "$seeded" = "20000" ] || fail "the big catalog was not written: $seeded"
+got="$(ACL_STREAM_DEADLINE=90 client tables 0)"
+rows="$(echo "$got" | sed -n "s/.*'rows': \([0-9]*\).*/\1/p")"
+[ "${rows:-0}" -ge 20000 ] || fail "GetTables with schemas did not answer the big catalog: $got"
+whole="$(echo "$got" | sed -n "s/.*'ended_ms': \([0-9]*\).*/\1/p")"
+got="$(ACL_STREAM_DEADLINE=90 client tables 0.3)"
+echo "$got" | grep -q "'ok': \[1\]" || fail "the session of a cancelled GetTables did not run its next statement: $got"
+waited="$(echo "$got" | sed -n "s/.*'waited_ms': \([0-9]*\).*/\1/p")"
+[ "$waited" -lt 1000 ] || fail "the session waited ${waited}ms for a GetTables its client had cancelled (whole: ${whole}ms)"
+echo "  pass GetTables with schemas of $rows objects in ${whole}ms; cancelled, the next statement ran after ${waited}ms"
+
 # --- the row cap ends the stream in a refusal, after exactly N rows -------------------------------
 echo "SET GLOBAL acl_max_result_rows=1000;" >&3
 cap="$(server_says "SELECT current_setting('acl_max_result_rows')")"

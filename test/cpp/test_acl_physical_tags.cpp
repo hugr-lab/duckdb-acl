@@ -6,6 +6,7 @@
 // columns by the source column each reads, a live schema alias's schema and tables, a masked column (kept), a hidden
 // one (absent), a virtual view (none) - and that information_schema keeps its shape.
 
+#include "acl_policy.hpp"
 #include "acl_test_util.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -145,6 +146,24 @@ int main() {
 			Check(view == "{}", "carries none: " + view);
 			auto columns = ColumnTags(con, "analyst", "recent");
 			Check(columns == "id|{} ; amount|{}", "nor do its columns - nothing is derived from its query: " + columns);
+		});
+		Scenario("the tags of a long list of objects", [&]() {
+			// spec 241: past a few hundred names the listing is narrowed by its schemas alone - the same tags
+			acl::Principal principal;
+			principal.roles = {"analyst"};
+			vector<std::tuple<string, string, string>> objects {std::make_tuple("c", "main", "orders"),
+			                                                    std::make_tuple("c", "main", "recent")};
+			auto store = acl::PolicyStore::Of(*db.instance);
+			auto few = store->ObjectTags(principal, objects);
+			for (int i = 0; i < 1000; i++) {
+				objects.emplace_back("c", "main", "absent" + std::to_string(i));
+			}
+			auto many = store->ObjectTags(principal, objects);
+			for (auto &tags : {few, many}) {
+				auto found = tags.find(objects[0]);
+				Check(found != tags.end() && found->second.ToString() == "{owner=sales}", "the table's tags");
+				Check(!tags.count(objects[1]), "a view has none");
+			}
 		});
 		Scenario("information_schema keeps its shape", [&]() {
 			for (auto surface : {"columns", "tables"}) {

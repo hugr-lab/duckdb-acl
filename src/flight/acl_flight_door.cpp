@@ -3736,12 +3736,12 @@ public:
 			    auto mode_call = CallMode(context);
 			    ActingInto(handle, mode_call);
 			    acl::BoundCallScope mode(*conn->con->context, mode_call);
-			    ARROW_ASSIGN_OR_RAISE(auto tables,
-			                          RunCatalogQuery(*state->store, *conn->con, handle,
-			                                          BuildCatalogListing(CatalogListing::DESCRIBED_TABLES, filter)));
-			    ARROW_ASSIGN_OR_RAISE(auto columns,
-			                          RunCatalogQuery(*state->store, *conn->con, handle,
-			                                          BuildCatalogListing(CatalogListing::COLUMNS, filter)));
+			    ARROW_ASSIGN_OR_RAISE(
+			        auto tables, WatchedCatalogQuery(context, *conn, handle,
+			                                         BuildCatalogListing(CatalogListing::DESCRIBED_TABLES, filter)));
+			    ARROW_ASSIGN_OR_RAISE(
+			        auto columns,
+			        WatchedCatalogQuery(context, *conn, handle, BuildCatalogListing(CatalogListing::COLUMNS, filter)));
 			    // spec 143: the objects' tags, read for the listed objects alone by the principal's own listing
 			    // (information_schema keeps duckdb's shape; duckdb_tables' costs a planner pass per call)
 			    std::map<std::tuple<string, string, string>, Value> tags;
@@ -3758,6 +3758,9 @@ public:
 					    tags = state->store->ObjectTags(principal, objects);
 				    } catch (std::exception &) { // NOLINT: tags are a description; the listing is not refused for them
 				    }
+			    }
+			    if (context.is_cancelled()) {
+				    return CatalogCancelled();
 			    }
 			    Connection con(state->db);
 			    ARROW_ASSIGN_OR_RAISE(auto serialized, SchemasFor(*con.context, *tables, *columns, tags));
@@ -3889,21 +3892,42 @@ private:
 		                    });
 	}
 
+	static arrow::Status CatalogCancelled() {
+		return arrow::Status::Cancelled("acl: the client cancelled the call");
+	}
+
+	//! spec 241: a catalog statement of a client that left is interrupted, as a result's pull is (spec 226), and the
+	//! next one of its call is not begun. Under the connection's `exec`, as the statement itself
+	arrow::Result<unique_ptr<QueryResult>> WatchedCatalogQuery(const flight::ServerCallContext &context,
+	                                                           FlightDoorState::SessionConn &conn, const string &handle,
+	                                                           const CatalogQuery &query) {
+		if (context.is_cancelled()) {
+			return CatalogCancelled();
+		}
+		auto pull = state->watch.Add(string()); // the call's own: RunCatalogQuery judges the session
+		PullWatch::Scope watched(*pull, context, *conn.con->context);
+		auto rows = RunCatalogQuery(*state->store, *conn.con, handle, query);
+		if (pull->cancelled) {
+			return CatalogCancelled();
+		}
+		return rows;
+	}
+
 	//! One statement, under the caller's own session, shaped into the protocol's schema.
 	arrow::Result<std::unique_ptr<flight::FlightDataStream>> CatalogStream(const flight::ServerCallContext &context,
 	                                                                       const std::shared_ptr<arrow::Schema> &schema,
 	                                                                       const CatalogQuery &query) {
-		return CatalogStream(
-		    context, schema, [&](const string &handle) -> arrow::Result<std::shared_ptr<arrow::RecordBatch>> {
-			    auto conn = state->ConnFor(handle);
-			    auto execution = state->LockForStatement(*conn);
-			    TempScanScope temp_scan(conn->con->context.get());
-			    auto mode_call = CallMode(context);
-			    ActingInto(handle, mode_call);
-			    acl::BoundCallScope mode(*conn->con->context, mode_call);
-			    ARROW_ASSIGN_OR_RAISE(auto rows, RunCatalogQuery(*state->store, *conn->con, handle, query));
-			    return BatchFrom(schema, *rows, nullptr);
-		    });
+		return CatalogStream(context, schema,
+		                     [&](const string &handle) -> arrow::Result<std::shared_ptr<arrow::RecordBatch>> {
+			                     auto conn = state->ConnFor(handle);
+			                     auto execution = state->LockForStatement(*conn);
+			                     TempScanScope temp_scan(conn->con->context.get());
+			                     auto mode_call = CallMode(context);
+			                     ActingInto(handle, mode_call);
+			                     acl::BoundCallScope mode(*conn->con->context, mode_call);
+			                     ARROW_ASSIGN_OR_RAISE(auto rows, WatchedCatalogQuery(context, *conn, handle, query));
+			                     return BatchFrom(schema, *rows, nullptr);
+		                     });
 	}
 
 	static arrow::Result<std::unique_ptr<flight::FlightDataStream>>
