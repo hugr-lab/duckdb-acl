@@ -897,6 +897,7 @@ string PolicyStore::SessionActing(const string &pool_handle, const string &token
 //! The close event of a session being removed (spec 069): how it ended, and for how long it lived.
 //! Caller holds the lock; the event itself takes nothing of the store's.
 void PolicyStore::SessionClosed(const Session &session, const char *how, int64_t now, const string &note) {
+	sessions_ended++; // spec 238: a door looks which of its connections went with it
 	// spec 223: a pool session's records of its users end with it, first; a record leaves its pool's list. Only
 	// OTHER entries are erased here - every caller erases this one itself after the call
 	if (!session.acting.empty()) {
@@ -1305,6 +1306,7 @@ idx_t PolicyStore::SessionKillPrincipal(const string &issuer, const string &subj
 			continue;
 		}
 		auto handle = entry->first;
+		NoteKilledLocked(handle, now);
 		SessionClosed(entry->second, "killed", now);
 		entry = sessions.erase(entry);
 		for (auto binding = session_bindings.begin(); binding != session_bindings.end();) {
@@ -1315,6 +1317,19 @@ idx_t PolicyStore::SessionKillPrincipal(const string &issuer, const string &subj
 	return ended;
 }
 
+void PolicyStore::NoteKilledLocked(const string &handle, int64_t now) {
+	static constexpr int64_t KEPT_SECONDS = 600;
+	for (auto it = killed_sessions.begin(); it != killed_sessions.end();) {
+		it = it->second + KEPT_SECONDS < now ? killed_sessions.erase(it) : std::next(it);
+	}
+	killed_sessions[handle] = now;
+}
+
+bool PolicyStore::SessionKilled(const string &handle) {
+	lock_guard<mutex> guard(lock);
+	return killed_sessions.count(handle) > 0;
+}
+
 bool PolicyStore::SessionKill(const string &id) {
 	DeliverSessionNotices deliver(session_notices); // spec 078: after the lock below is released
 	auto now = NowSeconds();
@@ -1322,6 +1337,7 @@ bool PolicyStore::SessionKill(const string &id) {
 	for (auto entry = sessions.begin(); entry != sessions.end(); ++entry) {
 		if (entry->second.id == id) {
 			auto handle = entry->first;
+			NoteKilledLocked(handle, now);
 			SessionClosed(entry->second, "killed", now);
 			sessions.erase(entry);
 			for (auto binding = session_bindings.begin(); binding != session_bindings.end();) {

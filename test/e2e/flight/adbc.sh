@@ -43,6 +43,10 @@ FIFO="$TMP/ctl"; mkfifo "$FIFO"
 	echo "ACL ADMIN CREATE VIRTUAL CATALOG wide;"
 	echo "ACL ADMIN GRANT CATALOG wide TO ROLE analyst WITH (select);"
 	seq -f "ACL ADMIN CREATE VIRTUAL TABLE wide.w%03g AS memory.main.wide_src;" 0 399
+	# spec 111: a grant whose predicate reads a value the client binds
+	echo "CREATE TABLE bounded_src AS SELECT 1 AS id, 'one' AS name;"
+	echo "ACL ADMIN CREATE VIRTUAL TABLE c.bounded AS memory.main.bounded_src;"
+	echo "ACL ADMIN GRANT TABLE c.bounded TO ROLE analyst WITH (select, insert, update, delete) RLS (id < 1000);"
 } >"$TMP/wide.sql"
 {
 	echo "LOAD '$ACL_EXT';"

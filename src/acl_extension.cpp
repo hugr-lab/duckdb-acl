@@ -187,6 +187,12 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "acl: seconds an open Flight result stream may sit unpulled before the session's "
 	                          "next statement ends it and runs (0 = never: the statement waits for the stream)",
 	                          LogicalType::BIGINT, Value::BIGINT(30), nullptr, SetScope::GLOBAL);
+	// spec 238: a prepared statement runs as it was decided; past this it is decided again
+	config.AddExtensionOption(
+	    "acl_flight_prepared_lifetime",
+	    "acl: seconds a Flight prepared statement runs as it was decided; past them its next "
+	    "execution prepares it again, under the policy of then (0 = as long as its session lives)",
+	    LogicalType::BIGINT, Value::BIGINT(0), nullptr, SetScope::GLOBAL);
 	// spec 174: a Flight ingest whose client stops sending holds its session's lock and its transaction; past this
 	// the load rolls back and the session is free (the client's read ends when it next acts)
 	config.AddExtensionOption("acl_flight_ingest_idle",

@@ -664,8 +664,9 @@ client's token verifies, ended by a close, the idle timeout, an operator's kill 
 - **A door closes its sessions** when the driver sends `CloseSession`, when quack re-authenticates the same
   connection, and when the door stops.
 - **On the Flight door each session holds a duckdb connection**, so the cap bounds held connections too. When
-  `acl_session_kill(id)` ends one, the held connection (temp tables, an open transaction) is reclaimed by the door's
-  sweep, and the connection's next call is a new session - refused while draining.
+  `acl_session_kill(id)` ends one, its connection goes with it within a second, whether the client comes back or not: a
+  running statement is interrupted, an open transaction rolled back, temp tables dropped. The client's next call is a new
+  session - refused while draining - and what it had prepared is decided again there.
 - **Session scripts** (spec 181): when a door opens a session it first runs, on the session's own connection and as
   the node, the SQL the policy keeps for it - its resource group's, each of its roles', each grant of the group to its
   roles - with the variables `acl_session_roles`, `acl_session_groups`, `acl_session_group` and `acl_session_subject`
@@ -689,6 +690,7 @@ report success and change nothing); the session, token and key settings are
 | `acl_max_result_rows` | 0 | rows one Flight statement may hand out: exactly that many go out, then the stream ends in a refusal; `0` = unlimited (spec 070) |
 | `acl_door_certificate_refresh` | 60 | seconds between a door's re-reads of its certificate and key when they were given as local files; a renewed pair that checks serves the new connections; `0` = read once, at serve. GLOBAL (spec 140) |
 | `acl_flight_stream_idle` | 30 | seconds a Flight result stream may sit unpulled (since its last pull returned) before the session's next statement ends it and runs; a stream being pulled is never ended - the statement waits; `0` = never - the statement waits for the stream's own end (spec 070) |
+| `acl_flight_prepared_lifetime` | 0 | seconds a Flight prepared statement runs as it was decided at its Prepare, whatever the policy became; past them its next execution prepares it again, under the policy of then, and is refused if the right is gone; `0` = as long as its session lives. To cut it off at once end the session (`acl_session_kill`): the client's next execution is decided anew. GLOBAL (spec 238) |
 | `acl_allow_anonymous_admin` | false | a bare `ACL ADMIN` with no principal; must be off to serve |
 
 ## A pool acts for its users

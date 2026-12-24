@@ -279,11 +279,21 @@ private:
 	bool stopping = false;
 };
 
+//! spec 200: the door's own statement on a session's bound connection - a protocol transaction, a session option -
+//! runs as the node, as it always ran (never the principal's: the function gate denies it current_setting)
+static unique_ptr<QueryResult> DoorQuery(Connection &con, const string &sql) {
+	acl::DoorInternalScope internal(*con.context);
+	return con.Query(sql);
+}
+
 //! Everything one served instance needs: the database the statements run against, the store that
 //! resolves sessions, and the statements whose tickets are outstanding.
 struct FlightDoorState {
 	explicit FlightDoorState(DatabaseInstance &db_p, shared_ptr<PolicyStore> store_p)
 	    : db(db_p), store(std::move(store_p)), watch(*store) {
+	}
+	~FlightDoorState() {
+		StopKeeper();
 	}
 
 	DatabaseInstance &db;
@@ -352,6 +362,12 @@ struct FlightDoorState {
 		//! stream holds it for its whole life (spec 070), which is what keeps a result stream from
 		//! ever seeing another statement's connection state.
 		std::mutex exec;
+		//! spec 238: its session ended and the door let it go - rolled back, nothing runs on it any more. Guarded by
+		//! `exec`
+		bool retired = false;
+		//! A per-call session's: it ends with its call, and a ticket or a handle made there keeps the connection for
+		//! its own redemption. Guarded by the door's `lock`
+		bool per_call = false;
 		//! The open transaction's id (spec 055), or "" for none. A session's connection holds at most
 		//! one transaction - BeginTransaction opens it, EndTransaction ends it, and destroying the
 		//! connection (session end) rolls it back natively. Guarded by `exec`, like the connection.
@@ -413,6 +429,17 @@ struct FlightDoorState {
 		}
 	};
 	std::unordered_map<string, shared_ptr<SessionConn>> session_conns;
+	//! spec 238: connections whose session ended, until the keeper let each go (ReleaseEnded)
+	struct EndedConn {
+		shared_ptr<SessionConn> conn;
+		string session;
+		int64_t look_at = 0; // NowMillis
+		bool waited = false;
+	};
+	vector<EndedConn> ended_conns;
+	std::thread keeper;
+	std::condition_variable keeper_wake;
+	bool keeper_stopping = false;
 	//! spec 207's addendum: the per-call sessions whose call is running, by handle (KeepTransient)
 	unordered_map<string, std::weak_ptr<void>> transient_scopes;
 	//! spec 223: a pool's records of its users -> the pool session's handle. A record has no connection of its own: a
@@ -467,8 +494,8 @@ struct FlightDoorState {
 	//! parameters.
 	//!
 	//! What is knowingly accepted: the record holds the statement as rewritten under the owner's
-	//! rights at creation - a policy change between creation and redemption is not re-read. The
-	//! window is TTL-bounded and identical to what any prepared statement anywhere accepts.
+	//! rights at creation - a policy change between creation and redemption is not re-read. Two things bound
+	//! it (spec 238, `CurrentReservation`): the session it was prepared on, and acl_flight_prepared_lifetime.
 	//! A client's DDL (spec 153, `ddl_text`) is the exception: it is kept as text and decided at each execution.
 	struct Reservation {
 		//! The session's connection, shared: the map entry may go (a transient session's does at
@@ -496,6 +523,14 @@ struct FlightDoorState {
 		std::map<std::tuple<string, string, string>, shared_ptr<const PolicyStore::ObjectDescription>> described;
 		//! spec 153: a client's DDL, kept as its text (`query`) and run through Query at each execution - no `stmt`
 		bool ddl_text = false;
+		//! spec 238: the session it was prepared on ("" - a per-call one, which ended with its call), when, in which
+		//! mode, and the result it announced
+		string session;
+		int64_t prepared_at = 0; // NowMillis
+		bool native = false;
+		vector<LogicalType> types;
+		vector<Identifier> names;
+		bool counts = false; // it answers its changed rows
 	};
 	std::unordered_map<string, shared_ptr<Reservation>> reservations;
 	//! Refuse a new reservation rather than evict somebody's old one: an evicted one is a mid-flight
@@ -581,6 +616,21 @@ struct FlightDoorState {
 		return entry->second;
 	}
 
+	//! spec 238: a handle's record prepared anew takes the old one's place - replaced, never edited: a call that
+	//! still runs the old one holds it by its shared_ptr
+	//! False: another took its place meanwhile (its session ended, a second call prepared it) - look the handle up
+	//! again
+	bool ReplaceReservation(const string &id, const shared_ptr<Reservation> &old, shared_ptr<Reservation> fresh) {
+		std::lock_guard<std::mutex> guard(lock);
+		auto entry = reservations.find(id);
+		if (entry == reservations.end() || entry->second != old) {
+			return false;
+		}
+		fresh->last_used = NowSeconds();
+		entry->second = std::move(fresh);
+		return true;
+	}
+
 	//! Find and erase in one motion: a single-use ticket is redeemed, not looked at. The returned
 	//! shared_ptr keeps the record alive for exactly this execution.
 	shared_ptr<Reservation> TakeReservation(const string &id, const string &owner) {
@@ -619,7 +669,6 @@ struct FlightDoorState {
 	}
 
 	shared_ptr<SessionConn> ConnFor(const string &handle_p) {
-		vector<shared_ptr<SessionConn>> reaped;
 		vector<std::pair<shared_ptr<SessionConn>, string>> ended_records;
 		shared_ptr<SessionConn> entry;
 		{
@@ -631,31 +680,26 @@ struct FlightDoorState {
 			if (now - last_conn_sweep >= 60) {
 				last_conn_sweep = now;
 				// sweep abandoned reservations on the same clock, not only under cap pressure (spec
-				// 055 review): a reservation holds a shared_ptr to its SessionConn, so a lingering one
-				// pins the connection - and now an open transaction with its write locks - past
-				// session end. This bounds an abandoned transaction to the idle timeout rather than
-				// the reservation cap.
+				// 055 review): one of a per-call session holds its connection
 				SweepReservationsLocked(store->SessionIdleTimeout());
-				reaped = SweepConnsLocked();
 				ended_records = SweepActingLocked();
 			}
 			auto &slot = session_conns[handle];
 			if (!slot) {
 				slot = make_shared_ptr<SessionConn>();
 				slot->con = make_uniq<Connection>(db);
+				slot->per_call = transient_scopes.count(handle) > 0;
+				if (!keeper.joinable() && !keeper_stopping) {
+					keeper = std::thread([this]() { Keep(); });
+				}
 				// spec 200: everything on it is the session's - no text names its principal
 				acl::BindSession(*slot->con->context, handle, "flight");
 			}
 			entry = slot;
 		}
-		// a stream still open on a dead session's connection ends now, not when its client notices
-		// (spec 070) - OUTSIDE the door's lock: ending it waits for a pull in flight (whose Fetch may
-		// be a whole sort) and for the query's tasks, and no other session should wait with it
-		for (auto &conn : reaped) {
-			std::lock_guard<std::mutex> stream(conn->stream_lock);
-			conn->EndStreamLocked();
-		}
-		// spec 223: a record that ended ends the stream it opened on its pool's connection - and nothing else there
+		// spec 223: a record that ended ends the stream it opened on its pool's connection - and nothing else there.
+		// OUTSIDE the door's lock: ending it waits for a pull in flight (whose Fetch may be a whole sort) and for the
+		// query's tasks, and no other session should wait with it
 		for (auto &record : ended_records) {
 			std::lock_guard<std::mutex> stream(record.first->stream_lock);
 			if (record.first->stream && record.first->stream->owner == record.second) {
@@ -705,6 +749,10 @@ struct FlightDoorState {
 	void KeepTransient(const string &handle, const std::shared_ptr<void> &scope) {
 		std::lock_guard<std::mutex> guard(lock);
 		transient_scopes[handle] = scope;
+		auto made = session_conns.find(handle); // its scripts ran already
+		if (made != session_conns.end()) {
+			made->second->per_call = true;
+		}
 	}
 	void ForgetTransient(const string &handle) {
 		std::lock_guard<std::mutex> guard(lock);
@@ -716,30 +764,173 @@ struct FlightDoorState {
 		return found == transient_scopes.end() ? nullptr : found->second.lock();
 	}
 
-	//! Connections whose session is gone (swept, expired, admin-killed) go with it - and ONE clock
-	//! rules both: the session's own liveness. The connection deliberately has no idle clock of its
-	//! own, because the metadata RPCs keep a session warm without executing on its connection, and a
-	//! second clock diverging there dropped temp tables under a live session (the PR review's
-	//! finding). SessionAlive bumps nothing - an observer must not keep the observed alive. Caller
-	//! holds the lock. Answers the dropped connections, for the caller to end their streams once the
-	//! lock is released.
-	vector<shared_ptr<SessionConn>> SweepConnsLocked() {
-		vector<shared_ptr<SessionConn>> reaped;
-		for (auto it = session_conns.begin(); it != session_conns.end();) {
-			if (!store->SessionAlive(it->first)) {
-				reaped.push_back(it->second);
+	//! A session that ended by its client's word (its close, another principal on its cookie): its connection goes the
+	//! way a killed one's does
+	void RetireConn(const string &handle) {
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			auto entry = session_conns.find(handle);
+			if (entry == session_conns.end()) {
+				return;
+			}
+			ended_conns.push_back({std::move(entry->second), handle});
+			session_conns.erase(entry);
+		}
+		keeper_wake.notify_all();
+	}
+
+	//! spec 238: a session's end is its connection's. The keeper looks whenever a session of the store ended (a fifth
+	//! of a second at most), and every minute at them all: an idle or an expired one ends by the clock. It is a thread
+	//! of its own because the statement that kills a session may run on that session's own connection. ONE clock rules
+	//! both: the session's own liveness. The connection deliberately has no idle clock of its own, because the metadata
+	//! RPCs keep a session warm without executing on its connection, and a second clock diverging there dropped temp
+	//! tables under a live session (the PR review's finding). SessionAlive bumps nothing - an observer must not keep
+	//! the observed alive.
+	void Keep() {
+		static constexpr auto LOOK = std::chrono::milliseconds(200);
+		idx_t seen = 0;
+		int64_t last = 0;
+		std::unique_lock<std::mutex> guard(lock);
+		while (!keeper_stopping) {
+			keeper_wake.wait_for(guard, LOOK);
+			auto ended = store->SessionsEnded();
+			auto now = NowMillis();
+			bool all = ended != seen || now - last >= 60000;
+			if (keeper_stopping || (!all && ended_conns.empty())) {
+				continue;
+			}
+			guard.unlock();
+			try {
+				ReleaseEnded(all);
+				if (all) {
+					seen = ended;
+					last = now;
+				}
+			} catch (std::exception &) { // NOLINT: looked at again
+			}
+			guard.lock();
+		}
+	}
+
+	void StopKeeper() {
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			keeper_stopping = true;
+		}
+		keeper_wake.notify_all();
+		if (keeper.joinable()) {
+			keeper.join();
+		}
+	}
+
+	//! Lets go of the connections whose session ended: the open stream ends, the transaction is rolled back, and what
+	//! the session prepared keeps its text and parameters alone (StrippedOf). A connection busy with a statement is
+	//! looked at again; a killed session's statement is interrupted then - one look later, so a session that kills
+	//! itself is answered. Nothing here waits under the door's `lock`.
+	void ReleaseEnded(bool look_at_all) {
+		vector<EndedConn> due;
+		vector<shared_ptr<SessionConn>> per_call;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			for (auto it = session_conns.begin(); look_at_all && it != session_conns.end();) {
+				if (store->SessionAlive(it->first)) {
+					++it;
+					continue;
+				}
+				if (it->second->per_call) {
+					per_call.push_back(std::move(it->second));
+				} else {
+					ended_conns.push_back({std::move(it->second), it->first});
+				}
 				it = session_conns.erase(it);
-			} else {
-				++it;
+			}
+			due.swap(ended_conns);
+		}
+		for (auto &conn : per_call) {
+			std::lock_guard<std::mutex> stream(conn->stream_lock);
+			conn->EndStreamLocked();
+		}
+		vector<EndedConn> again;
+		auto now = NowMillis();
+		for (auto &ended : due) {
+			if (ended.look_at > now || !Release(ended)) {
+				again.push_back(std::move(ended));
 			}
 		}
-		return reaped;
+		std::lock_guard<std::mutex> guard(lock);
+		for (auto &ended : again) {
+			ended_conns.push_back(std::move(ended));
+		}
+	}
+
+	//! One of them; false: look at it again
+	bool Release(EndedConn &ended) {
+		auto &conn = *ended.conn;
+		vector<shared_ptr<Reservation>> stripped; // destroyed last: the statements, then the connection
+		std::unique_lock<std::mutex> execution(conn.exec, std::try_to_lock);
+		if (!execution.owns_lock()) {
+			if (ended.waited && store->SessionKilled(ended.session)) {
+				conn.con->context->Interrupt();
+			}
+			ended.waited = true;
+			return false;
+		}
+		if (!conn.retired) {
+			{
+				std::lock_guard<std::mutex> stream(conn.stream_lock);
+				conn.EndStreamLocked();
+			}
+			conn.retired = true;
+			conn.txn_id.clear();
+			conn.moved_txn = false;
+			if (!conn.con->context->transaction.IsAutoCommit() ||
+			    conn.con->context->transaction.HasActiveTransaction()) {
+				DoorQuery(*conn.con, "ROLLBACK");
+			}
+		}
+		std::lock_guard<std::mutex> guard(lock);
+		bool kept = false;
+		for (auto &entry : reservations) {
+			if (entry.second->conn != ended.conn) {
+				continue;
+			}
+			if (entry.second->executed) {
+				kept = true; // what already ran is still to be answered (spec 111) - never run a second time
+				continue;
+			}
+			auto bare = StrippedOf(*entry.second);
+			stripped.push_back(std::move(entry.second));
+			entry.second = std::move(bare);
+		}
+		ended.look_at = NowMillis() + 1000;
+		return !kept;
+	}
+
+	//! A record without its connection: its text, its parameters and what it announced. The next execution prepares it
+	//! again (CurrentReservation). Caller holds the connection's `exec`, which guards the parameters
+	static shared_ptr<Reservation> StrippedOf(const Reservation &held) {
+		auto bare = make_shared_ptr<Reservation>();
+		bare->owner = held.owner;
+		bare->last_used = held.last_used;
+		bare->single_use = held.single_use;
+		bare->parameter_rows = held.parameter_rows;
+		bare->query = held.query;
+		bare->ddl_text = held.ddl_text;
+		bare->session = held.session;
+		bare->prepared_at = held.prepared_at;
+		bare->native = held.native;
+		bare->types = held.types;
+		bare->names = held.names;
+		bare->counts = held.counts;
+		return bare;
 	}
 
 	//! What the door's stop does: the server is down and its threads joined, so nothing is mid-use.
 	void CloseAllConns() {
+		StopKeeper();
 		std::lock_guard<std::mutex> guard(lock);
 		session_conns.clear();
+		ended_conns.clear();
 	}
 };
 
@@ -1786,6 +1977,7 @@ public:
 				return StatusFromDuck("acl", reservation->stmt->GetError());
 			}
 			DescribeResult(handle, *reservation);
+			SeatReservation(handle, prefixed, *reservation, ClientSentCookie(context));
 			std::shared_ptr<arrow::Schema> schema;
 			ARROW_ASSIGN_OR_RAISE(schema, SchemaOf(*reservation->stmt));
 			ARROW_ASSIGN_OR_RAISE(schema, Described(schema, *reservation));
@@ -1806,8 +1998,8 @@ public:
 					state->CloseReservation(ticket_id, owner);
 					return ran;
 				}
-				if (held->executed && Expands(*held->stmt)) {
-					// spec 128: run now, its schema is known now
+				if (held->executed) {
+					// run now, its schema is its result's (spec 128)
 					ARROW_ASSIGN_OR_RAISE(schema, SchemaFor(held->executed->GetTypes(), held->executed->GetNames()));
 					ARROW_ASSIGN_OR_RAISE(schema, Described(schema, *held));
 				}
@@ -1878,8 +2070,8 @@ public:
 				                            "acl: unknown or already fetched ticket", caller);
 				    return arrow::Status::KeyError("acl: unknown or already fetched ticket");
 			    }
+			    ARROW_ASSIGN_OR_RAISE(auto execution, LockCurrent(context, caller, owner, string(), reservation, true));
 			    state->store->AuditDoor("flight", "ticket_redeemed", true, string(), string(), caller);
-			    auto execution = state->LockForStatement(*reservation->conn);
 			    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, reservation->query));
 			    vector<Value> values;
 			    return StreamStatement(context, std::move(reservation), values, caller);
@@ -2535,7 +2727,7 @@ public:
 		});
 	}
 
-	//! --- prepared statements (spec 047) ----------------------------------------------------------
+	//! --- prepared statements (spec 047; how long one runs as it was decided: spec 238) ------------
 	//!
 	//! The ticket rule, applied to a handle: the record holds the client's own SQL, every call
 	//! re-verifies the token, and execution composes under whoever calls - a stolen handle earns its
@@ -2589,6 +2781,7 @@ public:
 				    return StatusFromDuck("acl", reservation->stmt->GetError());
 			    }
 			    DescribeResult(handle, *reservation);
+			    SeatReservation(handle, prefixed, *reservation, ClientSentCookie(context));
 			    flightsql::ActionCreatePreparedStatementResult result;
 			    ARROW_RETURN_NOT_OK(SchemasFromStatement(*reservation->conn->con->context, *reservation->stmt, nullptr,
 			                                             result.dataset_schema, result.parameter_schema));
@@ -2644,7 +2837,9 @@ public:
 				    ARROW_RETURN_NOT_OK(RefuseDdlParameters(rows));
 				    return true;
 			    }
-			    auto execution = state->LockForStatement(*reservation->conn);
+			    ARROW_ASSIGN_OR_RAISE(
+			        auto execution,
+			        LockCurrent(context, handle, owner, command.prepared_statement_handle, reservation, false));
 			    reservation->parameter_rows = std::move(rows);
 			    reservation->executed.reset(); // spec 111: a count kept for the old parameters is not this one's
 			    return true;
@@ -2678,7 +2873,9 @@ public:
 			    std::shared_ptr<arrow::Schema> dataset_schema;
 			    std::shared_ptr<arrow::Schema> parameter_schema;
 			    {
-				    auto execution = state->LockForStatement(*reservation->conn);
+				    ARROW_ASSIGN_OR_RAISE(
+				        auto execution,
+				        LockCurrent(context, handle, owner, command.prepared_statement_handle, reservation, false));
 				    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, reservation->query));
 				    auto acting = ActingRun(handle, *reservation->conn);
 				    auto bound = reservation->parameter_rows.empty() ? nullptr : &reservation->parameter_rows.front();
@@ -2689,9 +2886,9 @@ public:
 				    if (reservation->parameter_rows.size() <= 1 &&
 				        (bound || reservation->stmt->GetParameterCount() == 0)) {
 					    ARROW_RETURN_NOT_OK(ExecuteCountNow(handle, *reservation, bound));
-					    if (reservation->executed && Expands(*reservation->stmt)) {
-						    // spec 128: its schema is its result's - announced at CreatePreparedStatement as duckdb's
-						    // placeholder, the one thing known before it runs
+					    if (reservation->executed) {
+						    // its schema is its result's: before it ran, duckdb may have known a placeholder only (a
+						    // statement that expands into several, spec 128; a write not settled until it is bound)
 						    ARROW_ASSIGN_OR_RAISE(dataset_schema, SchemaFor(reservation->executed->GetTypes(),
 						                                                    reservation->executed->GetNames()));
 					    }
@@ -2739,7 +2936,9 @@ public:
 				    vector<Value> values;
 				    return StreamStatement(context, std::move(once), values, caller);
 			    }
-			    auto execution = state->LockForStatement(*reservation->conn);
+			    ARROW_ASSIGN_OR_RAISE(
+			        auto execution,
+			        LockCurrent(context, caller, owner, command.prepared_statement_handle, reservation, true));
 			    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, reservation->query));
 			    if (reservation->parameter_rows.size() > 1) {
 				    // answering from the first row alone is a silently wrong result; batches are
@@ -2775,7 +2974,9 @@ public:
 				    ARROW_ASSIGN_OR_RAISE(auto answered, RunPreparedDdl(context, caller, *conn, reservation->query));
 				    return CountOf(*answered);
 			    }
-			    auto execution = state->LockForStatement(*reservation->conn);
+			    ARROW_ASSIGN_OR_RAISE(
+			        auto execution,
+			        LockCurrent(context, caller, owner, command.prepared_statement_handle, reservation, false));
 			    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, reservation->query));
 			    reservation->executed
 			        .reset(); // spec 111: this call executes; a count an earlier GetFlightInfo kept goes
@@ -2828,6 +3029,123 @@ public:
 			    return total;
 		    },
 		    true);
+	}
+
+	//! spec 238: what bounds a reservation's life, noted once it is prepared
+	static void SeatReservation(const string &handle, const ClientCall &call, FlightDoorState::Reservation &reservation,
+	                            bool durable) {
+		reservation.session = durable ? handle : string();
+		reservation.prepared_at = FlightDoorState::NowMillis();
+		reservation.native = call.call.native;
+		reservation.types = reservation.stmt->GetTypes();
+		reservation.names = reservation.stmt->GetNames();
+		reservation.counts =
+		    reservation.stmt->GetStatementProperties().return_type == StatementReturnType::CHANGED_ROWS;
+	}
+
+	//! spec 238: the same result. Before its parameters are bound duckdb may answer one UNKNOWN column for the whole of
+	//! it: nothing was promised then; and a count stays a count when a filter's write check made it such
+	static bool SameResult(const FlightDoorState::Reservation &held, const FlightDoorState::Reservation &fresh) {
+		auto settled = [](const FlightDoorState::Reservation &reservation) {
+			return std::none_of(reservation.types.begin(), reservation.types.end(),
+			                    [](const LogicalType &type) { return type.id() == LogicalTypeId::UNKNOWN; });
+		};
+		if (!settled(held)) {
+			return true;
+		}
+		if (!settled(fresh) && held.counts) {
+			return true;
+		}
+		return held.types == fresh.types && held.names == fresh.names;
+	}
+
+	//! spec 238: the reservation as it may run now. A prepared statement runs as it was decided, whatever the policy
+	//! became - as long as the session it was prepared on lives and it is younger than acl_flight_prepared_lifetime.
+	//! Past either its text is prepared again, under the policy of now, and keeps the bound parameters; a refusal is
+	//! this call's answer, and the next call tries again. `answers`: the call hands out what already ran (spec 111),
+	//! which nothing decides again. `id`: the handle to keep the new one under ("" - a ticket, taken already). Null:
+	//! the handle's record changed meanwhile
+	arrow::Result<shared_ptr<FlightDoorState::Reservation>>
+	CurrentReservation(const flight::ServerCallContext &context, const string &caller, const string &id,
+	                   shared_ptr<FlightDoorState::Reservation> held, bool answers) {
+		if (held->ddl_text) {
+			return held;
+		}
+		bool durable = ClientSentCookie(context);
+		bool alive = held->conn && !held->session.empty() && state->store->SessionAlive(held->session);
+		// a handle made by a client's first call - a per-call session, before it had the cookie - becomes its
+		// session's at first use: else it would outlive every session of the client
+		bool ended = !held->conn || (held->session.empty() ? durable && !held->single_use : !alive);
+		auto lifetime = state->store->FlightPreparedLifetimeSeconds();
+		bool old = lifetime > 0 && (FlightDoorState::NowMillis() - held->prepared_at) / 1000 >= lifetime;
+		if (!ended && !old) {
+			return held;
+		}
+		auto fresh = make_shared_ptr<FlightDoorState::Reservation>();
+		if (held->conn) {
+			auto execution = state->LockForStatement(*held->conn);
+			if (answers && held->executed) {
+				return held;
+			}
+			fresh->parameter_rows = held->parameter_rows;
+		} else {
+			fresh->parameter_rows = held->parameter_rows; // a stripped record is never written
+		}
+		auto session = alive ? held->session : caller;
+		fresh->conn = alive ? held->conn : state->ConnFor(caller);
+		fresh->query = held->query;
+		fresh->owner = held->owner;
+		fresh->single_use = held->single_use;
+		string traceparent;
+		ARROW_ASSIGN_OR_RAISE(auto prefixed, Composed(context, session, *fresh->conn, fresh->query, traceparent));
+		prefixed.call.native = held->native;
+		{
+			auto execution = state->LockForStatement(*fresh->conn);
+			ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*fresh->conn, fresh->query));
+			TempScanScope temp_scan(fresh->conn->con->context.get());
+			LineagePrepareScope preparing(*fresh->conn->con->context);
+			fresh->stmt = PrepareCall(*fresh->conn->con, prefixed);
+			ProfileOfPrepare(*fresh);
+		}
+		if (fresh->stmt->HasError()) {
+			return StatusFromDuck("acl", fresh->stmt->GetError());
+		}
+		DescribeResult(session, *fresh);
+		SeatReservation(session, prefixed, *fresh, alive || durable);
+		if (!SameResult(*held, *fresh)) {
+			return arrow::Status::Invalid(
+			    "acl: the statement's result changed since it was prepared - prepare it again");
+		}
+		if (!id.empty() && !state->ReplaceReservation(id, held, fresh)) {
+			return shared_ptr<FlightDoorState::Reservation>();
+		}
+		return fresh;
+	}
+
+	//! spec 238: the reservation as it may run now, and its connection's lock. The record under the handle and the one
+	//! that runs are the same: what a call ran on a record nobody finds again would run once more at its DoGet
+	arrow::Result<std::unique_lock<std::mutex>> LockCurrent(const flight::ServerCallContext &context,
+	                                                        const string &caller, const string &owner, const string &id,
+	                                                        shared_ptr<FlightDoorState::Reservation> &reservation,
+	                                                        bool answers) {
+		for (idx_t look = 0; look < 5; look++) {
+			if (look > 0 && !id.empty()) {
+				reservation = state->FindReservation(id, owner);
+				if (!reservation) {
+					return arrow::Status::KeyError("acl: unknown prepared statement");
+				}
+			}
+			ARROW_ASSIGN_OR_RAISE(auto current, CurrentReservation(context, caller, id, reservation, answers));
+			if (!current) {
+				continue;
+			}
+			reservation = std::move(current);
+			auto execution = state->LockForStatement(*reservation->conn);
+			if (!reservation->conn->retired || (answers && reservation->executed)) {
+				return execution;
+			}
+		}
+		return arrow::Status::Invalid("acl: the session ended while the statement waited - run it again");
 	}
 
 	//! The caller's fingerprint, from the live session this call already opened.
@@ -2924,6 +3242,26 @@ public:
 		return make_uniq<acl::BoundCallScope>(*conn.con->context, std::move(call));
 	}
 
+	//! A result column whose type rides on a parameter that is not bound yet. When the predicate of a grant reads the
+	//! value written, a write is one: duckdb answers a single placeholder column until its parameters are bound
+	static bool Unresolved(PreparedStatement &stmt) {
+		for (auto &type : stmt.GetTypes()) {
+			if (type.id() == LogicalTypeId::UNKNOWN) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//! Judged by what the binder says it modifies, not by the statement kind alone: a SELECT whose CTE is an
+	//! INSERT … RETURNING writes too (the review's finding)
+	static bool Writes(PreparedStatement &stmt) {
+		auto kind = stmt.GetStatementType();
+		return !stmt.GetStatementProperties().IsReadOnly() || kind == StatementType::INSERT_STATEMENT ||
+		       kind == StatementType::UPDATE_STATEMENT || kind == StatementType::DELETE_STATEMENT ||
+		       kind == StatementType::MERGE_INTO_STATEMENT;
+	}
+
 	//! Prepare under the caller and hand back both schemas the protocol wants: the result's, and the
 	//! parameters' - the latter from duckdb's own binder, ordered by parameter position, so the
 	//! client binds exactly what the composed statement will accept.
@@ -2933,23 +3271,10 @@ public:
 	arrow::Status SchemasFromStatement(ClientContext &context, PreparedStatement &stmt, const vector<Value> *bound_row,
 	                                   std::shared_ptr<arrow::Schema> &dataset_schema,
 	                                   std::shared_ptr<arrow::Schema> &parameter_schema) {
-		bool unresolved = false;
-		for (auto &type : stmt.GetTypes()) {
-			if (type.id() == LogicalTypeId::UNKNOWN) {
-				unresolved = true;
-			}
-		}
 		// a write is never submitted for its schema (spec 112): with its parameters unbound duckdb has not
 		// settled it as a count, and a submitted INSERT runs on the workers - closing it unread does not
 		// promise it wrote nothing. Its schema is its own (a count, or RETURNING's), from the statement.
-		// a write is judged by what the binder says it modifies, not by the statement kind: a SELECT whose
-		// CTE is an INSERT … RETURNING writes too (the review's finding)
-		auto kind = stmt.GetStatementType();
-		auto properties = stmt.GetStatementProperties();
-		bool writes = !properties.IsReadOnly() || kind == StatementType::INSERT_STATEMENT ||
-		              kind == StatementType::UPDATE_STATEMENT || kind == StatementType::DELETE_STATEMENT ||
-		              kind == StatementType::MERGE_INTO_STATEMENT;
-		if (unresolved && bound_row && !writes && StreamsAtDoor(kind, stmt)) {
+		if (Unresolved(stmt) && bound_row && !Writes(stmt) && StreamsAtDoor(stmt.GetStatementType(), stmt)) {
 			// a submitted handle carries the types the binder resolved with the row, and is closed
 			// unread; a statement the door does not stream is never submitted for its schema - its
 			// types never ride on a parameter anyway. The probe is no execution: the
@@ -3149,13 +3474,6 @@ public:
 		return result;
 	}
 
-	//! spec 200: the door's own statement on a session's bound connection - a protocol transaction, a session option -
-	//! runs as the node, as it always ran (never the principal's: the function gate denies it current_setting)
-	static unique_ptr<QueryResult> DoorQuery(Connection &con, const string &sql) {
-		acl::DoorInternalScope internal(*con.context);
-		return con.Query(sql);
-	}
-
 	//! A client's text prepared on its session's connection, the call's context read by its parse (caller holds `exec`)
 	static unique_ptr<PreparedStatement> PrepareCall(Connection &con, const ClientCall &client) {
 		acl::BoundCallScope call(*con.context, client.call);
@@ -3283,11 +3601,13 @@ public:
 
 	//! spec 111: run a statement whose whole answer is a count right away,
 	//! under the caller's statement lock, and keep the result for the DoGet; a statement that streams
-	//! rows is left for DoGet to submit. A failure is the caller's answer now.
+	//! rows is left for DoGet to submit. A write whose answer's columns are known only once it is bound runs now too,
+	//! RETURNING included: it cannot be submitted for its schema (spec 112), and a client refuses the rows of another
+	//! schema than the one announced - after they were written. A failure is the caller's answer now.
 	arrow::Status ExecuteCountNow(const string &handle, FlightDoorState::Reservation &reservation,
 	                              const vector<Value> *bound) {
 		auto &stmt = *reservation.stmt;
-		if (!AnswersOnlyCount(reservation) && !Expands(stmt)) {
+		if (!AnswersOnlyCount(reservation) && !Expands(stmt) && !(Unresolved(stmt) && Writes(stmt))) {
 			return arrow::Status::OK();
 		}
 		ArmProfile(handle, *reservation.conn, &reservation, string());
@@ -4232,7 +4552,7 @@ private:
 		}
 		opening.Release(); // bound (or the call's own, for a per-call one): UnderSession owns its end from here
 		if (!replacing.empty()) {
-			state->DropConn(replacing); // and the old principal's connection with it
+			state->RetireConn(replacing); // and the old principal's connection with it
 		}
 		// spec 135: the state read above is restored by UnderSession, after the call's own mode is in place. A swap
 		// is another principal: nothing of the old one's context is carried, and the response clears it (SendState)
@@ -4318,7 +4638,7 @@ private:
 					    VerifyQuietly(token, caller, reason, !state->store->SessionExpEveryUse()).empty() &&
 					    PrincipalIdentity(caller) == PrincipalIdentity(current)) {
 						state->store->SessionClose(handle); // also drops the cookie binding
-						state->DropConn(handle);
+						state->RetireConn(handle);
 					}
 				}
 			}

@@ -97,8 +97,19 @@ checkpoint - stop the doors before closing.
 that answers only a count (DML without RETURNING, DDL - `AnswersOnlyCount`: the bound return type, or for a parameter
 duckdb could not type the statement kind + the client's text) runs AT GetFlightInfo (ad-hoc and prepared), its result
 kept on the reservation for the DoGet; a DBAPI `execute` never fetched (ADBC cancels the DoGet) used to lose the write
-silently. A prepared one is announced with an empty dataset schema (JDBC then takes DoPut); Flight SQL's `is_update`
+silently. So does a write whose columns duckdb knows only once it is bound (a grant's predicate over a bound value),
+RETURNING included; what ran there is announced by its result's own schema. A prepared count is announced with an empty dataset schema (JDBC then takes DoPut); Flight SQL's `is_update`
 when the Arrow pin carries it. Rows still stream lazily at DoGet.
+
+**Spec 238 — how long a prepared statement runs as it was decided**: as long as the session it was prepared on lives and
+for `acl_flight_prepared_lifetime` s (GLOBAL, 0 = no limit); past either `CurrentReservation` prepares its text again under
+the policy of now, bound parameters kept, another result shape refused. Every path that runs or binds a reservation goes
+through `LockCurrent` (never `FindReservation` + `LockForStatement` alone: a write run on a replaced record would run
+again at its DoGet). A session's end is its connection's: the door's keeper thread (`FlightDoorState::Keep` /
+`ReleaseEnded` / `Release`) sees `PolicyStore::SessionsEnded` move, ends the stream, rolls back, strips the session's
+records (`StrippedOf`: `conn` and `stmt` are null then) and interrupts a killed session's statement (`SessionKilled`); a
+record with `executed` is kept for its DoGet. A client's own close retires the connection the same way (`RetireConn`).
+Tests: `test/e2e/flight/prepared.sh`.
 
 **Spec 140 — a door picks up a renewed certificate**: a pair given as LOCAL files (`IsLocalCertificatePath`; the
 csi-driver's, hugr-platform spec 005) is re-read every `acl_door_certificate_refresh` s (GLOBAL, 60; 0 = once) by a
@@ -139,6 +150,14 @@ DoPut update runs it (duckdb's own count), a prepared one keeps its text and is 
 session (`RunPreparedDdl`: `ConnFor(caller)`, the old answer reset first), a bound parameter refused; `FindReservation`
 skips a single-use ticket. So a table's CREATE / DROP / RENAME in an expansion (DDL + record = two statements, which
 Prepare refused) works over Flight. Tests `test_acl_client_mgmt.cpp`, e2e run.sh + adbc_client.py (expansion `c.made`).
+
+**Spec 238 — how long a prepared statement runs as it was decided**: a policy change does not reach it (the owner's
+decision). `CurrentReservation` (the four redemptions: GetFlightInfo, DoGet and the update of a handle, a ticket's
+DoGet) prepares its text again when the session it was prepared on ended (killed, idle, expired) or
+`acl_flight_prepared_lifetime` seconds passed since it was decided (GLOBAL, 0 = no limit; use does not prolong it): on
+that session's connection while it lives, else on the caller's. The record is replaced, never edited; bound parameters
+carry; another result shape is refused; what already ran (spec 111) is answered. A handle made in a per-call session
+becomes the client's session's at first use. e2e `test/e2e/flight/prepared.sh`.
 
 **Spec 173 — a bulk load by key, and `ingest`**: `CommandStatementIngest.options["acl.mode"]` = `merge` | `remove` (any
 other `acl.` option refused; the protocol's mode must be append, not temporary) composes `MERGE INTO t AS __acl_target
