@@ -1054,6 +1054,22 @@ struct PolicyStore {
 	//! (`announced`: the name exists) is not what the catalog now holds; nothing when lineage is off or `store` is
 	//! not the one in use
 	void NoteDefinitionLineageIfChanged(const string &vcat, const string &vname, bool announced, const string &store);
+	//! spec 234: the databases a load keeps its copy of the policy in while it runs. Bookkeeping, as the policy
+	//! catalog is: what is written there is nobody's lineage
+	void NoteWorkingCopy(const string &database, bool attached) {
+		std::lock_guard<std::mutex> guard(working_copies_lock);
+		if (attached) {
+			working_copies.insert(database);
+		} else {
+			working_copies.erase(database);
+		}
+	}
+	bool IsWorkingCopy(const string &database) {
+		std::lock_guard<std::mutex> guard(working_copies_lock);
+		return working_copies.count(database) > 0;
+	}
+	std::mutex working_copies_lock;
+	case_insensitive_set_t working_copies;
 	//! spec 107: after a virtual object's definition was written (or dropped), the static lineage event
 	//! - its definition as it now stands in the catalog, read back and bound; nothing when lineage is off.
 	//! Queued to the lineage worker: the write never waits on a probe of the source, and nothing the
@@ -1111,6 +1127,11 @@ struct PolicyStore {
 	                                const string &comment, const string &is_default = string());
 	void CatalogSetDefaultResourceGroup(const string &name, bool is_default);
 	void CatalogDropResourceGroup(const string &name, bool if_exists);
+	//! spec 239: a set of files and what they may hold (acl_policy_sets.cpp); `parts` and `within` are JSON lists
+	void CatalogCreatePolicySet(const string &name, const string &parts, const string &within, const string &comment,
+	                            bool if_not_exists);
+	void CatalogAlterPolicySet(const string &name, const string &property, const string &value, const string &within);
+	void CatalogDropPolicySet(const string &name, bool if_exists);
 	void CatalogBindResourceGroup(const string &role, const string &group, bool remove);
 	//! spec 223: ALTER ROLE r SET ACT FOR ROLES (…) / DROP ACT FOR - the roles r (a pool's) may act for, the set as
 	//! written replacing the one held; a target holding administration refused

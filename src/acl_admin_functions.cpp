@@ -1522,6 +1522,37 @@ void AclDropResourceGroupFunc(DataChunk &args, ExpressionState &state, Vector &r
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
 
+//! acl_create_policy_set(name, parts_json[, within_json[, comment[, mode]]]) (spec 239)
+void AclCreatePolicySetFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		StoreOf(state).CatalogCreatePolicySet(RequiredArg(args, 0, row, "acl_create_policy_set", "set"),
+		                                      RequiredArg(args, 1, row, "acl_create_policy_set", "parts"),
+		                                      OptionalArg(args, 2, row, ""), OptionalArg(args, 3, row, ""),
+		                                      StringUtil::CIEquals(OptionalArg(args, 4, row, ""), "skip"));
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+
+//! acl_alter_policy_set(name, property, value[, within_json]): contains | repository | comment
+void AclAlterPolicySetFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		StoreOf(state).CatalogAlterPolicySet(
+		    RequiredArg(args, 0, row, "acl_alter_policy_set", "set"),
+		    StringUtil::Lower(RequiredArg(args, 1, row, "acl_alter_policy_set", "property")),
+		    OptionalArg(args, 2, row, ""), OptionalArg(args, 3, row, ""));
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+
+//! acl_drop_policy_set(name[, mode])
+void AclDropPolicySetFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		StoreOf(state).CatalogDropPolicySet(RequiredArg(args, 0, row, "acl_drop_policy_set", "set"),
+		                                    StringUtil::CIEquals(OptionalArg(args, 1, row, ""), "skip"));
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+
 void BindResourceGroup(DataChunk &args, ExpressionState &state, Vector &result, const char *fn, bool remove) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto role = RoleArg(args, 0, row, fn);
@@ -2875,6 +2906,10 @@ void AclDefineRoleFunc(DataChunk &args, ExpressionState &state, Vector &result) 
 
 } // namespace
 
+FunctionKey FunctionKeyOf(const string &spec, const char *fn) {
+	return ParseFunctionSpec(spec, fn).key;
+}
+
 void RunRecordCall(ClientContext &context, const RecordCall &record) {
 	FunctionParameters parameters;
 	parameters.values = record.args;
@@ -3077,6 +3112,10 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	register_admin_set("acl_create_resource_group", {{v, v}, {v, v, v}, {v, v, v, v}}, AclCreateResourceGroupFunc);
 	register_admin("acl_alter_resource_group", {v, v, v}, AclAlterResourceGroupFunc);
 	register_admin_set("acl_drop_resource_group", {{v}, {v, v}}, AclDropResourceGroupFunc);
+	register_admin_set("acl_create_policy_set", {{v, v}, {v, v, v}, {v, v, v, v}, {v, v, v, v, v}},
+	                   AclCreatePolicySetFunc);
+	register_admin_set("acl_alter_policy_set", {{v, v, v}, {v, v, v, v}}, AclAlterPolicySetFunc);
+	register_admin_set("acl_drop_policy_set", {{v}, {v, v}}, AclDropPolicySetFunc);
 	register_admin("acl_grant_resource_group", {v, v}, AclGrantResourceGroupFunc);
 	register_admin("acl_revoke_resource_group", {v, v}, AclRevokeResourceGroupFunc);
 	// spec 181; spec 212: a kind last - 'session' (the default) or 'call'

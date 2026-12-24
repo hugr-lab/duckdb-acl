@@ -221,6 +221,15 @@ const char *FormUsage(const string &form) {
 	     "write COMMENT ON VIRTUAL TABLE | VIEW | SCHEMA | SCALAR | TABLE FUNCTION <catalog>.<name> "
 	     "[COLUMN <column>] IS '<text>', or COMMENT ON VIRTUAL REFERENCE <catalog>.<name> IS '<text>'"},
 	    {"AclFormLoad", "write LOAD POLICY '<json>' | FROM (<query>), or CHECK POLICY LOAD '<json>' | FROM (<query>)"},
+	    {"AclFormPolicySet",
+	     "write CREATE POLICY SET [IF NOT EXISTS] <set> CONTAINS (resource_groups | functions | roles | objects | "
+	     "grants "
+	     "| all, ...) [IN (CATALOG <catalog> | SCHEMA <catalog>.<schema>, ...)] [COMMENT '<text>'], ALTER POLICY SET "
+	     "<set> SET CONTAINS (...) [IN (...)] | SET REPOSITORY '<name>' | DROP REPOSITORY | SET COMMENT '<text>', or "
+	     "DROP "
+	     "POLICY SET [IF EXISTS] <set>"},
+	    {"AclFormSync", "write PLAN POLICY SET <set> FROM (<query>) | '<json>' | EMPTY [REPOSITORY '<name>'], or SYNC "
+	                    "POLICY SET <set> FROM (<query>) | '<json>' | EMPTY [REPOSITORY '<name>'] [PLAN '<id>']"},
 	    {"AclFormCheck", "write CHECK VIRTUAL CATALOG <catalog>"},
 	    {"AclFormRepair", "write REPAIR VIRTUAL TABLE <catalog>.<name> REMAP (<expression> AS <column>, ...) | DROP "
 	                      "MISSING COLUMNS [AND MASKS]"},

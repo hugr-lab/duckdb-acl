@@ -133,4 +133,4 @@ endloop
 query I
 SELECT count(*) FROM duckdb_tables() WHERE database_name = 'many' AND schema_name = 'acl';
 ----
-34
+36

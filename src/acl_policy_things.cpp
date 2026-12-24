@@ -3,7 +3,9 @@
 #include "acl_policy_things.hpp"
 
 #include "acl_admin_sql.hpp"
+#include "acl_function_categories.hpp"
 #include "acl_name_path.hpp"
+#include "acl_policy_catalog.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -17,17 +19,6 @@
 
 namespace duckdb {
 namespace acl {
-
-string PolicyThing::KeyOf(PolicyStep step, const string &name, const string &role) {
-	auto space = step == PolicyStep::VIEW ? PolicyStep::TABLE : step; // tables and views share their names
-	// a catalog's names compare folded (spec 116); a role, a group and a category are named exactly
-	bool folds = step >= PolicyStep::CATALOG && step <= PolicyStep::GRANT_OBJECT;
-	return std::to_string(static_cast<int>(space)) + "\x1f" + (folds ? KeyFold(name) : name) + "\x1f" + role;
-}
-
-string PolicyThing::Key() const {
-	return KeyOf(step, name, role);
-}
 
 namespace {
 
@@ -63,6 +54,39 @@ private:
 
 using Describe = std::function<PolicyThing(CallArgs &)>;
 
+const char *SpaceOf(PolicyStep step) {
+	switch (step) {
+	case PolicyStep::CATEGORY:
+		return "function_category";
+	case PolicyStep::GROUP:
+		return "resource_group";
+	case PolicyStep::ROLE:
+		return "role";
+	case PolicyStep::CATALOG:
+		return "catalog";
+	case PolicyStep::SCHEMA:
+		return "schema";
+	case PolicyStep::TABLE:
+	case PolicyStep::VIEW:
+		return "relation";
+	case PolicyStep::TABLE_FUNCTION:
+		return "table_function";
+	case PolicyStep::SCALAR_FUNCTION:
+		return "scalar_function";
+	case PolicyStep::REFERENCE:
+		return "reference";
+	case PolicyStep::GRANT_CATALOG:
+		return "catalog_grant";
+	case PolicyStep::GRANT_SCHEMA:
+		return "schema_grant";
+	case PolicyStep::GRANT_OBJECT:
+		return "object_grant";
+	case PolicyStep::LINK:
+		break; // a link says its own (Link)
+	}
+	return "";
+}
+
 PolicyThing Thing(PolicyStep step, const char *kind, string name, string facet = string(), string role = string()) {
 	PolicyThing thing;
 	thing.step = step;
@@ -70,11 +94,19 @@ PolicyThing Thing(PolicyStep step, const char *kind, string name, string facet =
 	thing.name = std::move(name);
 	thing.facet = std::move(facet);
 	thing.role = std::move(role);
+	thing.space = SpaceOf(step);
+	// a catalog's names compare folded (spec 116); a role, a group and a category are named exactly
+	bool folds = step >= PolicyStep::CATALOG && step <= PolicyStep::GRANT_OBJECT;
+	thing.id = folds ? KeyFold(thing.name) : thing.name;
 	return thing;
 }
 
-PolicyThing Link(const string &name, const string &role, string facet = string()) {
-	return Thing(PolicyStep::LINK, role.empty() ? "everyone" : "role", name, std::move(facet), role);
+//! What a role is bound to: `name` says it in a refusal
+PolicyThing Link(const char *space, string id, const string &name, const string &role, string facet = string()) {
+	auto thing = Thing(PolicyStep::LINK, role.empty() ? "everyone" : "role", name, std::move(facet), role);
+	thing.space = space;
+	thing.id = std::move(id);
+	return thing;
 }
 
 //! A CREATE whose mode is argument `mode`
@@ -107,7 +139,8 @@ PolicyThing Script(CallArgs &args) {
 	if (role.empty()) {
 		return Thing(PolicyStep::GROUP, "resource_group", group, facet);
 	}
-	return group.empty() ? Thing(PolicyStep::ROLE, "role", role, facet) : Link("resource group " + group, role, facet);
+	return group.empty() ? Thing(PolicyStep::ROLE, "role", role, facet)
+	                     : Link("group_grant", group, "resource group " + group, role, facet);
 }
 
 const std::unordered_map<string, Describe> &Statements() {
@@ -207,27 +240,33 @@ const std::unordered_map<string, Describe> &Statements() {
 	     }},
 	    {"acl_grant_resource_group",
 	     [](CallArgs &a) {
-		     return Link("resource group " + a.Text(1), a.Text(0));
+		     return Link("group_grant", a.Text(1), "resource group " + a.Text(1), a.Text(0));
 	     }},
 	    {"acl_grant_function_category",
 	     [](CallArgs &a) {
-		     return Link("function category " + a.Text(1), a.Text(0));
+		     return Link("category_grant", a.Text(1), "function category " + a.Text(1), a.Text(0));
 	     }},
 	    {"acl_grant_function",
 	     [](CallArgs &a) {
-		     return Link("function " + a.Text(1), a.Text(0));
+		     auto key = FunctionKeyOf(a.Text(1), "a policy file");
+		     return Link("function_grant", key.ToString() + " " + FunctionKindName(key.kind), "function " + a.Text(1),
+		                 a.Text(0));
 	     }},
 	    {"acl_grant_source",
 	     [](CallArgs &a) {
-		     return Link("source " + a.Text(1), a.Text(0));
+		     return Link("source_grant", KeyFold(a.Text(1)), "source " + a.Text(1), a.Text(0));
 	     }},
 	    {"acl_set_act_for",
 	     [](CallArgs &a) {
-		     return Link("act for", a.Text(0));
+		     return Link("act_for", string(), "act for", a.Text(0));
 	     }},
 	    {"acl_map_role",
 	     [](CallArgs &a) {
-		     return Link("mapping of " + StringUtil::Upper(a.Text(2)) + " '" + a.Text(3) + "' FROM " +
+		     auto source = StringUtil::Lower(a.Text(2));
+		     auto scope = StringUtil::Lower(a.Text(0));
+		     return Link("mapping",
+		                 source + " " + acl_detail::Lit(a.Text(3)) + " from " + scope + " " + KeyFold(a.Text(1)),
+		                 "mapping of " + StringUtil::Upper(a.Text(2)) + " '" + a.Text(3) + "' FROM " +
 		                     StringUtil::Upper(a.Text(0)) + " " + a.Text(1),
 		                 a.Text(4));
 	     }},
@@ -252,6 +291,15 @@ optional_ptr<FunctionExpression> CallOf(SQLStatement &statement) {
 }
 
 } // namespace
+
+PolicyThing NamedThing(PolicyStep step, const string &name, const string &role) {
+	const string group = "resource group ";
+	if (step != PolicyStep::LINK) {
+		return Thing(step, "", name, string(), role);
+	}
+	return StringUtil::StartsWith(name, group) ? Link("group_grant", name.substr(group.size()), name, role)
+	                                           : Link("act_for", string(), name, role);
+}
 
 PolicyThing DescribeFileStatement(SQLStatement &statement) {
 	auto call = CallOf(statement);

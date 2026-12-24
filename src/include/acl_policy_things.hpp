@@ -38,15 +38,26 @@ struct PolicyThing {
 	string role;
 	//! what of the thing the statement says: '' - the thing itself, else one part of it (its comment, a script)
 	string facet;
+	//! what makes it one thing beside its role, as the policy's rows say it too (acl_policy_sets.cpp): the kind of
+	//! thing ('relation' for a table and a view, which share their names) and its name, folded where names compare so
+	string space;
+	string id;
 
 	//! One thing has one key, however its name is spelled and whichever statement speaks of it
-	string Key() const;
-	static string KeyOf(PolicyStep step, const string &name, const string &role);
+	string Key() const {
+		return KeyOf(space, id, role);
+	}
+	static string KeyOf(const string &space, const string &id, const string &role) {
+		return space + "\x1f" + id + "\x1f" + role;
+	}
 	//! The statement speaks of a role's own entry, not of a grant to it
 	bool DefinesRole() const {
 		return !role.empty() && step == PolicyStep::LINK;
 	}
 };
+
+//! The thing a JSON entry speaks of when no statement of it does (an empty `act_for`, a script taken off)
+PolicyThing NamedThing(PolicyStep step, const string &name, const string &role);
 
 //! What the statement of a policy file says. A CREATE is made one of `CREATE OR REPLACE` (a file is read again and
 //! again). Throws for a statement a file may not hold: it removes, or it is not the policy's

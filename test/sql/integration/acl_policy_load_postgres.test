@@ -172,3 +172,36 @@ query T
 SELECT comment FROM pg.acl_load_kinds.role_object_caps WHERE "role" = 'analyst' AND vname = 'orders';
 ----
 NULL
+
+# --- spec 239: a set of files - what it wrote is kept, planned, removed
+
+statement ok
+ACL ADMIN CREATE POLICY SET team CONTAINS (all);
+
+query T
+SELECT note FROM acl_sync_policy_set('{"kind": "sql", "sql": "CREATE ROLE team; ALTER ROLE team SET COMMENT ''the team''; CREATE VIRTUAL TABLE sales.team AS phys.main.orders; GRANT CATALOG sales TO ROLE team WITH (select); GRANT TABLE sales.team TO ROLE team WITH (select) MASK (id AS NULL)"}', '', 'team', 'corp/team') WHERE action = 'synced';
+----
+4 to create
+
+query TT
+SELECT repository, (SELECT count(*) FROM pg.acl_load_kinds.policy_set_items) FROM pg.acl_load_kinds.policy_sets;
+----
+corp/team	4
+
+statement ok
+SET VARIABLE id = (SELECT name FROM acl_plan_policy_set('{"kind": "role", "name": "team"}', '', 'team') WHERE action = 'plan');
+
+query TT
+SELECT action, kind FROM acl_sync_policy_set('{"kind": "role", "name": "team"}', '', 'team', '', getvariable('id')) WHERE action <> 'synced';
+----
+remove	table
+remove	catalog_grant
+remove	object_grant
+
+query II
+SELECT (SELECT count(*) FROM pg.acl_load_kinds.policy_set_items), (SELECT count(*) FROM pg.acl_load_kinds.relations WHERE vname = 'team');
+----
+1	0
+
+statement ok
+ACL ADMIN DROP POLICY SET team;

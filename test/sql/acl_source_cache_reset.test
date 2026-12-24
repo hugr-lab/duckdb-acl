@@ -411,7 +411,7 @@ statement ok
 SET VARIABLE before = stored_version();
 
 statement ok
-UPDATE store.acl.meta SET "value" = '37' WHERE "key" = 'schema_version';
+UPDATE store.acl.meta SET "value" = '38' WHERE "key" = 'schema_version';
 
 statement ok
 ACL ROLE "etl" CREATE TABLE c.marts.w AS SELECT 1 AS i;
@@ -422,7 +422,7 @@ SELECT stored_version() = getvariable('before');
 true
 
 statement ok
-UPDATE store.acl.meta SET "value" = '36' WHERE "key" = 'schema_version';
+UPDATE store.acl.meta SET "value" = '37' WHERE "key" = 'schema_version';
 
 statement ok
 SELECT acl_use_db('store', 'acl', false);

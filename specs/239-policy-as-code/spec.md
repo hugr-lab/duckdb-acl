@@ -1,6 +1,6 @@
 # Spec 239: policy as code - sets, scopes, a plan, an export
 
-- **Status**: draft - before the release, together with spec 234 (the owner, 2026-12-24)
+- **Status**: draft - stage 1 implemented; before the release, together with spec 234 (the owner, 2026-12-24)
 - **Date**: 2026-12-23
 - **Author**: Claude, on the owner's question: how an update goes, and how what is no longer in the files is removed
 - **Builds on**: spec 234 (the load, its JSON)
@@ -21,10 +21,11 @@ another repository keeps, and one file missing from a build would close a table 
 
 ## Design
 
-**A set** is the name a load gives to what it wrote: `LOAD POLICY SET <name> …` keeps a row per object, role and grant in
-`policy_sets (set, kind, vcat, vname, role)`, in its own transaction. A thing belongs to one set at most. What a load
-wrote before there were sets, or a hand did, joins one when its files name it (`adopt` below). No rights are read from
-this table.
+**A set** is a row of `policy_sets (set, parts, within, repository, comment)`; what it wrote is a row each of
+`policy_set_items (kind, id, role, set, vcat, vname, state)`, written in the sync's own transaction. The key is the
+thing's, so it belongs to one set at most. `state` is a digest of what the sync left, without what a probe of the source
+filled in: another digest later is a change by hand. What a load wrote before there were sets, or a hand did, joins one
+when its files name it (`adopt` below). No rights are read from these tables (schema v37).
 
 ```sql
 ACL ADMIN PLAN  POLICY SET sales_model FROM (SELECT * FROM read_json('policy/**/*.json'));
@@ -125,7 +126,8 @@ sets:
   two, is refused by the tool.
 - **A set remembers its repository.** Two repositories naming one set would each plan to remove what the other wrote. The
   first sync writes the repository's name to the set; another one is refused until an administrator says so:
-  `ALTER POLICY SET sales_model SET REPOSITORY '<name>'` (`NULL`: the next one). The name is the tool's word, so this is
+  `ALTER POLICY SET sales_model SET REPOSITORY '<name>'` (`DROP REPOSITORY`: the next one). A sync says its own with
+  `REPOSITORY '<name>'`, and one that says none is not asked. The name is the tool's word, so this is
   for a mistake; who may sync is the token's and the right's to say.
 
 ### Several sets at once
@@ -152,6 +154,7 @@ whose grant it is.
 | yes | exists, nobody's | `adopt`, with what changes |
 | yes | another set's | `refused` |
 | no | the set's | `remove` |
+| no | the set's, outside its scope now | `release`: it stays, of no set |
 | no | not the set's | no row: not ours |
 
 Its last row is the plan's id, a hash of the rows and the format's version. CI shows the plan on the pull request; the
@@ -167,7 +170,7 @@ removes is refused and says to plan it.
 - A role: refused while a mapping, a user, a resource group or a grant outside the set names it.
 - In one transaction with the rest, as one version: no reader sees half a sync.
 
-**Renaming** is `"renamed_from": "eu.orders_old"` in the entry: `RENAME`, which keeps the grants others gave. Without it a
+**Renaming** (a later stage) is `"renamed_from": "eu.orders_old"` in the entry: `RENAME`, which keeps the grants others gave. Without it a
 new name is one object removed and one created, and the plan shows both.
 
 **An empty set of files** is refused whatever the plan says: it is a build that found no files. To remove everything,

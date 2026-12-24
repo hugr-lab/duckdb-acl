@@ -197,8 +197,8 @@ ACL ADMIN CHECK POLICY LOAD '[
  {"kind": "sql", "file": "z.sql", "sql": "ALTER FUNCTION CATEGORY own ADD (system.main.lower SCALAR)"}]';
 ----
 refused	2	role	x	NULL	x.sql:1: entry 1 writes it too
-refused	3	role	y	NULL	y.sql:3: the file writes it twice
 refused	3	role	x	NULL	y.sql:1: entry 1 writes it too
+refused	3	role	y	NULL	y.sql:3: the file writes it twice
 refused	3	grant	SALES	y	y.sql:5: the file writes it twice
 refused	5	function_category	own	NULL	z.sql:1: entry 4 writes it too
 

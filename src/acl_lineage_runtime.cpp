@@ -1053,12 +1053,13 @@ LineageDatasetKey PhysicalKey(ClientContext &context, const QualifiedName &name)
 	return key;
 }
 
-//! The node's own bookkeeping is nobody's lineage: the policy catalog, the system and temp catalogs.
+//! The node's own bookkeeping is nobody's lineage: the policy catalog, a load's copy of it, the system and temp
+//! catalogs.
 bool Bookkeeping(PolicyStore &store, const string &catalog) {
 	if (StringUtil::CIEquals(catalog, "system") || StringUtil::CIEquals(catalog, "temp")) {
 		return true;
 	}
-	return store.catalog && StringUtil::CIEquals(catalog, store.catalog->db_name);
+	return (store.catalog && StringUtil::CIEquals(catalog, store.catalog->db_name)) || store.IsWorkingCopy(catalog);
 }
 
 LineageWalkOptions PhysicalOptions(idx_t max_edges) {

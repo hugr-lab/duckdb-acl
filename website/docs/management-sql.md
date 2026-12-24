@@ -1755,6 +1755,74 @@ statement; a value that names or proves something (a session, a claim, an audien
 If another write changes the policy while a load is judged, the load is judged again; after five times it gives up and
 writes nothing.
 
+## Keeping a policy in files
+
+```
+CREATE POLICY SET [IF NOT EXISTS] <set> CONTAINS (<part>, ...) [IN (CATALOG <catalog> | SCHEMA <catalog>.<schema>, ...)]
+       [COMMENT '<text>']
+ALTER POLICY SET <set> SET CONTAINS (...) [IN (...)] | SET REPOSITORY '<name>' | DROP REPOSITORY | SET COMMENT '<text>'
+DROP POLICY SET [IF EXISTS] <set>
+PLAN POLICY SET <set> FROM (<query>) | '<json>' | EMPTY [REPOSITORY '<name>']
+SYNC POLICY SET <set> FROM (<query>) | '<json>' | EMPTY [REPOSITORY '<name>'] [PLAN '<id>']
+```
+
+`LOAD POLICY` adds and changes; it never removes. A **policy set** also removes: it remembers what its files wrote, so
+what they no longer hold can be found and taken away. A policy written by hand needs no set.
+
+```sql
+ACL ADMIN CREATE POLICY SET sales_model  CONTAINS (objects) IN (CATALOG sales);
+ACL ADMIN CREATE POLICY SET sales_access CONTAINS (grants)  IN (CATALOG sales);
+
+ACL ADMIN PLAN POLICY SET sales_model FROM (SELECT 'sql' AS kind, filename AS file, content AS sql
+                                            FROM read_text('model/**/*.sql'));
+ACL ADMIN SYNC POLICY SET sales_model FROM (…the same…) PLAN '9c435ee15b6a9da1';
+```
+
+The files are those of a load, in SQL or JSON, and are judged with the same rights.
+
+**What a set may hold** is said on the node (the `policy` bundle), never in the files:
+
+| Part | Holds |
+| --- | --- |
+| `resource_groups` | the resource groups |
+| `functions` | the function categories, and what every role may call |
+| `roles` | roles with their claims, resource groups, functions, sources, mappings and `ACT FOR` |
+| `objects` | virtual catalogs, schemas, tables, views, functions, references, their comments |
+| `grants` | grants on catalogs, schemas and objects |
+| `all` | all of these |
+
+`IN` confines the objects and the grants. An entry outside is refused - a grant written inside a table's entry too, when
+the set does not contain `grants`. Session and user context scripts run as the node, and no set holds them.
+
+**The plan** has a line for each thing that differs: `action`, `kind`, `catalog`, `name`, `role`, `before`, `after`,
+`note`.
+
+| `action` | Means |
+| --- | --- |
+| `create` | the files hold it, the policy does not |
+| `change` | both hold it, and it differs; the note says when it was changed by hand since the last sync |
+| `adopt` | the policy holds it and no set does: it becomes the set's, with the changes shown |
+| `remove` | the set wrote it, and the files no longer hold it |
+| `release` | the set wrote it, and may not hold it any more (`SET CONTAINS`): it stays, of no set |
+| `refused` | why the sync would write nothing; the plan then holds the refusals alone |
+
+What is there and neither the files nor the set hold gets no line, and no sync touches it.
+
+- The last line is `plan`, with the plan's id in `name`, or `unchanged`.
+- **A sync that removes needs that id**: `PLAN '<id>'`. If the files or the policy changed since, the id is another one,
+  and the sync is refused. Without removals the id may be left out. A sync repeated after it succeeded is `unchanged`.
+- A sync is one transaction and one policy version, whatever the number of files. A refusal anywhere writes nothing.
+- An object is taken from the virtual catalog; the physical table stays.
+- A removal that would take something of another set, or of none - a grant given by hand on a table that goes, say - is
+  refused and names it.
+- A thing belongs to one set. Another set's files naming it are refused.
+- No files at all are refused, as a build that found none. `EMPTY` removes everything a set wrote.
+- Two repositories must not keep one set, or each would remove what the other wrote. The first sync that says its
+  `REPOSITORY` leaves the name with the set, and another name is refused until `ALTER POLICY SET … SET REPOSITORY`.
+- `DROP POLICY SET` forgets the set and keeps what it wrote.
+
+`platform.policy_sets` and `platform.policy_set_items` show the sets and what each wrote.
+
 ## Refreshing stored schemas
 
 ```

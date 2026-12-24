@@ -7,6 +7,7 @@
 #include "acl_name_path.hpp"
 #include "acl_platform.hpp"
 #include "acl_policy_catalog.hpp"
+#include "acl_policy_sets.hpp"
 #include "acl_policy_things.hpp"
 #include "acl_profile.hpp"
 #include "acl_result_rows.hpp"
@@ -51,6 +52,27 @@ struct LoadRow {
 	string role;
 	string outcome; // refused | written | would write | unchanged
 	string message;
+	idx_t line = 0; // of the entry's file
+};
+
+//! A line of a set's plan (spec 239)
+struct PlanRow {
+	string action; // create | change | adopt | remove | release | refused; the last row: plan | synced | unchanged
+	string kind;
+	string catalog;
+	string name;
+	string role;
+	string before;
+	string after;
+	string note;
+};
+
+//! What a set is asked for
+struct SetRequest {
+	string set;
+	string repository;
+	string plan;
+	bool empty = false;
 };
 
 //===--------------------------------------------------------------------===//
@@ -229,6 +251,7 @@ struct Item {
 	vector<unique_ptr<SQLStatement>> compiled;
 	//! a file's statement: where it stands (`roles/analyst.sql:12`), said with its refusal
 	string place;
+	idx_t line = 0;
 	//! what the entry says of the thing beside `statements` (PolicyThing::facet)
 	vector<string> facets;
 	//! what goes before `statements` run: a category's members, whole
@@ -241,6 +264,13 @@ struct Item {
 	bool defines_role = false;
 	//! refused before anything ran: it does not read, or an earlier entry writes the same thing
 	bool refused = false;
+	//! the thing it speaks of, and which parts of it ('' - the thing itself)
+	PolicyThing thing;
+	std::set<string> said;
+	//! The entry states the thing, not a part of one alone
+	bool States() const {
+		return said.count(string()) && !compiled.empty();
+	}
 };
 
 BuildStatements Both(const BuildStatements &first, const BuildStatements &second) {
@@ -1178,8 +1208,9 @@ public:
 	PolicyWorkingCopy(DatabaseInstance &db_p, PolicyStore &store_p) : db(db_p), store(store_p) {
 		static std::atomic<uint64_t> next {1};
 		database = "acl_load_" + std::to_string(next.fetch_add(1));
-		Run(*Open(), "ATTACH ':memory:' AS " + Ident(database));
+		store.NoteWorkingCopy(database, true);
 		try {
+			Run(*Open(), "ATTACH ':memory:' AS " + Ident(database));
 			Fill();
 		} catch (...) {
 			Drop();
@@ -1213,6 +1244,22 @@ public:
 	//! The difference into the real store: one transaction, one version. Throws PolicyMoved when another write got in
 	int64_t Write(const vector<CatalogBackend::PolicyChange> &changes);
 
+	//! spec 239: the set as the policy holds it; false when there is none of that name
+	bool ReadSet(const string &name, PolicySet &set);
+	//! What the policy says of each thing, before the load ran or as the copy stands now (PolicyFactsSql)
+	void TakeFacts(bool after);
+	//! The set's things that stand and `named` does not hold, those that need others first
+	vector<std::pair<string, HeldThing>> Unnamed(const string &set, const std::set<string> &named);
+	//! The plan's lines: `named` are the things the files state, `removed` those taken away
+	vector<PlanRow> PlanOf(const PolicySet &set, const std::set<string> &named, const std::set<string> &removed);
+	//! What the set wrote, as of now, and its repository
+	void KeepSet(const PolicySet &set, const std::set<string> &named, const string &repository);
+	//! One value of a query on the copy
+	string Ask(const string &sql) {
+		auto result = Run(*Open(), sql);
+		return ResultRows(*result).GetValue(0, 0).ToString();
+	}
+
 private:
 	struct Table {
 		string name;
@@ -1242,6 +1289,7 @@ private:
 			con->Query("DETACH DATABASE IF EXISTS " + Ident(database));
 		} catch (std::exception &) { // NOLINT: the instance is going
 		}
+		store.NoteWorkingCopy(database, false);
 	}
 
 	DatabaseInstance &db;
@@ -1288,6 +1336,8 @@ const case_insensitive_map_t<vector<string>> &LoadedTables() {
 	    {"references", {}},
 	    {"reference_columns", {}},
 	    {"schema_dropped", {}},
+	    {"policy_sets", {"'set', '', ''"}}, // spec 239: no right is read from them
+	    {"policy_set_items", {"'set', '', ''"}},
 	};
 	return TABLES;
 }
@@ -1495,6 +1545,222 @@ int64_t PolicyWorkingCopy::Write(const vector<CatalogBackend::PolicyChange> &cha
 }
 
 //===--------------------------------------------------------------------===//
+// A set's plan (spec 239), asked of the copy
+//===--------------------------------------------------------------------===//
+
+constexpr const char *FACTS = "facts";
+
+bool PolicyWorkingCopy::ReadSet(const string &name, PolicySet &set) {
+	auto con = Open();
+	auto result = Run(*con, "SELECT \"parts\", coalesce(\"within\", ''), coalesce(\"repository\", '') FROM " +
+	                            At(BEFORE, "policy_sets") + " WHERE \"set\" = " + Lit(name));
+	ResultRows rows(*result);
+	if (rows.Count() == 0) {
+		return false;
+	}
+	set.name = name;
+	set.parts = ReadSetParts(rows.GetValue(0, 0).ToString());
+	set.within = ReadSetPlaces(rows.GetValue(1, 0).ToString());
+	set.repository = rows.GetValue(2, 0).ToString();
+	return true;
+}
+
+void PolicyWorkingCopy::TakeFacts(bool after) {
+	auto con = Open();
+	string suffix = after ? "_after" : "_before";
+	auto facts = PolicyFactsSql(
+	    [&](const string &name) {
+		    for (auto &table : tables) {
+			    if (table.name == name) {
+				    return table.columns;
+			    }
+		    }
+		    throw InternalException("acl: the policy has no table \"%s\"", name);
+	    },
+	    [&](const string &name) { return At(after ? COPY_SCHEMA : BEFORE, name); });
+	Run(*con, "CREATE SCHEMA IF NOT EXISTS " + Ident(database) + "." + Ident(FACTS));
+	Run(*con, "CREATE TABLE " + At(FACTS, "facts" + suffix) + " AS " + facts);
+	// `bare`: a catalog's grant of nothing, made for a grant on something in it (EnsureGrantSql)
+	Run(*con,
+	    "CREATE TABLE " + At(FACTS, "things" + suffix) +
+	        " AS SELECT \"key\", any_value(\"space\") AS \"space\", any_value(\"id\") AS \"id\", "
+	        "any_value(\"vcat\") AS \"vcat\", any_value(\"vname\") AS \"vname\", any_value(\"role\") AS "
+	        "\"role\", any_value(\"pieces\") AS \"pieces\", coalesce(bool_or(\"label\" = 'form' AND \"value\" = "
+	        "'view'), false) AS \"is_view\", md5(coalesce(string_agg(\"label\" || '=' || \"value\", chr(10) ORDER "
+	        "BY \"label\", \"value\") FILTER (NOT \"probed\"), '')) AS \"state\", any_value(\"space\") = "
+	        "'catalog_grant' AND bool_and(\"label\" = '' OR \"label\" = 'caps' AND \"value\" = '{}' OR "
+	        "\"label\" = 'is_main' AND \"value\" = 'false') AS \"bare\" FROM " +
+	        At(FACTS, "facts" + suffix) + " GROUP BY \"key\"");
+}
+
+namespace {
+
+string KeyTable(const std::set<string> &keys) {
+	vector<string> values;
+	for (auto &key : keys) {
+		values.push_back("(" + Lit(key) + ")");
+	}
+	return values.empty() ? "(SELECT '' AS \"key\" WHERE false)"
+	                      : "(SELECT * FROM (VALUES " + StringUtil::Join(values, ", ") + ") v(\"key\"))";
+}
+
+const char *const ITEM_KEY = "\"kind\" || chr(31) || \"id\" || chr(31) || \"role\"";
+
+} // namespace
+
+vector<std::pair<string, HeldThing>> PolicyWorkingCopy::Unnamed(const string &set, const std::set<string> &named) {
+	auto con = Open();
+	auto result = Run(*con, "SELECT \"key\", \"space\", \"vcat\", \"vname\", \"role\", \"pieces\" FROM " +
+	                            At(FACTS, "things_before") + " WHERE \"key\" IN (SELECT " + ITEM_KEY + " FROM " +
+	                            At(BEFORE, "policy_set_items") + " WHERE \"set\" = " + Lit(set) +
+	                            ") AND \"key\" NOT IN " + KeyTable(named) + " ORDER BY \"key\" DESC");
+	ResultRows rows(*result);
+	vector<std::pair<string, HeldThing>> out;
+	for (idx_t row = 0; row < rows.Count(); row++) {
+		HeldThing thing;
+		thing.space = rows.GetValue(1, row).ToString();
+		thing.vcat = rows.GetValue(2, row).ToString();
+		thing.vname = rows.GetValue(3, row).ToString();
+		thing.role = rows.GetValue(4, row).ToString();
+		thing.pieces = rows.GetValue(5, row).ToString();
+		out.emplace_back(rows.GetValue(0, row).ToString(), std::move(thing));
+	}
+	std::stable_sort(out.begin(), out.end(),
+	                 [](const std::pair<string, HeldThing> &a, const std::pair<string, HeldThing> &b) {
+		                 return SpaceOrder(a.second.space) > SpaceOrder(b.second.space);
+	                 });
+	return out;
+}
+
+vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySet &set, const std::set<string> &named,
+                                          const std::set<string> &removed) {
+	auto text = [](const char *side) {
+		string value = string("d.\"") + side + "\"";
+		// a position is padded in its label, for the order alone
+		return "string_agg(regexp_replace(d.\"label\", '^(column|result|primary key|on( [a-z]+)?) 0+([0-9]+ )', "
+		       "'\\1 \\3') || CASE " +
+		       value + " WHEN '' THEN '' ELSE ': ' || " + value +
+		       " END, chr(10) ORDER BY d.\"label\", d.\"ord\") FILTER (" + value +
+		       " IS NOT NULL AND d.\"label\" <> '')";
+	};
+	auto con = Open();
+	auto result = Run(
+	    *con,
+	    "WITH d AS (SELECT coalesce(b.\"key\", a.\"key\") AS \"key\", coalesce(b.\"label\", a.\"label\") AS "
+	    "\"label\", coalesce(b.\"ord\", a.\"ord\") AS \"ord\", b.\"value\" AS \"before\", a.\"value\" AS \"after\" "
+	    "FROM " +
+	        At(FACTS, "facts_before") + " b FULL JOIN " + At(FACTS, "facts_after") +
+	        " a ON b.\"key\" = a.\"key\" AND b.\"label\" = a.\"label\" WHERE b.\"value\" IS DISTINCT FROM "
+	        "a.\"value\"), changed AS (SELECT d.\"key\", " +
+	        text("before") + " AS \"before\", " + text("after") +
+	        " AS \"after\" FROM d GROUP BY d.\"key\"), named AS " + KeyTable(named) + ", owned AS (SELECT " + ITEM_KEY +
+	        " AS \"key\", * FROM " + At(BEFORE, "policy_set_items") +
+	        "), every AS (SELECT \"key\" FROM changed UNION SELECT \"key\" FROM named UNION SELECT \"key\" FROM owned "
+	        "WHERE \"set\" = " +
+	        Lit(set.name) +
+	        ") SELECT e.\"key\", coalesce(a.\"space\", b.\"space\"), coalesce(a.\"vcat\", b.\"vcat\"), "
+	        "coalesce(a.\"vname\", b.\"vname\"), coalesce(a.\"role\", b.\"role\"), coalesce(a.\"is_view\", "
+	        "b.\"is_view\"), b.\"key\" IS NOT NULL, a.\"key\" IS NOT NULL, c.\"key\" IS NOT NULL, "
+	        "coalesce(c.\"before\", ''), coalesce(c.\"after\", ''), coalesce(o.\"set\", ''), coalesce(o.\"state\" <> "
+	        "b.\"state\", false), coalesce(a.\"bare\", b.\"bare\") FROM every e LEFT JOIN " +
+	        At(FACTS, "things_before") + " b ON b.\"key\" = e.\"key\" LEFT JOIN " + At(FACTS, "things_after") +
+	        " a ON a.\"key\" = e.\"key\" LEFT JOIN changed c ON c.\"key\" = e.\"key\" LEFT JOIN owned o ON o.\"key\" = "
+	        "e.\"key\" WHERE a.\"key\" IS NOT NULL OR b.\"key\" IS NOT NULL ORDER BY e.\"key\"");
+	ResultRows rows(*result);
+	vector<std::pair<idx_t, PlanRow>> plan;
+	for (idx_t row = 0; row < rows.Count(); row++) {
+		auto cell = [&](idx_t column) {
+			return rows.GetValue(column, row).ToString();
+		};
+		auto flag = [&](idx_t column) {
+			return rows.GetValue(column, row).GetValue<bool>();
+		};
+		auto key = cell(0);
+		bool stood = flag(6), stands = flag(7), changed = flag(8), by_hand = flag(12), bare = flag(13);
+		auto owner = cell(11);
+		bool ours = owner == set.name;
+		PlanRow line;
+		line.kind = cell(1);
+		auto order = SpaceOrder(line.kind);
+		if (line.kind == "relation") {
+			line.kind = flag(5) ? "view" : "table";
+		}
+		line.catalog = cell(2);
+		line.name = cell(3);
+		line.role = cell(4);
+		line.before = cell(9);
+		line.after = cell(10);
+		if (named.count(key)) {
+			if (!owner.empty() && !ours) {
+				line.action = "refused";
+				line.before = line.after = string();
+				line.note = "it is of the policy set \"" + owner + "\"";
+			} else if (!stands) {
+				line.action = "refused";
+				line.note = "the files hold it, and not what it is on: that goes with this sync";
+			} else if (!stood) {
+				line.action = "create";
+				line.note = ours ? "it was removed by hand since the last sync" : "";
+			} else if (!ours) {
+				line.action = "adopt";
+				line.note = changed ? "it stands, of no set, and is changed to what the files say" : "";
+			} else if (changed) {
+				line.action = "change";
+				line.note = by_hand ? "it was changed by hand since the last sync" : "";
+			} else {
+				continue;
+			}
+		} else if (removed.count(key)) {
+			line.action = "remove";
+			line.note = by_hand ? "it was changed by hand since the last sync" : "";
+		} else if (ours && stands) {
+			line.action = "release";
+			line.note = "outside what the set may hold now: it stays, of no set";
+		} else if (!stood) {
+			if (bare) {
+				continue; // a grant on something in the catalog makes it; it opens nothing
+			}
+			line.action = "create";
+			line.note = "it comes with another line";
+		} else if (!stands) {
+			if (bare) {
+				continue;
+			}
+			line.action = "refused";
+			line.note = "it goes with what the files no longer hold, and is " +
+			            (owner.empty() ? string("of no set") : "of the policy set \"" + owner + "\"");
+		} else {
+			line.action = "change";
+			line.note = "it comes with another line";
+		}
+		plan.emplace_back(order, std::move(line));
+	}
+	std::stable_sort(
+	    plan.begin(), plan.end(),
+	    [](const std::pair<idx_t, PlanRow> &a, const std::pair<idx_t, PlanRow> &b) { return a.first < b.first; });
+	vector<PlanRow> out;
+	for (auto &line : plan) {
+		out.push_back(std::move(line.second));
+	}
+	return out;
+}
+
+void PolicyWorkingCopy::KeepSet(const PolicySet &set, const std::set<string> &named, const string &repository) {
+	auto con = Open();
+	auto items = At(COPY_SCHEMA, "policy_set_items");
+	Run(*con, "DELETE FROM " + items + " WHERE \"set\" = " + Lit(set.name));
+	Run(*con, "INSERT INTO " + items +
+	              " (\"kind\", \"id\", \"role\", \"set\", \"vcat\", \"vname\", \"state\") SELECT \"space\", \"id\", "
+	              "\"role\", " +
+	              Lit(set.name) + ", \"vcat\", \"vname\", \"state\" FROM " + At(FACTS, "things_after") +
+	              " WHERE \"key\" IN " + KeyTable(named));
+	if (set.repository.empty() && !repository.empty()) {
+		Run(*con, "UPDATE " + At(COPY_SCHEMA, "policy_sets") + " SET \"repository\" = " + Lit(repository) +
+		              " WHERE \"set\" = " + Lit(set.name));
+	}
+}
+
+//===--------------------------------------------------------------------===//
 // The load
 //===--------------------------------------------------------------------===//
 
@@ -1509,9 +1775,44 @@ public:
 	}
 
 	vector<LoadRow> Run(const string &document, const string &query) {
-		if (!store->catalog || store->catalog->FunctionMode()) {
-			throw BinderException("acl admin: LOAD POLICY needs a policy catalog - run acl_use_db() first");
+		Read(document, query);
+		vector<LoadRow> out;
+		Judge([&] { out = Attempt(); });
+		return out;
+	}
+
+	//! spec 239: the files of a set - `check` answers the plan, a sync writes it
+	vector<PlanRow> RunSet(const string &document, const string &query, const SetRequest &request) {
+		if (request.set.empty()) {
+			throw InvalidInputException("acl admin: name the policy set");
 		}
+		if (request.empty) {
+			if (!document.empty() || !query.empty()) {
+				throw InvalidInputException("acl admin: EMPTY says the set has no files, and there are some");
+			}
+			NeedCatalog();
+		} else {
+			Read(document, query);
+			if (items.empty() && files.empty() && refused.empty()) {
+				throw InvalidInputException(
+				    "acl admin: there are no files - a set is emptied by PLAN POLICY SET … EMPTY, "
+				    "never by a build that found none");
+			}
+		}
+		vector<PlanRow> out;
+		Judge([&] { out = SetAttempt(request); });
+		return out;
+	}
+
+private:
+	void NeedCatalog() const {
+		if (!store->catalog || store->catalog->FunctionMode()) {
+			throw BinderException("acl admin: a policy is loaded into a policy catalog - run acl_use_db() first");
+		}
+	}
+
+	void Read(const string &document, const string &query) {
+		NeedCatalog();
 		DocumentReader reader(items, files, refused);
 		if (query.empty()) {
 			reader.Read(document);
@@ -1519,12 +1820,16 @@ public:
 			ReadQuery(reader, query);
 		}
 		Compile();
+	}
+
+	void Judge(const std::function<void()> &attempt_it) {
 		// the refusals of the document itself stand whatever the policy holds; the rest is judged beside them
 		auto unread = refused.size();
 		for (idx_t attempt = 1;; attempt++) {
 			refused.resize(unread);
 			try {
-				return Attempt();
+				attempt_it();
+				return;
 			} catch (PolicyMoved &) {
 				if (attempt == ATTEMPTS) {
 					throw TransactionException("acl admin: other writes changed the policy each of the %s times the "
@@ -1535,7 +1840,6 @@ public:
 		}
 	}
 
-private:
 	static constexpr idx_t ATTEMPTS = 5;
 	static constexpr idx_t SHOWN = 10;
 
@@ -1591,16 +1895,18 @@ private:
 			Said said;
 			said.item = std::move(item);
 			auto &own = said.item;
-			auto thing = PolicyThing::KeyOf(own.step, own.name, own.role);
+			own.thing = NamedThing(own.step, own.name, own.role);
 			try {
 				for (auto &sql : own.statements) {
 					own.compiled.push_back(ReadOne(sql));
 					auto described = DescribeFileStatement(*own.compiled.back());
-					thing = described.Key();
-					said.keys.push_back(thing + "\x1f" + described.facet);
+					said.keys.push_back(described.Key() + "\x1f" + described.facet);
+					own.said.insert(described.facet);
+					own.thing = std::move(described);
 				}
 				for (auto &facet : own.facets) {
-					said.keys.push_back(thing + "\x1f" + facet);
+					said.keys.push_back(own.thing.Key() + "\x1f" + facet);
+					own.said.insert(facet);
 				}
 			} catch (std::exception &ex) {
 				own.refused = true;
@@ -1657,6 +1963,7 @@ private:
 			item.entry = file.entry;
 			item.kind = item.kind.empty() ? "sql" : item.kind;
 			item.place = place(offset);
+			item.line = lines;
 			Refuse(item, ErrorData(ex).RawMessage());
 		};
 		BatchPlaces places;
@@ -1679,7 +1986,10 @@ private:
 				item.name = thing.name;
 				item.role = thing.role;
 				item.place = place(places.starts[i]);
+				item.line = lines;
 				item.defines_role = thing.step == Step::ROLE || thing.DefinesRole();
+				item.thing = thing;
+				item.said.insert(thing.facet);
 				vector<string> keys {thing.Key() + "\x1f" + thing.facet};
 				if (thing.step == Step::CATEGORY && thing.facet == "members" && categories.insert(thing.name).second) {
 					auto category = thing.name;
@@ -1713,8 +2023,7 @@ private:
 			if (item.step == Step::CATALOG) { // the CREATE does nothing to one that stands
 				item.compiled.push_back(ReadOne("ALTER VIRTUAL CATALOG " + SqlName(item.name, "a catalog") +
 				                                " SET COMMENT " + Lit(comment)));
-				keys.push_back(PolicyThing::KeyOf(item.step, item.name, item.role) + "\x1f"
-				                                                                     "comment");
+				keys.push_back(item.thing.Key() + "\x1f" + "comment");
 			}
 		} else if (item.step == Step::CATEGORY) {
 			KeepHeldComment(item, "ALTER FUNCTION CATEGORY " + Ident(item.name) + " SET COMMENT ",
@@ -1743,6 +2052,7 @@ private:
 		row.name = item.name;
 		row.role = item.role;
 		row.outcome = "refused";
+		row.line = item.line;
 		row.message = item.place.empty() ? why : item.place + ": " + why;
 		refused.push_back(std::move(row));
 	}
@@ -1764,8 +2074,9 @@ private:
 		}
 	}
 
-	vector<LoadRow> Attempt() {
-		PolicyWorkingCopy working(db, *store);
+	//! The entries run on the copy, one by one; `skip` those a set may not hold. `then` runs beside them, last
+	void RunItems(PolicyWorkingCopy &working, const std::set<idx_t> &skip,
+	              const std::function<void(Connection &)> &then) {
 		// read at each attempt: the write that had the load judged again may have taken them away
 		if (has_principal) {
 			rights = store->AdminRightsOf(principal);
@@ -1773,46 +2084,82 @@ private:
 			rights.passthrough = true; // the operator's own connection, or the anonymous administrator
 			rights.unrestricted_manage = true;
 		}
-		{
-			Connection con(db);
-			auto state = make_shared_ptr<WorkingCopyState>();
-			state->store = working.Shared();
-			state->has_principal = has_principal;
-			state->principal = principal;
-			con.context->registered_state->Insert(WorkingCopyState::KEY, state);
-			ReadCopy read = [&](const CopyRows &rows) {
-				return working.Read(rows);
-			};
-			for (auto &item : items) {
-				if (item.refused) {
-					continue;
-				}
-				if (context.IsInterrupted()) {
-					throw InterruptException(); // minutes for a big document: a cancelled load stops here
-				}
-				try {
-					if (item.defines_role && working.Administers(item.role.empty() ? item.name : item.role)) {
-						throw BinderException(
-						    "the role holds administration, and who administers is not a file's to say");
-					}
-					auto run = [&](const vector<string> &made) {
-						for (auto &sql : made) {
-							Execute(con, working.Copy(), ReadOne(sql));
-						}
-					};
-					auto kept = item.keep ? item.keep(read) : vector<string>();
-					run(item.before ? item.before(read) : vector<string>());
-					for (auto &statement : item.compiled) {
-						Execute(con, working.Copy(), statement->Copy()); // judging rewrites it, and it may run again
-					}
-					run(kept);
-					run(item.later ? item.later(read) : vector<string>());
-				} catch (std::exception &ex) {
-					Refuse(item, ErrorData(ex).RawMessage());
-				}
+		Connection con(db);
+		auto state = make_shared_ptr<WorkingCopyState>();
+		state->store = working.Shared();
+		state->has_principal = has_principal;
+		state->principal = principal;
+		con.context->registered_state->Insert(WorkingCopyState::KEY, state);
+		ReadCopy read = [&](const CopyRows &rows) {
+			return working.Read(rows);
+		};
+		for (idx_t at = 0; at < items.size(); at++) {
+			auto &item = items[at];
+			if (item.refused || skip.count(at)) {
+				continue;
 			}
-			con.context->registered_state->Remove(WorkingCopyState::KEY);
+			if (context.IsInterrupted()) {
+				throw InterruptException(); // minutes for a big document: a cancelled load stops here
+			}
+			try {
+				if (item.defines_role && working.Administers(item.role.empty() ? item.name : item.role)) {
+					throw BinderException("the role holds administration, and who administers is not a file's to say");
+				}
+				auto run = [&](const vector<string> &made) {
+					for (auto &sql : made) {
+						Execute(con, working.Copy(), ReadOne(sql));
+					}
+				};
+				auto kept = item.keep ? item.keep(read) : vector<string>();
+				run(item.before ? item.before(read) : vector<string>());
+				for (auto &statement : item.compiled) {
+					Execute(con, working.Copy(), statement->Copy()); // judging rewrites it, and it may run again
+				}
+				run(kept);
+				run(item.later ? item.later(read) : vector<string>());
+			} catch (std::exception &ex) {
+				Refuse(item, ErrorData(ex).RawMessage());
+			}
 		}
+		if (then) {
+			then(con);
+		}
+		con.context->registered_state->Remove(WorkingCopyState::KEY);
+	}
+
+	//! The objects a sync takes away: true - a relation, false - a function
+	using Dropped = std::map<std::pair<string, string>, bool>;
+
+	//! The difference into the policy: one version
+	int64_t WriteDifference(PolicyWorkingCopy &working, const vector<CatalogBackend::PolicyChange> &changes,
+	                        bool everything, const Dropped &dropped = {}) {
+		if (changes.size() > acl_detail::DECLARED_CHANGES_MAX) {
+			everything = true;
+		}
+		auto version = working.Write(everything ? vector<CatalogBackend::PolicyChange>() : changes);
+		for (auto &change : changes) {
+			if (change.kind == "object" && !dropped.count({change.vcat, change.vname})) {
+				store->NoteDefinitionLineage(change.vcat, change.vname, "CREATE");
+			}
+		}
+		for (auto &gone : dropped) {
+			if (gone.second) {
+				store->NoteDefinitionLineage(gone.first.first, gone.first.second, "DROP");
+			} else {
+				store->NoteFunctionLineage(gone.first.first, gone.first.second, "DROP");
+			}
+		}
+		for (auto &object : working.Granted()) {
+			if (!dropped.count(object)) {
+				store->NoteGrantLineage(object.first, object.second); // spec 107
+			}
+		}
+		return version;
+	}
+
+	vector<LoadRow> Attempt() {
+		PolicyWorkingCopy working(db, *store);
+		RunItems(working, {}, nullptr);
 		if (!refused.empty()) {
 			return Refused();
 		}
@@ -1830,39 +2177,216 @@ private:
 			row.message += Uncommented(working);
 			return {row};
 		}
-		if (changes.size() > acl_detail::DECLARED_CHANGES_MAX) {
-			everything = true;
-		}
-		auto version = working.Write(everything ? vector<CatalogBackend::PolicyChange>() : changes);
-		for (auto &change : changes) {
-			if (change.kind == "object") {
-				store->NoteDefinitionLineage(change.vcat, change.vname, "CREATE");
-			}
-		}
-		for (auto &object : working.Granted()) {
-			store->NoteGrantLineage(object.first, object.second); // spec 107
-		}
+		auto version = WriteDifference(working, changes, everything);
 		row.outcome = "written";
 		row.message += ", policy version " + std::to_string(version);
 		return {row};
 	}
 
+	//! spec 239: the files of a set. What they state is written, what the set wrote and they no longer state is taken
+	//! away, and nothing else changes: a line of the plan for each thing
+	vector<PlanRow> SetAttempt(const SetRequest &request) {
+		PolicyWorkingCopy working(db, *store);
+		PolicySet set;
+		if (!working.ReadSet(request.set, set)) {
+			throw BinderException("acl admin: policy set \"%s\" does not exist - CREATE POLICY SET says what its files "
+			                      "may hold",
+			                      request.set);
+		}
+		if (!set.repository.empty() && !request.repository.empty() && set.repository != request.repository) {
+			throw BinderException("acl admin: policy set \"%s\" is kept in the repository \"%s\", not \"%s\" - ALTER "
+			                      "POLICY SET … SET REPOSITORY moves it",
+			                      set.name, set.repository, request.repository);
+		}
+		std::set<string> named;
+		for (auto &item : items) {
+			if (!item.refused && item.States()) {
+				named.insert(item.thing.Key());
+			}
+		}
+		std::set<idx_t> skip;
+		for (idx_t at = 0; at < items.size(); at++) {
+			auto why = items[at].refused ? string() : NotTheSets(set, items[at], named);
+			if (!why.empty()) {
+				Refuse(items[at], why);
+				skip.insert(at);
+			}
+		}
+		working.TakeFacts(false);
+		std::set<string> removed;
+		Dropped dropped;
+		RunItems(working, skip, [&](Connection &con) {
+			if (!refused.empty()) {
+				return; // what the files hold is not known: nothing is found gone by them
+			}
+			for (auto &gone : working.Unnamed(set.name, named)) {
+				auto &thing = gone.second;
+				string why;
+				auto id = gone.first.substr(thing.space.size() + 1);
+				id = id.substr(0, id.size() - thing.role.size() - 1);
+				if (!set.Holds(thing.space, id, thing.role, why)) {
+					continue; // released (PlanOf)
+				}
+				try {
+					auto role = thing.space == "role" ? thing.vname : thing.role;
+					if (thing.space.find("grant") == string::npos && !role.empty() && working.Administers(role)) {
+						throw BinderException(
+						    "the role holds administration, and who administers is not a file's to say");
+					}
+					Execute(con, working.Copy(), ReadOne(RemovalOf(thing)));
+					removed.insert(gone.first);
+					if (thing.space == "relation" || StringUtil::EndsWith(thing.space, "_function")) {
+						dropped[{thing.vcat, thing.vname}] = thing.space == "relation";
+					}
+				} catch (std::exception &ex) {
+					LoadRow row;
+					row.kind = thing.space;
+					row.name = thing.vcat.empty() ? thing.vname : NamePath::JoinKeys(thing.vcat, thing.vname);
+					row.role = thing.role;
+					row.message = "the files no longer hold it, and it is not removed: " + ErrorData(ex).RawMessage();
+					refused.push_back(std::move(row));
+				}
+			}
+		});
+		vector<PlanRow> plan;
+		if (refused.empty()) {
+			working.TakeFacts(true);
+			plan = working.PlanOf(set, named, removed);
+		}
+		std::map<string, idx_t> actions;
+		for (auto &line : plan) {
+			actions[line.action]++;
+		}
+		if (!refused.empty() || actions.count("refused")) {
+			return RefusedPlan(plan);
+		}
+		working.KeepSet(set, named, request.repository);
+		PlanRow last;
+		if (plan.empty()) {
+			last.action = "unchanged";
+			last.note = "the policy holds what the files say";
+			if (check || !working.Compare()) {
+				return {last};
+			}
+		} else {
+			vector<string> counts;
+			for (auto action : {"create", "change", "adopt", "remove", "release"}) {
+				if (actions.count(action)) {
+					counts.push_back(std::to_string(actions[action]) + " to " + action);
+				}
+			}
+			last.note = StringUtil::Join(counts, ", ");
+			auto id = PlanId(working, set, plan);
+			if (check) {
+				last.action = "plan";
+				last.name = id;
+				plan.push_back(std::move(last));
+				return plan;
+			}
+			if (!request.plan.empty() && request.plan != id) {
+				throw InvalidInputException(
+				    "acl admin: nothing is written - the plan \"%s\" is not what the sync would do "
+				    "now (%s): the files or the policy changed. PLAN POLICY SET shows it, its id "
+				    "is %s",
+				    request.plan, last.note, id);
+			}
+			if (request.plan.empty() && actions.count("remove")) {
+				throw InvalidInputException(
+				    "acl admin: nothing is written - the sync would remove %s of the policy: see "
+				    "it with PLAN POLICY SET, and sync with PLAN '%s'",
+				    std::to_string(actions["remove"]), id);
+			}
+			if (!working.Compare()) {
+				throw InternalException("acl: a policy set's plan has lines and no difference");
+			}
+		}
+		bool everything;
+		auto changes = working.Changes(everything);
+		auto version = WriteDifference(working, changes, everything, dropped);
+		last.action = plan.empty() ? "unchanged" : "synced";
+		last.name = plan.empty() ? "" : "policy version " + std::to_string(version);
+		plan.push_back(std::move(last));
+		return plan;
+	}
+
+	//! Why the set may not hold an entry, '' when it may
+	string NotTheSets(const PolicySet &set, const Item &item, const std::set<string> &named) {
+		string why;
+		if (!set.Holds(item.thing.space, item.thing.id, item.thing.role, why)) {
+			return why;
+		}
+		for (auto &part : item.said) {
+			if (StringUtil::EndsWith(part, " script")) {
+				return "a session or user context script runs as the node: a policy set holds none";
+			}
+		}
+		if (!item.States() && !named.count(item.thing.Key()) && !item.compiled.empty()) {
+			return "the files say a part of it, and not the thing itself";
+		}
+		return string();
+	}
+
+	//! What was seen, in one short text: the sync of a plan does the same, or nothing
+	string PlanId(PolicyWorkingCopy &working, const PolicySet &set, const vector<PlanRow> &plan) {
+		string text = "1\x1e" + set.name;
+		for (auto &line : plan) {
+			for (auto part :
+			     {&line.action, &line.kind, &line.catalog, &line.name, &line.role, &line.before, &line.after}) {
+				text += "\x1f" + *part;
+			}
+			text += "\x1e";
+		}
+		return working.Ask("SELECT substr(sha256(" + Lit(text) + "), 1, 16)");
+	}
+
+	//! A plan answers its refusals alone; a sync that wrote nothing is an error
+	vector<PlanRow> RefusedPlan(const vector<PlanRow> &plan) {
+		for (auto &line : plan) {
+			if (line.action == "refused") {
+				LoadRow row;
+				row.kind = line.kind;
+				row.name = line.catalog.empty() ? line.name
+				           : line.name.empty()  ? line.catalog
+				                                : NamePath::JoinKeys(line.catalog, line.name);
+				row.role = line.role;
+				row.message = line.note;
+				refused.push_back(std::move(row));
+			}
+		}
+		vector<PlanRow> out;
+		for (auto &row : Refused()) {
+			PlanRow line;
+			line.action = "refused";
+			line.kind = row.kind;
+			line.name = row.name;
+			line.role = row.role;
+			line.note = row.message;
+			out.push_back(std::move(line));
+		}
+		return out;
+	}
+
 	//! A check answers every refusal; a load that wrote nothing is an error, never an answer nobody reads
 	vector<LoadRow> Refused() {
+		auto place = [](const LoadRow &row) {
+			return std::make_pair(row.entry.IsValid() ? row.entry.GetIndex() : NumericLimits<idx_t>::Maximum(),
+			                      row.line);
+		};
 		std::stable_sort(refused.begin(), refused.end(),
-		                 [](const LoadRow &a, const LoadRow &b) { return a.entry.GetIndex() < b.entry.GetIndex(); });
+		                 [&](const LoadRow &a, const LoadRow &b) { return place(a) < place(b); });
 		if (check) {
 			return refused;
 		}
 		string text;
 		for (idx_t i = 0; i < refused.size() && i < SHOWN; i++) {
 			auto &row = refused[i];
-			text += "\n  entry " + std::to_string(row.entry.GetIndex()) + (row.kind.empty() ? "" : ", " + row.kind) +
-			        (row.name.empty() ? "" : " " + row.name) + (row.role.empty() ? "" : " to role " + row.role) + ": " +
-			        row.message;
+			text += "\n  " + (row.entry.IsValid() ? "entry " + std::to_string(row.entry.GetIndex()) + ", " : string()) +
+			        row.kind + (row.name.empty() ? "" : " " + row.name) +
+			        (row.role.empty() ? "" : " to role " + row.role) + ": " + row.message;
 		}
-		throw InvalidInputException("acl admin: nothing is written, %s refused%s%s", std::to_string(refused.size()),
-		                            text, refused.size() > SHOWN ? "\n  … CHECK POLICY LOAD answers them all" : "");
+		throw InvalidInputException(
+		    "acl admin: nothing is written, %s refused%s%s", std::to_string(refused.size()), text,
+		    refused.size() > SHOWN ? "\n  … CHECK POLICY LOAD, or PLAN POLICY SET, answers them all" : "");
 	}
 
 	//! How many of the document's objects and of their columns the policy describes none of (spec 234): a note of a
@@ -1896,6 +2420,9 @@ private:
 		}
 		std::map<string, std::set<string>> names;
 		for (auto &change : changes) {
+			if (change.kind == "set") {
+				continue;
+			}
 			if (change.kind == "function_grants") {
 				// a role's grants of functions are the role's; the categories have no name of their own in the log
 				names[change.vname.empty() ? "set of function categories" : "role"].insert(change.vname);
@@ -1940,10 +2467,13 @@ struct LoadBindData : TableFunctionData {
 	string document;
 	string query;
 	bool judged = false;
+	SetRequest request;
+	bool of_set = false;
 };
 
 struct LoadState : GlobalTableFunctionState {
 	vector<LoadRow> rows;
+	vector<PlanRow> plan;
 	idx_t next = 0;
 };
 
@@ -1962,14 +2492,20 @@ unique_ptr<FunctionData> LoadBind(ClientContext &, TableFunctionBindInput &input
 	};
 	bind->document = text(0);
 	bind->query = text(1);
-	bind->judged = input.inputs.size() > 2 && !input.inputs[2].IsNull() && input.inputs[2].GetValue<bool>();
+	bind->judged = input.inputs.size() > 2 && input.inputs[2].type() == LogicalType::BOOLEAN &&
+	               !input.inputs[2].IsNull() && input.inputs[2].GetValue<bool>();
 	return std::move(bind);
 }
 
 unique_ptr<GlobalTableFunctionState> LoadInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<LoadBindData>();
 	auto state = make_uniq<LoadState>();
-	state->rows = PolicyLoad(context, bind.store, bind.judged, bind.check).Run(bind.document, bind.query);
+	PolicyLoad load(context, bind.store, bind.judged, bind.check);
+	if (bind.of_set) {
+		state->plan = load.RunSet(bind.document, bind.query, bind.request);
+	} else {
+		state->rows = load.Run(bind.document, bind.query);
+	}
 	return std::move(state);
 }
 
@@ -1993,6 +2529,43 @@ void LoadScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 	output.SetChildCardinality(count);
 }
 
+//! acl_plan_policy_set / acl_sync_policy_set(document, query, set[, repository[, plan[, empty[, judged]]]])
+unique_ptr<FunctionData> SetBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                 vector<Identifier> &names) {
+	auto result = LoadBind(context, input, types, names);
+	auto &bind = result->Cast<LoadBindData>();
+	names.clear();
+	for (auto name : {"action", "kind", "catalog", "name", "role", "before", "after", "note"}) {
+		names.emplace_back(name);
+	}
+	types = vector<LogicalType>(names.size(), LogicalType::VARCHAR);
+	auto text = [&](idx_t index) {
+		return index < input.inputs.size() && !input.inputs[index].IsNull() ? input.inputs[index].ToString() : string();
+	};
+	bind.of_set = true;
+	bind.request.set = text(2);
+	bind.request.repository = text(3);
+	bind.request.plan = text(4);
+	bind.request.empty = text(5) == "true";
+	bind.judged = text(6) == "true";
+	return result;
+}
+
+void SetScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<LoadState>();
+	idx_t count = 0;
+	while (state.next < state.plan.size() && count < STANDARD_VECTOR_SIZE) {
+		auto &row = state.plan[state.next++];
+		idx_t column = 0;
+		for (auto part :
+		     {&row.action, &row.kind, &row.catalog, &row.name, &row.role, &row.before, &row.after, &row.note}) {
+			output.data[column++].SetValue(count, part->empty() ? Value(LogicalType::VARCHAR) : Value(*part));
+		}
+		count++;
+	}
+	output.SetChildCardinality(count);
+}
+
 } // namespace
 
 void RegisterAclPolicyLoad(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {
@@ -2007,6 +2580,19 @@ void RegisterAclPolicyLoad(ExtensionLoader &loader, const shared_ptr<PolicyStore
 			set.AddFunction(function);
 		}
 		loader.RegisterFunction(set);
+
+		Identifier of_set(check ? "acl_plan_policy_set" : "acl_sync_policy_set");
+		TableFunctionSet sets(of_set);
+		for (idx_t count = 3; count <= 7; count++) {
+			vector<LogicalType> arguments(count, v);
+			if (count == 7) {
+				arguments[6] = LogicalType::BOOLEAN;
+			}
+			TableFunction function(of_set, arguments, SetScan, SetBind, LoadInit);
+			function.function_info = make_shared_ptr<LoadInfo>(store, check);
+			sets.AddFunction(function);
+		}
+		loader.RegisterFunction(sets);
 	}
 }
 

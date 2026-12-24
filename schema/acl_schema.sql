@@ -141,6 +141,15 @@ CREATE TABLE IF NOT EXISTS acl."cluster_items"("scope" VARCHAR, "kind" VARCHAR, 
 -- spec 093: a source that needs another source attached first (the start order is topological)
 CREATE TABLE IF NOT EXISTS acl."cluster_deps"("scope" VARCHAR, "name" VARCHAR, "depends_on" VARCHAR, PRIMARY KEY ("scope", "name", "depends_on"));
 
+-- spec 239 (schema v37): policy as code. A set of files and what they may hold: `parts` and `within` (the catalogs and
+-- schemas its objects and grants lie in) are JSON arrays, NULL `within` is everywhere; `repository` is the one whose
+-- files it last took. No right is read from either table.
+CREATE TABLE IF NOT EXISTS acl."policy_sets"("set" VARCHAR PRIMARY KEY, "parts" VARCHAR, "within" VARCHAR, "repository" VARCHAR, "comment" VARCHAR);
+
+-- what each set wrote: a thing belongs to one set at most. `id` is its folded name, `vcat` / `vname` as written;
+-- `state` is a digest of what the last sync left, so a change by hand is seen.
+CREATE TABLE IF NOT EXISTS acl."policy_set_items"("kind" VARCHAR, "id" VARCHAR, "role" VARCHAR, "set" VARCHAR, "vcat" VARCHAR, "vname" VARCHAR, "state" VARCHAR, PRIMARY KEY ("kind", "id", "role"));
+
 -- The shipped function categories (spec 072), rendered by scripts/gen_schema.py from
 -- schema/function_categories/: the categories, their members, and the grants to the role '' of the
 -- categories every role holds from the start. Written once - the `function_seed` stamp in meta says
@@ -172,7 +181,7 @@ INSERT INTO acl."function_grants"("role", "category", "database", "schema", "nam
 
 INSERT INTO acl."meta" SELECT 'function_seed', '1' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'function_seed');
 
-INSERT INTO acl."meta" SELECT 'schema_version', '36' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'schema_version');
+INSERT INTO acl."meta" SELECT 'schema_version', '37' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'schema_version');
 
 INSERT INTO acl."meta" SELECT 'policy_version', '1' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'policy_version');
 
