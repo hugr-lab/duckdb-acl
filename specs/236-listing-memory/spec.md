@@ -32,7 +32,10 @@ never recovered.
   `memory.stat`, else v1's `memory.limit_in_bytes` and `total_rss`. The page cache is left out - the kernel takes it back.
   The report gives `memory.container_used` / `container_limit` (`null` outside a container or with no limit), and
   `platform.node_load` the same as `memory_container_used` / `memory_container_limit`. The node is critical past
-  `acl_node_admit_memory` of the container's limit too, less the cache duckdb drops by itself, as for the pool.
+  the container's limit less a reserve too (`acl_node_memory_reserve`, 15 % of it), the cache duckdb drops by itself left
+  out as for the pool. The reserve is there because the kernel ends the node at the limit with every session on it, and
+  allocations outside the pool come in steps: 1.5 GB of a node of 10 GB. `memory.container_reserve` reports it in bytes.
+  `acl_node_admit_memory = 0` turns this check off with the others.
 
 Measured on a copy of that catalog (14,000 tables of 25 columns, 1,000 views; 580 MiB with the sources open):
 

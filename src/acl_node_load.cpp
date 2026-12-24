@@ -253,9 +253,9 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	// spec 236: and the container's - what is allocated past the pool (a door's messages, a catalog's entries) counts
 	// for the kernel, which ends the node at the container's limit whatever duckdb's own numbers say
 	auto container = ReadContainerMemory();
-	auto container_working = container.used > cache ? container.used - cache : 0;
+	auto container_reserve = container.Reserve(DoubleSettingOf(db, "acl_node_memory_reserve", 0.15));
 	bool memory_critical = (memory_limited && past(memory_working, memory_limit)) ||
-	                       past(container_working, container.limit) ||
+	                       (admit_memory > 0 && container.Past(cache, container_reserve)) ||
 	                       (temp_limited && past(temp_used, temp_max.GetIndex()));
 	// spec 175: since when the node has had no live session (null while it has one) - what an autoscaler stops by
 	string idle_since = "null";
@@ -332,6 +332,7 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	       ",\"limit\":" + (memory_limited ? std::to_string(memory_limit) : string("null")) +
 	       ",\"container_used\":" + (container.limit > 0 ? std::to_string(container.used) : string("null")) +
 	       ",\"container_limit\":" + (container.limit > 0 ? std::to_string(container.limit) : string("null")) +
+	       ",\"container_reserve\":" + (container.limit > 0 ? std::to_string(container_reserve) : string("null")) +
 	       ",\"extension\":" + std::to_string(extension) + ",\"object_cache\":" + std::to_string(object_cache) +
 	       ",\"temp_used\":" + std::to_string(temp_used) +
 	       ",\"temp_limit\":" + (temp_limited ? std::to_string(temp_max.GetIndex()) : string("null")) +

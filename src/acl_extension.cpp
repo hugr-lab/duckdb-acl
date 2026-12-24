@@ -221,6 +221,20 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		    }
 	    },
 	    SetScope::GLOBAL);
+	// spec 236: what a node keeps free of its container's memory - the kernel ends the node at the limit, with no
+	// warning and every session on it, and a statement's allocations outside duckdb's pool come in steps
+	config.AddExtensionOption(
+	    "acl_node_memory_reserve",
+	    "acl: the share (0-0.9) of the container's memory limit kept free: past the rest the load report admits no new "
+	    "session or stream",
+	    LogicalType::DOUBLE, Value::DOUBLE(0.15),
+	    [](ClientContext &, SetScope, Value &value) {
+		    auto share = value.IsNull() ? -1.0 : value.GetValue<double>();
+		    if (!(share >= 0 && share <= 0.9)) { // NaN fails both
+			    throw InvalidInputException("acl_node_memory_reserve is a share between 0 and 0.9");
+		    }
+	    },
+	    SetScope::GLOBAL);
 	// spec 140: a door served from local files re-reads its certificate and key - the csi-driver renews
 	// them in place - and the renewed pair serves the new connections
 	config.AddExtensionOption(

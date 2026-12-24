@@ -34,6 +34,15 @@ string CallingSession(ClientContext &context);
 struct ContainerMemory {
 	idx_t used = 0;
 	idx_t limit = 0;
+
+	//! What is kept free of the limit: `share` of it (acl_node_memory_reserve)
+	idx_t Reserve(double share) const {
+		return idx_t(double(limit) * share);
+	}
+	//! Whether what the container holds, less the `cache` duckdb drops by itself, reaches into the reserve
+	bool Past(idx_t cache, idx_t reserve) const {
+		return limit > 0 && (used > cache ? used - cache : 0) >= limit - reserve;
+	}
 };
 ContainerMemory ReadContainerMemory(const string &root = "/sys/fs/cgroup");
 

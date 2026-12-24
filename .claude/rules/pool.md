@@ -34,7 +34,8 @@ records' `last_used`); `platform.node_load` carries them.
 projection and keep their rows in a `ColumnDataCollection` of the buffer manager (`PhysicalState`,
 `acl_platform_sources.cpp`; one key's rows as `Value`s until it is read whole - a failing source leaves none). The load
 report adds `memory.container_used` / `container_limit` (`ReadContainerMemory`: cgroup v2 `anon` / `memory.max`, else v1;
-null with none), critical past the same share of it, less duckdb's cache. Tests: `acl_listing_memory.test`,
+null with none), `container_reserve` = `acl_node_memory_reserve`, 0.15, of it: critical past the rest,
+less duckdb's cache. Tests: `acl_listing_memory.test`,
 `test/cpp/test_acl_container_memory.cpp`.
 
 **Spec 187 - the streams in duckdb's pool**: a quack batch's bytes are the buffer pool's (tag `EXTENSION`) - accounted

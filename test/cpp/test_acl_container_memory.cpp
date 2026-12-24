@@ -47,6 +47,17 @@ int main(int argc, char *argv[]) {
 		Check(read("v1_free").limit == 0, "read(v1_free).limit == 0");
 
 		Check(read("nothing").limit == 0, "read(nothing).limit == 0");
+		// the reserve: a node of 10 GiB takes nobody new from 8.5 GiB on, the cache duckdb drops left out
+		duckdb::acl::ContainerMemory node;
+		node.limit = 10ULL << 30;
+		auto reserve = node.Reserve(0.15);
+		node.used = 8703ULL << 20;
+		Check(!node.Past(0, reserve), "below the reserve");
+		node.used = 8705ULL << 20;
+		Check(node.Past(0, reserve), "in the reserve");
+		Check(!node.Past(1ULL << 30, reserve), "in it by the cache alone");
+		Check(!node.Past(0, node.Reserve(0)), "no reserve: the limit itself");
+		Check(!duckdb::acl::ContainerMemory().Past(0, 0), "no container");
 		std::filesystem::remove_all(root);
 	});
 }
