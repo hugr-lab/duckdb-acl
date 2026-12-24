@@ -420,7 +420,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// asks for its part - 200,000 keys as literals cost seconds and gigabytes to parse
 	auto keys = ListingSourceKeys(scope);
 	auto scope_args = lit_list(scope.catalogs) + ", " + lit_list(scope.schemas) + ", " + lit_list(scope.tables);
-	auto reader = [&](const char *part) {
+	auto reader = [&](const string &part) {
 		return scope_args + ", '" + part + "'" + page_arg;
 	};
 	// spec 143: the alias schemas' tags are read by key (acl_physical_schemas) - one a live alias, never a table's
@@ -433,7 +433,9 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	              KeyFoldSql("column_name") + ") AS cols FROM acl_physical_columns(" + reader("declared") +
 	              ") GROUP BY 1, 2, 3)";
 	// duckdb's own information_schema.tables / .columns views, over the per-source reader
-	auto sources = reader("sources");
+	// spec 243: each join reads the part of the sources it can meet, never all of them again; the surface of the views
+	// (the tables) reads the columns of views (of tables) alone
+	const char *kind = surface == "duckdb_views" ? "/views" : surface == "duckdb_tables" ? "/tables" : "";
 	// spec 136: the source schemas the readers could not read in this statement - each read once, whichever
 	// reader came first (their per-statement cache) - and the exception's class, never its text. Only the
 	// surfaces that show the mark ask: the tables surfaces over every source they read, duckdb_schemas over the
@@ -450,30 +452,41 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	                      reader(unread_part) + ") GROUP BY 2, 3)";
 	// inlined where they are joined, as duckdb's own views are - a CTE referenced from correlated
 	// subqueries is materialized, and decorrelating over it blew the planner up (measured: minutes)
-	string itables =
-	    "(SELECT database_name table_catalog, schema_name table_schema, table_name, CASE WHEN is_view THEN"
-	    " 'VIEW' WHEN temporary THEN 'LOCAL TEMPORARY' ELSE 'BASE TABLE' END table_type, NULL::VARCHAR"
-	    " self_referencing_column_name, NULL::VARCHAR reference_generation, NULL::VARCHAR user_defined_type_catalog,"
-	    " NULL::VARCHAR user_defined_type_schema, NULL::VARCHAR user_defined_type_name, CASE WHEN is_view THEN 'NO'"
-	    " ELSE 'YES' END is_insertable_into, 'NO' is_typed, CASE WHEN temporary AND NOT is_view THEN 'PRESERVE' ELSE"
-	    " NULL END commit_action, comment AS TABLE_COMMENT, tags AS acl_tags FROM acl_physical_tables(" +
-	    sources + "))";
-	string icolumns =
-	    "(SELECT database_name table_catalog, schema_name table_schema, table_name, column_name,"
-	    " column_index ordinal_position, column_default, CASE WHEN is_nullable THEN 'YES' ELSE 'NO' END is_nullable,"
-	    " data_type, character_maximum_length, NULL::INT character_octet_length, numeric_precision,"
-	    " numeric_precision_radix, numeric_scale, NULL::INT datetime_precision, NULL::VARCHAR interval_type, NULL::INT"
-	    " interval_precision, NULL::VARCHAR character_set_catalog, NULL::VARCHAR character_set_schema, NULL::VARCHAR"
-	    " character_set_name, NULL::VARCHAR collation_catalog, NULL::VARCHAR collation_schema, NULL::VARCHAR"
-	    " collation_name, NULL::VARCHAR domain_catalog, NULL::VARCHAR domain_schema, NULL::VARCHAR domain_name,"
-	    " NULL::VARCHAR udt_catalog, NULL::VARCHAR udt_schema, NULL::VARCHAR udt_name, NULL::VARCHAR scope_catalog,"
-	    " NULL::VARCHAR scope_schema, NULL::VARCHAR scope_name, NULL::BIGINT maximum_cardinality, NULL::VARCHAR"
-	    " dtd_identifier, NULL::BOOL is_self_referencing, NULL::BOOL is_identity, NULL::VARCHAR identity_generation,"
-	    " NULL::VARCHAR identity_start, NULL::VARCHAR identity_increment, NULL::VARCHAR identity_maximum, NULL::VARCHAR"
-	    " identity_minimum, NULL::BOOL identity_cycle, CASE WHEN is_generated THEN 'ALWAYS' ELSE 'NEVER' END"
-	    " is_generated, generation_expression, NULL::BOOL is_updatable, comment AS COLUMN_COMMENT,"
-	    " tags AS acl_tags FROM acl_physical_columns(" +
-	    sources + "))";
+	auto itables = [&](const char *part) {
+		return "(SELECT database_name table_catalog, schema_name table_schema, table_name, CASE WHEN is_view THEN"
+		       " 'VIEW' WHEN temporary THEN 'LOCAL TEMPORARY' ELSE 'BASE TABLE' END table_type, NULL::VARCHAR"
+		       " self_referencing_column_name, NULL::VARCHAR reference_generation, NULL::VARCHAR "
+		       "user_defined_type_catalog,"
+		       " NULL::VARCHAR user_defined_type_schema, NULL::VARCHAR user_defined_type_name, CASE WHEN is_view THEN "
+		       "'NO'"
+		       " ELSE 'YES' END is_insertable_into, 'NO' is_typed, CASE WHEN temporary AND NOT is_view THEN 'PRESERVE' "
+		       "ELSE"
+		       " NULL END commit_action, comment AS TABLE_COMMENT, tags AS acl_tags FROM acl_physical_tables(" +
+		       reader(part) + "))";
+	};
+	auto icolumns = [&](const char *part) {
+		return "(SELECT database_name table_catalog, schema_name table_schema, table_name, column_name,"
+		       " column_index ordinal_position, column_default, CASE WHEN is_nullable THEN 'YES' ELSE 'NO' END "
+		       "is_nullable,"
+		       " data_type, character_maximum_length, NULL::INT character_octet_length, numeric_precision,"
+		       " numeric_precision_radix, numeric_scale, NULL::INT datetime_precision, NULL::VARCHAR interval_type, "
+		       "NULL::INT"
+		       " interval_precision, NULL::VARCHAR character_set_catalog, NULL::VARCHAR character_set_schema, "
+		       "NULL::VARCHAR"
+		       " character_set_name, NULL::VARCHAR collation_catalog, NULL::VARCHAR collation_schema, NULL::VARCHAR"
+		       " collation_name, NULL::VARCHAR domain_catalog, NULL::VARCHAR domain_schema, NULL::VARCHAR domain_name,"
+		       " NULL::VARCHAR udt_catalog, NULL::VARCHAR udt_schema, NULL::VARCHAR udt_name, NULL::VARCHAR "
+		       "scope_catalog,"
+		       " NULL::VARCHAR scope_schema, NULL::VARCHAR scope_name, NULL::BIGINT maximum_cardinality, NULL::VARCHAR"
+		       " dtd_identifier, NULL::BOOL is_self_referencing, NULL::BOOL is_identity, NULL::VARCHAR "
+		       "identity_generation,"
+		       " NULL::VARCHAR identity_start, NULL::VARCHAR identity_increment, NULL::VARCHAR identity_maximum, "
+		       "NULL::VARCHAR"
+		       " identity_minimum, NULL::BOOL identity_cycle, CASE WHEN is_generated THEN 'ALWAYS' ELSE 'NEVER' END"
+		       " is_generated, generation_expression, NULL::BOOL is_updatable, comment AS COLUMN_COMMENT,"
+		       " tags AS acl_tags FROM acl_physical_columns(" +
+		       reader(string(part) + kind) + "))";
+	};
 	string declared = "declared AS (SELECT dc.\"vcat\" AS vcat, dc.\"vname\" AS vname,"
 	                  " list(dc.\"name\" ORDER BY dc.\"pos\") AS names, list(" +
 	                  KeyFoldSql(ReadNameSql("dc")) + " ORDER BY dc.\"pos\") AS reads FROM " + Tbl("relation_columns") +
@@ -843,7 +856,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	string tables_sql =
 	    string("SELECT i.* REPLACE (o.vcat AS table_catalog, o.vschema AS table_schema, o.vname AS table_name,"
 	           " coalesce(i.table_type, 'BASE TABLE') AS table_type, o.comment AS \"TABLE_COMMENT\", ") +
-	    object_insertable + ") FROM objects o LEFT JOIN " + itables + " i ON " + physical +
+	    object_insertable + ") FROM objects o LEFT JOIN " + itables("sources") + " i ON " + physical +
 	    " WHERE len(o.parts) = 3 AND (i.table_name IS NOT NULL OR o.unread)"
 	    " UNION ALL BY NAME"
 	    // a view's own comment (spec 117 §7: it never reached duckdb_views / information_schema.tables)
@@ -853,7 +866,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    " UNION ALL BY NAME"
 	    " SELECT i.* REPLACE (a.vcat AS table_catalog, a.path AS table_schema, " +
 	    KeyQuotePartSql("i.\"table_name\"") + " AS table_name, " + alias_insertable + ") FROM aliases a JOIN " +
-	    itables +
+	    itables("aliases") +
 	    " i ON i.\"table_catalog\" = a.parts[1] AND i.\"table_schema\" = a.parts[2]"
 	    " WHERE len(a.parts) = 2 AND EXISTS (SELECT 1 FROM " +
 	    alias_rows +
@@ -940,7 +953,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    " AS is_nullable, coalesce(ocv.\"comment\", cc.\"comment\", i.\"COLUMN_COMMENT\") AS \"COLUMN_COMMENT\","
 	    // spec 172: a column the object computes on an INSERT shows that expression as its default
 	    " coalesce(wv.\"expr\", i.\"column_default\") AS column_default)" +
-	    " FROM objects o JOIN " + icolumns + " i ON " + physical + projection +
+	    " FROM objects o JOIN " + icolumns("sources") + " i ON " + physical + projection +
 	    // a renaming list keeps its columns' comments in object_columns (the writer's), under the virtual name
 	    " AND c.\"expr\" = i.\"column_name\" LEFT JOIN " + Tbl("object_columns") +
 	    " ocv ON c.\"name\" IS NOT NULL AND ocv.\"vcat\" = o.vcat AND ocv.\"kind\" = 'relation' AND ocv.\"vname\" = " +
@@ -986,7 +999,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    " LEFT JOIN " + Tbl("relation_columns") + " rs ON o.form <> 'view' AND rc.\"name\" IS NULL AND rs.\"vcat\" = " +
 	    "o.vcat AND rs.\"vname\" = " + alias_vname + " AND rs.\"name\" IS NULL AND NOT EXISTS (SELECT 1 FROM " +
 	    Tbl("relation_columns") + " rn WHERE rn.\"vcat\" = o.vcat AND rn.\"vname\" = " + alias_vname + " AND " +
-	    KeyFoldSql("rn.\"name\"") + " = " + KeyFoldSql("oc.\"name\"") + ") LEFT JOIN " + icolumns +
+	    KeyFoldSql("rn.\"name\"") + " = " + KeyFoldSql("oc.\"name\"") + ") LEFT JOIN " + icolumns("declared") +
 	    " ip ON (rc.\"name\" IS NOT NULL OR rs.\"expr\" IS NOT NULL) AND len(o.parts) = 3 AND ip.\"table_catalog\" = "
 	    "o.parts[1] AND ip.\"table_schema\" = o.parts[2] AND ip.\"table_name\" = o.parts[3] AND " +
 	    KeyFoldSql("ip.\"column_name\"") + " = " + KeyFoldSql("coalesce(" + ReadNameSql("rc") + ", oc.\"name\")") +
@@ -998,7 +1011,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    KeyQuotePartSql("i.\"table_name\"") +
 	    " AS table_name)"
 	    " FROM aliases a JOIN " +
-	    icolumns +
+	    icolumns("aliases") +
 	    " i ON i.\"table_catalog\" = a.parts[1] AND i.\"table_schema\" = a.parts[2]"
 	    " WHERE len(a.parts) = 2" +
 	    alias_visible + ") __acl_alias_columns WHERE data_type IS NOT NULL";
