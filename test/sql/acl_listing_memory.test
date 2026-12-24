@@ -1,0 +1,106 @@
+# name: test/sql/acl_listing_memory.test
+# description: the listings' physical readers (spec 236) hold their rows in duckdb's buffer pool - under memory_limit,
+#   spilled past it - and read only the columns the statement asks for
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.a (i INTEGER NOT NULL, d DECIMAL(18,2) DEFAULT 1.5, s VARCHAR);
+
+statement ok
+CREATE VIEW phys.main.v AS SELECT i, s FROM phys.main.a;
+
+# --- any of its columns, in any order, and none ---------------------------------------------------------
+
+query TITT
+SELECT data_type, column_index, column_name, table_name FROM acl_physical_columns(['phys.main']) ORDER BY table_name, column_index;
+----
+INTEGER	1	i	a
+DECIMAL(18,2)	2	d	a
+VARCHAR	3	s	a
+INTEGER	1	i	v
+VARCHAR	2	s	v
+
+query I
+SELECT count(*) FROM acl_physical_columns(['phys.main']);
+----
+5
+
+query I
+SELECT count(*) FROM acl_physical_tables(['phys.main']);
+----
+2
+
+query TT
+SELECT column_default, is_nullable FROM acl_physical_columns(['phys.main.a']) WHERE column_name <> 's' ORDER BY column_index;
+----
+NULL	false
+1.5	true
+
+query TT
+SELECT t.table_name, t.is_view FROM acl_physical_tables(['phys.main', 'phys.main.a']) t ORDER BY 1;
+----
+a	false
+v	true
+
+query TT
+SELECT error_class, database_name FROM acl_physical_unread(['phys.main', 'gone.main']);
+----
+not attached	gone
+
+query T
+SELECT schema_name FROM acl_physical_schemas(['phys.main']);
+----
+main
+
+# --- the rows are the pool's: 100,000 columns under a limit they do not fit ------------------------------
+
+statement ok
+CREATE SCHEMA phys.wide;
+
+statement ok
+CREATE TABLE names AS SELECT repeat('n', 200) || n AS n FROM range(1000) t(n);
+
+statement ok
+CREATE TABLE phys.wide.t0 AS FROM (PIVOT names ON n USING count(*)) LIMIT 0;
+
+loop i 1 100
+
+statement ok
+CREATE TABLE phys.wide.t{i} AS FROM phys.wide.t0;
+
+endloop
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET temp_directory = '';
+
+statement ok
+SET memory_limit = '12MB';
+
+# the names and types of 100,000 columns do not fit 12 MB: refused by the limit, no more taken beside it
+statement error
+SELECT max(length(column_name || data_type)) FROM acl_physical_columns(['phys.wide']);
+----
+<REGEX>:.*Out of Memory Error.*
+
+# what a statement does not ask for is not held: their numbers alone fit
+query I
+SELECT sum(column_index) FROM acl_physical_columns(['phys.wide']);
+----
+50050000
+
+# and with room to spill, the names are answered under the same limit
+statement ok
+SET temp_directory = '{TEST_DIR}/acl_listing_memory_spill';
+
+query I
+SELECT max(length(column_name || data_type)) FROM acl_physical_columns(['phys.wide']);
+----
+209

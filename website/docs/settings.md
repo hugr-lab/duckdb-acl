@@ -98,6 +98,7 @@ Byte values are written as the node shows them, with the size in parentheses.
 | `acl_quack_fetch_producer_buffer_bytes` | UBIGINT | `268435456` (256 MiB) | session | cluster | server-side cap on the bytes the fetch collector buffers ahead | [Serving: the quack door](serving.md#the-quack-door) |
 | `acl_node_stream_budget` | UBIGINT | `0` | global | cluster | bytes the node's quack streams may hold together in the buffer pool; `0` = half of `memory_limit` | [Serving: the streams in the buffer pool](serving.md#the-streams-in-the-buffer-pool) |
 | `acl_stream_queue_timeout` | UBIGINT | `25` | global | cluster | seconds a quack statement waits for room for its stream before it is refused; `0` = refused at once | [Serving: the streams in the buffer pool](serving.md#the-streams-in-the-buffer-pool) |
+| `acl_node_memory_reserve` | DOUBLE | `0.15` | global | cluster | the share (0 to 0.9) of the container's memory limit kept free: past the rest the load report admits no new session or stream | [Serving: the load report](serving.md#seats-and-the-load-report) |
 | `acl_node_admit_memory` | DOUBLE | `0.95` | global | cluster | the share (0 to 1) of `memory_limit` or of `max_temp_directory_size` past which the load report admits no new session or stream; `0` = never | [Serving: the load report](serving.md#seats-and-the-load-report) |
 
 ## Audit and profile
