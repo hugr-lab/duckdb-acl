@@ -824,7 +824,7 @@ struct FlightDoorState {
 	}
 
 	//! Lets go of the connections whose session ended: the open stream ends, the transaction is rolled back, and what
-	//! the session prepared keeps its text and parameters alone (StrippedLocked). A connection busy with a statement is
+	//! the session prepared keeps its text and parameters alone (StrippedOf). A connection busy with a statement is
 	//! looked at again; a killed session's statement is interrupted then - one look later, so a session that kills
 	//! itself is answered. Nothing here waits under the door's `lock`.
 	void ReleaseEnded(bool look_at_all) {
