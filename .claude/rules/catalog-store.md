@@ -277,7 +277,7 @@ acl_platform_rights.cpp): the asked databases any of the roles reaches, `acl_exp
 roles hold, `GrantDecisions` asked in growing steps to the first yes; hugr-node's caller. Tests
 `acl_policy_changes_targeted.test`, `acl_reached_sources.test`.
 
-**Spec 234 — a policy load (stages 1-3)**: `LOAD POLICY '<json>' | FROM (<query>)`, `CHECK POLICY LOAD …`
+**Spec 234 — a policy load**: `LOAD POLICY '<json>' | FROM (<query>)`, `CHECK POLICY LOAD …`
 (`acl_policy_load.cpp`; table functions `acl_load_policy` / `acl_check_policy_load`). `DocumentReader` turns an entry
 into management statement texts; `PolicyLoad::Execute` reads each by the grammar (exactly one statement), judges it with
 the loader's rights in the node's policy (`PlatformRight::EACH_ENTRY`: the call itself needs any administration, a query
@@ -293,3 +293,7 @@ category's members, a script to drop). A role that administers (`PolicyWorkingCo
 `platform` but its sources) is refused. Tests `acl_policy_load.test`, `acl_policy_load_parity.test` and
 `acl_policy_load_kinds.test` (rows equal to the single statements'),
 `integration/acl_policy_load_{postgres,sqlserver}.test`, `test_acl_policy_load.cpp` (other writes meanwhile).
+The single grant's round trips: `StoredCatalog` / `StoredName` look a name up as written before the folded search;
+`PolicyStore::ReadTogether` makes a call's reads one transaction; `ReadGrantedRelation` reads the object once for all
+checks of a grant, and `binds` spares the source a second question. `acl_grant_reads.test` counts them (duckdb's query
+log), and that a load asks the store as often for 100 entries as for one.

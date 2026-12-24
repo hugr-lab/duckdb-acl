@@ -118,8 +118,12 @@ int64_t CatalogBackend::StoredVersion() {
 }
 
 void CatalogBackend::InSnapshot(const std::function<void(int64_t version)> &body) {
+	ReadTogether([&]() { body(StoredVersion()); });
+}
+
+void CatalogBackend::ReadTogether(const std::function<void()> &body) {
 	if (snapshot_owner == this) {
-		body(StoredVersion()); // inside one already: the same transaction
+		body(); // inside one already: the same transaction
 		return;
 	}
 	auto instance = Db();
@@ -136,7 +140,7 @@ void CatalogBackend::InSnapshot(const std::function<void(int64_t version)> &body
 		con.Query("ROLLBACK"); // it only read
 	};
 	try {
-		body(StoredVersion());
+		body();
 	} catch (...) {
 		end();
 		throw;

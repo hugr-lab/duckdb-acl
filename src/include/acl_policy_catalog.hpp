@@ -1203,7 +1203,7 @@ struct CatalogBackend {
 	//! spec 158: the grant's `columns` (test and masks) over the object's read - its own list (none = every column of
 	//! the source)
 	string ProjectionSchema(const string &source, const RoleColumns &columns, const DeclaredList &own,
-	                        vector<std::pair<string, string>> &out, bool *checked = nullptr);
+	                        vector<std::pair<string, string>> &out, bool *checked = nullptr, bool binds = false);
 	//! spec 158 stage 2: a name a list holding a star reads twice over `source` (the first such), '' when none or the
 	//! source does not bind here; `error` gets why the list did not bind over a source that does
 	string DuplicateName(const string &source, const DeclaredList &list, string *error = nullptr);
@@ -1255,6 +1255,8 @@ struct CatalogBackend {
 	//! `body` with every Query of this thread on ONE transaction of the store, given the policy version it reads first
 	//! (-1: none); inside one already, the same transaction
 	void InSnapshot(const std::function<void(int64_t version)> &body);
+	//! ... without asking for the version: this thread's `Query`s inside are one connection's one transaction
+	void ReadTogether(const std::function<void()> &body);
 	//! the stored policy version (-1: none), read with Query
 	int64_t StoredVersion();
 	//! The loaders: in a cached scope, what its epoch keeps, and what is missing read in one snapshot - kept only when

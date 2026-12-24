@@ -1,6 +1,6 @@
 # Spec 234: a big catalog is loaded in one write
 
-- **Status**: in progress - stages 1 to 3 of 4 implemented
+- **Status**: implemented
 - **Date**: 2026-12-23
 - **Author**: Claude, with the owner: a grant may be adequately slow, a big catalog needs a loader, and neither may cost
   the check of rights anything
@@ -278,9 +278,22 @@ nodes flush once, instead of adopting thousands of versions.
 
 ### The single grant
 
-- One probe of the object, its result used by all three checks.
-- The object, its columns and the grant's target read once, in the write's own transaction.
-- A name is looked up as written first; the folded search runs only when that finds nothing.
+- A name is looked up as written first; the folded search runs only when that finds nothing. Two spellings of one name
+  cannot stand side by side (spec 116), so a name held as written is the name.
+- The names' spelling and what they name are read in one transaction, not in three.
+- The object and its columns are read once in the write's transaction, for all three checks.
+- The source is asked once whether it binds, and the types' probe answers the names too.
+
+One `GRANT TABLE … RLS … COLUMNS … MASK …`, the policy and the source in PostgreSQL, before and after:
+
+| | before | after |
+| --- | --- | --- |
+| statements sent to PostgreSQL (a few are the measurement's own) | 87 | 52 |
+| 20,000 objects, local network, median | 49 ms | 25 ms |
+| the same through a proxy that delays 1 ms, median | 262 ms | 163 ms |
+
+What is left is the write's own: the version row, the change log and its pruning, and a connection's reset around each
+transaction. A load gains by it too: 1,000 tables with a grant each over the stand's 18,000 objects take 12 s, 18 before.
 
 ## Enforcement & security
 
@@ -319,7 +332,7 @@ Each is complete, with its tests and docs.
 2. **Done.** The other kinds: functions, references, categories, resource groups, scripts, a role's links, `everyone`; `types` of
    a table and a view, `column_comments`.
 3. **Done.** The comment of a catalog's and an object's grant (schema v36), the count of what has none.
-4. The single grant's round trips.
+4. **Done.** The single grant's round trips.
 
 ## Alternatives
 

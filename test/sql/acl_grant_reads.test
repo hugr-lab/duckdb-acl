@@ -1,0 +1,97 @@
+# name: test/sql/acl_grant_reads.test
+# description: spec 234 stage 4 - how often a grant and a load ask the policy's store: a round trip each over a network
+# group: [acl]
+
+require acl
+
+require json
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT 1 AS id, 't' AS tenant;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r WITH (select);
+
+statement ok
+CALL enable_logging('QueryLog', storage = 'memory');
+
+statement ok
+ACL ADMIN GRANT TABLE c.orders TO ROLE r WITH (select) RLS (tenant = 't') COLUMNS (id, tenant) MASK (tenant AS 'x');
+
+statement ok
+CREATE TEMP TABLE said AS SELECT message FROM duckdb_logs WHERE type = 'QueryLog';
+
+# the names and what they are in one transaction, the write in another; each table read once in the write
+query III
+SELECT count(*) FILTER (starts_with(message, 'BEGIN')), count(*) FILTER (starts_with(message, 'SELECT') AND contains(message, '"store"."acl"')), count(*) FILTER (starts_with(message, 'SELECT') AND contains(message, 'phys.main.orders')) FROM said;
+----
+2	8	4
+
+statement ok
+CALL truncate_duckdb_logs();
+
+# only a name that is not held as written costs the search through every name
+statement ok
+ACL ADMIN GRANT TABLE C.ORDERS TO ROLE r WITH (select);
+
+query II
+SELECT count(*) FILTER (contains(message, 'UNION ALL')) > 0, count(*) FILTER (starts_with(message, 'BEGIN')) FROM duckdb_logs WHERE type = 'QueryLog';
+----
+true	2
+
+query TT
+SELECT vcat, vname FROM store.acl.role_object_caps;
+----
+c	orders
+
+# --- a load asks the store as often for a hundred entries as for one
+
+statement ok
+CREATE TEMP TABLE asked (entries INTEGER, statements BIGINT);
+
+foreach n 1 100
+
+statement ok
+CREATE OR REPLACE TABLE document AS SELECT to_json(list({'kind': 'table', 'catalog': 'c', 'name': 'n{n}_' || i, 'source': 'phys.main.orders', 'grants': [{'role': 'r', 'caps': ['select']}]}))::VARCHAR AS entries FROM range({n}) t(i);
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query T
+SELECT outcome FROM acl_load_policy('', 'SELECT entries FROM memory.document');
+----
+written
+
+statement ok
+INSERT INTO asked SELECT {n}, count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND contains(message, '"store"."acl"') AND NOT contains(message, '"policy_changes" ("version"');
+
+endloop
+
+query II
+SELECT max(statements) - min(statements), min(statements) > 0 FROM asked;
+----
+0	true
+
+statement ok
+CALL disable_logging();

@@ -151,3 +151,24 @@ query T
 SELECT outcome FROM acl_load_policy('', 'SELECT entries FROM memory.document');
 ----
 unchanged
+
+# --- a grant's comment (stage 3): left out it stays, '' takes it off
+
+statement ok
+ACL ADMIN GRANT TABLE sales.orders TO ROLE analyst WITH (select) COMMENT 'ticket 7';
+
+statement ok
+ACL ADMIN GRANT TABLE sales.ORDERS TO ROLE analyst WITH (select) RLS (id < 100);
+
+query T
+SELECT comment FROM pg.acl_load_kinds.role_object_caps WHERE "role" = 'analyst' AND vname = 'orders';
+----
+ticket 7
+
+statement ok
+ACL ADMIN LOAD POLICY '{"kind": "grant", "catalog": "sales", "name": "orders", "role": "analyst", "caps": ["select"], "comment": ""}';
+
+query T
+SELECT comment FROM pg.acl_load_kinds.role_object_caps WHERE "role" = 'analyst' AND vname = 'orders';
+----
+NULL

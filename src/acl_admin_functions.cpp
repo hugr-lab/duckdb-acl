@@ -762,16 +762,19 @@ void AclGrantCatalogFunc(DataChunk &args, ExpressionState &state, Vector &result
 void AclGrantObjectFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto role = RoleArg(args, 0, row, "acl_grant_object");
-		auto vcat = StoreOf(state).SpellCatalog(CatalogArg(args, 1, row, "acl_grant_object", "catalog"));
-		auto vname = StoreOf(state).SpellName(vcat, KeyArg(args, 2, row, "acl_grant_object", "name"));
 		auto caps = OptionalArg(args, 3, row, "");
 		auto rls = OptionalArg(args, 4, row, "");
 		auto columns = OptionalArg(args, 5, row, "");
 		auto versions = OptionalArg(args, 6, row, "");
 		auto masks = OptionalArg(args, 7, row, "");
 		auto &store = StoreOf(state);
-		// a grant on an object nobody defined is a policy that never applies: refuse it now
-		store.CatalogRequireGrantTarget(vcat, vname, !rls.empty() || !columns.empty() || !masks.empty(), caps);
+		string vcat, vname;
+		store.ReadTogether([&]() {
+			vcat = store.SpellCatalog(CatalogArg(args, 1, row, "acl_grant_object", "catalog"));
+			vname = store.SpellName(vcat, KeyArg(args, 2, row, "acl_grant_object", "name"));
+			// a grant on an object nobody defined is a policy that never applies: refuse it now
+			store.CatalogRequireGrantTarget(vcat, vname, !rls.empty() || !columns.empty() || !masks.empty(), caps);
+		});
 		// the role's catalog grant is ensured in the object grant's own write: a refused grant leaves none behind
 		string comment;
 		auto said = WrittenComment(args, 8, row, "acl_grant_object", comment);
