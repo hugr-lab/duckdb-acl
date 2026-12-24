@@ -30,6 +30,13 @@ GetMaxSwap, `critical`: past `acl_node_admit_memory` (0.95) of either limit the 
 `sessions.idle_since` (unix s, null while a session is live: `sessions_quiet_since` at every `SessionClosed` and the
 records' `last_used`); `platform.node_load` carries them.
 
+**Spec 236 - a listing's memory and the container's**: `acl_physical_tables / _columns / _schemas / _unread` take a
+projection and keep their rows in a `ColumnDataCollection` of the buffer manager (`PhysicalState`,
+`acl_platform_sources.cpp`; one key's rows as `Value`s until it is read whole - a failing source leaves none). The load
+report adds `memory.container_used` / `container_limit` (`ReadContainerMemory`: cgroup v2 `anon` / `memory.max`, else v1;
+null with none), critical past the same share of it, less duckdb's cache. Tests: `acl_listing_memory.test`,
+`test/cpp/test_acl_container_memory.cpp`.
+
 **Spec 187 - the streams in duckdb's pool**: a quack batch's bytes are the buffer pool's (tag `EXTENSION`) - accounted
 while built (`AclQuackPoolGrowth`), reserved before it is published (`AclQuackPoolAdmit`, `StreamPool` in
 `acl_stream_pool.hpp`: `ReserveMemory`, or forced for its stream's head), given back when its memory goes

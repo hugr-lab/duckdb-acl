@@ -22,6 +22,7 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
@@ -170,6 +171,43 @@ struct SourcesState : GlobalTableFunctionState {
 	vector<vector<Value>> rows;
 	shared_ptr<const vector<vector<Value>>> kept; // rows a cache holds (read in place of `rows`)
 	idx_t next = 0;
+};
+
+//! spec 236: a physical reader's rows - the columns the plan asks for alone, in a collection of duckdb's buffer pool
+//! (counted against memory_limit, spilled past it). A listing of 14,000 tables reads 350,000 columns: held as Values,
+//! outside the pool, they took gigabytes a statement, and the node's limit ended the node
+struct PhysicalState : GlobalTableFunctionState {
+	PhysicalState(ClientContext &context, vector<column_t> column_ids_p, const vector<LogicalType> &types)
+	    : column_ids(std::move(column_ids_p)), collection(context, types) {
+		chunk.Initialize(context, types);
+	}
+	//! the rows of one key, kept until the key is read whole: a source that fails midway leaves none of them
+	void Flush(vector<vector<Value>> &rows) {
+		for (auto &row : rows) {
+			for (idx_t c = 0; c < column_ids.size(); c++) {
+				chunk.data[c].SetValue(count, column_ids[c] < row.size() ? row[column_ids[c]]
+				                                                         : Value(chunk.data[c].GetType()));
+			}
+			if (++count == STANDARD_VECTOR_SIZE) {
+				Append();
+			}
+		}
+		rows.clear();
+	}
+	void Append() {
+		if (count == 0) {
+			return;
+		}
+		chunk.SetChildCardinality(count);
+		collection.Append(chunk);
+		chunk.Reset();
+		count = 0;
+	}
+	vector<column_t> column_ids;
+	ColumnDataCollection collection;
+	ColumnDataScanState scan;
+	DataChunk chunk;
+	idx_t count = 0;
 };
 
 unique_ptr<FunctionData> SourcesBindFn(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
@@ -486,6 +524,7 @@ struct PhysicalBind : TableFunctionData {
 	Value page;
 	ListingScope scope;
 	string part;
+	vector<LogicalType> types; // spec 236: every column's, whichever the plan reads
 };
 
 //! a listing's reader's keys of `part` for `scope` (spec 224 A)
@@ -565,10 +604,12 @@ unique_ptr<FunctionData> PhysicalBindFn(ClientContext &, TableFunctionBindInput 
 	column("schema_name", LogicalType::VARCHAR);
 	if (bind->unread) {
 		column("error_class", LogicalType::VARCHAR);
+		bind->types = types;
 		return std::move(bind);
 	}
 	if (bind->schemas) {
 		column("tags", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
+		bind->types = types;
 		return std::move(bind);
 	}
 	column("table_name", LogicalType::VARCHAR);
@@ -592,6 +633,7 @@ unique_ptr<FunctionData> PhysicalBindFn(ClientContext &, TableFunctionBindInput 
 	}
 	// spec 143: the source's tags (a source's extension sets them; duckdb_tables / duckdb_columns list them)
 	column("tags", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
+	bind->types = types;
 	return std::move(bind);
 }
 
@@ -636,7 +678,7 @@ void NumericFacts(const LogicalType &type, Value &precision, Value &radix, Value
 	radix = Value::INTEGER(2);
 }
 
-void PhysicalRows(ClientContext &context, const PhysicalBind &bind, SourcesState &state, const string &db_name,
+void PhysicalRows(ClientContext &context, const PhysicalBind &bind, vector<vector<Value>> &rows, const string &db_name,
                   const string &schema_name, CatalogEntry &entry) {
 	auto text = [](const Value &value) {
 		return value.IsNull() ? Value(LogicalType::VARCHAR) : Value(value.ToString());
@@ -645,8 +687,8 @@ void PhysicalRows(ClientContext &context, const PhysicalBind &bind, SourcesState
 	auto table = Value(entry.name.GetIdentifierName());
 	bool is_view = entry.type == CatalogType::VIEW_ENTRY;
 	if (!bind.columns) {
-		state.rows.push_back({Value(db_name), Value(schema_name), table, Value::BOOLEAN(is_view),
-		                      Value::BOOLEAN(entry.temporary), comment, Value::MAP(entry.tags)});
+		rows.push_back({Value(db_name), Value(schema_name), table, Value::BOOLEAN(is_view),
+		                Value::BOOLEAN(entry.temporary), comment, Value::MAP(entry.tags)});
 		return;
 	}
 	auto push = [&](const string &column, int32_t index, const Value &column_default, bool nullable,
@@ -654,12 +696,11 @@ void PhysicalRows(ClientContext &context, const PhysicalBind &bind, SourcesState
 	                const InsertionOrderPreservingMap<string> &tags) {
 		Value precision, radix, scale;
 		NumericFacts(type, precision, radix, scale);
-		state.rows.push_back(
-		    {Value(db_name), Value(schema_name), table, Value(column), Value::INTEGER(index), column_default,
-		     Value::BOOLEAN(nullable),
-		     type.id() == LogicalTypeId::INVALID ? Value(LogicalType::VARCHAR) : Value(type.ToString()),
-		     Value(LogicalType::INTEGER), precision, radix, scale, Value::BOOLEAN(generated), generation,
-		     text(column_comment), Value::MAP(tags)});
+		rows.push_back({Value(db_name), Value(schema_name), table, Value(column), Value::INTEGER(index), column_default,
+		                Value::BOOLEAN(nullable),
+		                type.id() == LogicalTypeId::INVALID ? Value(LogicalType::VARCHAR) : Value(type.ToString()),
+		                Value(LogicalType::INTEGER), precision, radix, scale, Value::BOOLEAN(generated), generation,
+		                text(column_comment), Value::MAP(tags)});
 	};
 	if (!is_view) {
 		auto &table_entry = entry.Cast<TableCatalogEntry>();
@@ -699,7 +740,13 @@ void PhysicalRows(ClientContext &context, const PhysicalBind &bind, SourcesState
 
 unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<PhysicalBind>();
-	auto state = make_uniq<SourcesState>();
+	vector<LogicalType> read;
+	for (auto id : input.column_ids) {
+		// a statement that reads no column (a count) asks for the row id or for none: a BIGINT nobody reads
+		read.push_back(id < bind.types.size() ? bind.types[id] : LogicalType(LogicalType::BIGINT));
+	}
+	auto state = make_uniq<PhysicalState>(context, input.column_ids, read);
+	vector<vector<Value>> rows; // the key's being read
 	// spec 224 B: a page's keys, resolved here - before this statement's read cache is held, which the page's probe
 	// takes
 	vector<string> page_keys;
@@ -709,9 +756,6 @@ unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableF
 		page_keys = ListingPartKeys(*bind.store, scope, bind.part);
 	}
 	auto &keys = bind.page.IsNull() ? bind.keys : page_keys;
-	// acl_physical_unread probes what no sibling read yet, as the tables reader would, and keeps no row of it
-	SourcesState scratch;
-	auto &rows = bind.unread ? scratch : *state;
 	auto &manager = DatabaseManager::Get(context);
 	auto cache = context.registered_state->GetOrCreate<PhysicalReadCache>(PhysicalReadCache::KEY);
 	std::lock_guard<std::mutex> guard(cache->lock);
@@ -762,7 +806,7 @@ unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableF
 				bind.store->AuditSourceUnreadable(db_name, error_class);
 			}
 		};
-		auto mark = rows.rows.size();
+		rows.clear();
 		try {
 			auto db = manager.GetDatabase(context, Identifier(parts[0]));
 			if (!db) {
@@ -783,6 +827,7 @@ unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableF
 						PhysicalRows(context, bind, rows, db_name, schema_name, *entry);
 					}
 				}
+				state->Flush(rows);
 				cache->answered.insert(db_key);
 				cache->read.insert(lowered);
 				continue;
@@ -790,8 +835,8 @@ unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableF
 			EntryLookupInfo schema_lookup(CatalogType::SCHEMA_ENTRY, QualifiedName(Identifier(parts[1])));
 			auto schema = catalog.GetSchema(context, schema_lookup, OnEntryNotFound::RETURN_NULL);
 			if (schema && bind.schemas) {
-				state->rows.push_back(
-				    {Value(db_name), Value(schema->name.GetIdentifierName()), Value::MAP(schema->tags)});
+				rows.push_back({Value(db_name), Value(schema->name.GetIdentifierName()), Value::MAP(schema->tags)});
+				state->Flush(rows);
 			} else if (schema) {
 				auto schema_name = schema->name.GetIdentifierName();
 				// (acl_physical_unread only probes: the scan is what makes a catalog load its tables)
@@ -805,6 +850,7 @@ unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableF
 				continue; // the schema looked up, its tables never loaded: no reader of this statement may count it
 				          // read
 			}
+			state->Flush(rows);
 			cache->answered.insert(db_key);
 			cache->read.insert(lowered);
 		} catch (std::exception &ex) { // NOLINT: a source that cannot answer is left out, and said (spec 136)
@@ -812,7 +858,7 @@ unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableF
 			if (!SourceFailureClass(context, ex, error_class)) {
 				throw;
 			}
-			rows.rows.resize(mark);
+			rows.clear();
 			fail(error_class);
 		}
 	}
@@ -827,12 +873,20 @@ unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableF
 			auto group = StringUtil::Lower(NamePath({path.Parts()[0], path.Parts()[1]}).ToKey());
 			auto failure = cache->failed.find(group);
 			if (failure != cache->failed.end() && answered.insert(group).second) {
-				state->rows.push_back({Value(failure->second.database), Value(failure->second.schema),
-				                       Value(failure->second.error_class)});
+				rows.push_back({Value(failure->second.database), Value(failure->second.schema),
+				                Value(failure->second.error_class)});
 			}
 		}
+		state->Flush(rows);
 	}
+	state->Append();
+	state->collection.InitializeScan(state->scan);
 	return std::move(state);
+}
+
+void PhysicalScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<PhysicalState>();
+	state.collection.Scan(state.scan, output);
 }
 
 //! acl_grant_source(role, source) / acl_revoke_source(role, source): a source granted to a role - a
@@ -1216,18 +1270,21 @@ void RegisterAclPlatformSources(ExtensionLoader &loader, const shared_ptr<Policy
 		                                            : "acl_physical_tables";
 		TableFunctionSet set((Identifier(name)));
 		auto list = LogicalType::LIST(LogicalType::VARCHAR);
-		TableFunction physical(Identifier(name), {list}, SourcesScan, PhysicalBindFn, PhysicalInit);
+		TableFunction physical(Identifier(name), {list}, PhysicalScan, PhysicalBindFn, PhysicalInit);
+		physical.projection_pushdown = true;
 		physical.function_info = make_shared_ptr<PhysicalInfo>(store, kind);
 		set.AddFunction(physical);
 		if (kind != PhysicalKind::SCHEMAS) {
 			// spec 224 A: (catalogs, schemas, tables, part) - a listing's scope, its keys the backend's
-			TableFunction scoped(Identifier(name), {list, list, list, LogicalType::VARCHAR}, SourcesScan,
+			TableFunction scoped(Identifier(name), {list, list, list, LogicalType::VARCHAR}, PhysicalScan,
 			                     PhysicalBindFn, PhysicalInit);
+			scoped.projection_pushdown = true;
 			scoped.function_info = make_shared_ptr<PhysicalInfo>(store, kind);
 			set.AddFunction(scoped);
 			// spec 224 B: (…, part, page) - a level statement's page, walked when the reader binds
-			TableFunction paged(Identifier(name), {list, list, list, LogicalType::VARCHAR, list}, SourcesScan,
+			TableFunction paged(Identifier(name), {list, list, list, LogicalType::VARCHAR, list}, PhysicalScan,
 			                    PhysicalBindFn, PhysicalInit);
+			paged.projection_pushdown = true;
 			paged.function_info = make_shared_ptr<PhysicalInfo>(store, kind);
 			set.AddFunction(paged);
 		}

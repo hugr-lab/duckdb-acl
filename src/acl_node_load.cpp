@@ -14,6 +14,8 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
+#include <fstream>
+
 #ifdef ACL_QUACK_EMBED_ENABLED
 #include "acl_quack_embed.hpp"
 #include "acl_quack_server.hpp"
@@ -248,7 +250,12 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	auto past = [&](idx_t used, idx_t limit) {
 		return admit_memory > 0 && limit > 0 && double(used) >= admit_memory * double(limit);
 	};
+	// spec 236: and the container's - what is allocated past the pool (a door's messages, a catalog's entries) counts
+	// for the kernel, which ends the node at the container's limit whatever duckdb's own numbers say
+	auto container = ReadContainerMemory();
+	auto container_working = container.used > cache ? container.used - cache : 0;
 	bool memory_critical = (memory_limited && past(memory_working, memory_limit)) ||
+	                       past(container_working, container.limit) ||
 	                       (temp_limited && past(temp_used, temp_max.GetIndex()));
 	// spec 175: since when the node has had no live session (null while it has one) - what an autoscaler stops by
 	string idle_since = "null";
@@ -323,6 +330,8 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	       ",\"idle_since\":" + idle_since + ",\"by_door\":{" + by_door + "},\"by_group\":{" + groups + "}}" +
 	       ",\"memory\":{\"used\":" + std::to_string(memory_used) + ",\"working\":" + std::to_string(memory_working) +
 	       ",\"limit\":" + (memory_limited ? std::to_string(memory_limit) : string("null")) +
+	       ",\"container_used\":" + (container.limit > 0 ? std::to_string(container.used) : string("null")) +
+	       ",\"container_limit\":" + (container.limit > 0 ? std::to_string(container.limit) : string("null")) +
 	       ",\"extension\":" + std::to_string(extension) + ",\"object_cache\":" + std::to_string(object_cache) +
 	       ",\"temp_used\":" + std::to_string(temp_used) +
 	       ",\"temp_limit\":" + (temp_limited ? std::to_string(temp_max.GetIndex()) : string("null")) +
@@ -331,6 +340,39 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	       ",\"admit\":{\"new_session\":" + (session_room ? "true" : "false") +
 	       ",\"new_quack_client\":" + (session_room && quack_room ? "true" : "false") +
 	       ",\"new_stream\":" + (stream_room ? "true" : "false") + "}}";
+}
+
+ContainerMemory ReadContainerMemory(const string &root) {
+	ContainerMemory out;
+	// a line's first number, 0 for none ("max": no limit)
+	auto number = [](const string &path) -> idx_t {
+		std::ifstream file(path);
+		idx_t value = 0;
+		return file >> value ? value : 0;
+	};
+	auto stat = [](const string &path, const string &name) -> idx_t {
+		std::ifstream file(path);
+		string key;
+		idx_t value = 0;
+		while (file >> key >> value) {
+			if (key == name) {
+				return value;
+			}
+		}
+		return 0;
+	};
+	out.limit = number(root + "/memory.max");
+	if (out.limit > 0) {
+		out.used = stat(root + "/memory.stat", "anon");
+	} else {
+		out.limit = number(root + "/memory/memory.limit_in_bytes");
+		out.used = out.limit > 0 ? stat(root + "/memory/memory.stat", "total_rss") : 0;
+	}
+	// v1 says "no limit" as the largest page-aligned number
+	if (out.limit >= idx_t(1) << 60) {
+		return ContainerMemory();
+	}
+	return out;
 }
 
 void RegisterAclNodeLoad(ExtensionLoader &loader, shared_ptr<PolicyStore> store) {
