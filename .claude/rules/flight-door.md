@@ -141,6 +141,14 @@ session (`RunPreparedDdl`: `ConnFor(caller)`, the old answer reset first), a bou
 skips a single-use ticket. So a table's CREATE / DROP / RENAME in an expansion (DDL + record = two statements, which
 Prepare refused) works over Flight. Tests `test_acl_client_mgmt.cpp`, e2e run.sh + adbc_client.py (expansion `c.made`).
 
+**Spec 238 — how long a prepared statement runs as it was decided**: a policy change does not reach it (the owner's
+decision). `CurrentReservation` (the four redemptions: GetFlightInfo, DoGet and the update of a handle, a ticket's
+DoGet) prepares its text again when the session it was prepared on ended (killed, idle, expired) or
+`acl_flight_prepared_lifetime` seconds passed since it was decided (GLOBAL, 0 = no limit; use does not prolong it): on
+that session's connection while it lives, else on the caller's. The record is replaced, never edited; bound parameters
+carry; another result shape is refused; what already ran (spec 111) is answered. A handle made in a per-call session
+becomes the client's session's at first use. e2e `test/e2e/flight/prepared.sh`.
+
 **Spec 173 — a bulk load by key, and `ingest`**: `CommandStatementIngest.options["acl.mode"]` = `merge` | `remove` (any
 other `acl.` option refused; the protocol's mode must be append, not temporary) composes `MERGE INTO t AS __acl_target
 USING (SELECT … FROM arrow_scan() QUALIFY row_number() OVER (PARTITION BY acl_ingest_key() ORDER BY "__acl_ingest_row"

@@ -270,6 +270,7 @@ test-flight:
 	test/e2e/flight/ca_bundle.sh
 	test/e2e/flight/drain.sh
 	test/e2e/flight/stream.sh
+	test/e2e/flight/prepared.sh
 	test/e2e/flight/admin.sh
 
 # --- libFuzzer over the OIDC core's parsers (release plan 3.6) -----------------------------------

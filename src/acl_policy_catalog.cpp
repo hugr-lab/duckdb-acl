@@ -4038,6 +4038,13 @@ int64_t PolicyStore::FlightStreamIdleSeconds() {
 	return 30;
 }
 
+int64_t PolicyStore::FlightPreparedLifetimeSeconds() {
+	if (catalog) {
+		return catalog->SettingInt64("acl_flight_prepared_lifetime", 0);
+	}
+	return 0;
+}
+
 int64_t PolicyStore::FlightIngestIdleSeconds() {
 	if (catalog) {
 		return catalog->SettingInt64("acl_flight_ingest_idle", 300);

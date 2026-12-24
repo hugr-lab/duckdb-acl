@@ -1786,6 +1786,8 @@ struct PolicyStore {
 	//! spec 085: the row cap of a session's statements - its groups' `max_result_rows`, else the node's
 	int64_t MaxResultRowsFor(const string &handle);
 	int64_t FlightStreamIdleSeconds();
+	//! spec 238: seconds a Flight prepared statement runs as it was decided before it is prepared again (0 = no limit)
+	int64_t FlightPreparedLifetimeSeconds();
 	//! spec 174: seconds a Flight ingest may wait for its next batch before the load rolls back (0 = no limit)
 	int64_t FlightIngestIdleSeconds();
 	int64_t MaxSessions();

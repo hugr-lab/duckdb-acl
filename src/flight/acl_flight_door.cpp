@@ -467,8 +467,8 @@ struct FlightDoorState {
 	//! parameters.
 	//!
 	//! What is knowingly accepted: the record holds the statement as rewritten under the owner's
-	//! rights at creation - a policy change between creation and redemption is not re-read. The
-	//! window is TTL-bounded and identical to what any prepared statement anywhere accepts.
+	//! rights at creation - a policy change between creation and redemption is not re-read. Two things bound
+	//! it (spec 238, `CurrentReservation`): the session it was prepared on, and acl_flight_prepared_lifetime.
 	//! A client's DDL (spec 153, `ddl_text`) is the exception: it is kept as text and decided at each execution.
 	struct Reservation {
 		//! The session's connection, shared: the map entry may go (a transient session's does at
@@ -496,6 +496,13 @@ struct FlightDoorState {
 		std::map<std::tuple<string, string, string>, shared_ptr<const PolicyStore::ObjectDescription>> described;
 		//! spec 153: a client's DDL, kept as its text (`query`) and run through Query at each execution - no `stmt`
 		bool ddl_text = false;
+		//! spec 238: the session it was prepared on ("" - a per-call one, which ended with its call), when, in which
+		//! mode, and the result it announced
+		string session;
+		int64_t prepared_at = 0; // NowMillis
+		bool native = false;
+		vector<LogicalType> types;
+		vector<Identifier> names;
 	};
 	std::unordered_map<string, shared_ptr<Reservation>> reservations;
 	//! Refuse a new reservation rather than evict somebody's old one: an evicted one is a mid-flight
@@ -579,6 +586,17 @@ struct FlightDoorState {
 		}
 		entry->second->last_used = NowSeconds();
 		return entry->second;
+	}
+
+	//! spec 238: a handle's record prepared anew takes the old one's place - replaced, never edited: a call that
+	//! still runs the old one holds it by its shared_ptr
+	void ReplaceReservation(const string &id, const shared_ptr<Reservation> &old, shared_ptr<Reservation> fresh) {
+		std::lock_guard<std::mutex> guard(lock);
+		auto entry = reservations.find(id);
+		if (entry != reservations.end() && entry->second == old) {
+			fresh->last_used = NowSeconds();
+			entry->second = std::move(fresh);
+		}
 	}
 
 	//! Find and erase in one motion: a single-use ticket is redeemed, not looked at. The returned
@@ -1786,6 +1804,7 @@ public:
 				return StatusFromDuck("acl", reservation->stmt->GetError());
 			}
 			DescribeResult(handle, *reservation);
+			SeatReservation(handle, prefixed, *reservation, ClientSentCookie(context));
 			std::shared_ptr<arrow::Schema> schema;
 			ARROW_ASSIGN_OR_RAISE(schema, SchemaOf(*reservation->stmt));
 			ARROW_ASSIGN_OR_RAISE(schema, Described(schema, *reservation));
@@ -1878,6 +1897,7 @@ public:
 				                            "acl: unknown or already fetched ticket", caller);
 				    return arrow::Status::KeyError("acl: unknown or already fetched ticket");
 			    }
+			    ARROW_ASSIGN_OR_RAISE(reservation, CurrentReservation(context, caller, string(), reservation, true));
 			    state->store->AuditDoor("flight", "ticket_redeemed", true, string(), string(), caller);
 			    auto execution = state->LockForStatement(*reservation->conn);
 			    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, reservation->query));
@@ -2535,7 +2555,7 @@ public:
 		});
 	}
 
-	//! --- prepared statements (spec 047) ----------------------------------------------------------
+	//! --- prepared statements (spec 047; how long one runs as it was decided: spec 238) ------------
 	//!
 	//! The ticket rule, applied to a handle: the record holds the client's own SQL, every call
 	//! re-verifies the token, and execution composes under whoever calls - a stolen handle earns its
@@ -2589,6 +2609,7 @@ public:
 				    return StatusFromDuck("acl", reservation->stmt->GetError());
 			    }
 			    DescribeResult(handle, *reservation);
+			    SeatReservation(handle, prefixed, *reservation, ClientSentCookie(context));
 			    flightsql::ActionCreatePreparedStatementResult result;
 			    ARROW_RETURN_NOT_OK(SchemasFromStatement(*reservation->conn->con->context, *reservation->stmt, nullptr,
 			                                             result.dataset_schema, result.parameter_schema));
@@ -2675,6 +2696,9 @@ public:
 				    return DdlTicketInfo(handle, owner, conn, reservation->query, prefixed, traceparent, string(),
 				                         descriptor);
 			    }
+			    ARROW_ASSIGN_OR_RAISE(
+			        reservation,
+			        CurrentReservation(context, handle, command.prepared_statement_handle, reservation, false));
 			    std::shared_ptr<arrow::Schema> dataset_schema;
 			    std::shared_ptr<arrow::Schema> parameter_schema;
 			    {
@@ -2739,6 +2763,9 @@ public:
 				    vector<Value> values;
 				    return StreamStatement(context, std::move(once), values, caller);
 			    }
+			    ARROW_ASSIGN_OR_RAISE(
+			        reservation,
+			        CurrentReservation(context, caller, command.prepared_statement_handle, reservation, true));
 			    auto execution = state->LockForStatement(*reservation->conn);
 			    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, reservation->query));
 			    if (reservation->parameter_rows.size() > 1) {
@@ -2775,6 +2802,9 @@ public:
 				    ARROW_ASSIGN_OR_RAISE(auto answered, RunPreparedDdl(context, caller, *conn, reservation->query));
 				    return CountOf(*answered);
 			    }
+			    ARROW_ASSIGN_OR_RAISE(
+			        reservation,
+			        CurrentReservation(context, caller, command.prepared_statement_handle, reservation, false));
 			    auto execution = state->LockForStatement(*reservation->conn);
 			    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, reservation->query));
 			    reservation->executed
@@ -2828,6 +2858,92 @@ public:
 			    return total;
 		    },
 		    true);
+	}
+
+	//! spec 238: what bounds a reservation's life, noted once it is prepared
+	static void SeatReservation(const string &handle, const ClientCall &call, FlightDoorState::Reservation &reservation,
+	                            bool durable) {
+		reservation.session = durable ? handle : string();
+		reservation.prepared_at = FlightDoorState::NowMillis();
+		reservation.native = call.call.native;
+		reservation.types = reservation.stmt->GetTypes();
+		reservation.names = reservation.stmt->GetNames();
+	}
+
+	//! spec 238: the same result. Before its parameters are bound duckdb may answer one UNKNOWN column for the whole of
+	//! it: nothing was promised then; and a count stays a count when a filter's write check made it such
+	static bool SameResult(const FlightDoorState::Reservation &held, const FlightDoorState::Reservation &fresh) {
+		auto settled = [](const FlightDoorState::Reservation &reservation) {
+			return std::none_of(reservation.types.begin(), reservation.types.end(),
+			                    [](const LogicalType &type) { return type.id() == LogicalTypeId::UNKNOWN; });
+		};
+		if (!settled(held)) {
+			return true;
+		}
+		if (!settled(fresh) && held.stmt->GetStatementProperties().return_type == StatementReturnType::CHANGED_ROWS) {
+			return true;
+		}
+		return held.types == fresh.types && held.names == fresh.names;
+	}
+
+	//! spec 238: the reservation as it may run now. A prepared statement runs as it was decided, whatever the policy
+	//! became - as long as the session it was prepared on lives and it is younger than acl_flight_prepared_lifetime.
+	//! Past either its text is prepared again, under the policy of now, and keeps the bound parameters; a refusal is
+	//! this call's answer, and the next call tries again. `answers`: the call hands out what already ran (spec 111),
+	//! which nothing decides again. `id`: the handle to keep the new one under ("" - a ticket, taken already)
+	arrow::Result<shared_ptr<FlightDoorState::Reservation>>
+	CurrentReservation(const flight::ServerCallContext &context, const string &caller, const string &id,
+	                   shared_ptr<FlightDoorState::Reservation> held, bool answers) {
+		if (held->ddl_text) {
+			return held;
+		}
+		bool durable = ClientSentCookie(context);
+		bool alive = !held->session.empty() && state->store->SessionAlive(held->session);
+		// a handle made by a client's first call - a per-call session, before it had the cookie - becomes its
+		// session's at first use: else it would outlive every session of the client
+		bool ended = held->session.empty() ? durable && !held->single_use : !alive;
+		auto lifetime = state->store->FlightPreparedLifetimeSeconds();
+		bool old = lifetime > 0 && (FlightDoorState::NowMillis() - held->prepared_at) / 1000 >= lifetime;
+		if (!ended && !old) {
+			return held;
+		}
+		auto fresh = make_shared_ptr<FlightDoorState::Reservation>();
+		{
+			auto execution = state->LockForStatement(*held->conn);
+			if (answers && held->executed) {
+				return held;
+			}
+			fresh->parameter_rows = held->parameter_rows;
+		}
+		auto session = alive ? held->session : caller;
+		fresh->conn = alive ? held->conn : state->ConnFor(caller);
+		fresh->query = held->query;
+		fresh->owner = held->owner;
+		fresh->single_use = held->single_use;
+		string traceparent;
+		ARROW_ASSIGN_OR_RAISE(auto prefixed, Composed(context, session, *fresh->conn, fresh->query, traceparent));
+		prefixed.call.native = held->native;
+		{
+			auto execution = state->LockForStatement(*fresh->conn);
+			ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*fresh->conn, fresh->query));
+			TempScanScope temp_scan(fresh->conn->con->context.get());
+			LineagePrepareScope preparing(*fresh->conn->con->context);
+			fresh->stmt = PrepareCall(*fresh->conn->con, prefixed);
+			ProfileOfPrepare(*fresh);
+		}
+		if (fresh->stmt->HasError()) {
+			return StatusFromDuck("acl", fresh->stmt->GetError());
+		}
+		DescribeResult(session, *fresh);
+		SeatReservation(session, prefixed, *fresh, alive || durable);
+		if (!SameResult(*held, *fresh)) {
+			return arrow::Status::Invalid(
+			    "acl: the statement's result changed since it was prepared - prepare it again");
+		}
+		if (!id.empty()) {
+			state->ReplaceReservation(id, held, fresh);
+		}
+		return fresh;
 	}
 
 	//! The caller's fingerprint, from the live session this call already opened.
