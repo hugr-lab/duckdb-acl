@@ -28,6 +28,24 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 //! node's counts leave out when it is a session of that one call (`SessionTallyBesides` judges that)
 string CallingSession(ClientContext &context);
 
+//! spec 236: what the container's memory holds that the kernel cannot take back (cgroup's `anon`) and its limit, as the
+//! cgroup files under `root` say them (v2, else v1) - 0 where there is none: no container, no limit, no Linux. The
+//! kernel ends the process by these numbers; duckdb's pool is a part of them
+struct ContainerMemory {
+	idx_t used = 0;
+	idx_t limit = 0;
+
+	//! What is kept free of the limit: `share` of it (acl_node_memory_reserve)
+	idx_t Reserve(double share) const {
+		return idx_t(double(limit) * share);
+	}
+	//! Whether what the container holds, less the `cache` duckdb drops by itself, reaches into the reserve
+	bool Past(idx_t cache, idx_t reserve) const {
+		return limit > 0 && (used > cache ? used - cache : 0) >= limit - reserve;
+	}
+};
+ContainerMemory ReadContainerMemory(const string &root = "/sys/fs/cgroup");
+
 //! Whether the pull surfaces exist at all (`acl_metrics_endpoint`).
 bool NodeLoadServed(DatabaseInstance &db);
 

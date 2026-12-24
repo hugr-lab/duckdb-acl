@@ -483,6 +483,7 @@ The embedded server's settings (registered with the door; UBIGINT unless noted):
 | `acl_quack_fetch_producer_buffer_bytes` | 268435456 | any | server-side fetch-ahead cap |
 | `acl_quack_fetch_window` | 8 | GLOBAL | batches with rows a client may have in flight when its result starts (0 = no window) |
 | `acl_quack_fetch_window_max` | 0 | GLOBAL | the most the window grows to while the client keeps reading (0 = no cap) |
+| `acl_node_memory_reserve` | 0.15 | GLOBAL | the share of the container's memory limit kept free: past the rest the load report admits no new session or stream, outside 0..0.9 refused (spec 236) |
 | `acl_node_admit_memory` | 0.95 | GLOBAL | the share of `memory_limit` (working memory) or of `max_temp_directory_size` past which the load report admits no new session or stream; `0` = never, outside 0..1 refused (spec 175) |
 | `acl_node_stream_budget` | 0 | GLOBAL | bytes the node's quack streams may hold together in the buffer pool (0 = half the memory limit) |
 | `acl_stream_queue_timeout` | 25 | GLOBAL | seconds a statement waits for room for its stream, then is refused (0 = at once) |
@@ -551,9 +552,11 @@ and whether a new session or quack client would be admitted. Since spec 175 it a
   queue and rings keep, spec 190), `object_cache` (the `OBJECT_CACHE` tag:
   duckdb's object cache, acl's own caches in it - spec 189), `temp_used` (what it
   spilled to `temp_directory`) and `temp_limit` (`max_temp_directory_size`; `null` with none, or until duckdb has
-  opened its temp directory),
+  opened its temp directory), `container_used` and `container_limit` (what the node's container holds of memory the
+  kernel cannot take back, and its limit - more than the pool: `null` outside a container or with no limit, spec 236),
+  `container_reserve` (what `acl_node_memory_reserve` keeps free of that limit),
   `critical`. Past `acl_node_admit_memory` (GLOBAL, default 0.95; 0 = never) of the working memory's limit or of
-  the spill's, the node is critical: `admit.new_session`, `admit.new_quack_client` and `admit.new_stream` are false,
+  the spill's, or once the container's memory reaches its reserve, the node is critical: `admit.new_session`, `admit.new_quack_client` and `admit.new_stream` are false,
   so a front seats a new client on another node while the running queries keep what is left. An in-memory table
   (a session's temp table, staging) is working memory: it leaves RAM only for the spill. The report only says it -
   a client that connects to the node directly is still seated;
