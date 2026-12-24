@@ -62,6 +62,7 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_type_info.hpp"
 #include "duckdb/planner/extension_callback.hpp"
+#include "duckdb/planner/operator_extension.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -523,6 +524,11 @@ void CutLocationOnLines(ErrorData &error, idx_t lines) {
 	error = std::move(rebuilt);
 }
 
+//! spec 237: duckdb's subtype of "this column is not there", and what a principal's error says in its place while
+//! duckdb asks the extensions whether to plan the statement again; the client reads duckdb's
+constexpr const char *COLUMN_NOT_FOUND = "COLUMN_NOT_FOUND";
+constexpr const char *PRINCIPAL_COLUMN_NOT_FOUND = "ACL_COLUMN_NOT_FOUND";
+
 bool ScrubPrincipalError(ErrorData &error, const string &query, const PrincipalText &info, bool as_json) {
 	auto working =
 	    as_json && !error.RawMessage().empty() && error.RawMessage()[0] == '{' ? ErrorData(error.RawMessage()) : error;
@@ -538,6 +544,10 @@ bool ScrubPrincipalError(ErrorData &error, const string &query, const PrincipalT
 	}
 	auto type = working.Type();
 	auto extra = working.ExtraInfo();
+	auto marked = extra.find("error_subtype");
+	if (marked != extra.end() && marked->second == PRINCIPAL_COLUMN_NOT_FOUND) {
+		marked->second = COLUMN_NOT_FOUND;
+	}
 	auto text = working.RawMessage();
 	string location;
 	auto at_location = text.find("\n\nLINE ");
@@ -565,7 +575,7 @@ bool ScrubPrincipalError(ErrorData &error, const string &query, const PrincipalT
 	}
 	// an entry's name is said back when it is part of an object the statement names; a column's when the client's
 	// text holds it (a column is no object of the trail)
-	bool named = subtype == "COLUMN_NOT_FOUND" ? ClientWrote(query, name) : ObjectPart(info, name, relation_entry);
+	bool named = subtype == COLUMN_NOT_FOUND ? ClientWrote(query, name) : ObjectPart(info, name, relation_entry);
 	if (type == ExceptionType::CONSTRAINT) {
 		text = "acl: the write breaks a " + ConstraintKind(text) + "constraint of the table it writes";
 	} else if (type == ExceptionType::CATALOG &&
@@ -578,7 +588,7 @@ bool ScrubPrincipalError(ErrorData &error, const string &query, const PrincipalT
 		} else {
 			text = "acl: the catalog refused this statement";
 		}
-	} else if (type == ExceptionType::BINDER && subtype == "COLUMN_NOT_FOUND" && !named) {
+	} else if (type == ExceptionType::BINDER && subtype == COLUMN_NOT_FOUND && !named) {
 		text = "acl: a column this statement reads does not exist in its source";
 	} else if (type == ExceptionType::BINDER && StringUtil::StartsWith(text, "Catalog ") &&
 	           text.find(" does not exist") != string::npos) {
@@ -1237,6 +1247,44 @@ shared_ptr<AclProfileState> StateOf(ClientContext &context, weak_ptr<AuditPipeli
 	return context.registered_state->GetOrCreate<AclProfileState>(STATE_KEY, std::move(pipeline));
 }
 
+//! spec 237: a scanner takes any "column not found" for a stale cache of its own: postgres_scanner clears every
+//! PostgreSQL attachment of the node and has the statement planned again. duckdb calls an operator extension's Bind
+//! when a statement did not bind, before it asks the scanners: a principal's error leaves here under a subtype of acl's
+class PrincipalErrorExtension : public OperatorExtension {
+public:
+	PrincipalErrorExtension() {
+		Bind = BindFailed;
+	}
+	string GetName() override {
+		return "acl_principal_error";
+	}
+	unique_ptr<LogicalExtensionOperator> Deserialize(Deserializer &) override {
+		throw InternalException("acl_principal_error has no operator");
+	}
+
+private:
+	static BoundStatement BindFailed(ClientContext &context, Binder &, OperatorExtensionInfo *, SQLStatement &) {
+		auto state = context.registered_state->Get<AclProfileState>(STATE_KEY);
+		auto failure = std::current_exception();
+		if (!state || !state->principal_statement || !failure) {
+			return BoundStatement();
+		}
+		try {
+			std::rethrow_exception(failure);
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			auto extra = error.ExtraInfo();
+			auto subtype = extra.find("error_subtype");
+			if (error.Type() == ExceptionType::BINDER && subtype != extra.end() &&
+			    subtype->second == COLUMN_NOT_FOUND) {
+				subtype->second = PRINCIPAL_COLUMN_NOT_FOUND;
+				throw Exception(extra, error.Type(), error.RawMessage());
+			}
+		}
+		return BoundStatement();
+	}
+};
+
 //! Every connection of the instance gets its state as it opens (and, at registration, every one
 //! already open). The profiler stays off until a decided statement wants it: duckdb starts it at
 //! plan, after QueryBegin, so the first such statement profiles too.
@@ -1413,7 +1461,8 @@ bool NameNotFound(const ErrorData &error) {
 		return true;
 	}
 	auto subtype = error.ExtraInfo().find("error_subtype");
-	if (subtype != error.ExtraInfo().end() && subtype->second == "COLUMN_NOT_FOUND") {
+	if (subtype != error.ExtraInfo().end() &&
+	    (subtype->second == COLUMN_NOT_FOUND || subtype->second == PRINCIPAL_COLUMN_NOT_FOUND)) {
 		return true;
 	}
 	return error.Type() == ExceptionType::BINDER && StringUtil::Contains(error.RawMessage(), "not found");
@@ -1697,6 +1746,7 @@ void ProfileConnectionFor(ClientContext &context, const shared_ptr<AuditPipeline
 
 void RegisterAclProfile(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {
 	auto &db = loader.GetDatabaseInstance();
+	OperatorExtension::Register(DBConfig::GetConfig(db), make_shared_ptr<PrincipalErrorExtension>());
 	// spec 200: the guards' marker. CONSISTENT and FALLIBLE: never folded before the hook takes it (a MERGE folded a
 	// non-fallible one while binding), never VOLATILE (a correlated subquery holding it decorrelates otherwise)
 	ScalarFunction marker(Identifier(GUARD_MARKER), {LogicalType::VARCHAR}, LogicalType::BOOLEAN, GuardUnchecked);

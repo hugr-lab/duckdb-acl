@@ -239,3 +239,9 @@ SET), MERGE branch; the client's value overwritten; `new.<c>` the client's value
 current; an upsert refuses. `column_default`, `platform.write_values`, the check's `write_value_broken`. Flight ingest
 reads its stream through `arrow_scan_dumb` (the door's factory pushes no projection). Test
 `acl_dml_computed_values.test`.
+
+**Spec 237 - a principal's wrong column name keeps the sources' caches**: postgres_scanner clears every PostgreSQL
+attachment on any `COLUMN_NOT_FOUND` it is shown (`OnPlanningError`). `PrincipalErrorExtension` (`acl_profile.cpp`, an
+`OperatorExtension` whose `Bind` duckdb calls when a statement did not bind) raises a principal's under
+`ACL_COLUMN_NOT_FOUND`; `ScrubPrincipalError` puts duckdb's subtype back for the client. The operator's and NATIVE keep
+the scanner's healing. Tests: `test/cpp/test_acl_column_error.cpp`, `test/sql/integration/acl_column_error_postgres.test`.
