@@ -1,0 +1,79 @@
+# name: test/sql/integration/acl_column_error_postgres.test
+# description: spec 237 - a principal's wrong column name leaves the PostgreSQL attachments' caches as they are
+# group: [integration]
+
+require acl
+
+require postgres_scanner
+
+require-env ACL_PG_DSN
+
+statement ok
+ATTACH '{ACL_PG_DSN}' AS pgadm (TYPE postgres);
+
+statement ok
+CALL postgres_execute('pgadm', 'DROP TABLE IF EXISTS public.acl237');
+
+statement ok
+CALL postgres_execute('pgadm', 'CREATE TABLE public.acl237(id INT)');
+
+statement ok
+ATTACH '{ACL_PG_DSN}' AS pg (TYPE postgres);
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.t AS pg.public.acl237;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r MAIN;
+
+statement ok
+ACL ROLE "r" SELECT id FROM t;
+
+# a change made outside acl: the node's cache is from before it
+statement ok
+CALL postgres_execute('pgadm', 'ALTER TABLE public.acl237 ADD COLUMN added INT');
+
+# neither the new column's name nor a misspelt one makes the node read the source again
+statement error
+ACL ROLE "r" SELECT misspelt FROM t;
+----
+Referenced column "misspelt" not found
+
+statement error
+ACL ROLE "r" SELECT added FROM t;
+----
+Referenced column "added" not found
+
+# a refresh of the source does
+statement ok
+SELECT acl_refresh_source('pg', 'public', 'acl237');
+
+query I
+ACL ROLE "r" SELECT added FROM t;
+----
+
+# the operator's own statement heals itself, as postgres_scanner means it
+statement ok
+CALL postgres_execute('pgadm', 'ALTER TABLE public.acl237 ADD COLUMN later INT');
+
+query I
+SELECT later FROM pg.public.acl237;
+----
+
+statement ok
+CALL postgres_execute('pgadm', 'DROP TABLE public.acl237');
