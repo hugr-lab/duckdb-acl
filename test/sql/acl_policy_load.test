@@ -383,3 +383,9 @@ query T
 SELECT outcome FROM acl_load_policy('{"kind": "role", "name": "steward", "sources": ["phys"], "grants": [{"catalog": "sales", "caps": ["select", "manage"]}]}');
 ----
 unchanged
+
+# a role is named exactly, a catalog's object in any spelling: two roles, one table
+query TITTTT
+ACL ADMIN CHECK POLICY LOAD '[{"kind": "role", "name": "Dev"}, {"kind": "role", "name": "dev"}]';
+----
+would write	NULL	NULL	NULL	NULL	2 roles

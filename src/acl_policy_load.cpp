@@ -247,7 +247,9 @@ struct Item {
 	//! what makes two of them one thing
 	string Key() const {
 		auto kind_key = step == Step::VIEW ? Step::TABLE : step; // one namespace
-		return std::to_string(static_cast<int>(kind_key)) + "\x1f" + StringUtil::Lower(name) + "\x1f" + role;
+		// a catalog's names compare folded (spec 116); a role, a group and a category are named exactly
+		bool folds = step >= Step::CATALOG && step <= Step::GRANT_OBJECT;
+		return std::to_string(static_cast<int>(kind_key)) + "\x1f" + (folds ? KeyFold(name) : name) + "\x1f" + role;
 	}
 };
 
@@ -1479,12 +1481,6 @@ public:
 		if (judged_p && !has_principal) {
 			throw BinderException("acl admin: the policy load lost the principal it runs for");
 		}
-		if (has_principal) {
-			rights = store->AdminRightsOf(principal);
-		} else {
-			rights.passthrough = true; // the operator's own connection, or the anonymous administrator
-			rights.unrestricted_manage = true;
-		}
 	}
 
 	vector<LoadRow> Run(const string &document, const string &query) {
@@ -1592,6 +1588,13 @@ private:
 
 	vector<LoadRow> Attempt() {
 		PolicyWorkingCopy working(db, *store);
+		// read at each attempt: the write that had the load judged again may have taken them away
+		if (has_principal) {
+			rights = store->AdminRightsOf(principal);
+		} else {
+			rights.passthrough = true; // the operator's own connection, or the anonymous administrator
+			rights.unrestricted_manage = true;
+		}
 		{
 			Connection con(db);
 			auto state = make_shared_ptr<WorkingCopyState>();

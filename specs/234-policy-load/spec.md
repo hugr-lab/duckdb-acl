@@ -320,6 +320,7 @@ transaction. A load gains by it too: 1,000 tables with a grant each over the sta
 - One version for the whole load; a second node answers by it.
 - A comment at every place of the table above, read back in the listings; left out, it stays; `""` clears it.
 - A load repeated writes nothing and makes no version; one changed entry is one change in the log.
+- A right taken away while a load is judged refuses it: the rights are read again at each attempt.
 - The number of the store's reads for a grant and for a load of 1, 100 and 1000 rows, so a round trip per row cannot
   come back unnoticed.
 

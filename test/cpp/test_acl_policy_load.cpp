@@ -34,12 +34,13 @@ string Document(int tables, const string &more) {
 }
 
 //! `other` run once the load has its copy, before the load ends; answers the load's error
-string LoadWhile(DuckDB &db, const string &document, const string &other, bool &overlapped) {
+string LoadWhile(DuckDB &db, const string &document, const string &other, bool &overlapped,
+                 const string &who = "ACL ADMIN") {
 	std::atomic<bool> done {false};
 	string error;
 	std::thread load([&]() {
 		Connection con(db);
-		auto result = con.Query("ACL ADMIN LOAD POLICY '" + document + "'");
+		auto result = con.Query(who + " LOAD POLICY '" + document + "'");
 		error = result->HasError() ? result->GetError() : string();
 		done = true;
 	});
@@ -100,6 +101,24 @@ int main() {
 			Check(One(con, "SELECT count(*) FROM store.acl.role_object_caps WHERE vname = 'base'") == "0",
 			      "no grant of a dropped object");
 			Check(One(con, copies) == "0", "no copy stays");
+		});
+
+		Scenario("a right taken away meanwhile refuses the load", [&] {
+			Run(con, "ACL ADMIN CREATE ROLE keeper");
+			Run(con, "ACL ADMIN GRANT ADMIN policy TO ROLE keeper");
+			string document = "[";
+			for (int i = 0; i < 120; i++) {
+				document += string(i ? "," : "") + R"({"kind":"grant","catalog":"sales","name":"t)" +
+				            std::to_string(i) + R"(","role":"other","caps":["select"]})";
+			}
+			document += "]";
+			bool overlapped = false;
+			auto error = LoadWhile(db, document, "ACL ADMIN REVOKE ADMIN policy FROM ROLE keeper", overlapped,
+			                       "ACL ROLE \"keeper\"");
+			Check(overlapped, "the write landed while the load was judged");
+			Check(!error.empty(), "the load is refused: " + error.substr(0, 200));
+			Check(One(con, "SELECT count(*) FROM store.acl.role_object_caps WHERE role = 'other'") == "0",
+			      "none of its grants is written");
 		});
 
 		Scenario("two loads at once: both are written", [&] {
