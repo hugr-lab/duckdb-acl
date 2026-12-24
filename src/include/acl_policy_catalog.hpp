@@ -411,6 +411,10 @@ inline case_insensitive_map_t<string> ParseStringMap(const string &json) {
 	return map;
 }
 
+//! spec 220: how many names a write declares at most - past it, nothing (the full flush): a node reads them on a
+//! statement's path
+constexpr idx_t DECLARED_CHANGES_MAX = 1000;
+
 struct CatalogBackend {
 	CatalogBackend(DatabaseInstance &db_p, string db_name_p, string schema_p)
 	    : db(db_p.shared_from_this()), db_name(std::move(db_name_p)), schema(std::move(schema_p)) {
@@ -423,6 +427,9 @@ struct CatalogBackend {
 	weak_ptr<DatabaseInstance> db;
 	string db_name;
 	string schema;
+	//! spec 234: on a load's copy of the policy, where the policy itself is - refused as a source beside this one
+	string origin_db_name;
+	string origin_schema;
 	bool function_mode = false;
 	case_insensitive_map_t<string> slots; // contract slot -> registered function name
 

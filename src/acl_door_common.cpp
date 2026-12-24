@@ -1,6 +1,7 @@
 #include "acl_door_common.hpp"
 #include "acl_door_certificate.hpp"
 #include "acl_platform.hpp"
+#include "acl_policy_load.hpp"
 #include "acl_name_path.hpp"
 #include "acl_profile.hpp"
 
@@ -16,6 +17,11 @@ namespace duckdb {
 namespace acl {
 
 shared_ptr<PolicyStore> SharedStoreOf(ExpressionState &state) {
+	if (state.HasContext()) {
+		if (auto copy = WorkingCopyState::Of(state.GetContext())) {
+			return copy->store; // spec 234: a load's statements write to its copy of the policy
+		}
+	}
 	return state.expr.Cast<BoundFunctionExpression>().Function().GetExtraFunctionInfo().Cast<AclScalarInfo>().store;
 }
 
@@ -64,6 +70,7 @@ string AuthorRolesInScope() {
 }
 
 PolicyStore &StoreOf(ExpressionState &state) {
+	// the store outlives the statement: the function's info holds the node's, the connection's state a load's copy
 	return *SharedStoreOf(state);
 }
 

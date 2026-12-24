@@ -1306,6 +1306,25 @@ vector<PlatformFunction> BuildFunctions() {
 	     false,
 	     B,
 	     "revoke a point grant on platform"},
+	    // spec 234: a management statement that answers rows
+	    {"load_policy",
+	     "acl_load_policy",
+	     {A("document"), P("query")},
+	     {1, 2},
+	     -1,
+	     PR::EACH_ENTRY,
+	     true,
+	     "TABLE",
+	     "write many objects, roles and grants as one policy version (spec 234)"},
+	    {"check_policy_load",
+	     "acl_check_policy_load",
+	     {A("document"), P("query")},
+	     {1, 2},
+	     -1,
+	     PR::EACH_ENTRY,
+	     true,
+	     "TABLE",
+	     "what load_policy would answer, nothing written (spec 234)"},
 	    // read: table functions in FROM
 	    {"check_catalog",
 	     "acl_check_catalog",
@@ -1592,6 +1611,8 @@ bool PlatformAccess::CallsFunction(const PlatformFunction &function) const {
 		return rights->unrestricted_manage;
 	case PlatformRight::OPERATE:
 		return rights->operate;
+	case PlatformRight::EACH_ENTRY:
+		return rights->MayAdminister();
 	default:
 		return false;
 	}
@@ -1687,6 +1708,24 @@ void AuthorizeAdminCall(SQLStatement &statement, const PolicyStore::AdminRights 
 		throw BinderException("acl admin: platform.%s needs the policy bundle (an unrestricted manage scope) - a "
 		                      "session script runs as the node, and no grant by name reaches it",
 		                      function->name);
+	}
+	if (function->right == PlatformRight::EACH_ENTRY) {
+		// spec 234: each entry is judged by the statement it stands for, on the connection the load runs it on - as
+		// this principal. The call says there must be one: run without it, it is refused, never the operator's
+		if (!ConstantArgument(call, 1, function->name).empty()) {
+			throw BinderException("acl admin: %s FROM (<query>) runs the query as the node and requires a passthrough "
+			                      "scope - send the entries themselves: '<json>'",
+			                      name == "acl_load_policy" ? "LOAD POLICY" : "CHECK POLICY LOAD");
+		}
+		auto &arguments = call.GetArgumentsMutable();
+		while (arguments.size() < 2) {
+			arguments.emplace_back(ConstantExpression::FromValue(Value("")));
+		}
+		while (arguments.size() > 2) {
+			arguments.pop_back();
+		}
+		arguments.emplace_back(ConstantExpression::FromValue(Value::BOOLEAN(true)));
+		return;
 	}
 	switch (function->right) {
 	case PlatformRight::ESCALATES:
@@ -3221,6 +3260,10 @@ bool PlatformReadFunctionSql(PolicyStore &store, const Principal &principal, con
 		      " AS \"deployment\", " + list(GrantableAdminScopes()) +
 		      " AS \"scopes\" FROM (SELECT acl_catalog_schema() AS s)";
 		return true;
+	}
+	if (function->right == PlatformRight::EACH_ENTRY) {
+		throw BinderException("acl_rewrite: platform.%s is a management statement of its own, never part of a query",
+		                      function->name);
 	}
 	// check_catalog([vcat]), effective_rights(role, catalog[, object]), exposures(source[, …]): the authorizer
 	// judges each like its grammar / its right (spec 117, 120)

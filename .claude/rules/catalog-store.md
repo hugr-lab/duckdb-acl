@@ -10,6 +10,8 @@ paths:
   - "src/include/acl_policy.hpp"
   - "src/include/acl_policy_catalog.hpp"
   - "src/include/acl_maintenance.hpp"
+  - "src/acl_policy_load.cpp"
+  - "src/include/acl_policy_load.hpp"
   - "src/include/acl_name_path.hpp"
   - "src/include/acl_admin_functions.hpp"
   - "schema/**"
@@ -274,3 +276,16 @@ limits are read at every open). Also `acl_reached_sources(roles[], sources[])` (
 acl_platform_rights.cpp): the asked databases any of the roles reaches, `acl_exposures`' rule bounded by the catalogs the
 roles hold, `GrantDecisions` asked in growing steps to the first yes; hugr-node's caller. Tests
 `acl_policy_changes_targeted.test`, `acl_reached_sources.test`.
+
+**Spec 234 — a policy load (stage 1)**: `LOAD POLICY '<json>' | FROM (<query>)`, `CHECK POLICY LOAD …`
+(`acl_policy_load.cpp`; table functions `acl_load_policy` / `acl_check_policy_load`). `DocumentReader` turns an entry
+into management statement texts; `PolicyLoad::Execute` reads each by the grammar (exactly one statement), judges it with
+the loader's rights in the node's policy (`PlatformRight::EACH_ENTRY`: the call itself needs any administration, a query
+passthrough) and runs it on `PolicyWorkingCopy` - the policy in an attached in-memory database with a `PolicyStore` of
+its own. A context carrying `WorkingCopyState` is served the copy's store by `SharedStoreOf` and its author by
+`StatementPrincipal` / `StatementAuthor`; nobody else sees it. `Compare` + `Write` put the EXCEPT difference into the
+real store in one `WriteWithReads`, one version; a version that moved (but for `source`) judges the load again.
+`LoadedTables` lists the tables a load may change and what a row of each names in the log: a table a writer of a loaded
+kind starts to write belongs there. `CatalogBackend::origin_*`: the real store is refused as a source by its own
+address. Tests `acl_policy_load.test`, `acl_policy_load_parity.test` (rows equal to the single statements'),
+`integration/acl_policy_load_{postgres,sqlserver}.test`, `test_acl_policy_load.cpp` (other writes meanwhile).

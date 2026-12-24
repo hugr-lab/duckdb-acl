@@ -29,9 +29,6 @@
 namespace duckdb {
 namespace acl {
 
-//! spec 220: how many names a write declares at most - past it, nothing (the full flush): a node reads them on a
-//! statement's path
-constexpr idx_t DECLARED_CHANGES_MAX = 1000;
 namespace acl_detail {
 
 vector<string> CatalogBackend::KeyStatements(const string &vcat, const string &vname, const string &kind,
@@ -105,6 +102,7 @@ vector<string> CatalogBackend::ColumnSchemaStatements(const string &vcat, const 
 } // namespace acl_detail
 
 using acl_detail::CatalogBackend;
+using acl_detail::DECLARED_CHANGES_MAX;
 using acl_detail::Lit;
 using acl_detail::OneExpression;
 using acl_detail::RequireOneExpression;
@@ -1155,13 +1153,14 @@ void DefaultPath(CatalogBackend &catalog, string &database, string &schema) {
 //! admins when the policy lives in `store.main`): `<db>.<schema>.<t>`, `<db>.<t>` (the database's default
 //! schema `main`), `<schema>.<t>` (in the default database), `<t>` (in the default database and schema).
 //! Over-reading refuses a definition, never admits one.
-bool NamesPolicyStore(CatalogBackend &catalog, const vector<string> &parts, bool schema_path) {
+bool NamesPolicyStore(CatalogBackend &catalog, const string &policy_db, const string &policy_schema,
+                      const vector<string> &parts, bool schema_path) {
 	string default_db, default_schema;
 	DefaultPath(catalog, default_db, default_schema);
 	auto is = [](const string &a, const string &b) {
 		return StringUtil::CIEquals(a, b);
 	};
-	bool db_main = is(catalog.schema, "main");
+	bool db_main = is(policy_schema, "main");
 	if (schema_path) {
 		// a schema alias / expansion reaches everything below its target: refuse a target that is the policy
 		// store's schema, anything below it, or the database that holds it (spec 117 verification - an
@@ -1170,32 +1169,42 @@ bool NamesPolicyStore(CatalogBackend &catalog, const vector<string> &parts, bool
 		if (parts.empty()) {
 			return false;
 		}
-		if (is(parts[0], catalog.db_name) && (parts.size() == 1 || is(parts[1], catalog.schema))) {
+		if (is(parts[0], policy_db) && (parts.size() == 1 || is(parts[1], policy_schema))) {
 			return true;
 		}
-		return is(parts[0], catalog.schema) && is(default_db, catalog.db_name);
+		return is(parts[0], policy_schema) && is(default_db, policy_db);
 	}
 	if (parts.empty() || !IsPolicyTable(parts.back())) {
 		return false;
 	}
 	if (parts.size() >= 3) {
-		return is(parts[parts.size() - 3], catalog.db_name) && is(parts[parts.size() - 2], catalog.schema);
+		return is(parts[parts.size() - 3], policy_db) && is(parts[parts.size() - 2], policy_schema);
 	}
 	if (parts.size() == 2) {
-		return (is(parts[0], catalog.db_name) && db_main) ||
-		       (is(parts[0], catalog.schema) && is(default_db, catalog.db_name));
+		return (is(parts[0], policy_db) && db_main) || (is(parts[0], policy_schema) && is(default_db, policy_db));
 	}
-	return is(default_db, catalog.db_name) && is(default_schema, catalog.schema);
+	return is(default_db, policy_db) && is(default_schema, policy_schema);
 }
+
+//! This store - and, on a load's copy (spec 234), the store it is a copy of
+bool NamesPolicyStore(CatalogBackend &catalog, const vector<string> &parts, bool schema_path) {
+	return NamesPolicyStore(catalog, catalog.db_name, catalog.schema, parts, schema_path) ||
+	       (!catalog.origin_db_name.empty() &&
+	        NamesPolicyStore(catalog, catalog.origin_db_name, catalog.origin_schema, parts, schema_path));
+}
+
+bool TextNamesPolicyStore(const CatalogBackend &catalog, const string &text, const string &qualifier);
 
 //! The text names a table of the policy store: `<schema>.<table>` with a policy table, any quoting, any
 //! spacing - the fallback where a body cannot be bound, and the check of an expression (a mask, an RLS)
-bool TextNamesPolicyStore(const CatalogBackend &catalog, const string &text, const string &qualifier);
-
 bool TextNamesPolicyStore(const CatalogBackend &catalog, const string &text) {
 	// `<schema>.<table>`, and `<db>.<table>` where the policy lives in the database's main schema
-	return TextNamesPolicyStore(catalog, text, catalog.schema) ||
-	       (StringUtil::CIEquals(catalog.schema, "main") && TextNamesPolicyStore(catalog, text, catalog.db_name));
+	auto names = [&](const string &policy_db, const string &policy_schema) {
+		return TextNamesPolicyStore(catalog, text, policy_schema) ||
+		       (StringUtil::CIEquals(policy_schema, "main") && TextNamesPolicyStore(catalog, text, policy_db));
+	};
+	return names(catalog.db_name, catalog.schema) ||
+	       (!catalog.origin_db_name.empty() && names(catalog.origin_db_name, catalog.origin_schema));
 }
 
 bool TextNamesPolicyStore(const CatalogBackend &catalog, const string &text, const string &qualifier) {

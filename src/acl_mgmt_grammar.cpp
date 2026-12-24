@@ -1493,6 +1493,30 @@ arena_ptr<TransformResultValue> FinalizeCheckCatalog(PEGTransformer &transformer
 	return MgmtResult(transformer, std::move(data));
 }
 
+// AclLoadPolicy <- 'LOAD' 'POLICY' AclLoadSource / AclCheckLoad <- 'CHECK' 'POLICY' 'LOAD' AclLoadSource (spec 234),
+// where AclLoadSource <- AclLoadQuery / AclQuotedValue and AclLoadQuery <- 'FROM' AclParenList: the document itself, or
+// the query that answers its entries - arguments (document, query) of a table function
+arena_ptr<TransformResultValue> LoadPolicyCall(PEGTransformer &transformer, ParseResult &source, const char *function) {
+	auto data = Call(function);
+	data->table_call = true;
+	data->args = {Value(""), Value("")};
+	auto &node = Strip(source);
+	if (node.Name() == "AclLoadQuery") {
+		ParensInto(node.Cast<ListParseResult>().GetChild(1), 1, *data);
+	} else {
+		data->args[0] = Value(QuotedOf(transformer, node, "a policy document", *data));
+	}
+	return MgmtResult(transformer, std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeLoadPolicy(PEGTransformer &transformer, ParseResult &parse_result) {
+	return LoadPolicyCall(transformer, parse_result.Cast<ListParseResult>().GetChild(2), "acl_load_policy");
+}
+
+arena_ptr<TransformResultValue> FinalizeCheckLoad(PEGTransformer &transformer, ParseResult &parse_result) {
+	return LoadPolicyCall(transformer, parse_result.Cast<ListParseResult>().GetChild(3), "acl_check_policy_load");
+}
+
 // AclRepairTable <- 'REPAIR' 'VIRTUAL' 'TABLE' AclPath AclRepairAction (spec 039) - REMAP (v = expr, ...) | DROP
 // MISSING COLUMNS [AND MASKS]
 arena_ptr<TransformResultValue> FinalizeRepairTable(PEGTransformer &transformer, ParseResult &parse_result) {
@@ -3302,6 +3326,12 @@ public:
 		                                         Start<FinalizeCommentObject>));
 		changes.push_back(GrammarChange::AddRule("AclCheckCatalog <- 'CHECK' 'VIRTUAL' 'CATALOG' AclName",
 		                                         Start<FinalizeCheckCatalog>));
+		changes.push_back(GrammarChange::AddRule("AclLoadQuery <- 'FROM' AclParenList"));
+		changes.push_back(GrammarChange::AddRule("AclLoadSource <- AclLoadQuery / AclQuotedValue"));
+		changes.push_back(
+		    GrammarChange::AddRule("AclLoadPolicy <- 'LOAD' 'POLICY' AclLoadSource", Start<FinalizeLoadPolicy>));
+		changes.push_back(
+		    GrammarChange::AddRule("AclCheckLoad <- 'CHECK' 'POLICY' 'LOAD' AclLoadSource", Start<FinalizeCheckLoad>));
 		changes.push_back(GrammarChange::AddRule("AclRemap <- 'REMAP' AclDeclaredList"));
 		changes.push_back(GrammarChange::AddRule("AclAndMasks <- 'AND' 'MASKS'"));
 		changes.push_back(GrammarChange::AddRule("AclDropMissing <- 'DROP' 'MISSING' 'COLUMNS' AclAndMasks?"));
@@ -3671,7 +3701,8 @@ public:
 		    "AclCreateSchema / AclCreateView / "
 		    "AclCreateFunction / AclCreateTable / AclAddView / AclAddSchema / AclAddFunction / AclAddTable / "
 		    "AclAlterReference / AclAlterCatalog / AclAlterView / AclAlterFunction / AclAlterTable / AclAlterSchema / "
-		    "AclCommentReference / AclCommentFunction / AclCommentObject / AclCheckCatalog / AclRepairTable / "
+		    "AclCommentReference / AclCommentFunction / AclCommentObject / AclCheckCatalog / AclLoadPolicy / "
+		    "AclCheckLoad / AclRepairTable / "
 		    "AclAnalyzeCatalog / "
 		    "AclAnalyzeObject / AclDropRelation / AclDropReference / AclDropCatalog / AclDropSchema / "
 		    "AclDropFunction / AclDropObject / AclGrantCatalog / AclGrantSchema / AclGrantObject / AclRevokeCatalog / "
@@ -4727,7 +4758,8 @@ public:
 		// COMMENT [ON] VIRTUAL (duckdb owns COMMENT ON <object>)
 		changes.push_back(GrammarChange::AddRule(
 		    "AclRouteWords <- 'ADD' / 'GRANT' / 'REVOKE' / 'MAP' / 'DENY' ('FUNCTION' / 'VIEW') / ('CHECK' / "
-		    "'REPAIR') 'VIRTUAL' / ('PROFILE' / 'KILL') 'SESSION' / ('DRAIN' / 'RESUME') 'NODE' / 'MIGRATE' 'POLICY' "
+		    "'REPAIR') 'VIRTUAL' / 'LOAD' 'POLICY' / 'CHECK' 'POLICY' 'LOAD' / ('PROFILE' / 'KILL') 'SESSION' / "
+		    "('DRAIN' / 'RESUME') 'NODE' / 'MIGRATE' 'POLICY' "
 		    "/ 'SET' 'SESSION' (StringLiteral / 'VIEW' 'AS' / 'TRACE') / 'RESET' 'SESSION' ('VIEW' 'AS' / 'TRACE' / "
 		    "StringLiteral 'TRACE') / 'ANALYZE' 'VIRTUAL' "
 		    "AclRouteNamed / 'COMMENT' 'ON'? 'VIRTUAL' / 'REFRESH' 'SOURCE'"));
@@ -4841,6 +4873,7 @@ public:
 		changes.push_back(GrammarChange::AddRule("AclFormAlterVirtual <- 'ALTER' 'VIRTUAL'"));
 		changes.push_back(GrammarChange::AddRule("AclFormAlterOther <- 'ALTER' AclFormNoun?"));
 		changes.push_back(GrammarChange::AddRule("AclFormComment <- 'COMMENT'"));
+		changes.push_back(GrammarChange::AddRule("AclFormLoad <- 'LOAD' / 'CHECK' 'POLICY'"));
 		changes.push_back(GrammarChange::AddRule("AclFormCheck <- 'CHECK'"));
 		changes.push_back(GrammarChange::AddRule("AclFormRepair <- 'REPAIR'"));
 		changes.push_back(GrammarChange::AddRule("AclFormAnalyze <- 'ANALYZE'"));
@@ -4875,7 +4908,8 @@ public:
 		    "AclFormAlterClient / AclFormAlterGrant / AclFormAlterSource / AclFormRefreshSource / "
 		    "AclFormAlterVirtualReference / AclFormAlterVirtualCatalog / "
 		    "AclFormAlterVirtualView / AclFormAlterVirtualSchema / AclFormAlterVirtualFunction / "
-		    "AclFormAlterVirtualTable / AclFormAlterVirtual / AclFormAlterOther / AclFormComment / AclFormCheck / "
+		    "AclFormAlterVirtualTable / AclFormAlterVirtual / AclFormAlterOther / AclFormComment / AclFormLoad / "
+		    "AclFormCheck / "
 		    "AclFormRepair / AclFormAnalyze / AclFormDropRelation / AclFormDropResource / AclFormDropCategory / "
 		    "AclFormDropReference / AclFormDropRole / AclFormDropUser / AclFormDropIdentity / AclFormDropMap / "
 		    "AclFormDropVirtualCatalog / AclFormDropVirtualSchema / AclFormDropVirtual / AclFormDropOther" +

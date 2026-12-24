@@ -219,6 +219,7 @@ const char *FormUsage(const string &form) {
 	    {"AclFormComment",
 	     "write COMMENT ON VIRTUAL TABLE | VIEW | SCHEMA | SCALAR | TABLE FUNCTION <catalog>.<name> "
 	     "[COLUMN <column>] IS '<text>', or COMMENT ON VIRTUAL REFERENCE <catalog>.<name> IS '<text>'"},
+	    {"AclFormLoad", "write LOAD POLICY '<json>' | FROM (<query>), or CHECK POLICY LOAD '<json>' | FROM (<query>)"},
 	    {"AclFormCheck", "write CHECK VIRTUAL CATALOG <catalog>"},
 	    {"AclFormRepair", "write REPAIR VIRTUAL TABLE <catalog>.<name> REMAP (<expression> AS <column>, ...) | DROP "
 	                      "MISSING COLUMNS [AND MASKS]"},

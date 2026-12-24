@@ -1,0 +1,75 @@
+# name: test/sql/integration/acl_policy_load_postgres.test
+# description: spec 234 - a policy load over a policy kept in PostgreSQL: the difference is written there, as one version
+# group: [integration]
+
+require acl
+
+require json
+
+require postgres_scanner
+
+require-env ACL_PG_DSN
+
+statement ok
+ATTACH '${ACL_PG_DSN}' AS pg (TYPE postgres);
+
+statement ok
+DROP SCHEMA IF EXISTS pg.acl_load CASCADE;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT range AS id, 't' || (range % 2) AS tenant, 'n' || range AS note FROM range(4);
+
+statement ok
+SELECT acl_use_db('pg', 'acl_load', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+CREATE TABLE wanted AS SELECT 'table' AS kind, 'sales' AS catalog, 't' || range AS name, 'phys.main.orders' AS source, 'it''s ' || range AS comment, [{'role': 'analyst', 'caps': ['select'], 'columns': ['id', 'note'], 'masks': {'note': 'left(note, 1)'}}] AS grants FROM range(20);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG sales;
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+query TITTTT
+ACL ADMIN LOAD POLICY FROM (FROM memory.wanted);
+----
+written	NULL	NULL	NULL	NULL	20 objects, 1 role, policy version 4
+
+query IT
+ACL ROLE "analyst" SELECT * FROM sales.t7 ORDER BY id LIMIT 1;
+----
+0	n
+
+query T
+SELECT comment FROM pg.acl_load.relations WHERE vname = 't7';
+----
+it's 7
+
+# the same again: nothing to write
+query TITTTT
+ACL ADMIN LOAD POLICY FROM (FROM memory.wanted);
+----
+unchanged	NULL	NULL	NULL	NULL	the policy holds all of it
+
+# a changed row is replaced, and only it
+query TITTTT
+ACL ADMIN LOAD POLICY '{"kind": "grant", "catalog": "sales", "name": "t7", "role": "analyst", "caps": ["select"], "columns": ["id"]}';
+----
+written	NULL	NULL	NULL	NULL	1 role, policy version 5
+
+query II
+SELECT count(*), count(DISTINCT columns) FROM pg.acl_load.role_object_caps WHERE "role" = 'analyst';
+----
+20	2
+
+query I
+ACL ROLE "analyst" SELECT * FROM sales.t7 ORDER BY id LIMIT 1;
+----
+0

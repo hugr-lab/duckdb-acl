@@ -195,7 +195,13 @@ ACL ROLE "helper" SELECT * FROM platform.roles;
 query T
 ACL ROLE "helper" SELECT list(function_name ORDER BY function_name) FROM duckdb_functions() WHERE database_name = 'platform';
 ----
-[console_info, create_role]
+[check_policy_load, console_info, create_role, load_policy]
+
+# spec 234: a load judges each entry as the statement it stands for - the point right writes a role, and no catalog
+query TITTTT
+ACL ROLE "helper" CHECK POLICY LOAD '[{"kind": "role", "name": "by_load"}, {"kind": "catalog", "name": "by_load"}]';
+----
+refused	2	catalog	by_load	NULL	<REGEX>:.*manage scope.*
 
 # a deny wins over a bundle - but not over the break-glass
 statement ok

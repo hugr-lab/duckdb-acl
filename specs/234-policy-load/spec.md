@@ -1,6 +1,6 @@
 # Spec 234: a big catalog is loaded in one write
 
-- **Status**: draft
+- **Status**: in progress - stage 1 of 4 implemented
 - **Date**: 2026-12-23
 - **Author**: Claude, with the owner: a grant may be adequately slow, a big catalog needs a loader, and neither may cost
   the check of rights anything
@@ -36,10 +36,10 @@ Where a grant's round trips go:
 ### The load
 
 ```sql
-ACL ADMIN LOAD POLICY FROM (SELECT * FROM read_json('policy/**/*.json'));  -- files the caller may read
+ACL ADMIN LOAD POLICY FROM (SELECT * FROM read_json_objects('policy/**/*.json', format = 'auto'));
 ACL ADMIN LOAD POLICY FROM (SELECT …);                                     -- generated from a table
 ACL ADMIN LOAD POLICY '<json>';                                            -- a client's own text
-ACL ADMIN CHECK POLICY LOAD …;                                             -- the same answer, nothing written
+ACL ADMIN CHECK POLICY LOAD …;                                             -- judged the same, nothing written
 ```
 
 The format is JSON. An entry is one object with the grants on it, or one role; a file holds one or an array of them, so
@@ -66,7 +66,7 @@ may write its single statement.
 | 2 | `resource_group` | the limits by name, `default`, `session_script`, `user_context_script` | 234 |
 | 3 | `role` | `claims`, the two scripts | 234 |
 | 4 | `catalog` | - | 234 |
-| 5 | `schema` | `catalog`, `source` (a live alias) or none (a plain one) | 234 |
+| 5 | `schema` | `catalog`, `source` (a live alias). A schema that only holds objects needs no entry: their names make it | 234 |
 | 6 | `table` | `catalog`, `source`, `columns`, `rls`, `primary_key`, `types`, `on_insert`, `on_update` | 234 |
 | 7 | `view` | `catalog`, `query`, `columns`, `primary_key`, `types` | 234 |
 | 8 | `table_function`, `scalar_function` | `catalog`, `params`, `returns`, `macro` or `source`, `primary_key` | 234 |
@@ -132,12 +132,15 @@ is the star, with `exclude`, `replace`, `rename`.
 - A field left out is a clause left out. `caps` left out is every data capability on a catalog and the catalog grant's
   on an object (spec 012); `[]` is none.
 - A role's scripts, function grants, `act_for`, groups and mappings are not touched when their field is left out, as
-  `CREATE OR REPLACE ROLE` keeps them; `null` takes them off. A memory limit set by a script must not go because a file
+  `CREATE OR REPLACE ROLE` keeps them; an empty one (`""`, `[]`, `{}`) takes them off. A memory limit set by a script must not go because a file
   does not speak of it.
 - Not in the format: users (a password is no file's), and administration (`GRANT ADMIN`, the `platform` catalog): who
   may load a policy is not what a load decides.
-- A query gives the same fields as columns: duckdb's structs and lists are the JSON's objects and arrays, so
-  `read_json` and a `SELECT` over a table are one path.
+- `null` is a field left out, at every level: a query over files of several shapes fills the fields they do not share.
+- A query's row of one JSON or text column is a document (`read_json_objects`); any other row is an entry, its fields
+  the columns: duckdb's structs and lists are the JSON's objects and arrays.
+- The query runs as the node, so `FROM (…)` is the operator's and a `passthrough` administrator's. Everybody else sends
+  the text.
 - YAML is not read by the node: duckdb has no reader of its own for it, and a parser in the extension is a dependency on
   the most sensitive input there is. The shape is plain enough to be kept as YAML and turned into JSON by CI.
 
@@ -231,15 +234,41 @@ are the platform's `HugrNodeGroup`, a file in a repository already.
 An entry creates or replaces, as `CREATE OR REPLACE` and `GRANT` do. A load drops and revokes nothing. Two entries for
 one thing are refused.
 
-1. The query runs first, on the caller's connection and with the caller's rights.
-2. The stored names, the objects and the roles the entries name are read once, by `IN` lists.
-3. Every distinct source is probed once. Its columns answer every grant over it; a distinct pair of column list and
-   masks over one object is bound once.
-4. The rows are judged in the order of the table above, so a grant may name an object or a role of the same load.
-5. The write takes the version row, reads again whether the version it judged at still stands, writes in batches and
-   commits one version. If another write moved it, the rows its log names are judged again (spec 233's rule).
+1. The query runs first, as the node.
+2. The policy is copied into a database in the node's memory, in one snapshot, with the version it was read at.
+3. The entries are taken in the order of the table above, whatever their order in the file, and each is compiled into
+   the management statements it stands for. A statement is read by the grammar, judged by the authorizer with the rights
+   the loading principal holds in the node's policy, and run on the copy by the functions it always runs by. A grant may
+   name an object or a role of the same load, because the copy holds it by then.
+4. What differs between the copy before and after is what the load writes: rows to delete and rows to insert, table by
+   table, in one transaction and one version of the real store. A version that moved meanwhile starts the load again
+   from step 2, five times at most, unless its log says only a source changed. A difference in a table no entry speaks
+   of (administration, identity, the cluster's) is a fault, and nothing is written.
 
-The answer has one row per refused entry or grant: the entry's number, kind, name, the grant's role and the reason. One refusal and nothing is written.
+### A copy, not a second set of writers
+
+The writers' checks read the store: names already taken, spellings, a live alias's own objects, the grants above. Three
+ways to give thousands of rows to them were weighed:
+
+| | |
+| --- | --- |
+| Each writer learns to take many rows | some thirty writers rewritten, each a place where a check may be lost |
+| Each writer runs in one shared transaction of the real store | the round trips stay, 89 per grant, and the version row is locked for all of it |
+| **The writers run as they are, over a copy** | nothing in them changes; the store is asked for one read of the policy and one write |
+
+A single statement over a copy of the load stand's policy (18,000 objects, in memory, one thread): 6 ms to create a table
+and 7 ms to grant it with columns and a mask, against 187 ms over PostgreSQL with 1 ms of delay.
+
+- **Which store a function writes to** is asked in one place, `StoreOf`: the connection the load runs its statements on
+  carries the copy's store, every other connection the node's.
+- **The copy answers nobody.** No session resolves by it, it has no doors, no audit, no lineage worker; the caches' keys
+  hold an epoch no other store has. It goes with the load, whatever way the load ends.
+- **The policy's tables are refused as sources** by their real address too, not only by the copy's.
+- **The plan is the same difference** (spec 239), so what `CHECK` and `PLAN` show is what a load would write.
+
+`CHECK POLICY LOAD` answers one row per refused entry or grant: the entry's number, kind, name, the grant's role and the
+reason. A load with a refusal writes nothing and is an error that names the first ten, so no script takes an unread
+answer for a success. A load that is taken answers one row: `written`, `would write` or `unchanged`, with the counts.
 
 The version's log rows are the objects and roles written. Past `DECLARED_CHANGES_MAX` the version says nothing and the
 nodes flush once, instead of adopting thousands of versions.
@@ -252,15 +281,18 @@ nodes flush once, instead of adopting thousands of versions.
 
 ## Enforcement & security
 
-- Each row is judged by the function its single statement uses, not by a copy: the never set, the reserved names, the
+- Each row is judged by the function its single statement uses: the never set, the reserved names, the
   policy-free expressions, the probes.
 - Authorization is per row: a catalog-scoped administrator loads rows of that catalog only, a role row needs what
   `CREATE ROLE` needs. One row outside the scope refuses the load.
+- Who loads and what they hold is read from the node's policy, never from the copy: a load cannot give its own loader a
+  right.
 - A script runs as the node, so an entry with one needs the `policy` bundle, as `SET SESSION SCRIPT` does. A
   catalog's administrator who loads one is refused, whatever else the load holds. The same for `mapped_from`, `act_for`
   and `functions`, which reach past one catalog. The check names the entries that carry a script.
 - The read path is not touched: nothing a statement's rights are read by changes.
-- The audit records one event with the counts per kind. No row's text is in it (spec 069).
+- The audit records a load as it records any management statement: who, the function, the decision, and that a version
+  was written. The version's log names what it changed. No entry's text is in either (spec 069).
 
 ## Testing
 
@@ -275,11 +307,23 @@ nodes flush once, instead of adopting thousands of versions.
 - The number of the store's reads for a grant and for a load of 1, 100 and 1000 rows, so a round trip per row cannot
   come back unnoticed.
 
+## Stages
+
+Each is complete, with its tests and docs.
+
+1. **Done.** The load over a copy: the statement and `CHECK`, `role`, `catalog`, `schema`, `table`, `view`, `grant`,
+   comments. Measured: 1,000 tables with a grant each over the stand's 18,000 objects take 18 s, as one version.
+2. The other kinds: functions, references, categories, resource groups, scripts, a role's links, `everyone`; `types` of
+   a table and a view.
+3. The comment of a catalog's and an object's grant (a schema version), `column_comments`, the count of what has none.
+4. The single grant's round trips.
+
 ## Alternatives
 
 - **Many statements in one transaction.** It saves the commits and versions. The reads and probes per grant stay, and
   they are most of the cost.
-- **Writing the policy tables directly.** Nothing would be checked.
+- **Writing the policy tables directly.** Nothing would be checked. The difference is written directly, but every row of
+  it was made by a writer.
 - **Only a cheaper grant.** Still a version and dozens of round trips each.
 
 ## Follow-ups

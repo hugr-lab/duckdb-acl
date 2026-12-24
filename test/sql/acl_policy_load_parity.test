@@ -1,0 +1,136 @@
+# name: test/sql/acl_policy_load_parity.test
+# description: spec 234 - a load leaves the rows the single statements leave, table by table
+# group: [acl]
+
+require acl
+
+require json
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS one;
+
+statement ok
+ATTACH ':memory:' AS many;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT range AS id, range * 10 AS amount, 't' || (range % 2) AS tenant, 'n' || range AS note, 'u' AS author FROM range(6);
+
+statement ok
+CREATE SCHEMA phys.raw;
+
+statement ok
+CREATE TABLE phys.raw.live AS SELECT 7 AS x;
+
+# --- the single statements
+
+statement ok
+SELECT acl_use_db('one', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE ROLE "an analyst" CLAIMS (tenant = 't1');
+
+statement ok
+ACL ADMIN ALTER ROLE "an analyst" SET COMMENT 'reads';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG sales COMMENT 'what is sold';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA sales.live AS phys.raw;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.eu.orders AS phys.main.orders COLUMNS (id, amount * 2 AS total, tenant, note AS "the note", author) RLS (id >= 0) PRIMARY KEY (id);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.plain AS phys.main.orders PRIMARY KEY (id) ON INSERT SET (author = acl_claim('tenant')) ON UPDATE SET (author = acl_claim('tenant'));
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE sales.eu.orders IS 'it''s orders';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE sales.eu.orders COLUMN total IS 'with VAT';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.starred AS phys.main.orders COLUMNS (* EXCLUDE (note) REPLACE (amount + 1 AS amount) RENAME (tenant AS firm));
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW sales.totals (tenant VARCHAR, total HUGEINT) AS SELECT tenant, sum(amount) AS total FROM phys.main.orders GROUP BY ALL;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE "an analyst" CAPS '{"select": true}' RLS (1 = 1) MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA sales.live TO ROLE "an analyst" CAPS '{"select": true, "create": true}' INTO phys.raw COMMENT 'raw data';
+
+statement ok
+ACL ADMIN GRANT OBJECT sales.eu.orders TO ROLE "an analyst" CAPS '{"select": true, "update": true}' RLS (tenant = acl_claim('tenant')) COLUMNS (id, total, tenant, "the note") MASK ("the note" AS left("the note", 1));
+
+statement ok
+ACL ADMIN GRANT OBJECT sales.starred TO ROLE "an analyst" COLUMNS (* EXCLUDE (author)) VERSIONS CURRENT;
+
+statement ok
+ACL ADMIN GRANT OBJECT sales.totals TO ROLE "an analyst";
+
+# --- the same as one load
+
+statement ok
+SELECT acl_use_db('many', 'acl', true);
+
+query T
+SELECT outcome FROM acl_load_policy('[
+ {"kind": "role", "name": "an analyst", "claims": {"tenant": "t1"}, "comment": "reads"},
+ {"kind": "catalog", "name": "sales", "comment": "what is sold"},
+ {"kind": "schema", "catalog": "sales", "name": "live", "source": "phys.raw"},
+ {"kind": "table", "catalog": "sales", "name": "eu.orders", "source": "phys.main.orders", "comment": "it''s orders",
+  "columns": [{"name": "id"}, {"name": "total", "expr": "amount * 2", "comment": "with VAT"}, {"name": "tenant"},
+              {"name": "the note", "expr": "note"}, {"name": "author"}],
+  "rls": "id >= 0", "primary_key": ["id"],
+  "grants": [{"role": "an analyst", "caps": ["select", "update"], "rls": "tenant = acl_claim(''tenant'')",
+              "columns": ["id", "total", "tenant", "the note"], "masks": {"the note": "left(\"the note\", 1)"}}]},
+ {"kind": "table", "catalog": "sales", "name": "plain", "source": "phys.main.orders", "primary_key": ["id"],
+  "on_insert": {"author": "acl_claim(''tenant'')"}, "on_update": {"author": "acl_claim(''tenant'')"}},
+ {"kind": "table", "catalog": "sales", "name": "starred", "source": "phys.main.orders",
+  "columns": [{"expr": "*", "exclude": ["note"], "replace": {"amount": "amount + 1"}, "rename": {"tenant": "firm"}}],
+  "grants": [{"role": "an analyst", "exclude": ["author"], "versions": "CURRENT"}]},
+ {"kind": "view", "catalog": "sales", "name": "totals", "columns": [{"name": "tenant", "type": "VARCHAR"}, {"name": "total", "type": "HUGEINT"}],
+  "query": "SELECT tenant, sum(amount) AS total FROM phys.main.orders GROUP BY ALL", "grants": [{"role": "an analyst"}]},
+ {"kind": "grant", "role": "an analyst", "catalog": "sales", "caps": ["select"], "rls": "1 = 1", "main": true},
+ {"kind": "grant", "role": "an analyst", "catalog": "sales", "schema": "live", "caps": ["select", "create"], "into": "phys.raw", "comment": "raw data"}]');
+----
+written
+
+query I
+SELECT count(*) > 0 FROM many.acl.role_object_caps WHERE masks IS NOT NULL;
+----
+1
+
+foreach table roles role_claims catalogs role_catalogs schemas role_schemas relation_columns relation_types relation_write_values column_comments object_columns role_object_caps functions references cluster_items admins issuers clients role_mappings cluster_deps function_categories function_category_members function_grants platform_grants reference_columns resource_groups role_act_for role_resource_groups schema_dropped source_cache_reset
+
+query I
+SELECT count(*) FROM ((FROM one.acl."{table}" EXCEPT FROM many.acl."{table}") UNION ALL (FROM many.acl."{table}" EXCEPT FROM one.acl."{table}"));
+----
+0
+
+endloop
+
+# a row of these holds the moment it was written
+foreach table relations keys
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS('^.*([^a].|[^_]at|[^t])$') FROM one.acl."{table}" EXCEPT SELECT COLUMNS('^.*([^a].|[^_]at|[^t])$') FROM many.acl."{table}") UNION ALL (SELECT COLUMNS('^.*([^a].|[^_]at|[^t])$') FROM many.acl."{table}" EXCEPT SELECT COLUMNS('^.*([^a].|[^_]at|[^t])$') FROM one.acl."{table}"));
+----
+0
+
+endloop
+
+# every table of the store is compared above, or is the node's own: a new one belongs in the load's list or here
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'many' AND schema_name = 'acl';
+----
+34

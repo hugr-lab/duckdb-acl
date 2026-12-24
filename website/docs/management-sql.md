@@ -1628,6 +1628,75 @@ once the source dropped its column or the table came to declare its columns (`CH
 Function: `acl_comment(vcat, vname, kind, column, comment)` with `kind` = `relation` (table or view)
 | `schema` | `table` (table function) | `scalar`; `column` empty for the object itself.
 
+## Loading a policy
+
+```text
+LOAD POLICY '<json>'
+LOAD POLICY FROM (<query>)
+CHECK POLICY LOAD '<json>' | FROM (<query>)
+```
+
+Writes many objects, roles and grants as **one policy version**. Each entry is judged as the statement it stands for, by
+the same rules and with the rights of whoever loads. One refusal and nothing is written.
+
+```sql
+ACL ADMIN LOAD POLICY '[
+  {"kind": "role", "name": "analyst", "comment": "reads sales",
+   "grants": [{"catalog": "sales", "caps": ["select"], "main": true}]},
+  {"kind": "catalog", "name": "sales", "comment": "what is sold"},
+  {"kind": "table", "catalog": "sales", "name": "eu.orders", "source": "pg.public.orders",
+   "comment": "orders of the EU",
+   "columns": [{"name": "id"}, {"name": "total", "expr": "amount * 1.2", "comment": "with VAT"}, {"name": "email"}],
+   "grants": [{"role": "analyst", "caps": ["select"], "masks": {"email": "NULL"}}]}
+]';
+```
+
+A document is one entry or a list of them, in any order.
+
+| `kind` | Fields, beside `kind` and `note` | Stands for |
+| --- | --- | --- |
+| `role` | `name`, `claims`, `comment`, `grants` | `CREATE OR REPLACE ROLE` |
+| `catalog` | `name`, `comment` | `CREATE VIRTUAL CATALOG IF NOT EXISTS` |
+| `schema` | `catalog`, `name`, `source`, `comment` | `CREATE OR REPLACE VIRTUAL SCHEMA … AS` |
+| `table` | `catalog`, `name`, `source`, `columns`, `rls`, `primary_key`, `on_insert`, `on_update`, `comment`, `grants` | `CREATE OR REPLACE VIRTUAL TABLE` |
+| `view` | `catalog`, `name`, `query`, `columns`, `primary_key`, `comment`, `grants` | `CREATE OR REPLACE VIRTUAL VIEW` |
+| `grant` | `role`, `catalog`, and for less than a catalog `schema` or `name` | `GRANT … TO ROLE` |
+
+- A **grant** has `caps`, a list of capabilities. On a catalog also `rls`, `versions`, `main`. On a schema `into`,
+  `virtual_only`, `comment`. On an object `rls`, `versions`, `columns` or `exclude`, and `masks` by column. Inside a
+  `role` it names the catalog; inside a `table` or a `view` only the role.
+- A table's **column** is `name`, `expr`, `comment`, or `{"expr": "*"}` with `exclude`, `replace`, `rename`. A view's
+  is `name`, `type`, `nullable`, `comment`.
+- A field left out, or `null`, is a clause left out: what the statement does without it. A **comment** left out stays as
+  it is; `""` takes it off.
+- A misspelt field is refused, and so are two entries for one thing.
+- `note` is for the file's readers and is not stored.
+- A role that holds administration is refused.
+
+**Loaded again**, the same document writes nothing and makes no version. A load creates and replaces; it drops and
+revokes nothing.
+
+`CHECK POLICY LOAD` writes nothing and answers a row for every refusal:
+
+| `outcome` | `entry` | `kind` | `name` | `role` | `message` |
+| --- | --- | --- | --- | --- | --- |
+| `refused` | `3` | `grant` | `sales.eu.orders` | `analyst` | `… lists "emial", which the object does not have …` |
+
+With nothing refused it answers one row, `would write` with the counts or `unchanged`. `LOAD POLICY` answers `written` or
+`unchanged`; its refusals are an error that names the first ten.
+
+`FROM (<query>)` runs the query as the node, so it needs `passthrough`. A row of one JSON or text column is a document,
+any other row an entry with the columns as its fields:
+
+```sql
+ACL ADMIN LOAD POLICY FROM (SELECT * FROM read_json_objects('policy/**/*.json', format = 'auto'));
+ACL ADMIN LOAD POLICY FROM (SELECT 'table' AS kind, 'sales' AS catalog, table_name AS name,
+                                   'pg.public.' || table_name AS source FROM memory.main.wanted);
+```
+
+If another write changes the policy while a load is judged, the load is judged again; after five times it gives up and
+writes nothing.
+
 ## Refreshing stored schemas
 
 ```
