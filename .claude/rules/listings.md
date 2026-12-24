@@ -123,7 +123,7 @@ extra pairs are dropped. `ObjectTags` names at most 256 objects, else its schema
 is a literal of a listing's SQL - `CatalogBackend::ListingSourceKeys(scope)` computes spec 119's keys (an object's when
 the scope narrows, else its schema; an alias's schema or the scope's tables; the declared lists) and keeps them per
 version, objects' generation (a targeted object / catalog write, spec 220) and scope (`acl_listing_keys`); the SQL calls `acl_physical_tables / _columns / _unread(catalogs, schemas,
-tables, 'sources' | 'aliases' | 'declared')` (an overload beside the keys form; `acl_physical_schemas` keeps its literal
+tables, 'sources' | 'aliases' | 'declared' [/views | /tables])` (an overload beside the keys form; `acl_physical_schemas` keeps its literal
 list, one key an alias) - 200,000 literals were 2.4 s and 2.5 GiB a catalog-scoped listing; a physical schema more than
 `LISTING_OBJECT_KEYS_MAX` (50,000) relations of the scope read is read as a schema (a lookup costs ~3 scanned entries). `duckdb_functions()` takes
 a scope (`ScopeOf`: `database_name` / `schema_name` / `function_name`): the admitted builtins' keys outside it are left
@@ -161,3 +161,9 @@ surfaces that narrow by name show a relation under its own schema): `BuildListin
 `ListingSourceKeys` takes their sources from `ObjectChunks` (`NamedRelationKeys`, at the adopted version); any other
 scope, or a chunk read past that version, is the store's query (`cache_loads{listing_keys}`). Test
 `acl_listing_named.test`.
+
+**Spec 243 — a listing reads each source part once**: a join of the listing reads the part of the sources it can meet -
+the objects' own rows `sources`, a declared list's source columns `declared`, a live alias's tables `aliases` - never
+`sources` for each; `duckdb_views()` / `duckdb_tables()` take the columns of views / of tables alone (`PhysicalBind::Only`,
+the part's `/views`, `/tables`); a reader makes only the values the plan asks for (`PhysicalRows` over `column_ids`:
+its `switch` is `PhysicalBindFn`'s column order - change them together).
