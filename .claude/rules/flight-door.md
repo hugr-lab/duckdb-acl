@@ -97,7 +97,8 @@ checkpoint - stop the doors before closing.
 that answers only a count (DML without RETURNING, DDL - `AnswersOnlyCount`: the bound return type, or for a parameter
 duckdb could not type the statement kind + the client's text) runs AT GetFlightInfo (ad-hoc and prepared), its result
 kept on the reservation for the DoGet; a DBAPI `execute` never fetched (ADBC cancels the DoGet) used to lose the write
-silently. A prepared one is announced with an empty dataset schema (JDBC then takes DoPut); Flight SQL's `is_update`
+silently. So does a write whose columns duckdb knows only once it is bound (a grant's predicate over a bound value),
+RETURNING included; what ran there is announced by its result's own schema. A prepared count is announced with an empty dataset schema (JDBC then takes DoPut); Flight SQL's `is_update`
 when the Arrow pin carries it. Rows still stream lazily at DoGet.
 
 **Spec 140 — a door picks up a renewed certificate**: a pair given as LOCAL files (`IsLocalCertificatePath`; the

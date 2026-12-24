@@ -1806,8 +1806,8 @@ public:
 					state->CloseReservation(ticket_id, owner);
 					return ran;
 				}
-				if (held->executed && Expands(*held->stmt)) {
-					// spec 128: run now, its schema is known now
+				if (held->executed) {
+					// run now, its schema is its result's (spec 128)
 					ARROW_ASSIGN_OR_RAISE(schema, SchemaFor(held->executed->GetTypes(), held->executed->GetNames()));
 					ARROW_ASSIGN_OR_RAISE(schema, Described(schema, *held));
 				}
@@ -2689,9 +2689,9 @@ public:
 				    if (reservation->parameter_rows.size() <= 1 &&
 				        (bound || reservation->stmt->GetParameterCount() == 0)) {
 					    ARROW_RETURN_NOT_OK(ExecuteCountNow(handle, *reservation, bound));
-					    if (reservation->executed && Expands(*reservation->stmt)) {
-						    // spec 128: its schema is its result's - announced at CreatePreparedStatement as duckdb's
-						    // placeholder, the one thing known before it runs
+					    if (reservation->executed) {
+						    // its schema is its result's: before it ran, duckdb may have known a placeholder only (a
+						    // statement that expands into several, spec 128; a write not settled until it is bound)
 						    ARROW_ASSIGN_OR_RAISE(dataset_schema, SchemaFor(reservation->executed->GetTypes(),
 						                                                    reservation->executed->GetNames()));
 					    }
@@ -2924,6 +2924,26 @@ public:
 		return make_uniq<acl::BoundCallScope>(*conn.con->context, std::move(call));
 	}
 
+	//! A result column whose type rides on a parameter that is not bound yet. When the predicate of a grant reads the
+	//! value written, a write is one: duckdb answers a single placeholder column until its parameters are bound
+	static bool Unresolved(PreparedStatement &stmt) {
+		for (auto &type : stmt.GetTypes()) {
+			if (type.id() == LogicalTypeId::UNKNOWN) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//! Judged by what the binder says it modifies, not by the statement kind alone: a SELECT whose CTE is an
+	//! INSERT … RETURNING writes too (the review's finding)
+	static bool Writes(PreparedStatement &stmt) {
+		auto kind = stmt.GetStatementType();
+		return !stmt.GetStatementProperties().IsReadOnly() || kind == StatementType::INSERT_STATEMENT ||
+		       kind == StatementType::UPDATE_STATEMENT || kind == StatementType::DELETE_STATEMENT ||
+		       kind == StatementType::MERGE_INTO_STATEMENT;
+	}
+
 	//! Prepare under the caller and hand back both schemas the protocol wants: the result's, and the
 	//! parameters' - the latter from duckdb's own binder, ordered by parameter position, so the
 	//! client binds exactly what the composed statement will accept.
@@ -2933,23 +2953,10 @@ public:
 	arrow::Status SchemasFromStatement(ClientContext &context, PreparedStatement &stmt, const vector<Value> *bound_row,
 	                                   std::shared_ptr<arrow::Schema> &dataset_schema,
 	                                   std::shared_ptr<arrow::Schema> &parameter_schema) {
-		bool unresolved = false;
-		for (auto &type : stmt.GetTypes()) {
-			if (type.id() == LogicalTypeId::UNKNOWN) {
-				unresolved = true;
-			}
-		}
 		// a write is never submitted for its schema (spec 112): with its parameters unbound duckdb has not
 		// settled it as a count, and a submitted INSERT runs on the workers - closing it unread does not
 		// promise it wrote nothing. Its schema is its own (a count, or RETURNING's), from the statement.
-		// a write is judged by what the binder says it modifies, not by the statement kind: a SELECT whose
-		// CTE is an INSERT … RETURNING writes too (the review's finding)
-		auto kind = stmt.GetStatementType();
-		auto properties = stmt.GetStatementProperties();
-		bool writes = !properties.IsReadOnly() || kind == StatementType::INSERT_STATEMENT ||
-		              kind == StatementType::UPDATE_STATEMENT || kind == StatementType::DELETE_STATEMENT ||
-		              kind == StatementType::MERGE_INTO_STATEMENT;
-		if (unresolved && bound_row && !writes && StreamsAtDoor(kind, stmt)) {
+		if (Unresolved(stmt) && bound_row && !Writes(stmt) && StreamsAtDoor(stmt.GetStatementType(), stmt)) {
 			// a submitted handle carries the types the binder resolved with the row, and is closed
 			// unread; a statement the door does not stream is never submitted for its schema - its
 			// types never ride on a parameter anyway. The probe is no execution: the
@@ -3283,11 +3290,13 @@ public:
 
 	//! spec 111: run a statement whose whole answer is a count right away,
 	//! under the caller's statement lock, and keep the result for the DoGet; a statement that streams
-	//! rows is left for DoGet to submit. A failure is the caller's answer now.
+	//! rows is left for DoGet to submit. A write whose answer's columns are known only once it is bound runs now too,
+	//! RETURNING included: it cannot be submitted for its schema (spec 112), and a client refuses the rows of another
+	//! schema than the one announced - after they were written. A failure is the caller's answer now.
 	arrow::Status ExecuteCountNow(const string &handle, FlightDoorState::Reservation &reservation,
 	                              const vector<Value> *bound) {
 		auto &stmt = *reservation.stmt;
-		if (!AnswersOnlyCount(reservation) && !Expands(stmt)) {
+		if (!AnswersOnlyCount(reservation) && !Expands(stmt) && !(Unresolved(stmt) && Writes(stmt))) {
 			return arrow::Status::OK();
 		}
 		ArmProfile(handle, *reservation.conn, &reservation, string());

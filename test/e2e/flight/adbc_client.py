@@ -150,6 +150,32 @@ with connect(acme_token) as conn:
     cur.execute("INSERT INTO orders (id, tenant, amount, customer_id) VALUES (?, 'acme', 1, 0)", (513,))
     cur.execute("SELECT count(*) FROM orders WHERE id = 513")
     check("a parameterized DML executed and never fetched is written", cur.fetchall() == [(1,)])
+    # ...and one whose bound value the grant's predicate reads: duckdb knows its answer's columns only once it is bound,
+    # so the schema announced was a placeholder's - the row written, the client told the statement failed
+    def bound(name, sql, values, want):
+        try:
+            cur.execute(sql, values)
+            got = cur.fetchall()
+        except Exception as ex:
+            got = ex
+        check(name, got == want, got)
+    count = "SELECT count(*) FROM bounded WHERE id = ?"
+    bound("an INSERT of a value the predicate reads answers its count", "INSERT INTO bounded (id, name) VALUES (?, ?)",
+          (400, "x"), [(1,)])
+    bound("... and is written once", count, (400,), [(1,)])
+    bound("... with RETURNING, its row", "INSERT INTO bounded (id, name) VALUES (?, ?) RETURNING id, name", (401, "y"),
+          [(401, "y")])
+    bound("... and is written once", count, (401,), [(1,)])
+    bound("an UPDATE of it answers its count", "UPDATE bounded SET id = ? WHERE id = ?", (402, 401), [(1,)])
+    bound("... with RETURNING, its row", "UPDATE bounded SET id = ? WHERE id = ? RETURNING id", (403, 402), [(403,)])
+    bound("a DELETE by it, with RETURNING", "DELETE FROM bounded WHERE id = ? RETURNING id, name", (403,), [(403, "y")])
+    try:
+        cur.execute("INSERT INTO bounded (id, name) VALUES (?, ?) RETURNING id", (4000, "z"))
+        cur.fetchall()
+        check("a value outside the predicate is refused", False, "it answered")
+    except Exception as ex:
+        check("a value outside the predicate is refused", "inconsistent" not in str(ex), ex)
+    bound("... and nothing is written", "SELECT count(*) FROM bounded", None, [(2,)])
     # a prepared DML without parameters executed through DoPut (what JDBC does with the empty dataset
     # schema spec 111 announces): Arrow sends a batch with no columns - no parameters, one execution
     cur.adbc_statement.set_sql_query("INSERT INTO orders (id, tenant, amount, customer_id) VALUES (514, 'acme', 1, 0)")

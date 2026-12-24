@@ -147,6 +147,14 @@ fixed node):
 - **Not changed here** (the lineage follow-up spec): one lineage run per parameter row of a DoPut
   batch, Flight ingest with no lineage, and a rolled-back statement that still reports `RUN_COMPLETE`.
 
+## A write whose columns are known only once it is bound (2026-12-24)
+
+When a grant's predicate reads a value the client binds, duckdb answers one placeholder column for the prepared write. The
+door announced it, ran the write, and answered `Count`: ADBC refused the stream ("inconsistent schema") after the row was
+written, and a client that tried again wrote it twice. `RETURNING` met the same at its DoGet. Now such a write runs at
+GetFlightInfo, `RETURNING` included, and whatever ran there is announced by its result's own schema. Tested in
+`test/e2e/flight/adbc_client.py` (the `bounded` table), which failed for `INSERT` and `UPDATE`, with and without `RETURNING`.
+
 ## Follow-ups
 
 - `is_update` in the prepared-statement result once the Arrow pin carries the field.
