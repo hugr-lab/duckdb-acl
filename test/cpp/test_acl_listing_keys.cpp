@@ -8,6 +8,8 @@
 #include "acl_test_util.hpp"
 #include "duckdb/main/database.hpp"
 
+#include <chrono>
+
 using namespace duckdb;
 using acl_test::Check;
 using acl_test::Exec;
@@ -65,6 +67,32 @@ int main() {
 			auto keys = store->catalog->ListingSourceKeys(scope);
 			Check(keys->sources.size() == 1 && keys->sources[0] == "phys.main.t1150",
 			      "one key, the table's: " + (keys->sources.empty() ? string() : keys->sources[0]));
+		});
+
+		Scenario("a scope naming 20,000 relations reads them by two lists, never by a pair each (spec 241)", [&]() {
+			// as a bulk load writes them: rows of the store, the version bumped
+			Exec(con, "ACL ADMIN CREATE VIRTUAL CATALOG big");
+			Exec(con, "INSERT INTO store.acl.relations (\"vcat\", \"vname\", \"form\", \"phys\") SELECT 'big', "
+			          "'s.n' || i, 'alias', 'phys.far.n' || i FROM range(20000) r(i)");
+			Exec(con, "UPDATE store.acl.meta SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR) WHERE "
+			          "\"key\" = 'policy_version'");
+			Exec(con, "ACL ROLE \"analyst\" SELECT 1"); // the version adopted
+			acl::ListingScope scope;
+			scope.catalogs = {"big", "c"};
+			scope.schemas = {"s", "main"};
+			scope.tables = {"t1150", "nowhere"};
+			for (int i = 0; i < 20000; i++) {
+				scope.tables.push_back("n" + std::to_string(i));
+			}
+			auto started = std::chrono::steady_clock::now();
+			auto keys = store->catalog->ListingSourceKeys(scope);
+			auto seconds =
+			    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
+			// an OR of 20,000 pairs overflowed the thread's stack, or ran for minutes
+			Check(seconds < 20, "read in " + std::to_string(seconds) + " s");
+			Check(keys->sources.size() == 20001,
+			      "every named relation's key and no other (" + std::to_string(keys->sources.size()) + ")");
+			Exec(con, "ACL ADMIN DROP VIRTUAL CATALOG big CASCADE");
 		});
 
 		Scenario("a relation written after a listing: the next catalog-scoped listing reads its key", [&]() {

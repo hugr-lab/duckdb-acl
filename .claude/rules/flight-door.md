@@ -120,6 +120,10 @@ only for a checked pair, UNCHANGED otherwise - gRPC's FileWatcherCertificateProv
 handshake failed); quack: `SSLServer::update_certs_pem`. Status per door in `acl_node_load()`'s `certificates`, a
 refusal is a `door` event `certificate_refresh_failed`. e2e `test/e2e/flight/certificate_reload.sh`.
 
+**Spec 241 — a catalog statement is watched**: every catalog RPC runs its statement by `WatchedCatalogQuery` - under
+`PullWatch` (spec 226), interrupted when the call is cancelled or past its deadline, the call's next statement not begun;
+the answer is CANCELLED. `ObjectTags` (its own connection) is not. Tests: stream.sh (`tables` mode).
+
 **Spec 143 — comments and tags in the Arrow schema** (Flight; quack later): GetTables `include_schema` reads
 `duckdb_columns()` (comment + tags), a `DESCRIBED_TABLES` listing (the object's comment after the protocol's columns,
 `BatchFrom`'s `trailing`) and `PolicyStore::ObjectTags` (the listed objects' tags, C++); a field's comment is

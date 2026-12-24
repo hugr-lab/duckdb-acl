@@ -743,6 +743,7 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 		return out;
 	}
 	auto load = [&](const vector<std::pair<string, string>> &asked) {
+		static constexpr idx_t NAMED_MAX = 64;
 		CountLoad("object", NumericCast<int64_t>(asked.size()));
 		string where;
 		std::set<string> loading;
@@ -752,12 +753,20 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 			loading.insert(ChunkKey(key.first, key.second));
 			vcats.insert(key.first);
 			vnames.insert(key.second);
-			where += (where.empty() ? "" : " OR ") + string("(r.\"vcat\" = ") + Lit(key.first) +
-			         " AND r.\"vname\" = " + Lit(key.second) + ")";
+		}
+		if (asked.size() <= NAMED_MAX) {
+			for (auto &key : asked) {
+				where += (where.empty() ? "" : " OR ") + string("(r.\"vcat\" = ") + Lit(key.first) +
+				         " AND r.\"vname\" = " + Lit(key.second) + ")";
+			}
+		} else {
+			// spec 241: a pair each is one OR of thousands - the optimizer walks it by recursion, again and again. The
+			// two lists hold more pairs than the asked: the rest is dropped below
+			where = "r.\"vcat\" IN (" + LitList(vector<string>(vcats.begin(), vcats.end())) + ") AND r.\"vname\" IN (" +
+			        LitList(vector<string>(vnames.begin(), vnames.end())) + ")";
 		}
 		// spec 233: the asked names said to each table by themselves - a correlation or an OR of pairs is no filter a
 		// scanner sends, and the tables were read whole for every object. A listing's thousands are read as before
-		static constexpr idx_t NAMED_MAX = 64;
 		auto named = [&](const string &alias) {
 			if (asked.size() > NAMED_MAX) {
 				return string();

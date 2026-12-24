@@ -114,6 +114,11 @@ SCHEMAS` / `SHOW TABLES` take `MainCatalog` (two MAIN catalogs: none current, no
 duckdb_tables / _views count and describe columns by one aggregation (`tcols`). Test `acl_listing_one_rule.test`; bench
 `door_catalog.py` (numbers in the spec).
 
+**Spec 241 — thousands of names are two lists**: `ObjectChunks` reads more than `NAMED_MAX` (64) keys by `vcat IN` and
+`vname IN`, never by an OR of pairs (the optimizer recurses over it, quadratically: minutes, or a stack overflow); the
+extra pairs are dropped. `ObjectTags` names at most 256 objects, else its schemas. Tests: `test_acl_listing_keys`,
+`test_acl_physical_tags`.
+
 **Spec 224 — a listing costs its page** (A, A2, C built; B for `information_schema.tables`): no physical key
 is a literal of a listing's SQL - `CatalogBackend::ListingSourceKeys(scope)` computes spec 119's keys (an object's when
 the scope narrows, else its schema; an alias's schema or the scope's tables; the declared lists) and keeps them per

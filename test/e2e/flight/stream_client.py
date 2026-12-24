@@ -8,6 +8,7 @@ client that pulls a result the way a driver does, and stops the way a client sto
                                            same session (a cookie), print how long that waited
   stream_client.py <uri> killed <sql>      read one batch, pause (stream.sh kills the session), then
                                            drain to the error that ends the stream
+  stream_client.py <uri> tables <seconds>  spec 241: GetTables with schemas, cancelled after that long (0: whole)
   stream_client.py <uri> compute <sql>     spec 226: a statement whose first batch takes minutes: cancel it after
                                            half a second (ACL_STREAM_PAUSE: leave it running, for stream.sh to
                                            kill its session), then the session's next statement
@@ -196,6 +197,25 @@ def main():
                 started = time.monotonic()
                 answer["ok"] = open_stream("SELECT 1 AS ok").read_all().to_pydict().get("ok")
                 answer["waited_ms"] = int((time.monotonic() - started) * 1000)
+            print(answer)
+        elif mode == "tables":
+            # spec 241: GetTables with schemas, given up <arg> seconds after it began (0: read whole); then the
+            # session's next statement
+            open_stream("SELECT 1 AS warm").read_all()
+            descriptor = flight.FlightDescriptor.for_command(command("CommandGetTables", b"\x28\x01"))
+            ticket = client.get_flight_info(descriptor, options).endpoints[0].ticket
+            # the door answers DoGet with the listing ready: a deadline ends the call while it is computed
+            limited = flight.FlightCallOptions(
+                headers=[(b"authorization", f"Bearer {token}".encode())], timeout=float(arg)) if float(arg) else options
+            started = time.monotonic()
+            try:
+                rows, error = client.do_get(ticket, limited).read_all().num_rows, ""
+            except Exception as ex:  # noqa: BLE001
+                rows, error = 0, str(ex)
+            answer = {"rows": rows, "ended_ms": int((time.monotonic() - started) * 1000), "error": error[:200]}
+            started = time.monotonic()
+            answer["ok"] = open_stream("SELECT 1 AS ok").read_all().to_pydict().get("ok")
+            answer["waited_ms"] = int((time.monotonic() - started) * 1000)
             print(answer)
         elif mode == "ingest":
             # CommandStatementIngest (spec 049): table_definition_options=1 {if_not_exist=1: FAIL(2),
