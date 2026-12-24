@@ -423,6 +423,21 @@ there and a dropped one still listed.
 | sqlite (SQLite) | per transaction | nothing: the next transaction sees another process's tables |
 | ducklake (DuckLake) | per snapshot | nothing: each transaction reads the latest snapshot |
 
+**On a PostgreSQL source, describe tables and views with their columns** in the virtual catalog:
+
+```sql
+ACL ADMIN CREATE VIRTUAL TABLE sales.orders AS pg.public.orders COLUMNS (id, tenant);
+ACL ADMIN CREATE VIRTUAL VIEW sales.tenants (tenant VARCHAR) AS SELECT DISTINCT tenant FROM pg.public.orders;
+```
+
+- The table then has `id` and `tenant` for a principal, and nothing else: a column added to the source stays invisible until it is
+  declared, so nobody depends on the moment a node reads the source again.
+- After a change of the source made outside acl, declare the new columns and run `REFRESH SOURCE` (below). A declared
+  column the source dropped refuses the object's reads until the list is changed.
+- It does not make a wrong column name cheap. postgres_scanner answers any "column not found" on the node, whichever
+  source the statement read, by clearing the cache of every PostgreSQL attachment; the next lookup reads the schema
+  again. Clients that take the names from the listings avoid it.
+
 Set them where the nodes' settings are set: on the hugr platform, by the resource group's script or profile, so every
 node of a group has the same. For example, `CLUSTER SET mssql_catalog_cache_ttl = 60 IN GROUP g`.
 
