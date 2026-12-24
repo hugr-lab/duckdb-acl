@@ -299,7 +299,8 @@ vector<PlatformView> BuildViews() {
 	      {"rls", V},
 	      {"rls_checked", B},
 	      {"columns", LV},
-	      {"versions", V}},
+	      {"versions", V},
+	      {"comment", V}},
 	     "the catalog grants; caps NULL = unstated (every data capability), versions NULL = the current version (spec "
 	     "168)"},
 	    {"schema_grants",
@@ -323,7 +324,8 @@ vector<PlatformView> BuildViews() {
 	      {"rls_checked", B},
 	      {"columns", GRANT_COLUMNS},
 	      {"versions", V},
-	      {"masks", GRANT_MASKS}},
+	      {"masks", GRANT_MASKS},
+	      {"comment", V}},
 	     "the object grants; caps / versions NULL = the catalog grant's; columns: mode all | only | except and the "
 	     "names (spec 158)"},
 	    {"admins", PV::POLICY, {{"role", V}, {"scope", V}, {"catalog", V}}, "the administration bundles of each role"},
@@ -550,6 +552,10 @@ vector<PlatformView> BuildViews() {
 PlatformParam A(const char *name, const char *type = V, const char *fallback = "") {
 	return PlatformParam {name, true, type, fallback};
 }
+//! The text an argument left out stands for; NULL where the target tells "not said" from ''
+Value FallbackOf(const PlatformParam &param) {
+	return param.fallback ? Value(param.fallback) : Value(); // untyped: a typed NULL is a cast, no constant
+}
 PlatformParam P(const char *name, const char *type = V, const char *fallback = "") {
 	return PlatformParam {name, false, type, fallback};
 }
@@ -560,6 +566,7 @@ vector<PlatformFunction> BuildFunctions() {
 	auto name = A("name");
 	auto mode = P("mode");
 	auto comment = P("comment");
+	auto grant_comment = P("comment", V, nullptr); // left out, the grant keeps the one it has (spec 234)
 	auto role = A("role");
 	return {
 	    // the catalogs and their content: the policy bundle, or the manage capability on that catalog
@@ -784,8 +791,8 @@ vector<PlatformFunction> BuildFunctions() {
 	    // handing out access: the policy bundle (spec 009 - managing a catalog does not include it)
 	    {"grant_catalog",
 	     "acl_grant_catalog",
-	     {role, catalog, P("caps"), P("main", B), P("rls"), P("columns"), P("versions")},
-	     {3, 4, 6, 7},
+	     {role, catalog, P("caps"), P("main", B), P("rls"), P("columns"), P("versions"), grant_comment},
+	     {3, 4, 6, 7, 8},
 	     1,
 	     PR::HANDS_OUT,
 	     false,
@@ -802,8 +809,8 @@ vector<PlatformFunction> BuildFunctions() {
 	     "revoke a catalog grant"},
 	    {"grant_object",
 	     "acl_grant_object",
-	     {role, catalog, name, P("caps"), P("rls"), P("columns"), P("versions"), P("masks")},
-	     {4, 6, 7, 8},
+	     {role, catalog, name, P("caps"), P("rls"), P("columns"), P("versions"), P("masks"), grant_comment},
+	     {4, 6, 7, 8, 9},
 	     1,
 	     PR::HANDS_OUT,
 	     false,
@@ -811,7 +818,7 @@ vector<PlatformFunction> BuildFunctions() {
 	     "grant one object of a catalog, with its own policy (spec 011)"},
 	    {"grant_schema",
 	     "acl_grant_schema",
-	     {role, catalog, A("path"), P("caps"), comment, A("into_schema"), P("virtual_only", B)},
+	     {role, catalog, A("path"), P("caps"), grant_comment, A("into_schema"), P("virtual_only", B)},
 	     {4, 5, 7},
 	     1,
 	     PR::HANDS_OUT,
@@ -2681,7 +2688,7 @@ unique_ptr<ParsedExpression> TypedArgument(const PlatformFunction &function, con
 		if (type == LV) {
 			return ConstantExpression::FromValue(Value::LIST(LogicalType::VARCHAR, {}));
 		}
-		return ConstantExpression::FromValue(Value(param.fallback));
+		return ConstantExpression::FromValue(FallbackOf(param));
 	}
 	if (type == B) {
 		if (value.type().id() == LogicalTypeId::BOOLEAN) {
@@ -2774,7 +2781,7 @@ vector<unique_ptr<ParsedExpression>> PlaceArguments(const PlatformFunction &func
 			} else if (type == LV) {
 				out.push_back(ConstantExpression::FromValue(Value::LIST(LogicalType::VARCHAR, {})));
 			} else {
-				out.push_back(ConstantExpression::FromValue(Value(param.fallback)));
+				out.push_back(ConstantExpression::FromValue(FallbackOf(param)));
 			}
 		}
 	}
@@ -3028,7 +3035,7 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 	if (view == "grants") {
 		return "SELECT \"role\", \"vcat\" AS \"catalog\", \"is_main\", acl_platform_caps(\"caps\") AS \"caps\", "
 		       "\"rls\", \"rls_checked\", " +
-		       CatalogGrantColumnsSql() + " AS \"columns\", \"versions\" FROM " + table("role_catalogs") +
+		       CatalogGrantColumnsSql() + " AS \"columns\", \"versions\", \"comment\" FROM " + table("role_catalogs") +
 		       where("\"vcat\"");
 	}
 	if (view == "schema_grants") {
@@ -3039,7 +3046,7 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 	if (view == "object_grants") {
 		return "SELECT \"role\", \"vcat\" AS \"catalog\", \"vname\" AS \"object\", acl_platform_caps(\"caps\") AS "
 		       "\"caps\", \"rls\", \"rls_checked\", acl_platform_grant_columns(\"columns\") AS \"columns\", "
-		       "\"versions\", acl_platform_grant_masks(\"masks\") AS \"masks\" FROM " +
+		       "\"versions\", acl_platform_grant_masks(\"masks\") AS \"masks\", \"comment\" FROM " +
 		       table("role_object_caps") + where("\"vcat\"");
 	}
 	if (view == "admins") {

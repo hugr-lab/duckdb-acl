@@ -150,9 +150,9 @@ Policy views (the `policy` bundle; marked *c* - also a catalog admin, narrowed):
 | `keys` *c* | catalog, object, kind, pos BIGINT, column |
 | `roles` *c* | role, comment, session_script, session_on_error (spec 181; NULL to a catalog admin) |
 | `role_claims` | role, claim, value |
-| `grants` *c* | role, catalog, is_main BOOLEAN, caps, rls, rls_checked BOOLEAN, columns VARCHAR[] (a catalog grant states no columns since spec 158: an older build's stored list, shown whole) |
+| `grants` *c* | role, catalog, is_main BOOLEAN, caps, rls, rls_checked BOOLEAN, columns VARCHAR[] (a catalog grant states no columns since spec 158: an older build's stored list, shown whole), versions, comment |
 | `schema_grants` *c* | role, catalog, schema_path, caps, inherited BOOLEAN, into, virtual_only BOOLEAN, comment |
-| `object_grants` *c* | role, catalog, object, caps, rls, rls_checked BOOLEAN, columns VARCHAR[] |
+| `object_grants` *c* | role, catalog, object, caps, rls, rls_checked BOOLEAN, columns `STRUCT(mode VARCHAR, names VARCHAR[])`, versions, masks `STRUCT("column" VARCHAR, mask VARCHAR)[]`, comment |
 | `admins` | role, scope, catalog (NULL = global) |
 | `platform_grants` | role, object, kind, allowed BOOLEAN |
 | `issuers` | name, url, secret_service, secret (a secret by its **name**, never its content), kubernetes (read with the node's service account, spec 225) |

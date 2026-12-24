@@ -55,7 +55,7 @@ ACL ADMIN CHECK POLICY LOAD '[
  {"kind": "role", "name": "analyst", "comment": "reads sales", "claims": {"tenant": "t1"},
   "grants": [{"catalog": "sales", "caps": ["select"], "main": true}]}]';
 ----
-would write	NULL	NULL	NULL	NULL	1 catalog, 2 objects, 1 role
+would write	NULL	NULL	NULL	NULL	1 catalog, 2 objects, 1 role; without a comment in the policy: 1 of its objects, 5 of their listed columns
 
 query I
 SELECT count(*) FROM store.acl.catalogs;
@@ -332,7 +332,7 @@ ACL ROLE "pol" LOAD POLICY FROM (SELECT * FROM memory.wanted);
 query TITTTT
 ACL ROLE "boss" CHECK POLICY LOAD FROM (SELECT * FROM memory.wanted);
 ----
-would write	NULL	NULL	NULL	NULL	1 object
+would write	NULL	NULL	NULL	NULL	1 object; without a comment in the policy: 2 of its objects, 0 of their listed columns
 
 # never part of a query, and never a principal's call
 statement error

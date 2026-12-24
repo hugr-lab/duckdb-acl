@@ -277,7 +277,7 @@ acl_platform_rights.cpp): the asked databases any of the roles reaches, `acl_exp
 roles hold, `GrantDecisions` asked in growing steps to the first yes; hugr-node's caller. Tests
 `acl_policy_changes_targeted.test`, `acl_reached_sources.test`.
 
-**Spec 234 — a policy load (stages 1-2)**: `LOAD POLICY '<json>' | FROM (<query>)`, `CHECK POLICY LOAD …`
+**Spec 234 — a policy load (stages 1-3)**: `LOAD POLICY '<json>' | FROM (<query>)`, `CHECK POLICY LOAD …`
 (`acl_policy_load.cpp`; table functions `acl_load_policy` / `acl_check_policy_load`). `DocumentReader` turns an entry
 into management statement texts; `PolicyLoad::Execute` reads each by the grammar (exactly one statement), judges it with
 the loader's rights in the node's policy (`PlatformRight::EACH_ENTRY`: the call itself needs any administration, a query

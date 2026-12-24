@@ -712,7 +712,7 @@ Functions: `acl_map_role(scope_kind, scope, source, external_value, role)` and
 ```
 GRANT CATALOG <catalog> TO ROLE <role>
     [WITH (<capability>, …) | CAPS '<json>'] [MAIN] [RLS (<predicate>) | RLS '<predicate>']
-    [VERSIONS <versions> | VERSIONS '<versions>']
+    [VERSIONS <versions> | VERSIONS '<versions>'] [COMMENT '<text>']
 ALTER GRANT CATALOG <catalog> TO ROLE <role>
     SET CAPS '<json>' | SET RLS '<predicate>' | SET MAIN true | false
 REVOKE CATALOG <catalog> FROM ROLE <role>
@@ -762,6 +762,8 @@ an object grant that states none takes the catalog grant's, and `ALTER GRANT` ke
   management grammar over this catalog's content (and only that - see [Statements and
   authorization](#statements-and-authorization)).
   Managing a catalog does not imply reading it.
+- **`COMMENT`** (of a catalog's, a schema's and an object's grant) says why the grant is there, and comes last. A grant
+  written again without one keeps it; `COMMENT ''` takes it off. No right reads it.
 - `ALTER GRANT` changes one property and keeps the rest; its values are always quoted strings, and
   `MAIN` takes `true` or `false` only.
 
@@ -773,7 +775,7 @@ ACL ADMIN ALTER GRANT CATALOG sales TO ROLE analyst SET CAPS '{"select": true, "
 ACL ADMIN REVOKE CATALOG sales FROM ROLE auditor;
 ```
 
-Functions: `acl_grant_catalog(role, vcat, caps_json[, is_main[, rls, columns[, versions]]])` (`columns` empty, spec
+Functions: `acl_grant_catalog(role, vcat, caps_json[, is_main[, rls, columns[, versions[, comment]]]])` (`columns` empty, spec
 158), `acl_alter_grant(role, vcat, field, value)` with `field` = `caps` | `rls` | `main` (and `columns` to clear a
 stored list),
 `acl_revoke_catalog(role, vcat)` - the revoke also removes the role's object grants in that catalog. A role that holds no grant there is refused (`holds no grant on catalog`), as
@@ -877,7 +879,7 @@ statement is no record: it commits at once, whatever the operator's transaction 
 GRANT TABLE | VIEW | OBJECT <catalog>.<name> TO ROLE <role>
     [WITH (<capability>, …) | CAPS '<json>'] [RLS (<predicate>)]
     [COLUMNS (<name>, … | * | * EXCLUDE (<name>, …))] [MASK (<column> AS <expression>, …) | MASK '<items>']
-    [VERSIONS <versions> | VERSIONS '<versions>']
+    [VERSIONS <versions> | VERSIONS '<versions>'] [COMMENT '<text>']
 ```
 
 The three keywords are the same statement: the name may be a table, a view, a table function or a
@@ -918,7 +920,7 @@ sees and what it reads in place of some:
   a write statement reads what the role reads, a masked column as its mask. `RETURNING` reads only visible unmasked
   columns.
 
-Writing the grant again replaces it whole (caps, `RLS`, `COLUMNS`, `MASK`, `VERSIONS`). `REVOKE TABLE | VIEW | OBJECT <catalog>.<name> FROM ROLE <role>` takes it away (spec 120), and the
+Writing the grant again replaces it whole (caps, `RLS`, `COLUMNS`, `MASK`, `VERSIONS`), but its `COMMENT`. `REVOKE TABLE | VIEW | OBJECT <catalog>.<name> FROM ROLE <role>` takes it away (spec 120), and the
 catalog's or a schema's grant decides the object again.
 
 ```sql
@@ -935,7 +937,8 @@ ACL ADMIN GRANT TABLE sales.shout TO ROLE ingest CAPS '{"select": true}';   -- r
 A struct's fields are masked by an expression over the column (`struct_update`, `struct_pack`) or exposed as columns
 of the object (`address.city` in its list); spec 102's field paths are gone.
 
-Function: `acl_grant_object(role, vcat, vname, caps_json[, rls, columns[, versions[, masks]]])`. The platform's
+Function: `acl_grant_object(role, vcat, vname, caps_json[, rls, columns[, versions[, masks[, comment]]]])`. In a grant's function a NULL `comment` is one not
+said, and any other NULL is refused. The platform's
 `object_grants` view shows `columns` as `STRUCT(mode, names)` (`all` | `only` | `except`) and `masks` as
 `LIST(STRUCT(column, mask))`, for an editor.
 
@@ -1664,11 +1667,11 @@ A document is one entry or a list of them, in any order.
 | `view` | `catalog`, `query`, `columns`, `primary_key`, `types`, `grants` | `CREATE OR REPLACE VIRTUAL VIEW` |
 | `table_function`, `scalar_function` | `catalog`, `macro` with `params`, `returns` and `primary_key`, or `source`; `grants` | `CREATE OR REPLACE VIRTUAL TABLE FUNCTION`, `SCALAR` |
 | `reference` | `catalog`, `from`, `to` or `to_function` with `args`, `on` or `expression`, `cardinality`, `join`, `optional` | `CREATE OR REPLACE VIRTUAL REFERENCE` |
-| `grant` (no `name`, no `comment` of its own but a schema's) | `role`, `catalog`, and for less than a catalog `schema` or `name` | `GRANT … TO ROLE` |
+| `grant` (no `name`) | `role`, `catalog`, and for less than a catalog `schema` or `name` | `GRANT … TO ROLE` |
 | `everyone` (no `name`) | `functions` | `GRANT FUNCTION … TO ALL ROLES` |
 
 - A **grant** has `caps`, a list of capabilities. On a catalog also `rls`, `versions`, `main`. On a schema `into`,
-  `virtual_only`, `comment`. On an object `rls`, `versions`, `columns` or `exclude`, and `masks` by column. Inside a
+  `virtual_only`. On an object `rls`, `versions`, `columns` or `exclude`, and `masks` by column. On each `comment`. Inside a
   `role` it names the catalog; inside a schema's or an object's entry only the role.
 - A **role's links** add to what it holds:
 
@@ -1700,7 +1703,8 @@ revokes nothing.
 | --- | --- | --- | --- | --- | --- |
 | `refused` | `3` | `grant` | `sales.eu.orders` | `analyst` | `… lists "emial", which the object does not have …` |
 
-With nothing refused it answers one row, `would write` with the counts or `unchanged`. `LOAD POLICY` answers `written` or
+With nothing refused it answers one row, `would write` with the counts or `unchanged`. After the counts it says how many
+of the document's objects and of their listed columns the policy holds no comment for. `LOAD POLICY` answers `written` or
 `unchanged`; its refusals are an error that names the first ten.
 
 `FROM (<query>)` runs the query as the node, so it needs `passthrough`. A row of one JSON or text column is a document,

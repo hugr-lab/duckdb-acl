@@ -448,10 +448,7 @@ private:
 			} else if (virtual_only) {
 				sql += " VIRTUAL ONLY";
 			}
-			string comment;
-			if (grant.Text("comment", comment)) {
-				sql += " COMMENT " + Lit(comment);
-			}
+			sql += CommentClause(grant);
 			grant.Finish();
 			Add(Step::GRANT_SCHEMA, "grant", key, role).statements.push_back(std::move(sql));
 			return;
@@ -495,10 +492,16 @@ private:
 		if (grant.Text("versions", versions)) {
 			sql += " VERSIONS " + Lit(versions);
 		}
+		sql += CommentClause(grant);
 		grant.Finish();
 		auto name = object.empty() ? catalog : NamePath::JoinKeys(catalog, object);
 		Add(object.empty() ? Step::GRANT_CATALOG : Step::GRANT_OBJECT, "grant", name, role)
 		    .statements.push_back(std::move(sql));
+	}
+
+	static string CommentClause(Fields &grant) {
+		string comment;
+		return grant.Text("comment", comment) ? " COMMENT " + Lit(comment) : string();
 	}
 
 	void ReadRole(Fields &entry) {
@@ -1641,6 +1644,7 @@ private:
 		row.message = Counted(changes, everything);
 		if (check) {
 			row.outcome = "would write";
+			row.message += Uncommented(working);
 			return {row};
 		}
 		if (changes.size() > acl_detail::DECLARED_CHANGES_MAX) {
@@ -1676,6 +1680,31 @@ private:
 		}
 		throw InvalidInputException("acl admin: nothing is written, %s refused%s%s", std::to_string(refused.size()),
 		                            text, refused.size() > SHOWN ? "\n  … CHECK POLICY LOAD answers them all" : "");
+	}
+
+	//! How many of the document's objects and of their columns the policy describes none of (spec 234): a note of a
+	//! check. By the policy's own rows - a source's comment is not asked for, its columns no less
+	string Uncommented(PolicyWorkingCopy &working) {
+		vector<string> names;
+		for (auto &item : items) {
+			if (item.step == Step::TABLE || item.step == Step::VIEW || item.step == Step::TABLE_FUNCTION ||
+			    item.step == Step::SCALAR_FUNCTION) {
+				names.push_back(Lit(KeyFold(item.name)));
+			}
+		}
+		if (names.empty()) {
+			return string();
+		}
+		auto named = KeyFoldSql("\"vcat\" || '.' || \"vname\"") + " IN (" + StringUtil::Join(names, ", ") + ")";
+		auto without = named + " AND coalesce(\"comment\", '') = ''";
+		auto objects = working.Read({"\"vname\"", "relations", without}).size() +
+		               working.Read({"\"vname\"", "functions", without}).size();
+		auto columns = working.Read({"\"name\"", "object_columns", without}).size();
+		if (objects + columns == 0) {
+			return string();
+		}
+		return "; without a comment in the policy: " + std::to_string(objects) + " of its objects, " +
+		       std::to_string(columns) + " of their listed columns";
 	}
 
 	static string Counted(const vector<CatalogBackend::PolicyChange> &changes, bool everything) {

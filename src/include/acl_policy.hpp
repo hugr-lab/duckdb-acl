@@ -990,10 +990,10 @@ struct PolicyStore {
 	//! Grant/revoke one schema to a role (spec 015): capabilities only, `manage` refused. Both
 	//! rematerialise the subtree, so the stored rows always show what a role effectively has.
 	//! `ensure_grant`: the role's catalog grant (an empty one when it has none) is written in the same transaction,
-	//! so a refused grant leaves none behind
+	//! so a refused grant leaves none behind. `comment` (each grant's, spec 234): nullptr keeps the stored one, '' none
 	void CatalogGrantSchema(const string &role, const string &vcat, const string &path, const string &caps_json,
-	                        const string &comment = string(), const string &into = string(), bool virtual_only = false,
-	                        bool ensure_grant = false);
+	                        optional_ptr<const string> comment = nullptr, const string &into = string(),
+	                        bool virtual_only = false, bool ensure_grant = false);
 	void CatalogRevokeSchema(const string &role, const string &vcat, const string &path);
 	//! "Rebuild this subtree from the nearest ancestor that states capabilities" - idempotent, so
 	//! grants, schema DDL and drift repair are all the same call (spec 015)
@@ -1028,7 +1028,8 @@ struct PolicyStore {
 	//! `versions` (spec 167): the grant's VERSIONS as written, normalized where written; nullptr keeps the stored one
 	void CatalogGrant(const string &role, const string &vcat, const string &caps_json, bool is_main,
 	                  const string &rls = "", const string &columns = "", bool judge_columns = true,
-	                  bool judge_caps = true, optional_ptr<const string> versions = nullptr);
+	                  bool judge_caps = true, optional_ptr<const string> versions = nullptr,
+	                  optional_ptr<const string> comment = nullptr);
 	void CatalogRevoke(const string &role, const string &vcat);
 	//! `record` (a principal's DDL record, spec 151): its grants go with it; otherwise (spec 170) a drop is refused
 	//! while the name holds object grants a live alias's object would take over
@@ -1319,8 +1320,8 @@ struct PolicyStore {
 	void CatalogSetObjectCaps(const string &role, const string &vcat, const string &vname, const string &caps_json,
 	                          const string &rls = "", const string &columns = "", bool judge_caps = true,
 	                          bool ensure_grant = false, bool written_list = true,
-	                          optional_ptr<const string> versions = nullptr,
-	                          optional_ptr<const string> masks = nullptr);
+	                          optional_ptr<const string> versions = nullptr, optional_ptr<const string> masks = nullptr,
+	                          optional_ptr<const string> comment = nullptr);
 	//! spec 167: a grant's VERSIONS as written -> as stored (acl_versions.hpp), its values evaluated on the store
 	string NormalizeGrantVersions(const string &written);
 	//! spec 032 / 122: what an object grant's capabilities name (`manage` per object, a write verb on a function);

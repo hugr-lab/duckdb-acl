@@ -2502,8 +2502,26 @@ bool PolicyStore::CatalogRenameRelation(const string &vcat, const string &vname,
 	return had_record;
 }
 
+namespace {
+
+//! spec 234: the comment a grant row keeps - as written ('' takes it off), else what the row stored
+string GrantCommentSql(const ReadFn &read, const string &table, const string &where,
+                       optional_ptr<const string> comment) {
+	if (comment) {
+		return comment->empty() ? string("NULL") : Lit(*comment);
+	}
+	auto stored = read("SELECT \"comment\" FROM " + table + " WHERE " + where);
+	if (stored->RowCount() == 0) {
+		return "NULL";
+	}
+	auto held = stored->Collection().GetValue(0, 0);
+	return held.IsNull() ? string("NULL") : Lit(held.ToString());
+}
+
+} // namespace
+
 void PolicyStore::CatalogGrantSchema(const string &role, const string &vcat, const string &path,
-                                     const string &caps_json, const string &comment, const string &into,
+                                     const string &caps_json, optional_ptr<const string> comment, const string &into,
                                      bool virtual_only, bool ensure_grant) {
 	RequireCatalog(catalog, "acl_grant_schema");
 	if (acl_detail::ParseCaps(caps_json, true).count("manage")) {
@@ -2530,20 +2548,22 @@ void PolicyStore::CatalogGrantSchema(const string &role, const string &vcat, con
 		throw BinderException("acl admin: INTO and VIRTUAL ONLY are opposites - one names where the role creates, "
 		                      "the other says it never does");
 	}
-	vector<string> statements;
-	if (ensure_grant) {
-		statements.push_back(EnsureGrantSql(role, vcat, false));
-	}
-	statements.push_back("DELETE FROM " + catalog->Tbl("role_schemas") + " WHERE \"role\" = " + Lit(role) +
-	                     " AND \"vcat\" = " + Lit(vcat) + " AND \"schema_path\" = " + Lit(path));
-	statements.push_back("INSERT INTO " + catalog->Tbl("role_schemas") +
-	                     "(\"role\", \"vcat\", \"schema_path\", \"caps\", \"inherited\", \"comment\", \"into\","
-	                     " \"virtual_only\") VALUES (" +
-	                     Lit(role) + ", " + Lit(vcat) + ", " + Lit(path) + ", " + Lit(caps_json) + ", false, " +
-	                     (comment.empty() ? "NULL" : Lit(comment)) + ", " + (into.empty() ? "NULL" : Lit(into)) + ", " +
-	                     (virtual_only ? "true" : "false") + ")");
+	auto where = "\"role\" = " + Lit(role) + " AND \"vcat\" = " + Lit(vcat) + " AND \"schema_path\" = " + Lit(path);
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
+		if (ensure_grant) {
+			statements.push_back(EnsureGrantSql(role, vcat, false));
+		}
+		auto said = GrantCommentSql(read, catalog->Tbl("role_schemas"), where, comment);
+		statements.push_back("DELETE FROM " + catalog->Tbl("role_schemas") + " WHERE " + where);
+		statements.push_back("INSERT INTO " + catalog->Tbl("role_schemas") +
+		                     "(\"role\", \"vcat\", \"schema_path\", \"caps\", \"inherited\", \"comment\", \"into\","
+		                     " \"virtual_only\") VALUES (" +
+		                     Lit(role) + ", " + Lit(vcat) + ", " + Lit(path) + ", " + Lit(caps_json) + ", false, " +
+		                     said + ", " + (into.empty() ? "NULL" : Lit(into)) + ", " +
+		                     (virtual_only ? "true" : "false") + ")");
+	};
 	vector<CatalogBackend::PolicyChange> changes {{vcat, role, "role"}}; // spec 220: the role's grants
-	catalog->WriteWithReads([&](const ReadFn &, vector<string> &out) { out = statements; }, nullptr, &changes);
+	catalog->WriteWithReads(write, nullptr, &changes);
 	CatalogRematerializeSchemaCaps(vcat, path);
 }
 
@@ -2955,7 +2975,7 @@ string GrantVersionsSql(const ReadFn &read, const string &table, const string &w
 
 void PolicyStore::CatalogGrant(const string &role, const string &vcat, const string &caps_json, bool is_main,
                                const string &rls, const string &written_columns, bool judge_columns, bool judge_caps,
-                               optional_ptr<const string> versions) {
+                               optional_ptr<const string> versions, optional_ptr<const string> comment) {
 	RequireCatalog(catalog, "acl_grant_catalog");
 	// spec 158: a catalog grant states no columns - which columns a role sees, and masked how, is the object grant's;
 	// a row rebuilt from a stored one keeps what it has (the read refuses it)
@@ -2984,14 +3004,15 @@ void PolicyStore::CatalogGrant(const string &role, const string &vcat, const str
 		auto where = "\"role\" = " + Lit(role) + " AND \"vcat\" = " + Lit(vcat);
 		auto kept = GrantVersionsSql(read, catalog->Tbl("role_catalogs"), where,
 		                             versions ? optional_ptr<const string>(&normalized) : nullptr);
+		auto said = GrantCommentSql(read, catalog->Tbl("role_catalogs"), where, comment);
 		statements.push_back("DELETE FROM " + catalog->Tbl("role_catalogs") + " WHERE " + where);
 		statements.push_back(
 		    "INSERT INTO " + catalog->Tbl("role_catalogs") +
-		    "(\"role\", \"vcat\", \"is_main\", \"caps\", \"rls\", \"columns\", \"rls_checked\", \"versions\")"
-		    " VALUES (" +
+		    "(\"role\", \"vcat\", \"is_main\", \"caps\", \"rls\", \"columns\", \"rls_checked\", \"versions\","
+		    " \"comment\") VALUES (" +
 		    Lit(role) + ", " + Lit(vcat) + ", " + (is_main ? "true" : "false") + ", " + Lit(caps_json) + ", " +
 		    Lit(rls) + ", " + Lit(columns) + ", " + (rls.empty() ? "NULL" : (checked ? "true" : "false")) + ", " +
-		    kept + ")");
+		    kept + ", " + said + ")");
 	};
 	catalog->WriteWithReads(write, nullptr, &changes);
 	NoteGrantLineage(vcat); // spec 107: what the role sees changed
@@ -5010,7 +5031,8 @@ string ExposedColumnList(CatalogBackend &catalog, const ReadFn &read, const stri
 void PolicyStore::CatalogSetObjectCaps(const string &role, const string &vcat, const string &vname,
                                        const string &caps_json, const string &rls, const string &columns,
                                        bool judge_caps, bool ensure_grant, bool written_list,
-                                       optional_ptr<const string> versions, optional_ptr<const string> masks) {
+                                       optional_ptr<const string> versions, optional_ptr<const string> masks,
+                                       optional_ptr<const string> comment) {
 	RequireCatalog(catalog, "acl catalog");
 	string normalized;
 	if (versions) {
@@ -5052,14 +5074,15 @@ void PolicyStore::CatalogSetObjectCaps(const string &role, const string &vcat, c
 		auto plan = PlanObjectGrant(*catalog, read, role, vcat, vname, rls, columns, mask_text, statements);
 		auto kept = GrantVersionsSql(read, catalog->Tbl("role_object_caps"), where,
 		                             versions ? optional_ptr<const string>(&normalized) : nullptr);
+		auto said = GrantCommentSql(read, catalog->Tbl("role_object_caps"), where, comment);
 		statements.push_back("DELETE FROM " + catalog->Tbl("role_object_caps") + " WHERE " + where);
 		statements.push_back("INSERT INTO " + catalog->Tbl("role_object_caps") +
 		                     "(\"role\", \"vcat\", \"vname\", \"caps\", \"rls\", \"columns\", \"rls_checked\", "
-		                     "\"versions\", \"masks\") VALUES (" +
+		                     "\"versions\", \"masks\", \"comment\") VALUES (" +
 		                     Lit(role) + ", " + Lit(vcat) + ", " + Lit(vname) + ", " + Lit(caps_json) + ", " +
 		                     Lit(rls) + ", " + Lit(plan.listed) + ", " +
 		                     (rls.empty() ? "NULL" : (plan.checked ? "true" : "false")) + ", " + kept + ", " +
-		                     (plan.masks.empty() ? string("NULL") : Lit(plan.masks)) + ")");
+		                     (plan.masks.empty() ? string("NULL") : Lit(plan.masks)) + ", " + said + ")");
 	};
 	catalog->WriteWithReads(write, nullptr, &changes);
 	NoteGrantLineage(vcat, vname); // spec 107

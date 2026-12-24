@@ -161,13 +161,14 @@ const char *FormUsage(const string &form) {
 	    {"AclFormGrantFunction", "write GRANT FUNCTION [CATEGORY] <name> [TABLE | SCALAR] TO ROLE <role> | ALL ROLES"},
 	    {"AclFormGrantCatalog",
 	     "write GRANT CATALOG <catalog> TO ROLE <role> [WITH (<capability>, ...) | CAPS '<json>'] [RLS (<predicate>) | "
-	     "RLS '<predicate>'] [VERSIONS <versions> | VERSIONS '<versions>'] [MAIN]"},
+	     "RLS '<predicate>'] [VERSIONS <versions> | VERSIONS '<versions>'] [MAIN] "
+	     "[COMMENT '<text>']"},
 	    {"AclFormGrantSchema", "write GRANT SCHEMA <catalog>.<path> TO ROLE <role> [WITH (<capability>, ...) | CAPS "
 	                           "'<json>'] [INTO <physical schema> | VIRTUAL ONLY] [COMMENT '<text>']"},
 	    {"AclFormGrantObject",
 	     "write GRANT TABLE | VIEW | OBJECT <catalog>.<name> TO ROLE <role> [WITH (<capability>, ...) | CAPS "
 	     "'<json>'] [RLS (<predicate>) | RLS '<predicate>'] [COLUMNS (<list>)] [MASK (<column> AS <expression>, ...) | "
-	     "MASK '<items>'] [VERSIONS <versions> | VERSIONS '<versions>']"},
+	     "MASK '<items>'] [VERSIONS <versions> | VERSIONS '<versions>'] [COMMENT '<text>']"},
 	    {"AclFormGrant", "write GRANT CATALOG | SCHEMA | TABLE | VIEW | OBJECT | ADMIN | FUNCTION | SOURCE | RESOURCE "
 	                     "GROUP ... TO ROLE <role>"},
 	    {"AclFormRevokeSource", "write REVOKE SOURCE <database>[.<schema>] FROM ROLE <role>"},

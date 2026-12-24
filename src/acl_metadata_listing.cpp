@@ -1316,11 +1316,11 @@ IntrospectionRows PolicyStore::Introspect(const string &listing) {
 	    {"roles", "SELECT \"role\", \"comment\" FROM %s"},
 	    {"role_claims", "SELECT \"role\", \"claim\", \"value\" FROM %s"},
 	    {"grants", "SELECT \"role\", \"vcat\", \"is_main\", \"caps\", \"rls\", \"rls_checked\", \"columns\","
-	               " \"versions\" FROM %s"},
+	               " \"versions\", \"comment\" FROM %s"},
 	    {"schema_grants", "SELECT \"role\", \"vcat\", \"schema_path\", \"caps\", \"inherited\", \"into\","
 	                      " \"virtual_only\", \"comment\" FROM %s"},
 	    {"object_grants", "SELECT \"role\", \"vcat\", \"vname\", \"caps\", \"rls\", \"rls_checked\", \"columns\","
-	                      " \"masks\", \"versions\" FROM %s"}, // spec 170: what spec 158 / 167 store
+	                      " \"masks\", \"versions\", \"comment\" FROM %s"}, // spec 170: what spec 158 / 167 store
 	    {"admins", "SELECT \"role\", \"scope\", \"vcat\" FROM %s"},
 	    // spec 095: what is stored - a value kept in a secret is NULL here, beside the secret's name;
 	    // nothing in these tables is a key or a credential

@@ -1,6 +1,6 @@
 # Spec 234: a big catalog is loaded in one write
 
-- **Status**: in progress - stages 1 and 2 of 4 implemented
+- **Status**: in progress - stages 1 to 3 of 4 implemented
 - **Date**: 2026-12-23
 - **Author**: Claude, with the owner: a grant may be adequately slow, a big catalog needs a loader, and neither may cost
   the check of rights anything
@@ -101,8 +101,10 @@ is the star, with `exclude`, `replace`, `rename`.
 - A catalog's and an object's grant had no place for a comment: `role_catalogs` and `role_object_caps` get a `comment`
   column (a schema version), `GRANT … COMMENT '<text>'` writes it, the console shows it. No statement's rights read it.
 - `column_comments` of a column the source does not have is refused, as `COMMENT ON VIRTUAL` refuses it.
-- `CHECK POLICY LOAD` ends with a count of the objects and columns the load leaves without a comment, the source's
-  included: a note, never a refusal.
+- `CHECK POLICY LOAD` ends with a count of the document's objects and their listed columns that the policy holds no
+  comment for: a note, never a refusal. A source is not asked for its own: that would wake every source of the file.
+- A comment left out of a grant is kept by the single `GRANT` too, a schema's included. A grant's function sees a NULL
+  as "not said" there and refuses it in any other argument: duckdb's default answered NULL and granted nothing.
 - `note` may stand in any object of the file: why a grant was given, a ticket. It is for the file's readers - JSON has no
   comments of its own - and is not stored.
 
@@ -316,7 +318,7 @@ Each is complete, with its tests and docs.
    comments. Measured: 1,000 tables with a grant each over the stand's 18,000 objects take 18 s, as one version.
 2. **Done.** The other kinds: functions, references, categories, resource groups, scripts, a role's links, `everyone`; `types` of
    a table and a view, `column_comments`.
-3. The comment of a catalog's and an object's grant (a schema version), the count of what has none.
+3. **Done.** The comment of a catalog's and an object's grant (schema v36), the count of what has none.
 4. The single grant's round trips.
 
 ## Alternatives

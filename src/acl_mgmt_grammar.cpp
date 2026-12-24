@@ -1901,8 +1901,16 @@ unique_ptr<MgmtParseData> PlatformViewGrant(ListParseResult &list, const string 
 	return data;
 }
 
-// AclGrantCatalog <- 'GRANT' 'CATALOG' AclName 'TO' 'ROLE' AclName AclGrantClause* - the catalog level (spec 011):
-// no capability clause = unspecified, which resolves to every data capability; `WITH ()` / `CAPS '{}'` none
+//! A grant's `AclComment?` at part `index`: the argument stays NULL when absent - the grant keeps the one it has
+//! (an untyped NULL: a typed one prints as a cast, and what judges a call reads its constants)
+void GrantCommentInto(PEGTransformer &transformer, ListParseResult &list, idx_t index, idx_t arg, MgmtParseData &data) {
+	if (list.Child<OptionalParseResult>(index).HasResult()) {
+		data.args[arg] = Value(OptionalComment(transformer, list, index, data));
+	}
+}
+
+// AclGrantCatalog <- 'GRANT' 'CATALOG' AclName 'TO' 'ROLE' AclName AclGrantClause* AclComment? - the catalog level
+// (spec 011): no capability clause = unspecified, which resolves to every data capability; `WITH ()` / `CAPS '{}'` none
 arena_ptr<TransformResultValue> FinalizeGrantCatalog(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
 	auto data = Call("acl_grant_catalog");
@@ -1913,7 +1921,9 @@ arena_ptr<TransformResultValue> FinalizeGrantCatalog(PEGTransformer &transformer
 	clauses.rls = AddArg(*data);
 	clauses.columns = AddArg(*data);
 	clauses.versions = AddArg(*data);
+	auto comment = AddArg(*data, Value());
 	GrantClausesInto(transformer, list, 6, clauses, *data);
+	GrantCommentInto(transformer, list, 7, comment, *data);
 	if (clauses.columns_written || clauses.masks_written) {
 		throw BinderException("acl admin: a catalog grant takes no COLUMNS or MASK - which columns a role sees, and "
 		                      "masked how, is said on the object's grant (GRANT TABLE <catalog>.<name> TO ROLE <role> "
@@ -1934,7 +1944,7 @@ arena_ptr<TransformResultValue> FinalizeGrantSchema(PEGTransformer &transformer,
 	// RLS and COLUMNS are judged, not kept: present and not empty, they are refused
 	GrantClauses clauses;
 	clauses.caps = AddArg(*data);
-	auto comment = AddArg(*data);
+	auto comment = AddArg(*data, Value());
 	auto into = AddArg(*data);
 	auto virtual_only = AddArg(*data, Value::BOOLEAN(false));
 	GrantClausesInto(transformer, list, 6, clauses, *data);
@@ -1952,7 +1962,7 @@ arena_ptr<TransformResultValue> FinalizeGrantSchema(PEGTransformer &transformer,
 			data->args[virtual_only] = Value::BOOLEAN(true); // AclVirtualOnly <- 'VIRTUAL' 'ONLY'
 		}
 	}
-	data->args[comment] = Value(OptionalComment(transformer, list, 8, *data));
+	GrantCommentInto(transformer, list, 8, comment, *data);
 	return MgmtResult(transformer, std::move(data));
 }
 
@@ -1964,11 +1974,14 @@ void ObjectGrantRole(ParseResult &target) {
 	}
 }
 
-// AclGrantObject <- 'GRANT' AclObjectKind AclPath 'TO' AclRoleTarget AclObjectClause* - the object's own grant (spec
-// 011): it narrows the object for this role, it never widens it
+// AclGrantObject <- 'GRANT' AclObjectKind AclPath 'TO' AclRoleTarget AclObjectClause* AclComment? - the object's own
+// grant (spec 011): it narrows the object for this role, it never widens it
 arena_ptr<TransformResultValue> FinalizeGrantObject(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
 	if (auto platform = PlatformViewGrant(list, "grant", 5)) {
+		if (list.Child<OptionalParseResult>(6).HasResult()) {
+			throw BinderException("acl admin: a grant on a view of the platform catalog takes no COMMENT");
+		}
 		return MgmtResult(transformer, std::move(platform));
 	}
 	auto data = Call("acl_grant_object");
@@ -1982,7 +1995,9 @@ arena_ptr<TransformResultValue> FinalizeGrantObject(PEGTransformer &transformer,
 	clauses.columns = AddArg(*data);
 	clauses.versions = AddArg(*data);
 	clauses.masks = AddArg(*data);
+	auto comment = AddArg(*data, Value());
 	GrantClausesInto(transformer, list, 5, clauses, *data);
+	GrantCommentInto(transformer, list, 6, comment, *data);
 	return MgmtResult(transformer, std::move(data));
 }
 
@@ -3390,9 +3405,9 @@ public:
 		changes.push_back(GrammarChange::AddRule("AclObjectClause <- AclWithCaps / AclCapsClause / AclRlsClause / "
 		                                         "AclGrantColumnsClause / AclVersionsClause / AclMaskClause"));
 		changes.push_back(GrammarChange::AddRule("AclGrantClause <- AclObjectClause / AclMainClause"));
-		changes.push_back(
-		    GrammarChange::AddRule("AclGrantCatalog <- 'GRANT' 'CATALOG' AclName 'TO' 'ROLE' AclName AclGrantClause*",
-		                           Start<FinalizeGrantCatalog>));
+		changes.push_back(GrammarChange::AddRule(
+		    "AclGrantCatalog <- 'GRANT' 'CATALOG' AclName 'TO' 'ROLE' AclName AclGrantClause* AclComment?",
+		    Start<FinalizeGrantCatalog>));
 		changes.push_back(GrammarChange::AddRule("AclInto <- 'INTO' AclPathName"));
 		changes.push_back(GrammarChange::AddRule("AclVirtualOnly <- 'VIRTUAL' 'ONLY'"));
 		changes.push_back(GrammarChange::AddRule("AclSchemaHome <- AclInto / AclVirtualOnly"));
@@ -3401,7 +3416,7 @@ public:
 		                                         Start<FinalizeGrantSchema>));
 		changes.push_back(GrammarChange::AddRule("AclObjectKind <- 'TABLE' / 'VIEW' / 'OBJECT'"));
 		changes.push_back(GrammarChange::AddRule(
-		    "AclGrantObject <- 'GRANT' AclObjectKind AclPath 'TO' AclRoleTarget AclObjectClause*",
+		    "AclGrantObject <- 'GRANT' AclObjectKind AclPath 'TO' AclRoleTarget AclObjectClause* AclComment?",
 		    Start<FinalizeGrantObject>));
 		changes.push_back(GrammarChange::AddRule("AclRevokeCatalog <- 'REVOKE' 'CATALOG' AclName 'FROM' 'ROLE' AclName",
 		                                         Start<FinalizeRevokeCatalog>));

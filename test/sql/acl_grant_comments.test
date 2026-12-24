@@ -1,0 +1,184 @@
+# name: test/sql/acl_grant_comments.test
+# description: spec 234 stage 3 - the comment of a catalog's, a schema's and an object's grant: written, kept, taken off
+# group: [acl]
+
+require acl
+
+require json
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+CREATE SCHEMA phys.raw;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT 1 AS id, 't1' AS tenant;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG sales;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA sales.raw AS phys.raw;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE r WITH (select) MAIN RLS (tenant = 't1') COMMENT 'ticket 7';
+
+statement ok
+ACL ADMIN GRANT SCHEMA sales.raw TO ROLE r WITH (select) COMMENT 'raw''s lane';
+
+statement ok
+ACL ADMIN GRANT TABLE sales.orders TO ROLE r MASK (tenant AS 'x') COMMENT 'masked for audit';
+
+statement ok
+CREATE VIEW said AS SELECT 'catalog' AS what, "comment" FROM store.acl.role_catalogs UNION ALL SELECT 'schema', "comment" FROM store.acl.role_schemas UNION ALL SELECT 'object', "comment" FROM store.acl.role_object_caps;
+
+query TT
+FROM said ORDER BY ALL;
+----
+catalog	ticket 7
+object	masked for audit
+schema	raw's lane
+
+query TT
+SELECT (SELECT "comment" FROM acl_grants()), (SELECT "comment" FROM acl_object_grants());
+----
+ticket 7	masked for audit
+
+# --- a grant written again without a comment keeps it, whoever writes it
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE r WITH (select, insert) MAIN;
+
+statement ok
+ACL ADMIN ALTER GRANT CATALOG sales TO ROLE r SET RLS 'id = 1';
+
+statement ok
+ACL ADMIN GRANT SCHEMA sales.raw TO ROLE r WITH (select, create);
+
+statement ok
+ACL ADMIN GRANT TABLE sales.orders TO ROLE r WITH (select);
+
+statement ok
+ACL ADMIN CREATE ROLE root;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE root;
+
+statement ok
+ACL ROLE "root" SELECT platform.grant_catalog('r', 'sales', caps := ['select'], main := true);
+
+statement ok
+ACL ROLE "root" SELECT platform.grant_schema('r', 'sales', 'raw', caps := ['select'], into_schema := 'phys.raw');
+
+statement ok
+ACL ROLE "root" SELECT platform.grant_object('r', 'sales', 'orders', caps := ['select'], comment := NULL);
+
+query TT
+FROM said ORDER BY ALL;
+----
+catalog	ticket 7
+object	masked for audit
+schema	raw's lane
+
+query TT
+ACL ROLE "root" SELECT (SELECT "comment" FROM platform.grants WHERE role = 'r'), (SELECT "comment" FROM platform.object_grants WHERE role = 'r');
+----
+ticket 7	masked for audit
+
+# --- a load: left out it stays, written it changes, '' takes it off
+
+query T
+SELECT outcome FROM acl_load_policy('{"kind": "role", "name": "r", "grants": [{"catalog": "sales", "caps": ["select"], "main": true}, {"catalog": "sales", "name": "orders", "caps": ["select"]}, {"catalog": "sales", "schema": "raw", "caps": ["select"], "into": "phys.raw"}]}');
+----
+unchanged
+
+query TT
+SELECT outcome, message FROM acl_load_policy('[{"kind": "grant", "role": "r", "catalog": "sales", "name": "orders", "caps": ["select"], "comment": "ticket 8"}, {"kind": "grant", "role": "r", "catalog": "sales", "caps": ["select"], "main": true, "comment": ""}]');
+----
+written	<REGEX>:1 role, policy version .*
+
+query TT
+FROM said ORDER BY ALL;
+----
+catalog	NULL
+object	ticket 8
+schema	raw's lane
+
+statement ok
+ACL ADMIN GRANT TABLE sales.orders TO ROLE r WITH (select) COMMENT '';
+
+statement ok
+ACL ADMIN GRANT SCHEMA sales.raw TO ROLE r WITH (select) COMMENT '';
+
+query I
+SELECT count("comment") FROM said;
+----
+0
+
+# --- a check says what is left without one: by the policy's own rows
+
+query TT
+SELECT outcome, message FROM acl_check_policy_load('[{"kind": "table", "catalog": "sales", "name": "orders", "source": "phys.main.orders", "columns": [{"name": "id", "comment": "the key"}, {"name": "tenant"}]}]');
+----
+would write	1 object; without a comment in the policy: 1 of its objects, 1 of their listed columns
+
+query TT
+SELECT outcome, message FROM acl_check_policy_load('[{"kind": "table", "catalog": "SALES", "name": "orders", "source": "phys.main.orders", "comment": "o"}]');
+----
+would write	1 object
+
+# --- a view of the platform catalog is granted without one; a comment is the last clause and one
+
+statement error
+ACL ADMIN GRANT VIEW platform.sessions TO ROLE r COMMENT 'x';
+----
+<REGEX>:.*takes no COMMENT.*
+
+statement error
+ACL ADMIN GRANT CATALOG sales TO ROLE r COMMENT 'x' COMMENT 'y';
+----
+<REGEX>:.*write GRANT CATALOG .*COMMENT '<text>'.*
+
+# --- a NULL is a comment not said, and no other argument: never a grant that silently is none
+
+statement ok
+ACL ADMIN GRANT TABLE sales.orders TO ROLE r WITH (select) COMMENT 'back';
+
+statement ok
+SELECT acl_grant_object('r', 'sales', 'orders', '{"select": true}', '', '', '', '', NULL);
+
+query I
+SELECT "comment" FROM store.acl.role_object_caps;
+----
+back
+
+statement error
+SELECT acl_grant_object('r', 'sales', 'orders', NULL);
+----
+<REGEX>:.*acl_grant_object: argument 4 is NULL.*
+
+statement error
+SELECT acl_grant_catalog('r', 'sales', NULL, true);
+----
+<REGEX>:.*acl_grant_catalog: argument 3 is NULL.*
+
+statement error
+SELECT acl_grant_schema(NULL, 'sales', 'raw', '{"select": true}');
+----
+<REGEX>:.*acl_grant_schema.*
