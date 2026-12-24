@@ -926,12 +926,17 @@ struct PolicyStore {
 	//! Flight result's Arrow schema. Null when nothing is listed (memory mode, an object it does not see).
 	//! Kept per role set and object until the policy's version moves, at most ten minutes (a source's own comment
 	//! or tags change without it); an object nothing describes is kept as null
+	struct ColumnDescription {
+		Value comment, tags;
+	};
 	struct ObjectDescription {
 		string catalog, schema, table; // as the listing names the object (the spelling a result is labelled with)
 		Value comment, tags;
-		case_insensitive_map_t<std::pair<Value, Value>> columns; // name -> (comment, tags)
+		case_insensitive_map_t<ColumnDescription> columns; // by name; those the principal's grants admit
 	};
 	shared_ptr<const ObjectDescription> DescribeObject(const Principal &principal, const string &catalog_name,
+	                                                   const string &schema, const string &table);
+	shared_ptr<const ObjectDescription> DescribeListed(const Principal &principal, const string &catalog_name,
 	                                                   const string &schema, const string &table);
 	//! spec 143: the tags of the listed objects (catalog, schema, name - as a tables listing names them) the
 	//! principal's listing gives a non-empty map, in one narrowed read - include_schema's schema metadata

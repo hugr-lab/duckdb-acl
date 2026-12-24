@@ -217,6 +217,10 @@ for sql in "SELECT count(*) AS n FROM orders" "WITH x AS (SELECT amount FROM ord
 	got="$(ACL_SHOW_DESCRIBED=1 ask "$sql")"
 	echo "$got" | grep -q "c.main" && fail "an origin was read off \"$sql\": $got"
 done
+# spec 242: a name that is the hidden column's own, read off another item (a lateral alias), says nothing of that column
+got="$(ACL_SHOW_DESCRIBED=1 ask "SELECT id, 'x' AS ssn, ssn FROM customers")"
+echo "$got" | grep -q "'id|c.main.customers|" || fail "the visible column beside a hidden one's name: $got"
+[ "$(echo "$got" | grep -o "c.main.customers" | wc -l | tr -d ' ')" = 1 ] || fail "a hidden column was described: $got"
 # a prepared statement announces the same schema
 got="$(ACL_SHOW_DESCRIBED=1 ask "@prepared_fields:SELECT amount FROM orders")"
 echo "$got" | grep -q "'amount|c.main.orders|comment:what was paid|'" || fail "a prepared statement's origins: $got"

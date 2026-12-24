@@ -378,7 +378,7 @@ WithOrigins(const std::shared_ptr<arrow::Schema> &schema, const vector<ResultOri
 	// what each field is said to be: the object's column as the principal's listing describes it - a column the
 	// description does not list is no column of that object (a struct field, a lateral alias, a value keyword)
 	vector<shared_ptr<const PolicyStore::ObjectDescription>> described(fields);
-	vector<const std::pair<Value, Value> *> column_of(fields, nullptr);
+	vector<const PolicyStore::ColumnDescription *> column_of(fields, nullptr);
 	for (idx_t i = 0; i < fields; i++) {
 		auto &origin = *per_field[i].first;
 		if (origin.table.empty()) {
@@ -418,7 +418,7 @@ WithOrigins(const std::shared_ptr<arrow::Schema> &schema, const vector<ResultOri
 		auto builder = flight::sql::ColumnMetadata::Builder();
 		builder.CatalogName(described[i]->catalog).SchemaName(described[i]->schema).TableName(described[i]->table);
 		auto metadata = builder.Build().metadata_map()->Merge(
-		    *DescribedMetadata("duckdb:comment", column_of[i]->first, column_of[i]->second));
+		    *DescribedMetadata("duckdb:comment", column_of[i]->comment, column_of[i]->tags));
 		auto field = NumericCast<int>(i);
 		ARROW_ASSIGN_OR_RAISE(out, out->SetField(field, out->field(field)->WithMergedMetadata(metadata)));
 	}
