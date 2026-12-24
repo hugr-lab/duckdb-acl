@@ -142,6 +142,61 @@ for used in (raw, temp.cursor):
     used.close()
 conn2.close()
 
+# --- a session's end is its connection's, whether its client comes back or not ------------------------
+def soon(what, want, seconds=3):
+    until = time.monotonic() + seconds
+    while (got := said(what)) != want and time.monotonic() < until:
+        time.sleep(0.1)
+    return got
+
+
+connections = lambda: server("SELECT count AS n FROM duckdb_connection_count()")[0]["n"]
+admin("ACL ADMIN GRANT TABLE c.customers TO ROLE analyst WITH (select, insert, update)")
+idle = connections()
+for how in ("killed", "closed"):
+    gone = connect()
+    held = gone.cursor()
+    held.execute("CREATE TEMP TABLE kept AS SELECT 7 AS x")
+    prepared_there = Prepared(gone, "SELECT x FROM kept")
+    prepared_there.run()
+    gone.adbc_connection.set_autocommit(False)
+    held.execute("UPDATE customers SET name = 'taken' WHERE id = 1")
+    held.fetchall()
+    server("UPDATE memory.main.customers SET name = 'the node' WHERE id = 1", "SELECT 1")
+    check(f"{how}: its open transaction holds the row",
+          server("SELECT count(*) AS n FROM memory.main.customers WHERE name = 'the node'")[0]["n"], 0)
+    if how == "killed":
+        kill_all()
+    else:  # the driver closes its statements first, then the session
+        for used in (held, prepared_there.cursor):
+            used.close()
+        gone.adbc_connection.close()
+    # nobody calls the door from here on
+    check(f"{how}: its connection is gone at once, a prepared statement on it or not", soon(connections, idle), idle)
+    server("UPDATE memory.main.customers SET name = 'the node' WHERE id = 1", "SELECT 1")
+    check(f"{how}: the row is free, the write rolled back",
+          server("SELECT name FROM memory.main.customers WHERE id = 1")[0]["name"], "the node")
+    server("UPDATE memory.main.customers SET name = 'name1' WHERE id = 1", "SELECT 1")
+    if how == "killed":
+        for used in (held, prepared_there.cursor):
+            said(used.close)
+
+import threading
+busy = connect()
+long = Prepared(busy, "INSERT INTO customers (id, name) SELECT 700 + (a.id + b.id) * 0, 'slow' FROM "
+                      + ", ".join(f"customers {x}" for x in "abcdefghijklmnopqrstuvw"))
+answer = []
+running = threading.Thread(target=lambda: answer.append(long.run()))
+running.start()
+time.sleep(1)
+kill_all()
+running.join(10)
+check("a killed session's running write is interrupted", answer and answer[0], refused(""))
+check("... and wrote nothing", server("SELECT count(*) AS n FROM memory.main.customers WHERE id >= 700")[0]["n"], 0)
+said(long.cursor.close)
+busy.close()
+admin("ACL ADMIN GRANT TABLE c.customers TO ROLE analyst WITH (select, insert)")
+
 # --- the lifetime ------------------------------------------------------------------------------------
 lifetime(2)
 young, shaped = Prepared(conn, COUNT + " WHERE true"), Prepared(conn, "SELECT * FROM customers")
@@ -227,9 +282,9 @@ def fetch(ticket, o):
     return door.do_get(ticket, o).read_all().to_pydict().popitem()[1]
 
 
-def first_call_handle():
+def first_call_handle(sql=COUNT, with_cookie=False):
     made = list(door.do_action(flight.Action("CreatePreparedStatement", command(
-        "ActionCreatePreparedStatementRequest", text(1, COUNT))), options(False)))
+        "ActionCreatePreparedStatementRequest", text(1, sql))), options(with_cookie)))
     return fields_of(fields_of(made[0].body.to_pybytes())[2]).get(1, b"")
 
 
@@ -251,6 +306,17 @@ info = door.get_flight_info(flight.FlightDescriptor.for_command(statement_query(
 rows_above(40)
 kill_all()
 check("a killed session's ticket is decided again", fetch(info.endpoints[0].ticket, options(True)), [3])
+
+# a write runs at GetFlightInfo (spec 111): the kill between it and its DoGet neither loses the answer nor writes twice
+fetch(door.get_flight_info(flight.FlightDescriptor.for_command(statement_query(COUNT)), options(True)).endpoints[0].ticket,
+      options(True))
+written = first_call_handle("INSERT INTO customers (id, name) VALUES (800, 'once')", True)
+info = door.get_flight_info(flight.FlightDescriptor.for_command(
+    command("CommandPreparedStatementQuery", field(1, written))), options(True))
+kill_all()
+time.sleep(1.5)  # its connection was let go meanwhile
+check("a write answered after its session was killed", fetch(info.endpoints[0].ticket, options(True)), [1])
+check("... is written once", server("SELECT count(*) AS n FROM memory.main.customers WHERE id = 800")[0]["n"], 1)
 
 for used in (count, above, insert, young, shaped, lone):
     used.cursor.close()

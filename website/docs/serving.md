@@ -664,8 +664,9 @@ client's token verifies, ended by a close, the idle timeout, an operator's kill 
 - **A door closes its sessions** when the driver sends `CloseSession`, when quack re-authenticates the same
   connection, and when the door stops.
 - **On the Flight door each session holds a duckdb connection**, so the cap bounds held connections too. When
-  `acl_session_kill(id)` ends one, the held connection (temp tables, an open transaction) is reclaimed by the door's
-  sweep, and the connection's next call is a new session - refused while draining.
+  `acl_session_kill(id)` ends one, its connection goes with it within a second, whether the client comes back or not: a
+  running statement is interrupted, an open transaction rolled back, temp tables dropped. The client's next call is a new
+  session - refused while draining - and what it had prepared is decided again there.
 - **Session scripts** (spec 181): when a door opens a session it first runs, on the session's own connection and as
   the node, the SQL the policy keeps for it - its resource group's, each of its roles', each grant of the group to its
   roles - with the variables `acl_session_roles`, `acl_session_groups`, `acl_session_group` and `acl_session_subject`

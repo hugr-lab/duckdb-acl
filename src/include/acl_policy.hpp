@@ -1147,6 +1147,16 @@ struct PolicyStore {
 	//! spec 175: when the node last had a session end (unix seconds; the store's creation before any) - with the
 	//! records' own `last_used`, the load report's `sessions.idle_since`
 	std::atomic<int64_t> sessions_quiet_since {0};
+	//! spec 238: sessions ended so far - a door that sees it move looks which of its connections to let go
+	std::atomic<idx_t> sessions_ended {0};
+	//! ... and those an operator killed, by handle, for ten minutes: their running statement is interrupted, while one
+	//! that outlived its session's idle timeout finishes
+	std::unordered_map<string, int64_t> killed_sessions;
+	void NoteKilledLocked(const string &handle, int64_t now);
+	bool SessionKilled(const string &handle);
+	idx_t SessionsEnded() const {
+		return sessions_ended.load();
+	}
 	//! spec 232: one row of what a policy version changed: `kind` object | role | catalog | function | function_grants
 	//! | group | source, `vcat` and `name` as keys (which is empty is the kind's: specs 214, 220, 231)
 	struct PolicyTouched {

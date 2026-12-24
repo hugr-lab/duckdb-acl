@@ -1,6 +1,6 @@
 # Spec 238: how long a prepared statement runs as it was decided
 
-- **Status**: draft
+- **Status**: implemented
 - **Date**: 2026-12-24
 - **Author**: Claude, with the owner's decision: a prepared statement may run under the policy it was prepared under; what
   must stop at once is stopped by ending the session; a setting bounds the rest
@@ -9,7 +9,7 @@
 ## Summary
 
 A Flight prepared statement keeps running as it was decided, whatever the policy became. Ending its session now ends
-that, and `acl_flight_prepared_lifetime` bounds it in time.
+that - and the session's connection with its transaction, its temporary tables and what runs on it - and `acl_flight_prepared_lifetime` bounds it in time.
 
 ## Problem
 
@@ -52,6 +52,20 @@ sends the cookie has no session to kill: the lifetime alone bounds its handles.
 
 DDL kept as text (spec 153) is decided at each execution, as before.
 
+**A session's end is its connection's.** `FlightDoorState::Keep`, a thread of the door, looks when a session of the store
+ended (within a fifth of a second), and every minute at all of them for the idle and the expired. `Release` then ends the
+open stream, rolls the transaction back, and leaves the session's records their text and parameters alone
+(`StrippedOf`), so nothing holds the connection and it closes. The next execution prepares again. A session closed by its
+client goes the same way.
+
+- A connection busy with a statement is looked at again. A killed session's statement is interrupted at the second look:
+  one that kills its own session is answered. A statement that outlived its session's idle timeout finishes, as before.
+- What already ran keeps its record, and with it the connection (rolled back), until it is fetched or swept. Dropping the
+  answer would make the client write again.
+- The record a call runs on is the one its handle names, checked under the connection's lock (`LockCurrent`). Else what
+  ran at GetFlightInfo would be on a record nobody finds, and the DoGet would run it a second time.
+- A per-call session's ticket keeps its connection for its own redemption, as before.
+
 ## Enforcement & security
 
 - The owner check is unchanged and comes first.
@@ -65,10 +79,16 @@ DDL kept as text (spec 153) is decided at each execution, as before.
 SELECT, INSERT, a bound parameter, a temporary table and a ticket; a refused handle works once the right is back; the
 lifetime with and without use, in an open transaction, with `executemany`, without a cookie; a changed result.
 
+And without a call from the client after it: a killed and a closed session's connection is gone, its row lock free and its
+write rolled back; a running write is interrupted and writes nothing; a write that ran before the kill is answered after it
+and is written once.
+
 ## Not covered
 
-- A killed session's connection is released when its handle is used next, or swept with the idle timeout. Its temporary
-  tables stay in memory until then.
+- A client that holds a cursor open and reads nothing keeps the closed stream's record, so the temporary tables, until its
+  call ends. The transaction is rolled back all the same.
+- A pool's record of a user has no connection of its own: killing it ends its stream and decides its handles again, and
+  leaves the pool's transaction alone.
 - Quack has no handle of this kind: its door decides each request.
 
 ## Alternatives

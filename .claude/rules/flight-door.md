@@ -101,6 +101,16 @@ silently. So does a write whose columns duckdb knows only once it is bound (a gr
 RETURNING included; what ran there is announced by its result's own schema. A prepared count is announced with an empty dataset schema (JDBC then takes DoPut); Flight SQL's `is_update`
 when the Arrow pin carries it. Rows still stream lazily at DoGet.
 
+**Spec 238 — how long a prepared statement runs as it was decided**: as long as the session it was prepared on lives and
+for `acl_flight_prepared_lifetime` s (GLOBAL, 0 = no limit); past either `CurrentReservation` prepares its text again under
+the policy of now, bound parameters kept, another result shape refused. Every path that runs or binds a reservation goes
+through `LockCurrent` (never `FindReservation` + `LockForStatement` alone: a write run on a replaced record would run
+again at its DoGet). A session's end is its connection's: the door's keeper thread (`FlightDoorState::Keep` /
+`ReleaseEnded` / `Release`) sees `PolicyStore::SessionsEnded` move, ends the stream, rolls back, strips the session's
+records (`StrippedOf`: `conn` and `stmt` are null then) and interrupts a killed session's statement (`SessionKilled`); a
+record with `executed` is kept for its DoGet. A client's own close retires the connection the same way (`RetireConn`).
+Tests: `test/e2e/flight/prepared.sh`.
+
 **Spec 140 — a door picks up a renewed certificate**: a pair given as LOCAL files (`IsLocalCertificatePath`; the
 csi-driver's, hugr-platform spec 005) is re-read every `acl_door_certificate_refresh` s (GLOBAL, 60; 0 = once) by a
 `DoorCertificateWatcher` (`src/flight/acl_door_certificate.cpp`, OpenSSL: `CheckCertificatePair` judges the pair whole,
