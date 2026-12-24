@@ -176,7 +176,7 @@ ACL ADMIN CHECK POLICY LOAD '[
 ----
 refused	1	table	sales.a	NULL	the entry has no field "masks"
 refused	2	table	sales.b	NULL	<REGEX>:.*nosuch.*
-refused	3	tabel	NULL	NULL	there is no kind "tabel" - role, catalog, schema, table, view, grant
+refused	3	tabel	NULL	NULL	<REGEX>:there is no kind "tabel" - role, catalog, .*
 refused	4	grant	sales.d	analyst	<REGEX>:.*masks "id" twice.*
 refused	5	grant	sales.e	analyst	<REGEX>:.*nosuch.*
 refused	7	view	SALES.F	NULL	entry 6 writes it too
@@ -311,7 +311,7 @@ SELECT count(*) FROM store.acl.relations WHERE vname = 'kept' AND created_by IS 
 ----
 1
 
-# a role that administers is no file's, whoever loads; its administration is not given by a grant of manage either
+# a role that administers is no file's, whoever loads
 query TITTTT
 ACL ROLE "boss" CHECK POLICY LOAD '{"kind": "role", "name": "pol"}';
 ----
@@ -372,3 +372,14 @@ query TITTTT
 ACL ADMIN CHECK POLICY LOAD FROM (SELECT content FROM read_text('{TEST_DIR}/load_*.json'));
 ----
 would write	NULL	NULL	NULL	NULL	1 catalog, 2 roles
+
+# a catalog's manage is a grant the file holds: such a role is loaded again
+query T
+SELECT outcome FROM acl_load_policy('{"kind": "role", "name": "steward", "sources": ["phys"], "grants": [{"catalog": "sales", "caps": ["select", "manage"]}]}');
+----
+written
+
+query T
+SELECT outcome FROM acl_load_policy('{"kind": "role", "name": "steward", "sources": ["phys"], "grants": [{"catalog": "sales", "caps": ["select", "manage"]}]}');
+----
+unchanged

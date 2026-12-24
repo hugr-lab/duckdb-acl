@@ -10,6 +10,7 @@
 #include "acl_profile.hpp"
 #include "acl_result_rows.hpp"
 
+#include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -143,6 +144,25 @@ public:
 		}
 		return true;
 	}
+	//! An object under a name; nullptr when it is not there
+	unique_ptr<Fields> Object(const string &name) {
+		auto value = Take(name);
+		return value ? make_uniq<Fields>(value, what + "'s \"" + name + "\"") : nullptr;
+	}
+	//! A list of objects; false when the field is not there
+	bool Objects(const string &name, const string &item_name, vector<Fields> &out) {
+		auto value = Take(name);
+		if (!value) {
+			return false;
+		}
+		if (!yyjson_is_arr(value)) {
+			throw InvalidInputException("%s's \"%s\" is a list", what, name);
+		}
+		for (auto item : Items(value)) {
+			out.emplace_back(item, item_name + " " + std::to_string(out.size() + 1));
+		}
+		return true;
+	}
 	void Finish() const {
 		for (auto &field : fields) {
 			if (field.second && !taken.count(field.first)) {
@@ -180,7 +200,33 @@ private:
 };
 
 //! The order the entries run in: one may name what an earlier step makes
-enum class Step : uint8_t { ROLE, CATALOG, SCHEMA, TABLE, VIEW, GRANT_CATALOG, GRANT_SCHEMA, GRANT_OBJECT };
+enum class Step : uint8_t {
+	CATEGORY,
+	GROUP,
+	ROLE,
+	CATALOG,
+	SCHEMA,
+	TABLE,
+	VIEW,
+	TABLE_FUNCTION,
+	SCALAR_FUNCTION,
+	REFERENCE,
+	GRANT_CATALOG,
+	GRANT_SCHEMA,
+	GRANT_OBJECT,
+	LINK
+};
+
+//! Rows of the copy, as an entry asks for them: an expression over a policy table's rows
+struct CopyRows {
+	string select;
+	string table;
+	string where;
+};
+//! ... and their values, NULL as no value
+using ReadCopy = std::function<vector<string>(const CopyRows &)>;
+//! Statements made when the item runs
+using BuildStatements = std::function<vector<string>(const ReadCopy &)>;
 
 //! One thing the load writes, as the statements that write it
 struct Item {
@@ -190,6 +236,10 @@ struct Item {
 	string name;
 	string role;
 	vector<string> statements;
+	//! the statements that depend on what the policy holds by then: run after `statements`
+	BuildStatements later;
+	//! what a re-create would drop, read before the item's statements and said again after them
+	BuildStatements keep;
 	//! an entry of a role: refused when the role administers
 	bool defines_role = false;
 	//! an earlier entry writes it: refused, never run
@@ -324,17 +374,32 @@ private:
 			ReadTable(entry);
 		} else if (kind == "view") {
 			ReadView(entry);
+		} else if (kind == "function_category") {
+			ReadCategory(entry);
+		} else if (kind == "resource_group") {
+			ReadGroup(entry);
+		} else if (kind == "table_function" || kind == "scalar_function") {
+			ReadFunction(entry, kind == "scalar_function");
+		} else if (kind == "reference") {
+			ReadReference(entry);
+		} else if (kind == "everyone") {
+			shown = "every role";
+			ReadFunctionGrants(entry, string());
 		} else if (kind == "grant") {
 			ReadGrant(entry, string(), string(), string());
 			return; // it finishes its own fields
 		} else {
-			throw InvalidInputException("there is no kind \"%s\" - role, catalog, schema, table, view, grant", kind);
+			throw InvalidInputException("there is no kind \"%s\" - role, catalog, schema, table, view, table_function, "
+			                            "scalar_function, reference, "
+			                            "grant, everyone, function_category, resource_group",
+			                            kind);
 		}
 		entry.Finish();
 	}
 
 	//! `grants` of an entry: each narrowed to what the entry is
-	void ReadGrants(Fields &entry, const string &role, const string &catalog, const string &object) {
+	void ReadGrants(Fields &entry, const string &role, const string &catalog, const string &object,
+	                bool of_schema = false) {
 		auto grants = entry.Take("grants");
 		if (!grants) {
 			return;
@@ -346,15 +411,14 @@ private:
 		for (auto value : Fields::Items(grants)) {
 			Fields grant(value, "grant " + std::to_string(++number));
 			grant.Take("note");
-			ReadGrant(grant, role, catalog, object);
+			ReadGrant(grant, role, catalog, object, of_schema);
 		}
 	}
 
 	//! One grant: of a catalog, of a schema of it (`schema`), or of an object (`name`). What the entry around it says
 	//! is not said again
-	void ReadGrant(Fields &grant, string role, string catalog, string object) {
-		string schema;
-		bool of_schema = false;
+	void ReadGrant(Fields &grant, string role, string catalog, string object, bool of_schema = false) {
+		string schema = of_schema ? object : string();
 		if (role.empty()) {
 			role = grant.Required("role");
 		}
@@ -456,7 +520,442 @@ private:
 		if (entry.Text("comment", comment)) {
 			item.statements.push_back("ALTER ROLE " + Ident(role) + " SET COMMENT " + Lit(comment));
 		}
+		ReadScripts(entry, item, "ALTER ROLE " + Ident(role), "roles", "\"role\" = " + Lit(role));
 		ReadGrants(entry, role, string(), string());
+		ReadLinks(entry, role);
+	}
+
+	//! `session_script` and `user_context_script` of a role, a group, or a role's grant of a group: {sql, on_error}.
+	//! Left out, a script stays; `{}` takes it off
+	void ReadScripts(Fields &entry, Item &item, const string &alter, const string &table, const string &where) {
+		struct Kind {
+			const char *field;
+			const char *words;
+			const char *column;
+			const char *fails;
+			const char *fail_words;
+		};
+		static constexpr Kind KINDS[] = {
+		    {"session_script", "SESSION SCRIPT", "session_script", "fail_session", "FAIL SESSION"},
+		    {"user_context_script", "USER CONTEXT SCRIPT", "call_script", "fail_call", "FAIL CALL"}};
+		for (auto &kind_of : KINDS) {
+			auto script = entry.Object(kind_of.field);
+			if (!script) {
+				continue;
+			}
+			string sql, on_error;
+			script->Text("sql", sql);
+			bool stated = script->Text("on_error", on_error);
+			script->Finish();
+			if (sql.empty()) {
+				if (stated) {
+					throw InvalidInputException("%s has \"on_error\" and no \"sql\"", script->what);
+				}
+				auto drop = alter + " DROP " + kind_of.words;
+				CopyRows held {"'held'", table, where + " AND \"" + kind_of.column + "\" IS NOT NULL"};
+				Later(item, [drop, held](const ReadCopy &read) {
+					return read(held).empty() ? vector<string>() : vector<string> {drop};
+				});
+				continue;
+			}
+			auto set = alter + " SET " + kind_of.words + " " + Lit(sql);
+			if (stated && on_error != "continue" && on_error != kind_of.fails) {
+				throw InvalidInputException("%s's \"on_error\" is %s or continue", script->what, kind_of.fails);
+			}
+			if (stated) {
+				set += string(" ON ERROR ") + (on_error == "continue" ? "CONTINUE" : kind_of.fail_words);
+			}
+			item.statements.push_back(std::move(set));
+		}
+	}
+
+	//! One function as a statement names it: `"db"."schema"."name" TABLE`
+	static string FunctionSpec(const string &name, Fields &from) {
+		auto spec = SqlName(name, "a function");
+		if (auto table = from.Take("table")) {
+			if (!yyjson_is_bool(table)) {
+				throw InvalidInputException("%s's \"table\" is true or false", from.what);
+			}
+			spec += yyjson_get_bool(table) ? " TABLE" : " SCALAR";
+		}
+		return spec;
+	}
+
+	//! `functions` of a role, or of every role (`role` empty): {category | function, table, deny, as_user}
+	void ReadFunctionGrants(Fields &entry, const string &role) {
+		vector<Fields> grants;
+		entry.Objects("functions", "function grant", grants);
+		for (auto &grant : grants) {
+			grant.Take("note");
+			string category, function;
+			bool of_category = grant.Text("category", category);
+			if (of_category == grant.Text("function", function)) {
+				throw InvalidInputException("%s names a \"category\" or a \"function\"", grant.what);
+			}
+			auto what = of_category ? "CATEGORY " + Ident(category) : FunctionSpec(function, grant);
+			auto sql = string(grant.Flag("deny") ? "DENY" : "GRANT") + " FUNCTION " + what +
+			           (role.empty() ? " TO ALL ROLES" : " TO ROLE " + Ident(role));
+			if (grant.Flag("as_user")) {
+				sql += " AS USER";
+			}
+			grant.Finish();
+			AddLink("function " + what, role).statements.push_back(std::move(sql));
+		}
+	}
+
+	//! What a role is bound to: each adds, as its GRANT does - but `act_for`, one set
+	void ReadLinks(Fields &entry, const string &role) {
+		auto to_role = " TO ROLE " + Ident(role);
+		vector<Fields> groups;
+		entry.Objects("resource_groups", "resource group", groups);
+		for (auto &group : groups) {
+			group.Take("note");
+			auto name = group.Required("group");
+			auto &item = AddLink("resource group " + name, role);
+			item.statements.push_back("GRANT RESOURCE GROUP " + Ident(name) + to_role);
+			ReadScripts(group, item, "ALTER RESOURCE GROUP " + Ident(name) + " FOR ROLE " + Ident(role),
+			            "role_resource_groups", "\"role\" = " + Lit(role) + " AND \"group\" = " + Lit(name));
+			group.Finish();
+		}
+		ReadFunctionGrants(entry, role);
+		vector<string> sources;
+		entry.Texts("sources", sources);
+		for (auto &source : sources) {
+			AddLink("source " + source, role)
+			    .statements.push_back("GRANT SOURCE " + SqlName(source, "a source") + to_role);
+		}
+		vector<Fields> mappings;
+		entry.Objects("mapped_from", "mapping", mappings);
+		for (auto &mapping : mappings) {
+			mapping.Take("note");
+			string group, claim, client, issuer;
+			bool of_group = mapping.Text("group", group);
+			if (of_group == mapping.Text("claim", claim)) {
+				throw InvalidInputException("%s names a \"group\" or a \"claim\"", mapping.what);
+			}
+			bool of_client = mapping.Text("client", client);
+			if (of_client == mapping.Text("issuer", issuer)) {
+				throw InvalidInputException("%s names its \"client\" or its \"issuer\"", mapping.what);
+			}
+			mapping.Finish();
+			auto from = string(of_group ? "GROUP " : "CLAIM ") + Lit(of_group ? group : claim) + " FROM " +
+			            (of_client ? "CLIENT " : "ISSUER ") + Ident(of_client ? client : issuer);
+			AddLink("mapping of " + from, role).statements.push_back("MAP " + from + to_role);
+		}
+		vector<string> targets;
+		if (entry.Texts("act_for", targets)) {
+			auto &item = AddLink("act for", role);
+			if (targets.empty()) {
+				auto drop = "ALTER ROLE " + Ident(role) + " DROP ACT FOR";
+				CopyRows held {"'held'", "role_act_for", "\"role\" = " + Lit(role)};
+				Later(item, [drop, held](const ReadCopy &read) {
+					return read(held).empty() ? vector<string>() : vector<string> {drop};
+				});
+			} else {
+				item.statements.push_back("ALTER ROLE " + Ident(role) + " SET ACT FOR ROLES (" + NameList(targets) +
+				                          ")");
+			}
+		}
+	}
+
+	Item &AddLink(const string &name, const string &role) {
+		auto &item = Add(Step::LINK, kind, name, role);
+		item.defines_role = !role.empty();
+		return item;
+	}
+
+	//! A re-create of these drops the comment: the one the entry states, else the one that stands
+	static void KeepComment(Item &item, Fields &entry, const string &set, const string &table, const string &where) {
+		string comment;
+		if (entry.Text("comment", comment)) {
+			item.statements.push_back(set + Lit(comment));
+			return;
+		}
+		CopyRows held {"\"comment\"", table, where + " AND \"comment\" <> ''"};
+		Keep(item, [held, start = string(set)](const ReadCopy &read) {
+			vector<string> out;
+			for (auto &text : read(held)) {
+				out.push_back(start + Lit(text));
+			}
+			return out;
+		});
+	}
+
+	static void Keep(Item &item, const BuildStatements &build) {
+		item.keep = Both(item.keep, build);
+	}
+	static void Later(Item &item, const BuildStatements &build) {
+		item.later = Both(item.later, build);
+	}
+	static BuildStatements Both(const BuildStatements &first, const BuildStatements &second) {
+		if (!first) {
+			return second;
+		}
+		return [first, second](const ReadCopy &read) {
+			auto out = first(read);
+			for (auto &sql : second(read)) {
+				out.push_back(sql);
+			}
+			return out;
+		};
+	}
+
+	//! A category and its members, whole
+	void ReadCategory(Fields &entry) {
+		auto name = entry.Required("name");
+		shown = name;
+		auto &item = Add(Step::CATEGORY, kind, name);
+		auto category = Ident(name);
+		item.statements.push_back("CREATE OR REPLACE FUNCTION CATEGORY " + category);
+		KeepComment(item, entry, "ALTER FUNCTION CATEGORY " + category + " SET COMMENT ", "function_categories",
+		            "\"category\" = " + Lit(name));
+		vector<Fields> functions;
+		if (!entry.Objects("functions", "function", functions)) {
+			return;
+		}
+		vector<string> members;
+		for (auto &function : functions) {
+			auto member = function.Required("name");
+			members.push_back(FunctionSpec(member, function));
+			function.Finish();
+		}
+		CopyRows held {"\"database\" || chr(31) || \"schema\" || chr(31) || \"name\" || chr(31) || \"kind\"",
+		               "function_category_members", "\"category\" = " + Lit(name)};
+		auto alter = "ALTER FUNCTION CATEGORY " + category;
+		Later(item, [held, alter, members](const ReadCopy &read) {
+			vector<string> out, gone;
+			for (auto &key : read(held)) {
+				auto parts = StringUtil::Split(key, '\x1f');
+				gone.push_back(Ident(parts[0]) + "." + Ident(parts[1]) + "." + Ident(parts[2]) +
+				               (StringUtil::CIEquals(parts[3], "table") ? " TABLE" : " SCALAR"));
+			}
+			if (!gone.empty()) {
+				out.push_back(alter + " DROP (" + StringUtil::Join(gone, ", ") + ")");
+			}
+			if (!members.empty()) {
+				out.push_back(alter + " ADD (" + StringUtil::Join(members, ", ") + ")");
+			}
+			return out;
+		});
+	}
+
+	void ReadGroup(Fields &entry) {
+		auto name = entry.Required("name");
+		shown = name;
+		auto group = Ident(name);
+		vector<string> limits;
+		for (auto limit : RESOURCE_LIMIT_NAMES) {
+			auto value = entry.Take(limit);
+			if (!value) {
+				continue;
+			}
+			if (yyjson_is_int(value)) {
+				limits.push_back(string(limit) + " " + std::to_string(yyjson_get_sint(value)));
+			} else if (yyjson_is_str(value)) {
+				limits.push_back(string(limit) + " " + Lit(yyjson_get_str(value)));
+			} else {
+				throw InvalidInputException("the entry's \"%s\" is a whole number or a text ('32MiB')", limit);
+			}
+		}
+		auto &item = Add(Step::GROUP, kind, name);
+		item.statements.push_back("CREATE OR REPLACE RESOURCE GROUP " + group +
+		                          (limits.empty() ? string() : " (" + StringUtil::Join(limits, ", ") + ")"));
+		KeepComment(item, entry, "ALTER RESOURCE GROUP " + group + " SET COMMENT ", "resource_groups",
+		            "\"group\" = " + Lit(name));
+		if (auto marked = entry.Take("default")) {
+			if (!yyjson_is_bool(marked)) {
+				throw InvalidInputException("the entry's \"default\" is true or false");
+			}
+			item.statements.push_back("ALTER RESOURCE GROUP " + group +
+			                          (yyjson_get_bool(marked) ? " SET DEFAULT" : " DROP DEFAULT"));
+		}
+		ReadScripts(entry, item, "ALTER RESOURCE GROUP " + group, "resource_groups", "\"group\" = " + Lit(name));
+	}
+
+	void ReadFunction(Fields &entry, bool scalar) {
+		auto catalog = entry.Required("catalog");
+		auto object = entry.Required("name");
+		auto key = NamePath::JoinKeys(catalog, object);
+		shown = key;
+		auto name = SqlName(key, "a function");
+		auto words = scalar ? string("SCALAR ") : string("TABLE FUNCTION ");
+		auto sql = "CREATE OR REPLACE VIRTUAL " + words + name;
+		string macro, source;
+		bool of_macro = entry.Text("macro", macro);
+		if (of_macro == entry.Text("source", source)) {
+			throw InvalidInputException("the entry has a \"macro\" or a \"source\", the physical function");
+		}
+		vector<Fields> params;
+		bool stated = entry.Objects("params", "parameter", params);
+		vector<string> parts;
+		for (auto &param : params) {
+			string type;
+			auto part = SQLIdentifier::ToString(param.Required("name")); // stored as written
+			if (param.Text("type", type)) {
+				part += " " + type;
+			}
+			param.Finish();
+			parts.push_back(std::move(part));
+		}
+		if (!parts.empty()) {
+			sql += " (" + StringUtil::Join(parts, ", ") + ")";
+		}
+		vector<std::pair<string, string>> comments;
+		if (scalar) {
+			string returns;
+			if (entry.Text("returns", returns)) {
+				stated = true;
+				sql += " RETURNS " + returns;
+			}
+		} else if (auto returns = entry.Take("returns")) {
+			stated = true;
+			sql += " RETURNS TABLE (" + TypedColumns(returns, "returns", comments) + ")";
+		}
+		if (!of_macro && stated) {
+			throw InvalidInputException("a function with a \"source\" has that function's own parameters and result");
+		}
+		if (!scalar) {
+			vector<string> primary_key;
+			if (entry.Texts("primary_key", primary_key) && !primary_key.empty()) {
+				sql += " PRIMARY KEY (" + NameList(primary_key) + ")";
+			}
+		}
+		sql += of_macro ? " AS " + macro : " ALIAS OF " + SqlName(source, "a physical function");
+		auto &item = Add(scalar ? Step::SCALAR_FUNCTION : Step::TABLE_FUNCTION, kind, key);
+		item.statements.push_back(std::move(sql));
+		auto where = "\"vcat\" = " + Lit(catalog) + " AND \"vname\" = " + Lit(object) +
+		             " AND \"kind\" = " + (scalar ? "'scalar'" : "'table'");
+		KeepComment(item, entry, "COMMENT ON VIRTUAL " + words + name + " IS ", "functions", where);
+		if (!scalar) {
+			std::set<string> said;
+			for (auto &column : comments) {
+				said.insert(StringUtil::Lower(column.first));
+				item.statements.push_back("COMMENT ON VIRTUAL " + words + name + " COLUMN " + Ident(column.first) +
+				                          " IS " + Lit(column.second));
+			}
+			// the others' comments as they stood, on the columns the result still has
+			auto held = make_shared_ptr<vector<string>>();
+			CopyRows commented {"\"name\" || chr(31) || \"comment\"", "object_columns",
+			                    where + " AND \"comment\" <> ''"};
+			Keep(item, [held, commented](const ReadCopy &read) {
+				*held = read(commented);
+				return vector<string>();
+			});
+			CopyRows names {"\"name\"", "object_columns", where};
+			auto set = "COMMENT ON VIRTUAL " + words + name + " COLUMN ";
+			Later(item, [held, names, said, set](const ReadCopy &read) {
+				vector<string> out;
+				auto columns = read(names);
+				for (auto &row : *held) {
+					auto column = row.substr(0, row.find('\x1f'));
+					if (!said.count(StringUtil::Lower(column)) &&
+					    std::find(columns.begin(), columns.end(), column) != columns.end()) {
+						out.push_back(set + Ident(column) + " IS " + Lit(row.substr(column.size() + 1)));
+					}
+				}
+				return out;
+			});
+		}
+		ReadGrants(entry, string(), catalog, object);
+	}
+
+	void ReadReference(Fields &entry) {
+		auto catalog = entry.Required("catalog");
+		auto reference = entry.Required("name");
+		auto key = NamePath::JoinKeys(catalog, reference);
+		shown = key;
+		auto name = SqlName(key, "a reference");
+		auto pairs = [&](const string &field, const char *joined, string &out) {
+			vector<std::pair<string, string>> written;
+			if (!entry.Pairs(field, written) || written.empty()) {
+				return false;
+			}
+			vector<string> parts;
+			for (auto &pair : written) {
+				parts.push_back(Ident(pair.first) + joined + Ident(pair.second));
+			}
+			out = StringUtil::Join(parts, ", ");
+			return true;
+		};
+		auto sql =
+		    "CREATE OR REPLACE VIRTUAL REFERENCE " + name + " FROM " + SqlName(entry.Required("from"), "an object");
+		string to, function, text;
+		bool to_object = entry.Text("to", to);
+		if (to_object == entry.Text("to_function", function)) {
+			throw InvalidInputException("the entry has a \"to\" or a \"to_function\"");
+		}
+		sql += to_object ? " TO " + SqlName(to, "an object") : " TO FUNCTION " + SqlName(function, "a function");
+		if (pairs("args", " => ", text)) {
+			if (to_object) {
+				throw InvalidInputException("\"args\" are a \"to_function\"'s");
+			}
+			sql += " (" + text + ")";
+		}
+		string expression;
+		if (pairs("on", " = ", text)) {
+			sql += " ON (" + text + ")";
+		}
+		if (entry.Text("expression", expression)) {
+			sql += " ON EXPRESSION " + Lit(expression);
+		}
+		for (auto field : {"cardinality", "join"}) {
+			string word;
+			if (entry.Text(field, word)) {
+				for (auto c : word) {
+					if (!StringUtil::CharacterIsAlpha(c) && c != '_') {
+						throw InvalidInputException("the entry's \"%s\" is one word", field);
+					}
+				}
+				sql += string(" ") + StringUtil::Upper(field) + " " + word;
+			}
+		}
+		if (entry.Flag("optional")) {
+			sql += " OPTIONAL";
+		}
+		auto &item = Add(Step::REFERENCE, kind, key);
+		item.statements.push_back(std::move(sql));
+		KeepComment(item, entry, "COMMENT ON VIRTUAL REFERENCE " + name + " IS ", "references",
+		            "\"vcat\" = " + Lit(catalog) + " AND \"name\" = " + Lit(reference));
+	}
+
+	//! `types`: how a table's or a view's columns are exposed (spec 099)
+	static void ReadTypes(Fields &entry, Item &item, const char *object_kind, const string &name) {
+		vector<std::pair<string, string>> types;
+		if (!entry.Pairs("types", types) || types.empty()) {
+			return;
+		}
+		vector<string> parts;
+		for (auto &type : types) {
+			parts.push_back(Ident(type.first) + " = " + (type.second == "default" ? "DEFAULT" : Ident(type.second)));
+		}
+		item.statements.push_back(string("ALTER VIRTUAL ") + object_kind + " " + name + " SET TYPES (" +
+		                          StringUtil::Join(parts, ", ") + ")");
+	}
+
+	//! `{name, type, nullable, comment}` items as a CREATE TABLE's columns
+	static string TypedColumns(yyjson_val *columns, const char *field, vector<std::pair<string, string>> &comments) {
+		if (!yyjson_is_arr(columns) || yyjson_arr_size(columns) == 0) {
+			throw InvalidInputException("\"%s\" is a list of one column or more", field);
+		}
+		vector<string> parts;
+		for (auto value : Fields::Items(columns)) {
+			Fields column(value, "column " + std::to_string(parts.size() + 1));
+			auto column_name = column.Required("name");
+			auto part = Ident(column_name) + " " + column.Required("type");
+			if (auto nullable = column.Take("nullable")) {
+				if (!yyjson_is_bool(nullable)) {
+					throw InvalidInputException("%s's \"nullable\" is true or false", column.what);
+				}
+				part += yyjson_get_bool(nullable) ? " NULL" : " NOT NULL";
+			}
+			string comment;
+			if (column.Text("comment", comment)) {
+				comments.emplace_back(column_name, comment);
+			}
+			column.Finish();
+			parts.push_back(std::move(part));
+		}
+		return StringUtil::Join(parts, ", ");
 	}
 
 	void ReadCatalog(Fields &entry) {
@@ -473,7 +972,8 @@ private:
 
 	void ReadSchema(Fields &entry) {
 		auto catalog = entry.Required("catalog");
-		auto key = NamePath::JoinKeys(catalog, entry.Required("name"));
+		auto schema = entry.Required("name");
+		auto key = NamePath::JoinKeys(catalog, schema);
 		shown = key;
 		auto name = SqlName(key, "a schema");
 		string source;
@@ -488,6 +988,7 @@ private:
 		if (entry.Text("comment", comment)) {
 			item.statements.push_back("COMMENT ON VIRTUAL SCHEMA " + name + " IS " + Lit(comment));
 		}
+		ReadGrants(entry, string(), catalog, schema, true);
 	}
 
 	//! A table's own list as duckdb's SELECT list, and the comments of its columns
@@ -578,10 +1079,12 @@ private:
 		auto sql =
 		    "CREATE OR REPLACE VIRTUAL TABLE " + name + " AS " + SqlName(entry.Required("source"), "a physical table");
 		vector<std::pair<string, string>> comments;
+		bool listed = false;
 		if (auto columns = entry.Take("columns")) {
 			if (!yyjson_is_arr(columns) || yyjson_arr_size(columns) == 0) {
 				throw InvalidInputException("\"columns\" is a list of one column or more");
 			}
+			listed = true;
 			sql += " COLUMNS " + Lit(DeclaredColumns(columns, comments));
 		}
 		string rls;
@@ -591,6 +1094,12 @@ private:
 		sql += KeyClause(entry) + WriteValues(entry, "on_insert", "INSERT") + WriteValues(entry, "on_update", "UPDATE");
 		auto &item = Add(Step::TABLE, kind, key);
 		item.statements.push_back(std::move(sql));
+		ReadTypes(entry, item, "TABLE", name);
+		if (entry.Pairs("column_comments", comments) && listed) {
+			throw InvalidInputException(
+			    "\"column_comments\" are of a table without \"columns\" - an item of the list has "
+			    "its own \"comment\"");
+		}
 		ObjectComments(entry, item, "TABLE", name, comments);
 		ReadGrants(entry, string(), catalog, object);
 	}
@@ -604,33 +1113,12 @@ private:
 		auto sql = "CREATE OR REPLACE VIRTUAL VIEW " + name;
 		vector<std::pair<string, string>> comments;
 		if (auto columns = entry.Take("columns")) {
-			if (!yyjson_is_arr(columns) || yyjson_arr_size(columns) == 0) {
-				throw InvalidInputException("\"columns\" is a list of one column or more");
-			}
-			vector<string> parts;
-			idx_t number = 0;
-			for (auto value : Fields::Items(columns)) {
-				Fields column(value, "column " + std::to_string(++number));
-				auto column_name = column.Required("name");
-				auto part = Ident(column_name) + " " + column.Required("type");
-				if (auto nullable = column.Take("nullable")) {
-					if (!yyjson_is_bool(nullable)) {
-						throw InvalidInputException("%s's \"nullable\" is true or false", column.what);
-					}
-					part += yyjson_get_bool(nullable) ? " NULL" : " NOT NULL";
-				}
-				string comment;
-				if (column.Text("comment", comment)) {
-					comments.emplace_back(column_name, comment);
-				}
-				column.Finish();
-				parts.push_back(std::move(part));
-			}
-			sql += " (" + StringUtil::Join(parts, ", ") + ")";
+			sql += " (" + TypedColumns(columns, "columns", comments) + ")";
 		}
 		sql += KeyClause(entry) + " AS " + entry.Required("query");
 		auto &item = Add(Step::VIEW, kind, key);
 		item.statements.push_back(std::move(sql));
+		ReadTypes(entry, item, "VIEW", name);
 		ObjectComments(entry, item, "VIEW", name, comments);
 		ReadGrants(entry, string(), catalog, object);
 	}
@@ -681,6 +1169,11 @@ public:
 		return copy;
 	}
 
+	//! What an entry asks of the copy (ReadCopy)
+	vector<string> Read(const CopyRows &rows);
+	//! The role holds administration no file speaks of: a bundle, a grant on the platform catalog (its sources and a
+	//! catalog's `manage` are grants a file does hold)
+	bool Administers(const string &role);
 	//! What differs, table by table, kept in the copy's database; answers whether anything does
 	bool Compare();
 	//! What the difference changes, as the version's log names it - empty with `everything` for more than it can name
@@ -753,6 +1246,15 @@ const case_insensitive_map_t<vector<string>> &LoadedTables() {
 	    {"role_catalogs", {"'role', vcat, role"}},
 	    {"role_schemas", {"'role', vcat, role"}},
 	    {"role_object_caps", {"'role', vcat, role"}},
+	    {"functions", {"'function', vcat, vname"}},
+	    {"function_categories", {"'function_grants', '', ''"}},
+	    {"function_category_members", {"'function_grants', '', ''"}},
+	    {"function_grants", {"'function_grants', '', role"}},
+	    {"resource_groups", {"'group', '', \"group\""}},
+	    {"role_resource_groups", {"'role', \"group\", role"}},
+	    {"role_act_for", {"'role', '', role"}},
+	    {"platform_grants", {"'role', '', role"}},
+	    {"role_mappings", {}},
 	    {"references", {}},
 	    {"reference_columns", {}},
 	    {"schema_dropped", {}},
@@ -830,6 +1332,27 @@ void PolicyWorkingCopy::Fill() {
 	copy->catalog->EnsureFresh();
 }
 
+vector<string> PolicyWorkingCopy::Read(const CopyRows &rows) {
+	auto con = Open();
+	auto result = Run(*con, "SELECT " + rows.select + " FROM " + At(COPY_SCHEMA, rows.table) + " WHERE " + rows.where +
+	                            " ORDER BY 1");
+	ResultRows values(*result);
+	vector<string> out;
+	for (idx_t row = 0; row < values.Count(); row++) {
+		auto value = values.GetValue(0, row);
+		if (!value.IsNull()) {
+			out.push_back(value.ToString());
+		}
+	}
+	return out;
+}
+
+bool PolicyWorkingCopy::Administers(const string &role) {
+	auto held = "\"role\" = " + Lit(role);
+	return !Read({"'held'", "admins", held}).empty() ||
+	       !Read({"'held'", "platform_grants", held + " AND \"kind\" <> 'source'"}).empty();
+}
+
 bool PolicyWorkingCopy::Compare() {
 	bool any = false;
 	auto con = Open();
@@ -846,6 +1369,14 @@ bool PolicyWorkingCopy::Compare() {
 		table.differs = ResultRows(*counted).GetValue(0, 0).GetValue<int64_t>() > 0;
 		if (table.differs && (!LoadedTables().count(table.name) || table.key.empty())) {
 			throw InternalException("acl: a policy load changed \"%s\"", table.name);
+		}
+		if (table.differs && table.name == "platform_grants") {
+			// a role's sources are a file's to say; the rest of the table is administration
+			auto other = Run(*con, "SELECT 1 FROM (FROM " + At(REMOVED, table.name) + " UNION ALL FROM " +
+			                           At(ADDED, table.name) + ") WHERE \"kind\" <> 'source' LIMIT 1");
+			if (other->RowCount() > 0) {
+				throw InternalException("acl: a policy load changed the grants on platform");
+			}
 		}
 		any = any || table.differs;
 	}
@@ -1065,6 +1596,9 @@ private:
 			state->has_principal = has_principal;
 			state->principal = principal;
 			con.context->registered_state->Insert(WorkingCopyState::KEY, state);
+			ReadCopy read = [&](const CopyRows &rows) {
+				return working.Read(rows);
+			};
 			for (auto &item : items) {
 				if (item.repeated) {
 					continue;
@@ -1073,11 +1607,18 @@ private:
 					throw InterruptException(); // minutes for a big document: a cancelled load stops here
 				}
 				try {
-					if (item.defines_role && working.Copy().RolePrivileged(item.name)) {
+					if (item.defines_role && working.Administers(item.role.empty() ? item.name : item.role)) {
 						throw BinderException(
 						    "the role holds administration, and who administers is not a file's to say");
 					}
+					auto kept = item.keep ? item.keep(read) : vector<string>();
 					for (auto &sql : item.statements) {
+						Execute(con, working.Copy(), sql);
+					}
+					for (auto &sql : kept) {
+						Execute(con, working.Copy(), sql);
+					}
+					for (auto &sql : item.later ? item.later(read) : vector<string>()) {
 						Execute(con, working.Copy(), sql);
 					}
 				} catch (std::exception &ex) {
@@ -1143,7 +1684,10 @@ private:
 		}
 		std::map<string, std::set<string>> names;
 		for (auto &change : changes) {
-			if (change.kind != "function" || !change.vname.empty()) {
+			if (change.kind == "function_grants") {
+				// a role's grants of functions are the role's; the categories have no name of their own in the log
+				names[change.vname.empty() ? "set of function categories" : "role"].insert(change.vname);
+			} else if (change.kind != "function" || !change.vname.empty()) {
 				names[change.kind].insert(change.kind == "role" ? change.vname : change.vcat + "\x1f" + change.vname);
 			}
 		}

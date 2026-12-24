@@ -277,7 +277,7 @@ acl_platform_rights.cpp): the asked databases any of the roles reaches, `acl_exp
 roles hold, `GrantDecisions` asked in growing steps to the first yes; hugr-node's caller. Tests
 `acl_policy_changes_targeted.test`, `acl_reached_sources.test`.
 
-**Spec 234 — a policy load (stage 1)**: `LOAD POLICY '<json>' | FROM (<query>)`, `CHECK POLICY LOAD …`
+**Spec 234 — a policy load (stages 1-2)**: `LOAD POLICY '<json>' | FROM (<query>)`, `CHECK POLICY LOAD …`
 (`acl_policy_load.cpp`; table functions `acl_load_policy` / `acl_check_policy_load`). `DocumentReader` turns an entry
 into management statement texts; `PolicyLoad::Execute` reads each by the grammar (exactly one statement), judges it with
 the loader's rights in the node's policy (`PlatformRight::EACH_ENTRY`: the call itself needs any administration, a query
@@ -287,5 +287,9 @@ its own. A context carrying `WorkingCopyState` is served the copy's store by `Sh
 real store in one `WriteWithReads`, one version; a version that moved (but for `source`) judges the load again.
 `LoadedTables` lists the tables a load may change and what a row of each names in the log: a table a writer of a loaded
 kind starts to write belongs there. `CatalogBackend::origin_*`: the real store is refused as a source by its own
-address. Tests `acl_policy_load.test`, `acl_policy_load_parity.test` (rows equal to the single statements'),
+address. What a re-create drops and a file left out (a comment, a function's columns' comments) an entry reads from the copy
+first (`Item::keep`) and says again; `Item::later` are the statements that need what the copy holds by then (a
+category's members, a script to drop). A role that administers (`PolicyWorkingCopy::Administers`: a bundle, a grant on
+`platform` but its sources) is refused. Tests `acl_policy_load.test`, `acl_policy_load_parity.test` and
+`acl_policy_load_kinds.test` (rows equal to the single statements'),
 `integration/acl_policy_load_{postgres,sqlserver}.test`, `test_acl_policy_load.cpp` (other writes meanwhile).

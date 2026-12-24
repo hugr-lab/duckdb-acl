@@ -1653,25 +1653,43 @@ ACL ADMIN LOAD POLICY '[
 
 A document is one entry or a list of them, in any order.
 
-| `kind` | Fields, beside `kind` and `note` | Stands for |
+| `kind` | Fields, beside `name`, `comment` and `note` | Stands for |
 | --- | --- | --- |
-| `role` | `name`, `claims`, `comment`, `grants` | `CREATE OR REPLACE ROLE` |
-| `catalog` | `name`, `comment` | `CREATE VIRTUAL CATALOG IF NOT EXISTS` |
-| `schema` | `catalog`, `name`, `source`, `comment` | `CREATE OR REPLACE VIRTUAL SCHEMA … AS` |
-| `table` | `catalog`, `name`, `source`, `columns`, `rls`, `primary_key`, `on_insert`, `on_update`, `comment`, `grants` | `CREATE OR REPLACE VIRTUAL TABLE` |
-| `view` | `catalog`, `name`, `query`, `columns`, `primary_key`, `comment`, `grants` | `CREATE OR REPLACE VIRTUAL VIEW` |
-| `grant` | `role`, `catalog`, and for less than a catalog `schema` or `name` | `GRANT … TO ROLE` |
+| `function_category` | `functions`: `{name, table}` | `CREATE FUNCTION CATEGORY` and its members |
+| `resource_group` | the limits by name, `default`, `session_script`, `user_context_script` | `CREATE OR REPLACE RESOURCE GROUP` |
+| `role` | `claims`, `session_script`, `user_context_script`, `grants`, and its links below | `CREATE OR REPLACE ROLE` |
+| `catalog` | - | `CREATE VIRTUAL CATALOG IF NOT EXISTS` |
+| `schema` | `catalog`, `source`, `grants` | `CREATE OR REPLACE VIRTUAL SCHEMA … AS` |
+| `table` | `catalog`, `source`, `columns` or `column_comments`, `rls`, `primary_key`, `types`, `on_insert`, `on_update`, `grants` | `CREATE OR REPLACE VIRTUAL TABLE` |
+| `view` | `catalog`, `query`, `columns`, `primary_key`, `types`, `grants` | `CREATE OR REPLACE VIRTUAL VIEW` |
+| `table_function`, `scalar_function` | `catalog`, `macro` with `params`, `returns` and `primary_key`, or `source`; `grants` | `CREATE OR REPLACE VIRTUAL TABLE FUNCTION`, `SCALAR` |
+| `reference` | `catalog`, `from`, `to` or `to_function` with `args`, `on` or `expression`, `cardinality`, `join`, `optional` | `CREATE OR REPLACE VIRTUAL REFERENCE` |
+| `grant` (no `name`, no `comment` of its own but a schema's) | `role`, `catalog`, and for less than a catalog `schema` or `name` | `GRANT … TO ROLE` |
+| `everyone` (no `name`) | `functions` | `GRANT FUNCTION … TO ALL ROLES` |
 
 - A **grant** has `caps`, a list of capabilities. On a catalog also `rls`, `versions`, `main`. On a schema `into`,
   `virtual_only`, `comment`. On an object `rls`, `versions`, `columns` or `exclude`, and `masks` by column. Inside a
-  `role` it names the catalog; inside a `table` or a `view` only the role.
+  `role` it names the catalog; inside a schema's or an object's entry only the role.
+- A **role's links** add to what it holds:
+
+  | Field | Items |
+  | --- | --- |
+  | `resource_groups` | `{group}`, with the scripts of the role in that group |
+  | `functions` | `{category}` or `{function, table}`, with `deny` or `as_user` |
+  | `sources` | the names, as in `GRANT SOURCE` |
+  | `mapped_from` | `{group}` or `{claim}`, with its `client` or `issuer` |
+  | `act_for` | role names; the one set, as written |
+
 - A table's **column** is `name`, `expr`, `comment`, or `{"expr": "*"}` with `exclude`, `replace`, `rename`. A view's
-  is `name`, `type`, `nullable`, `comment`.
-- A field left out, or `null`, is a clause left out: what the statement does without it. A **comment** left out stays as
-  it is; `""` takes it off.
+  and a function's result's is `name`, `type`, `nullable`, `comment`; a scalar's `returns` is one type.
+- A **script** is `{sql, on_error}`; `on_error` is `continue`, `fail_session` or, for a user context script, `fail_call`.
+- `on` and `args` of a reference are objects: `{"customer_id": "id"}`, `{"<parameter>": "<column>"}`.
+- A field left out, or `null`, is a clause left out: what the statement does without it. **Comments, scripts, `default`,
+  `types`, a category's `functions` and `act_for`** left out stay as they are; `""`, `{}` or `[]` takes them off.
 - A misspelt field is refused, and so are two entries for one thing.
 - `note` is for the file's readers and is not stored.
-- A role that holds administration is refused.
+- A role that holds an administration bundle or a grant on the `platform` catalog is refused. A catalog's `manage` is a
+  grant like the others.
 
 **Loaded again**, the same document writes nothing and makes no version. A load creates and replaces; it drops and
 revokes nothing.

@@ -1,6 +1,6 @@
 # Spec 234: a big catalog is loaded in one write
 
-- **Status**: in progress - stage 1 of 4 implemented
+- **Status**: in progress - stages 1 and 2 of 4 implemented
 - **Date**: 2026-12-23
 - **Author**: Claude, with the owner: a grant may be adequately slow, a big catalog needs a loader, and neither may cost
   the check of rights anything
@@ -198,7 +198,8 @@ A load needs an administrator who can sign in, and an empty policy has none. Tha
 
 - The files may name the groups the first policy made: they are updated, not made twice. They may not name
   `platform_admin` or another role that holds administration: losing the first administrator's way in to a file is not
-  repaired by a file. Such an entry is refused.
+  repaired by a file. Such an entry is refused. Holding administration is a bundle or a grant on `platform`; a catalog's
+  `manage` and a role's `sources` are grants a file does hold, or a file could be loaded only once.
 - No node loads these files at its start: it reads what they made, from the catalog. It would need the repository's address and a login, its sources are not attached
   yet, and a policy would change because a pod restarted.
 - A node of its own, without the platform: the operator's connection makes the catalog (`acl_use_db(…, true)`) and runs
@@ -313,9 +314,9 @@ Each is complete, with its tests and docs.
 
 1. **Done.** The load over a copy: the statement and `CHECK`, `role`, `catalog`, `schema`, `table`, `view`, `grant`,
    comments. Measured: 1,000 tables with a grant each over the stand's 18,000 objects take 18 s, as one version.
-2. The other kinds: functions, references, categories, resource groups, scripts, a role's links, `everyone`; `types` of
-   a table and a view.
-3. The comment of a catalog's and an object's grant (a schema version), `column_comments`, the count of what has none.
+2. **Done.** The other kinds: functions, references, categories, resource groups, scripts, a role's links, `everyone`; `types` of
+   a table and a view, `column_comments`.
+3. The comment of a catalog's and an object's grant (a schema version), the count of what has none.
 4. The single grant's round trips.
 
 ## Alternatives
