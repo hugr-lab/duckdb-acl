@@ -71,7 +71,8 @@ People write management SQL; JSON stays for what programs write (dbt, a script o
 
 ```sql
 -- roles/analyst.sql
-CREATE ROLE analyst COMMENT 'Sales analysts';
+CREATE ROLE analyst;
+ALTER ROLE analyst SET COMMENT 'Sales analysts';
 GRANT CATALOG sales TO ROLE analyst WITH (select);
 GRANT TABLE sales.orders TO ROLE analyst WITH (select) MASK (phone AS 'x');
 
@@ -88,17 +89,21 @@ $$ ON ERROR CONTINUE;
   EndOfInput)`, with acl's management rules as the `Statement`: `ReadMgmtStatements`, which reads a batch today. So a `;` in
   a string, a comment, a script between `$$` or a view's body ends nothing. The tool sends a file's text whole and never
   looks into it. A string nobody closed refuses the file, and a statement no rule reads refuses it at its line.
+- **What a statement says is asked of its call** (`DescribeFileStatement`): each management statement compiles to one
+  `acl_*` call, a JSON entry's too, and the call names the thing and the part of it. So one thing said twice is found
+  whichever form says it, and whatever a call not in that list does is refused.
 - **How a file is sent**: an entry `{"kind": "sql", "file": "roles/analyst.sql", "sql": "…"}`, beside the others. A
   refusal names the file, the line and the statement.
 - **No prefix**: the file is read as management statements alone. A query, `ACL …`, `ACL NATIVE` read by no rule there.
 - **A file says what there is, never what to do.** `CREATE`, `GRANT`, `DENY`, `MAP`, `COMMENT ON` and `ALTER … SET | ADD`
   may stand in it; `DROP`, `REVOKE`, `UNMAP` and `RENAME` are refused - what is gone is found by the plan. `CREATE` of what
-  exists is `CREATE OR REPLACE`: a file is read again and again. Administration, users and identity are refused as in JSON.
+  exists is `CREATE OR REPLACE`: a file is read again and again. A category's `ADD` statements together are all of its
+  members, as `functions` is in JSON. Administration, users and identity are refused as in JSON.
 - **The order of statements says nothing**: they are sorted into spec 234's steps, so files need no numbers. Two
   statements for one thing are refused, whichever files they are in.
 - **`$$ … $$`**: the management grammar takes `'…'` and `"…"` for a quoted value today and refuses a dollar-quoted one.
-  It learns that one, as the tokenizer reads it, for the values of management statements - never for a principal's value
-  in the prefix.
+  It learns that one, as the tokenizer reads it, for what is written at length: a script, a comment, a policy document.
+  What names or proves something - a session, a claim, an audience, a principal in the prefix - stays one plain `'…'`.
 
 ### Which files are which set's
 

@@ -153,7 +153,7 @@ StatementForm ReadStatementForm(shared_ptr<CompiledGrammar> compiled, const stri
 vector<StatementRoute> RouteMgmtStatements(shared_ptr<CompiledGrammar> compiled, const string &text, idx_t tokens,
                                            bool *open = nullptr);
 vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, const string &text,
-                                      const ParserOptions &options);
+                                      const ParserOptions &options, optional_ptr<optional_idx> at = nullptr);
 vector<string> SplitMgmtStatements(shared_ptr<CompiledGrammar> compiled, const string &text);
 //! An instance compiles its management grammar: a module registering after this is refused (spec 150 3g-3)
 void NoteMgmtGrammarCompiled();

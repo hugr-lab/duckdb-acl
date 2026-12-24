@@ -1669,6 +1669,7 @@ A document is one entry or a list of them, in any order.
 | `reference` | `catalog`, `from`, `to` or `to_function` with `args`, `on` or `expression`, `cardinality`, `join`, `optional` | `CREATE OR REPLACE VIRTUAL REFERENCE` |
 | `grant` (no `name`) | `role`, `catalog`, and for less than a catalog `schema` or `name` | `GRANT … TO ROLE` |
 | `everyone` (no `name`) | `functions` | `GRANT FUNCTION … TO ALL ROLES` |
+| `sql` (no `name`) | `sql`, `file` | a file of management statements, [below](#files-of-management-sql) |
 
 - A **grant** has `caps`, a list of capabilities. On a catalog also `rls`, `versions`, `main`. On a schema `into`,
   `virtual_only`. On an object `rls`, `versions`, `columns` or `exclude`, and `masks` by column. On each `comment`. Inside a
@@ -1715,6 +1716,41 @@ ACL ADMIN LOAD POLICY FROM (SELECT * FROM read_json_objects('policy/**/*.json', 
 ACL ADMIN LOAD POLICY FROM (SELECT 'table' AS kind, 'sales' AS catalog, table_name AS name,
                                    'pg.public.' || table_name AS source FROM memory.main.wanted);
 ```
+
+### Files of management SQL
+
+An entry may be a whole file of management SQL, beside JSON entries or alone:
+
+```sql
+ACL ADMIN LOAD POLICY FROM (SELECT 'sql' AS kind, filename AS file, content AS sql
+                            FROM read_text('policy/**/*.sql'));
+ACL ADMIN CHECK POLICY LOAD '{"kind": "sql", "file": "roles/analyst.sql", "sql": "CREATE ROLE analyst; …"}';
+```
+
+```sql
+-- roles/analyst.sql
+CREATE ROLE analyst CLAIMS (tenant = 'acme');
+ALTER ROLE analyst SET COMMENT 'Sales analysts';
+GRANT CATALOG sales TO ROLE analyst WITH (select);
+GRANT TABLE sales.orders TO ROLE analyst WITH (select) MASK (phone AS 'x');
+ALTER ROLE analyst SET SESSION SCRIPT $$
+  SET threads = 2;
+$$ ON ERROR CONTINUE;
+```
+
+- A file says **what there is**: `CREATE`, `GRANT`, `DENY`, `MAP`, `COMMENT ON` and `ALTER … SET | ADD`. `DROP` and
+  `REVOKE`, administration, users, issuers and clients, an expansion of a schema (`FROM <schema>`) and queries are refused.
+- Statements have no `ACL` prefix and stand in any order. `CREATE` of what exists replaces it, as `CREATE OR REPLACE`.
+- The members of a category's `ALTER FUNCTION CATEGORY … ADD` in a file are all the members it has.
+- A comment the file does not say stays, as in JSON.
+- A refusal names the file and the line: `roles/analyst.sql:4: …`. One thing said twice, in one file, in two, or in a file
+  and a JSON entry, is refused.
+- However many files, a load is one policy version: the nodes adopt it once.
+
+A script, a comment and a policy document may be written between `$$ … $$` or `$tag$ … $tag$` in any management
+statement; a value that names or proves something (a session, a claim, an audience) is one plain `'…'`.
+
+### Written meanwhile
 
 If another write changes the policy while a load is judged, the load is judged again; after five times it gives up and
 writes nothing.

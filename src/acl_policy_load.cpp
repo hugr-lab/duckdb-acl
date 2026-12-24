@@ -7,6 +7,7 @@
 #include "acl_name_path.hpp"
 #include "acl_platform.hpp"
 #include "acl_policy_catalog.hpp"
+#include "acl_policy_things.hpp"
 #include "acl_profile.hpp"
 #include "acl_result_rows.hpp"
 
@@ -199,23 +200,7 @@ private:
 	std::set<string> taken;
 };
 
-//! The order the entries run in: one may name what an earlier step makes
-enum class Step : uint8_t {
-	CATEGORY,
-	GROUP,
-	ROLE,
-	CATALOG,
-	SCHEMA,
-	TABLE,
-	VIEW,
-	TABLE_FUNCTION,
-	SCALAR_FUNCTION,
-	REFERENCE,
-	GRANT_CATALOG,
-	GRANT_SCHEMA,
-	GRANT_OBJECT,
-	LINK
-};
+using Step = PolicyStep;
 
 //! Rows of the copy, as an entry asks for them: an expression over a policy table's rows
 struct CopyRows {
@@ -230,28 +215,103 @@ using BuildStatements = std::function<vector<string>(const ReadCopy &)>;
 
 //! One thing the load writes, as the statements that write it
 struct Item {
+	Item() = default;
+	Item(Item &&) = default;
+	Item &operator=(Item &&) = default;
+
 	idx_t entry = 0;
 	Step step = Step::ROLE;
 	string kind;
 	string name;
 	string role;
 	vector<string> statements;
+	//! ... as the management rules read them: compiled once, run at each attempt
+	vector<unique_ptr<SQLStatement>> compiled;
+	//! a file's statement: where it stands (`roles/analyst.sql:12`), said with its refusal
+	string place;
+	//! what the entry says of the thing beside `statements` (PolicyThing::facet)
+	vector<string> facets;
+	//! what goes before `statements` run: a category's members, whole
+	BuildStatements before;
 	//! the statements that depend on what the policy holds by then: run after `statements`
 	BuildStatements later;
 	//! what a re-create would drop, read before the item's statements and said again after them
 	BuildStatements keep;
 	//! an entry of a role: refused when the role administers
 	bool defines_role = false;
-	//! an earlier entry writes it: refused, never run
-	bool repeated = false;
-	//! what makes two of them one thing
-	string Key() const {
-		auto kind_key = step == Step::VIEW ? Step::TABLE : step; // one namespace
-		// a catalog's names compare folded (spec 116); a role, a group and a category are named exactly
-		bool folds = step >= Step::CATALOG && step <= Step::GRANT_OBJECT;
-		return std::to_string(static_cast<int>(kind_key)) + "\x1f" + (folds ? KeyFold(name) : name) + "\x1f" + role;
-	}
+	//! refused before anything ran: it does not read, or an earlier entry writes the same thing
+	bool refused = false;
 };
+
+BuildStatements Both(const BuildStatements &first, const BuildStatements &second) {
+	if (!first) {
+		return second;
+	}
+	return [first, second](const ReadCopy &read) {
+		auto out = first(read);
+		for (auto &sql : second(read)) {
+			out.push_back(sql);
+		}
+		return out;
+	};
+}
+
+void Keep(Item &item, const BuildStatements &build) {
+	item.keep = Both(item.keep, build);
+}
+void Later(Item &item, const BuildStatements &build) {
+	item.later = Both(item.later, build);
+}
+
+//! The comment a re-create would drop, said again: `set` and the text
+void KeepHeldComment(Item &item, const string &set, const string &table, const string &where) {
+	CopyRows held {"\"comment\"", table, where + " AND \"comment\" <> ''"};
+	Keep(item, [held, set](const ReadCopy &read) {
+		vector<string> out;
+		for (auto &text : read(held)) {
+			out.push_back(set + Lit(text));
+		}
+		return out;
+	});
+}
+
+//! ... and those of a table function's columns, on the ones its result still has; `said` are the entry's own
+void KeepHeldColumnComments(Item &item, const string &set, const string &where, const std::set<string> &said) {
+	auto held = make_shared_ptr<vector<string>>();
+	CopyRows commented {"\"name\" || chr(31) || \"comment\"", "object_columns", where + " AND \"comment\" <> ''"};
+	Keep(item, [held, commented](const ReadCopy &read) {
+		*held = read(commented);
+		return vector<string>();
+	});
+	CopyRows names {"\"name\"", "object_columns", where};
+	Later(item, [held, names, said, set](const ReadCopy &read) {
+		vector<string> out;
+		auto columns = read(names);
+		for (auto &row : *held) {
+			auto column = row.substr(0, row.find('\x1f'));
+			if (!said.count(StringUtil::Lower(column)) &&
+			    std::find(columns.begin(), columns.end(), column) != columns.end()) {
+				out.push_back(set + Ident(column) + " IS " + Lit(row.substr(column.size() + 1)));
+			}
+		}
+		return out;
+	});
+}
+
+//! The members a category holds, taken off: what states its members states all of them
+vector<string> DropMembers(const ReadCopy &read, const string &category) {
+	vector<string> gone;
+	for (auto &key : read({"\"database\" || chr(31) || \"schema\" || chr(31) || \"name\" || chr(31) || \"kind\"",
+	                       "function_category_members", "\"category\" = " + Lit(category)})) {
+		auto parts = StringUtil::Split(key, '\x1f');
+		gone.push_back(Ident(parts[0]) + "." + Ident(parts[1]) + "." + Ident(parts[2]) +
+		               (StringUtil::CIEquals(parts[3], "table") ? " TABLE" : " SCALAR"));
+	}
+	if (gone.empty()) {
+		return {};
+	}
+	return {"ALTER FUNCTION CATEGORY " + Ident(category) + " DROP (" + StringUtil::Join(gone, ", ") + ")"};
+}
 
 string SqlName(const string &key, const string &what) {
 	return NamePath::FromKey(key, what.c_str()).ToSql();
@@ -302,9 +362,17 @@ string CapsClause(Fields &grant) {
 	return " CAPS " + Lit("{" + json + "}");
 }
 
+//! A file of management SQL, as an entry carries it: read by the grammar, whole
+struct SqlFile {
+	idx_t entry = 0;
+	string file;
+	string sql;
+};
+
 class DocumentReader {
 public:
-	explicit DocumentReader(vector<Item> &items_p, vector<LoadRow> &refused_p) : items(items_p), refused(refused_p) {
+	DocumentReader(vector<Item> &items_p, vector<SqlFile> &files_p, vector<LoadRow> &refused_p)
+	    : items(items_p), files(files_p), refused(refused_p) {
 	}
 
 	//! A document: an entry, or a list of them (a list in a list is read through - files put together)
@@ -366,6 +434,16 @@ private:
 		Fields entry(value, "the entry");
 		kind = entry.Required("kind");
 		entry.Take("note"); // the file's own: why, a ticket - not stored
+		if (kind == "sql") {
+			SqlFile file;
+			file.entry = entries;
+			entry.Text("file", file.file);
+			shown = file.file;
+			file.sql = entry.Required("sql");
+			entry.Finish();
+			files.push_back(std::move(file));
+			return;
+		}
 		if (kind == "role") {
 			ReadRole(entry);
 		} else if (kind == "catalog") {
@@ -393,7 +471,7 @@ private:
 		} else {
 			throw InvalidInputException("there is no kind \"%s\" - role, catalog, schema, table, view, table_function, "
 			                            "scalar_function, reference, "
-			                            "grant, everyone, function_category, resource_group",
+			                            "grant, everyone, function_category, resource_group, sql",
 			                            kind);
 		}
 		entry.Finish();
@@ -535,14 +613,15 @@ private:
 	void ReadScripts(Fields &entry, Item &item, const string &alter, const string &table, const string &where) {
 		struct Kind {
 			const char *field;
+			const char *kind;
 			const char *words;
 			const char *column;
 			const char *fails;
 			const char *fail_words;
 		};
 		static constexpr Kind KINDS[] = {
-		    {"session_script", "SESSION SCRIPT", "session_script", "fail_session", "FAIL SESSION"},
-		    {"user_context_script", "USER CONTEXT SCRIPT", "call_script", "fail_call", "FAIL CALL"}};
+		    {"session_script", "session", "SESSION SCRIPT", "session_script", "fail_session", "FAIL SESSION"},
+		    {"user_context_script", "call", "USER CONTEXT SCRIPT", "call_script", "fail_call", "FAIL CALL"}};
 		for (auto &kind_of : KINDS) {
 			auto script = entry.Object(kind_of.field);
 			if (!script) {
@@ -556,6 +635,7 @@ private:
 				if (stated) {
 					throw InvalidInputException("%s has \"on_error\" and no \"sql\"", script->what);
 				}
+				item.facets.push_back(string(kind_of.kind) + " script");
 				auto drop = alter + " DROP " + kind_of.words;
 				CopyRows held {"'held'", table, where + " AND \"" + kind_of.column + "\" IS NOT NULL"};
 				Later(item, [drop, held](const ReadCopy &read) {
@@ -651,6 +731,7 @@ private:
 		if (entry.Texts("act_for", targets)) {
 			auto &item = AddLink("act for", role);
 			if (targets.empty()) {
+				item.facets.emplace_back();
 				auto drop = "ALTER ROLE " + Ident(role) + " DROP ACT FOR";
 				CopyRows held {"'held'", "role_act_for", "\"role\" = " + Lit(role)};
 				Later(item, [drop, held](const ReadCopy &read) {
@@ -676,33 +757,7 @@ private:
 			item.statements.push_back(set + Lit(comment));
 			return;
 		}
-		CopyRows held {"\"comment\"", table, where + " AND \"comment\" <> ''"};
-		Keep(item, [held, start = string(set)](const ReadCopy &read) {
-			vector<string> out;
-			for (auto &text : read(held)) {
-				out.push_back(start + Lit(text));
-			}
-			return out;
-		});
-	}
-
-	static void Keep(Item &item, const BuildStatements &build) {
-		item.keep = Both(item.keep, build);
-	}
-	static void Later(Item &item, const BuildStatements &build) {
-		item.later = Both(item.later, build);
-	}
-	static BuildStatements Both(const BuildStatements &first, const BuildStatements &second) {
-		if (!first) {
-			return second;
-		}
-		return [first, second](const ReadCopy &read) {
-			auto out = first(read);
-			for (auto &sql : second(read)) {
-				out.push_back(sql);
-			}
-			return out;
-		};
+		KeepHeldComment(item, set, table, where);
 	}
 
 	//! A category and its members, whole
@@ -724,21 +779,11 @@ private:
 			members.push_back(FunctionSpec(member, function));
 			function.Finish();
 		}
-		CopyRows held {"\"database\" || chr(31) || \"schema\" || chr(31) || \"name\" || chr(31) || \"kind\"",
-		               "function_category_members", "\"category\" = " + Lit(name)};
-		auto alter = "ALTER FUNCTION CATEGORY " + category;
-		Later(item, [held, alter, members](const ReadCopy &read) {
-			vector<string> out, gone;
-			for (auto &key : read(held)) {
-				auto parts = StringUtil::Split(key, '\x1f');
-				gone.push_back(Ident(parts[0]) + "." + Ident(parts[1]) + "." + Ident(parts[2]) +
-				               (StringUtil::CIEquals(parts[3], "table") ? " TABLE" : " SCALAR"));
-			}
-			if (!gone.empty()) {
-				out.push_back(alter + " DROP (" + StringUtil::Join(gone, ", ") + ")");
-			}
+		item.facets.emplace_back("members");
+		Later(item, [name, category, members](const ReadCopy &read) {
+			auto out = DropMembers(read, name);
 			if (!members.empty()) {
-				out.push_back(alter + " ADD (" + StringUtil::Join(members, ", ") + ")");
+				out.push_back("ALTER FUNCTION CATEGORY " + category + " ADD (" + StringUtil::Join(members, ", ") + ")");
 			}
 			return out;
 		});
@@ -838,28 +883,7 @@ private:
 				item.statements.push_back("COMMENT ON VIRTUAL " + words + name + " COLUMN " + Ident(column.first) +
 				                          " IS " + Lit(column.second));
 			}
-			// the others' comments as they stood, on the columns the result still has
-			auto held = make_shared_ptr<vector<string>>();
-			CopyRows commented {"\"name\" || chr(31) || \"comment\"", "object_columns",
-			                    where + " AND \"comment\" <> ''"};
-			Keep(item, [held, commented](const ReadCopy &read) {
-				*held = read(commented);
-				return vector<string>();
-			});
-			CopyRows names {"\"name\"", "object_columns", where};
-			auto set = "COMMENT ON VIRTUAL " + words + name + " COLUMN ";
-			Later(item, [held, names, said, set](const ReadCopy &read) {
-				vector<string> out;
-				auto columns = read(names);
-				for (auto &row : *held) {
-					auto column = row.substr(0, row.find('\x1f'));
-					if (!said.count(StringUtil::Lower(column)) &&
-					    std::find(columns.begin(), columns.end(), column) != columns.end()) {
-						out.push_back(set + Ident(column) + " IS " + Lit(row.substr(column.size() + 1)));
-					}
-				}
-				return out;
-			});
+			KeepHeldColumnComments(item, "COMMENT ON VIRTUAL " + words + name + " COLUMN ", where, said);
 		}
 		ReadGrants(entry, string(), catalog, object);
 	}
@@ -1129,6 +1153,7 @@ private:
 	}
 
 	vector<Item> &items;
+	vector<SqlFile> &files;
 	vector<LoadRow> &refused;
 	idx_t entries = 0;
 	//! the entry being read, for its refusal
@@ -1487,13 +1512,13 @@ public:
 		if (!store->catalog || store->catalog->FunctionMode()) {
 			throw BinderException("acl admin: LOAD POLICY needs a policy catalog - run acl_use_db() first");
 		}
-		DocumentReader reader(items, refused);
+		DocumentReader reader(items, files, refused);
 		if (query.empty()) {
 			reader.Read(document);
 		} else {
 			ReadQuery(reader, query);
 		}
-		RefuseRepeated();
+		Compile();
 		// the refusals of the document itself stand whatever the policy holds; the rest is judged beside them
 		auto unread = refused.size();
 		for (idx_t attempt = 1;; attempt++) {
@@ -1540,15 +1565,174 @@ private:
 		}
 	}
 
-	void RefuseRepeated() {
-		std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.step < b.step; });
-		std::map<string, idx_t> seen;
+	//! Statements as the management rules read them; `places` - where each starts
+	vector<unique_ptr<SQLStatement>> ReadStatements(const string &sql, optional_ptr<BatchPlaces> places = nullptr) {
+		AclParseGuard guard;
+		return ParseMgmtBatch(sql, string(), *store->grammar, ParserOptions::Builtin(), places);
+	}
+	unique_ptr<SQLStatement> ReadOne(const string &sql) {
+		auto statements = ReadStatements(sql);
+		if (statements.size() != 1) {
+			throw InvalidInputException("it reads as %s statements, not one", std::to_string(statements.size()));
+		}
+		return std::move(statements[0]);
+	}
+
+	//! Every entry's and every file's statements read and put in their order; two that say one thing are refused
+	void Compile() {
+		//! per item, what it says: the thing's key and the part of it
+		struct Said {
+			Item item;
+			vector<string> keys;
+			bool part = false; // of a thing another statement makes
+		};
+		vector<Said> all;
 		for (auto &item : items) {
-			auto at = seen.emplace(item.Key(), item.entry);
-			if (!at.second) {
-				item.repeated = true;
-				Refuse(item, "entry " + std::to_string(at.first->second) + " writes it too");
+			Said said;
+			said.item = std::move(item);
+			auto &own = said.item;
+			auto thing = PolicyThing::KeyOf(own.step, own.name, own.role);
+			try {
+				for (auto &sql : own.statements) {
+					own.compiled.push_back(ReadOne(sql));
+					auto described = DescribeFileStatement(*own.compiled.back());
+					thing = described.Key();
+					said.keys.push_back(thing + "\x1f" + described.facet);
+				}
+				for (auto &facet : own.facets) {
+					said.keys.push_back(thing + "\x1f" + facet);
+				}
+			} catch (std::exception &ex) {
+				own.refused = true;
+				Refuse(own, ErrorData(ex).RawMessage());
 			}
+			all.push_back(std::move(said));
+		}
+		for (auto &file : files) {
+			ReadFile(file, [&](Item item, vector<string> keys, bool part) {
+				Said said;
+				said.item = std::move(item);
+				said.keys = std::move(keys);
+				said.part = part;
+				all.push_back(std::move(said));
+			});
+		}
+		std::stable_sort(all.begin(), all.end(), [](const Said &a, const Said &b) {
+			return a.item.step != b.item.step ? a.item.step < b.item.step : a.part < b.part;
+		});
+		items.clear();
+		std::map<string, idx_t> seen;
+		for (auto &said : all) {
+			auto &item = said.item;
+			for (auto &key : said.keys) {
+				auto at = seen.emplace(key, item.entry);
+				// a file may add a category's members in more statements than one
+				bool members = at.first->second == item.entry && !item.place.empty() &&
+				               StringUtil::EndsWith(key, "\x1f"
+				                                         "members");
+				if (!at.second && !members && !item.refused) {
+					item.refused = true;
+					Refuse(item, at.first->second == item.entry && !item.place.empty()
+					                 ? string("the file writes it twice")
+					                 : "entry " + std::to_string(at.first->second) + " writes it too");
+				}
+			}
+			items.push_back(std::move(item));
+		}
+	}
+
+	//! A file of SQL: an item per statement, each with its line
+	void ReadFile(const SqlFile &file, const std::function<void(Item, vector<string>, bool)> &add) {
+		idx_t counted = 0, lines = 1; // the statements come in the file's order: its lines are counted once
+		auto place = [&](const optional_idx &offset) {
+			if (!offset.IsValid()) {
+				return file.file;
+			}
+			for (; counted < offset.GetIndex() && counted < file.sql.size(); counted++) {
+				lines += file.sql[counted] == '\n' ? 1 : 0;
+			}
+			return (file.file.empty() ? "line " : file.file + ":") + std::to_string(lines);
+		};
+		auto refuse = [&](Item &item, const optional_idx &offset, std::exception &ex) {
+			item.entry = file.entry;
+			item.kind = item.kind.empty() ? "sql" : item.kind;
+			item.place = place(offset);
+			Refuse(item, ErrorData(ex).RawMessage());
+		};
+		BatchPlaces places;
+		vector<unique_ptr<SQLStatement>> statements;
+		try {
+			statements = ReadStatements(file.sql, places);
+		} catch (std::exception &ex) {
+			Item item;
+			refuse(item, places.refused, ex);
+			return;
+		}
+		std::set<string> categories;
+		for (idx_t i = 0; i < statements.size(); i++) {
+			Item item;
+			try {
+				auto thing = DescribeFileStatement(*statements[i]);
+				item.entry = file.entry;
+				item.step = thing.step;
+				item.kind = thing.kind;
+				item.name = thing.name;
+				item.role = thing.role;
+				item.place = place(places.starts[i]);
+				item.defines_role = thing.step == Step::ROLE || thing.DefinesRole();
+				vector<string> keys {thing.Key() + "\x1f" + thing.facet};
+				if (thing.step == Step::CATEGORY && thing.facet == "members" && categories.insert(thing.name).second) {
+					auto category = thing.name;
+					item.before = [category](const ReadCopy &read) {
+						return DropMembers(read, category);
+					};
+				}
+				if (thing.facet.empty()) {
+					Recreated(item, *statements[i], keys);
+				}
+				item.compiled.insert(item.compiled.begin(), std::move(statements[i]));
+				add(std::move(item), std::move(keys), !thing.facet.empty());
+			} catch (std::exception &ex) {
+				refuse(item, places.starts[i], ex);
+			}
+		}
+	}
+
+	//! A CREATE of a file that says no comment keeps the one that stands, as a JSON entry's does (spec 234)
+	void Recreated(Item &item, SQLStatement &statement, vector<string> &keys) {
+		auto comment = StatedComment(statement);
+		auto set = [&](const string &words) {
+			return "COMMENT ON VIRTUAL " + words + SqlName(item.name, "an object");
+		};
+		string catalog, object;
+		if (item.step > Step::CATALOG && item.step <= Step::REFERENCE) {
+			NamePath::SplitHeadKey(item.name, catalog, object);
+		}
+		auto of_object = "\"vcat\" = " + Lit(catalog) + " AND \"vname\" = " + Lit(object);
+		if (!comment.empty()) {
+			if (item.step == Step::CATALOG) { // the CREATE does nothing to one that stands
+				item.compiled.push_back(ReadOne("ALTER VIRTUAL CATALOG " + SqlName(item.name, "a catalog") +
+				                                " SET COMMENT " + Lit(comment)));
+				keys.push_back(PolicyThing::KeyOf(item.step, item.name, item.role) + "\x1f"
+				                                                                     "comment");
+			}
+		} else if (item.step == Step::CATEGORY) {
+			KeepHeldComment(item, "ALTER FUNCTION CATEGORY " + Ident(item.name) + " SET COMMENT ",
+			                "function_categories", "\"category\" = " + Lit(item.name));
+		} else if (item.step == Step::GROUP) {
+			KeepHeldComment(item, "ALTER RESOURCE GROUP " + Ident(item.name) + " SET COMMENT ", "resource_groups",
+			                "\"group\" = " + Lit(item.name));
+		} else if (item.step == Step::REFERENCE) {
+			KeepHeldComment(item, set("REFERENCE ") + " IS ", "references",
+			                "\"vcat\" = " + Lit(catalog) + " AND \"name\" = " + Lit(object));
+		} else if (item.step == Step::SCALAR_FUNCTION) {
+			KeepHeldComment(item, set("SCALAR ") + " IS ", "functions", of_object + " AND \"kind\" = 'scalar'");
+		} else if (item.step == Step::TABLE_FUNCTION) {
+			KeepHeldComment(item, set("TABLE FUNCTION ") + " IS ", "functions", of_object + " AND \"kind\" = 'table'");
+		}
+		if (item.step == Step::TABLE_FUNCTION) {
+			KeepHeldColumnComments(item, set("TABLE FUNCTION ") + " COLUMN ", of_object + " AND \"kind\" = 'table'",
+			                       {});
 		}
 	}
 
@@ -1559,20 +1743,14 @@ private:
 		row.name = item.name;
 		row.role = item.role;
 		row.outcome = "refused";
-		row.message = why;
+		row.message = item.place.empty() ? why : item.place + ": " + why;
 		refused.push_back(std::move(row));
 	}
 
-	//! One statement as the parser override runs a principal's: read by the management rules, judged, run
-	void Execute(Connection &con, PolicyStore &copy, const string &sql) {
+	//! One statement as the parser override runs a principal's: judged, run
+	void Execute(Connection &con, PolicyStore &copy, unique_ptr<SQLStatement> statement) {
 		vector<unique_ptr<SQLStatement>> statements;
-		{
-			AclParseGuard guard;
-			statements = ParseMgmtBatch(sql, string(), *store->grammar, ParserOptions::Builtin());
-		}
-		if (statements.size() != 1) {
-			throw InvalidInputException("it reads as %s statements, not one", std::to_string(statements.size()));
-		}
+		statements.push_back(std::move(statement));
 		// administration as the node's policy holds it: nothing a load writes says who may load
 		AuthorizeMgmt(statements, rights);
 		AuthorizeRoleTargets(statements, rights, copy);
@@ -1606,7 +1784,7 @@ private:
 				return working.Read(rows);
 			};
 			for (auto &item : items) {
-				if (item.repeated) {
+				if (item.refused) {
 					continue;
 				}
 				if (context.IsInterrupted()) {
@@ -1617,16 +1795,18 @@ private:
 						throw BinderException(
 						    "the role holds administration, and who administers is not a file's to say");
 					}
+					auto run = [&](const vector<string> &made) {
+						for (auto &sql : made) {
+							Execute(con, working.Copy(), ReadOne(sql));
+						}
+					};
 					auto kept = item.keep ? item.keep(read) : vector<string>();
-					for (auto &sql : item.statements) {
-						Execute(con, working.Copy(), sql);
+					run(item.before ? item.before(read) : vector<string>());
+					for (auto &statement : item.compiled) {
+						Execute(con, working.Copy(), statement->Copy()); // judging rewrites it, and it may run again
 					}
-					for (auto &sql : kept) {
-						Execute(con, working.Copy(), sql);
-					}
-					for (auto &sql : item.later ? item.later(read) : vector<string>()) {
-						Execute(con, working.Copy(), sql);
-					}
+					run(kept);
+					run(item.later ? item.later(read) : vector<string>());
 				} catch (std::exception &ex) {
 					Refuse(item, ErrorData(ex).RawMessage());
 				}
@@ -1739,6 +1919,7 @@ private:
 	Principal principal;
 	PolicyStore::AdminRights rights;
 	vector<Item> items;
+	vector<SqlFile> files;
 	vector<LoadRow> refused;
 };
 

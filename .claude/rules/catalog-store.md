@@ -297,3 +297,11 @@ The single grant's round trips: `StoredCatalog` / `StoredName` look a name up as
 `PolicyStore::ReadTogether` makes a call's reads one transaction; `ReadGrantedRelation` reads the object once for all
 checks of a grant, and `binds` spares the source a second question. `acl_grant_reads.test` counts them (duckdb's query
 log), and that a load asks the store as often for 100 entries as for one.
+
+**Spec 239 — policy as code** (stage 1 in progress): an entry `{"kind": "sql", "file", "sql"}` is a file of management
+SQL, read whole by `ParseMgmtBatch` with `BatchPlaces` (where each statement starts, and the one a refusal is about) -
+never split by us. `PolicyLoad::Compile` reads every entry's and file's statements once, sorts them by `PolicyStep` (a CREATE
+before the parts of its thing) and refuses one thing said twice. What a statement says is asked of its `acl_*` call:
+`DescribeFileStatement` (`acl_policy_things.cpp`) answers the thing, its key and the part, makes a CREATE a replace, and
+refuses any call it does not list - a management statement a file may hold is added there. `WrittenInDollars`: `$$ … $$`
+only for a script, a comment, a policy document. Test `acl_policy_load_sql.test`.

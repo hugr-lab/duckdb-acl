@@ -759,8 +759,9 @@ shared_ptr<CompiledGrammar> AclGrammarCache::ManagementGrammar() {
 	return impl->management_compiled;
 }
 
-vector<MgmtParsed> AclGrammarCache::ReadManagement(const string &text, const ParserOptions &options) {
-	return ReadMgmtStatements(ManagementGrammar(), text, options);
+vector<MgmtParsed> AclGrammarCache::ReadManagement(const string &text, const ParserOptions &options,
+                                                   optional_ptr<optional_idx> at) {
+	return ReadMgmtStatements(ManagementGrammar(), text, options, at);
 }
 
 vector<string> AclGrammarCache::SplitManagement(const string &text) {

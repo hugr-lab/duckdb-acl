@@ -50,6 +50,8 @@ struct MgmtParsed {
 	//! unread: why a name in it may not read (spec 150 4a) - a keyword or a leading digit the rules read no name in,
 	//! with the quoting that reads it; '' when the parse stopped at nothing so
 	string hint;
+	//! where in the batch's text it starts
+	optional_idx offset;
 	//! a rule's: the acl_* function and its arguments
 	string function;
 	vector<Value> args;
@@ -169,7 +171,9 @@ public:
 
 	//! spec 150, stage 3: a management batch's statements, each by its rule or as text. Throws a ParserException for a
 	//! text the grammar refuses.
-	vector<MgmtParsed> ReadManagement(const string &text, const ParserOptions &options);
+	//! `at` (spec 239): where in the text the statement being read starts - what a refusal thrown out of here is about
+	vector<MgmtParsed> ReadManagement(const string &text, const ParserOptions &options,
+	                                  optional_ptr<optional_idx> at = nullptr);
 	//! A management batch's statements as duckdb's tokenizer ends them, for a batch it refuses to read whole (a `""`
 	//! in one statement): each statement's text, first token to last. Throws a ParserException when the text ends
 	//! inside a comment, a string or a quoted name - what it hides is never run without it

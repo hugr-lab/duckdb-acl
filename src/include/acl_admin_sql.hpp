@@ -26,6 +26,13 @@ class AclGrammarCache;
 //! call ATTACH … LINEAGE adds (spec 112 §9)
 unique_ptr<SQLStatement> MakeAdminCall(const string &function, const vector<Value> &args);
 
+//! Where in a batch's text its statements start (spec 239): of each one answered, and of the one a refusal thrown out
+//! of the reader is about - nothing when that is the text as a whole
+struct BatchPlaces {
+	vector<optional_idx> starts;
+	optional_idx refused;
+};
+
 //! Compile a management batch (statements separated by `;`) into admin-function calls. Parse-time
 //! only: nothing is written until the statements execute. A statement that does not read is refused (a
 //! ParserException from the tokenizer, a BinderException from a form).
@@ -33,7 +40,8 @@ unique_ptr<SQLStatement> MakeAdminCall(const string &function, const vector<Valu
 //! `PROFILE SESSION CURRENT` names (spec 074 slice 3).
 //! spec 150, stage 3: the batch is read by `grammar`'s management rules; a statement no rule reads is refused.
 vector<unique_ptr<SQLStatement>> ParseMgmtBatch(const string &text, const string &current_session,
-                                                AclGrammarCache &grammar, const ParserOptions &options);
+                                                AclGrammarCache &grammar, const ParserOptions &options,
+                                                optional_ptr<BatchPlaces> places = nullptr);
 //! spec 200: one management statement a rule read (MgmtParsed, not unread) compiled into its admin-function call -
 //! what ParseMgmtBatch does to each statement of its batch
 unique_ptr<SQLStatement> CompileMgmtStatement(MgmtParsed entry, const string &current_session);

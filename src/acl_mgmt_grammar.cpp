@@ -121,6 +121,19 @@ bool WrittenPlainlyOrBackticked(const string &query, const MatcherToken &token, 
 	       token.text == "`" + StringUtil::Replace(value, "`", "``") + "`";
 }
 
+//! spec 239: a text a person writes at length - a script, a comment, a policy document - may stand between `$$ … $$`
+//! (`$tag$ … $tag$`), as it is. A value that names or proves something (a session, a claim, an audience) may not
+bool WrittenInDollars(const string &query, const MatcherToken &token, const QuotedValue &quoted) {
+	static const case_insensitive_set_t TEXTS = {"comment", "session script", "user context script", "a reset script",
+	                                             "a policy document"};
+	if (token.text.empty() || token.text[0] != '$' || !TEXTS.count(quoted.what)) {
+		return false;
+	}
+	auto marker = token.text.substr(0, token.text.find('$', 1) + 1);
+	return token.offset + token.length <= query.size() && query.compare(token.offset, token.length, token.text) == 0 &&
+	       token.text == marker + quoted.value + marker;
+}
+
 //! A quoted value, kept for the check against its token
 string QuotedOf(PEGTransformer &transformer, ParseResult &result, const char *what, MgmtParseData &data) {
 	QuotedValue entry;
@@ -5096,7 +5109,8 @@ MgmtParsed FinishMgmtStatement(const string &text, const TokenIterator &tokens, 
 	}
 	for (auto &quoted : data.quoted) {
 		auto index = quoted.offset.IsValid() ? TokenIndexAt(tokens, quoted.offset.GetIndex()) : optional_idx();
-		if (!index.IsValid() || !WrittenPlainlyOrBackticked(text, tokens.GetToken(index.GetIndex()), quoted.value)) {
+		if (!index.IsValid() || (!WrittenPlainlyOrBackticked(text, tokens.GetToken(index.GetIndex()), quoted.value) &&
+		                         !WrittenInDollars(text, tokens.GetToken(index.GetIndex()), quoted))) {
 			throw BinderException("acl admin: expected %s, quoted ('...', \"...\" or `...`) as one plain literal",
 			                      quoted.what);
 		}
@@ -5185,7 +5199,7 @@ optional_ptr<const MgmtParsed> ManagementStatementOf(SQLStatement &statement) {
 }
 
 vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, const string &text,
-                                      const ParserOptions &options) {
+                                      const ParserOptions &options, optional_ptr<optional_idx> at) {
 	ParserOptions inner = options;
 	inner.compiled_grammar = compiled;
 	auto owned = make_uniq<vector<MatcherToken>>();
@@ -5197,6 +5211,9 @@ vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, cons
 		// the tokenizer keeps a dollar-quoted string nobody closed as one literal to the end of the text: it would
 		// take every statement after it into the one it starts (`AS SELECT $x$; REVOKE …` stored the REVOKE as SQL)
 		if (tokens.GetToken(index).unterminated) {
+			if (at) {
+				*at = tokens.GetToken(index).offset;
+			}
 			throw BinderException("acl admin: an unterminated quoted string - the batch is refused");
 		}
 	}
@@ -5205,6 +5222,10 @@ vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, cons
 	vector<MgmtParsed> result;
 	while (cursor.Current()) {
 		auto start = cursor.Position();
+		auto offset = tokens.GetToken(start).offset;
+		if (at) {
+			*at = offset;
+		}
 		unique_ptr<SQLStatement> statement;
 		try {
 			statement = parser.ParseTopLevelStatement(cursor);
@@ -5222,6 +5243,7 @@ vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, cons
 			auto &last = tokens.GetToken(end - 1);
 			MgmtParsed parsed;
 			parsed.unread = true;
+			parsed.offset = offset;
 			parsed.hint = NameHint(ErrorData(refusal), tokens, compiled->GetKeywordHelper());
 			parsed.text =
 			    text.substr(tokens.GetToken(start).offset, last.offset + last.length - tokens.GetToken(start).offset);
@@ -5238,6 +5260,7 @@ vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, cons
 			throw BinderException("acl admin: a management rule answered no management call");
 		}
 		result.push_back(FinishMgmtStatement(text, tokens, start, cursor.Position(), *data_ptr, options, compiled));
+		result.back().offset = offset;
 	}
 	return result;
 }
