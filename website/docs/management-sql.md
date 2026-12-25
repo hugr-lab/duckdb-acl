@@ -1871,6 +1871,39 @@ ACL ADMIN SYNC POLICY SET sales_model FROM (…);   -- every line is an `adopt` 
 Function: `acl_export_policy([set[, catalog[, 'json' | 'sql']]])`, for a query of the operator's:
 `COPY (SELECT entry FROM acl_export_policy('', '', 'sql')) TO 'policy.sql' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '')`.
 
+### Backing up and restoring a policy
+
+```
+BACKUP POLICY
+RESTORE POLICY FROM (<query>) | '<the backup's lines>'
+```
+
+An export is what files can say. A backup is all of it: administration, issuers and clients, the policy sets, the
+cluster profile, the objects users made themselves. It answers every row of the policy, a line of JSON each. The
+functions are `acl_backup_policy()` and `acl_restore_policy(document[, query])`, and the same in `platform`:
+
+```sql
+-- on the operator's connection: a file of lines
+COPY (SELECT entry FROM acl_backup_policy()) TO 'policy.jsonl' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '');
+
+-- into a new policy
+ACL ADMIN RESTORE POLICY FROM (SELECT content FROM read_text('policy.jsonl'));
+```
+
+- Both need `passthrough`. Keep the file as you keep the policy's database: it holds the rules, the scripts and who
+  administers. It holds no secret: those are in the secrets service, and so are the native users. Back that up
+  by itself.
+- **Into a new policy only.** One that holds catalogs, grants, sets or a cluster profile of its own refuses, and names
+  what it holds. The first administrator may stand, with its role, issuer, clients, mappings and resource groups: they
+  stay beside the backup's, so nobody is locked out. A row of the same name is the backup's.
+- One transaction and one version, or nothing. The first line counts the others, so a file cut short is refused.
+  The order of the lines does not matter.
+- The backup is of one schema version, and is restored into the same one. A newer node restores an old backup in two
+  steps: a node of the old version restores it, then the new one opens the policy and updates it.
+- The sources need not be there. `CHECK VIRTUAL CATALOG` says afterwards what no longer holds against them.
+- A dump of the policy's database is a backup too, versions and all; this one also moves a policy from one kind of
+  database to another.
+
 ### The right to a set
 
 A sync needs, for each line, the right its single statement needs: a catalog's `manage` for its objects, the `policy`

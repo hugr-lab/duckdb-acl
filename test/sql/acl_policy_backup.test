@@ -1,0 +1,472 @@
+# name: test/sql/acl_policy_backup.test
+# description: spec 239 stage 3 - BACKUP POLICY answers every row of the policy, administration and identity included, and
+#   RESTORE POLICY writes them into a new one as one version; both are grammar rules over acl_backup_policy() and
+#   acl_restore_policy(), and passthrough's alone
+# group: [sql]
+
+require acl
+
+require json
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS one;
+
+statement ok
+ATTACH ':memory:' AS two;
+
+statement ok
+ATTACH ':memory:' AS three;
+
+statement ok
+ATTACH ':memory:' AS four;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT range AS id, range * 10 AS amount, 't' || (range % 2) AS tenant, 'n' || range AS note, 'u' AS author, range % 3 AS customer FROM range(6);
+
+statement ok
+CREATE TABLE phys.main.customers AS SELECT range AS id, 'c' || range AS name FROM range(3);
+
+statement ok
+CREATE TYPE phys.main.mood AS ENUM ('sad', 'glad');
+
+statement ok
+CREATE TABLE phys.main.moods AS SELECT 'sad'::phys.main.mood AS mood;
+
+statement ok
+CREATE SCHEMA phys.raw;
+
+statement ok
+CREATE TABLE phys.raw.live AS SELECT 7 AS x;
+
+statement ok
+SELECT acl_use_db('one', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE ROLE "an analyst" CLAIMS (tenant = 't1');
+
+statement ok
+ACL ADMIN ALTER ROLE "an analyst" SET COMMENT 'reads';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG sales COMMENT 'what is sold';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA sales.live AS phys.raw;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.eu.orders AS phys.main.orders COLUMNS (id, amount * 2 AS total, tenant, note AS "the note", author) RLS (id >= 0) PRIMARY KEY (id);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.plain AS phys.main.orders PRIMARY KEY (id) ON INSERT SET (author = acl_claim('tenant')) ON UPDATE SET (author = acl_claim('tenant'));
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE sales.eu.orders IS 'it''s orders';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE sales.eu.orders COLUMN total IS 'with VAT';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.starred AS phys.main.orders COLUMNS (* EXCLUDE (note) REPLACE (amount + 1 AS amount) RENAME (tenant AS firm));
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW sales.totals (tenant VARCHAR, total HUGEINT) AS SELECT tenant, sum(amount) AS total FROM phys.main.orders GROUP BY ALL;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE "an analyst" CAPS '{"select": true}' RLS (1 = 1) MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA sales.live TO ROLE "an analyst" CAPS '{"select": true, "create": true}' INTO phys.raw COMMENT 'raw data';
+
+statement ok
+ACL ADMIN GRANT OBJECT sales.eu.orders TO ROLE "an analyst" CAPS '{"select": true, "update": true}' RLS (tenant = acl_claim('tenant')) COLUMNS (id, total, tenant, "the note") MASK ("the note" AS left("the note", 1));
+
+statement ok
+ACL ADMIN GRANT OBJECT sales.starred TO ROLE "an analyst" COLUMNS (* EXCLUDE (author)) VERSIONS CURRENT;
+
+statement ok
+ACL ADMIN GRANT OBJECT sales.totals TO ROLE "an analyst";
+
+statement ok
+ACL ADMIN CREATE ISSUER kc URL 'https://kc.example/realm';
+
+statement ok
+ACL ADMIN CREATE FUNCTION CATEGORY sequences COMMENT 'read a sequence';
+
+statement ok
+ACL ADMIN ALTER FUNCTION CATEGORY sequences ADD (nextval, currval, read_text TABLE);
+
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP etl (window_max 8, batch_bytes '32MiB') COMMENT 'loads';
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl SET DEFAULT;
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl SET SESSION SCRIPT 'SET operator_memory_limit = ''2GB''';
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE ROLE pool;
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET SESSION SCRIPT 'SET VARIABLE a = 1' ON ERROR CONTINUE;
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SET VARIABLE b = 1';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG shop;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE shop.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE shop.orders COLUMN amount IS 'in euro';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE shop.customers AS phys.main.customers;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE shop.moods AS phys.main.moods;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE shop.moods SET TYPES (enums = varchar);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION shop.big(threshold INTEGER) RETURNS TABLE (id BIGINT NOT NULL, amount BIGINT) PRIMARY KEY (id) COMMENT 'big orders' AS SELECT id, amount FROM phys.main.orders WHERE amount >= acl_arg(1);
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE FUNCTION shop.big COLUMN amount IS 'in euro';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION shop.numbers ALIAS OF range;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCALAR shop.shout(t VARCHAR) RETURNS VARCHAR COMMENT 'loud' AS upper(acl_arg(1));
+
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE shop.ordered_by FROM shop.orders TO shop.customers ON (customer = id) CARDINALITY many_to_one OPTIONAL COMMENT 'who ordered';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE shop.bigger FROM shop.orders TO FUNCTION shop.big (threshold => amount) CARDINALITY one_to_many;
+
+statement ok
+ACL ADMIN GRANT CATALOG shop TO ROLE analyst CAPS '{"select": true}' MAIN;
+
+statement ok
+ACL ADMIN GRANT OBJECT shop.big TO ROLE analyst CAPS '{"select": true}';
+
+statement ok
+ACL ADMIN GRANT RESOURCE GROUP etl TO ROLE analyst;
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl FOR ROLE analyst SET SESSION SCRIPT 'SET VARIABLE c = 1';
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY sequences TO ROLE analyst;
+
+statement ok
+ACL ADMIN DENY FUNCTION read_text TABLE TO ROLE analyst;
+
+statement ok
+ACL ADMIN GRANT FUNCTION read_parquet TABLE TO ROLE analyst AS USER;
+
+statement ok
+ACL ADMIN CREATE ROLE builder;
+
+statement ok
+ACL ADMIN GRANT SOURCE phys TO ROLE builder;
+
+statement ok
+ACL ADMIN MAP GROUP 'g-1' FROM ISSUER kc TO ROLE analyst;
+
+statement ok
+ACL ADMIN ALTER ROLE pool SET ACT FOR ROLES (analyst);
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY meta TO ALL ROLES;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW sales.open_view AS SELECT id FROM phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION sales.bare(n INTEGER) AS SELECT id FROM phys.main.orders WHERE id > acl_arg(1);
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL VIEW sales.open_view COLUMN id IS 'the "key"';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE sales.starred COLUMN firm IS 'the tenant';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE FUNCTION sales.bare COLUMN id IS 'the key';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales."a.b"."we ird" AS phys.main.orders COLUMNS (id, coalesce(note, ',') AS "x""y");
+
+statement ok
+ACL ADMIN GRANT OBJECT sales."a.b"."we ird" TO ROLE "an analyst" CAPS '{}' COMMENT 'nothing';
+
+statement ok
+ACL ADMIN GRANT SCHEMA sales.live TO ROLE "no such role" VIRTUAL ONLY;
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl FOR ROLE analyst SET USER CONTEXT SCRIPT 'SET VARIABLE d = ''x;y''' ON ERROR FAIL CALL;
+
+# --- what no file of a policy says
+
+statement ok
+ACL ADMIN CREATE CLIENT web ISSUER kc AUDIENCES ('api') ROLES FROM ('roles');
+
+statement ok
+ACL ADMIN CREATE ROLE boss;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE boss;
+
+statement ok
+ACL ADMIN CREATE ROLE editor;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE editor;
+
+statement ok
+ACL ADMIN GRANT CATALOG shop TO ROLE builder CAPS '{"select": true, "create": true}' MAIN;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA shop.made AS phys.raw;
+
+statement ok
+ACL ADMIN GRANT SCHEMA shop.made TO ROLE builder CAPS '{"select": true, "create": true}';
+
+statement ok
+ACL ROLE "builder" CREATE VIEW shop.made.own AS SELECT id FROM shop.orders;
+
+statement ok
+ACL ADMIN CREATE POLICY SET model CONTAINS (objects) IN (CATALOG shop);
+
+statement ok
+ACL ADMIN REVOKE FUNCTION CATEGORY generators FROM ALL ROLES;
+
+# --- the rights: administration and identity are in it
+
+statement error
+ACL ROLE "editor" BACKUP POLICY;
+----
+passthrough
+
+statement error
+ACL ROLE "editor" SELECT * FROM platform.backup_policy();
+----
+passthrough
+
+statement error
+ACL ROLE "editor" RESTORE POLICY '{}';
+----
+passthrough
+
+statement error
+ACL ROLE "analyst" BACKUP POLICY;
+----
+<REGEX>:.*(administ|passthrough|manage).*
+
+statement error
+ACL ROLE "analyst" SELECT * FROM acl_backup_policy();
+----
+acl_backup_policy
+
+# --- the statement, the function and platform's say the same; the first line counts the others
+
+query I
+SELECT entry LIKE '{"policy_backup": {"schema_version": "%", "rows": %}}' FROM (SELECT entry, row_number() OVER () AS n FROM acl_backup_policy()) WHERE n = 1;
+----
+true
+
+statement ok
+CREATE TABLE memory.main.kept AS SELECT row_number() OVER () AS n, entry FROM acl_backup_policy();
+
+query I
+SELECT count(*) = (SELECT count(*) FROM memory.main.kept) FROM query('ACL ROLE "boss" FROM platform.backup_policy()');
+----
+true
+
+# --- a new policy
+
+statement ok
+SELECT acl_use_db('two', 'acl', true);
+
+statement ok
+SET VARIABLE version = (SELECT "value"::BIGINT FROM two.acl.meta WHERE "key" = 'policy_version');
+
+statement error
+ACL ADMIN RESTORE POLICY FROM (SELECT entry FROM memory.main.kept WHERE n <> 5);
+----
+the backup is not whole
+
+statement error
+ACL ADMIN RESTORE POLICY FROM (SELECT entry FROM memory.main.kept WHERE n > 1);
+----
+first line is not here
+
+statement error
+ACL ADMIN RESTORE POLICY FROM (SELECT entry FROM memory.main.kept UNION ALL SELECT entry FROM memory.main.kept);
+----
+several backups
+
+statement error
+ACL ADMIN RESTORE POLICY '{"policy_backup": {"schema_version": "1", "rows": 0}}';
+----
+schema version 1
+
+statement error
+ACL ADMIN RESTORE POLICY 'roles.csv';
+----
+no JSON
+
+statement error
+ACL ADMIN RESTORE POLICY '{"kind": "role", "name": "r"}';
+----
+no line of a policy's backup
+
+statement error
+ACL ADMIN RESTORE POLICY FROM (SELECT replace(entry, '"table": "roles"', '"table": "rules"') FROM memory.main.kept);
+----
+no table of the policy
+
+statement error
+ACL ADMIN RESTORE POLICY FROM (SELECT replace(entry, '"claim"', '"clam"') FROM memory.main.kept);
+----
+has a column the policy's has not
+
+statement error
+ACL ADMIN RESTORE POLICY;
+----
+write RESTORE POLICY FROM
+
+statement error
+ACL ADMIN BACKUP POLICY sales;
+----
+write BACKUP POLICY
+
+query I
+SELECT ("value"::BIGINT) - getvariable('version') FROM two.acl.meta WHERE "key" = 'policy_version';
+----
+0
+
+# in any order of the lines
+
+query TI
+SELECT "table", "rows" FROM acl_restore_policy('', 'SELECT entry FROM memory.main.kept ORDER BY hash(n)') WHERE "table" IN ('catalogs', 'admins', 'issuers', 'policy_sets') ORDER BY 1;
+----
+admins	2
+catalogs	2
+issuers	1
+policy_sets	1
+
+query I
+SELECT ("value"::BIGINT) - getvariable('version') FROM two.acl.meta WHERE "key" = 'policy_version';
+----
+1
+
+foreach table roles role_claims catalogs role_catalogs schemas role_schemas relations relation_columns relation_types relation_write_values column_comments object_columns keys role_object_caps functions references reference_columns cluster_items cluster_deps admins issuers clients role_mappings function_categories function_category_members function_grants platform_grants resource_groups role_act_for role_resource_groups schema_dropped source_cache_reset policy_sets policy_set_items
+
+query I
+SELECT count(*) FROM ((FROM one.acl."{table}" EXCEPT FROM two.acl."{table}") UNION ALL (FROM two.acl."{table}" EXCEPT FROM one.acl."{table}"));
+----
+0
+
+endloop
+
+# it decides as the first did: the grants, the user's own object, a category taken from everyone
+
+query I
+ACL ROLE "builder" SELECT count(*) FROM shop.made.own;
+----
+6
+
+statement error
+ACL ROLE "analyst" SELECT * FROM generate_series(1, 2);
+----
+not allowed
+
+# --- never over a policy that holds something of its own
+
+statement error
+ACL ADMIN RESTORE POLICY FROM (SELECT entry FROM memory.main.kept);
+----
+a backup is restored into a new policy
+
+# --- a platform's first administrator stays, and the backup says the default group
+
+statement ok
+SELECT acl_use_db('three', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE ROLE platform_admin;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE platform_admin;
+
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP bi DEFAULT;
+
+statement ok
+ACL ADMIN GRANT RESOURCE GROUP bi TO ROLE platform_admin;
+
+statement ok
+ACL ADMIN CREATE ISSUER corp URL 'https://kc.example/realm';
+
+statement error
+ACL ADMIN RESTORE POLICY FROM (SELECT entry FROM memory.main.kept);
+----
+one address under two names (corp, kc)
+
+statement ok
+ACL ADMIN DROP ISSUER corp;
+
+statement ok
+ACL ADMIN CREATE ISSUER corp URL 'https://login.example';
+
+statement ok
+ACL ADMIN CREATE CLIENT console ISSUER corp AUDIENCES ('api') ROLES FROM ('roles');
+
+statement ok
+ACL ADMIN MAP CLAIM 'admins' FROM CLIENT console TO ROLE platform_admin;
+
+# the document: the lines themselves
+
+statement ok
+SET VARIABLE lines = (SELECT string_agg(entry, chr(10) ORDER BY n) FROM memory.main.kept);
+
+statement ok
+ACL ROLE "platform_admin" FROM platform.restore_policy('', 'SELECT entry FROM memory.main.kept');
+
+query TT
+SELECT (SELECT string_agg("name", ',' ORDER BY "name") FROM three.acl.issuers), (SELECT string_agg("role", ',' ORDER BY "role") FROM three.acl.admins);
+----
+corp,kc	boss,editor,platform_admin
+
+query TI
+SELECT "group", "is_default" FROM three.acl.resource_groups ORDER BY 1;
+----
+bi	false
+etl	true
+
+statement ok
+SELECT acl_use_db('four', 'acl', true);
+
+statement ok
+SELECT * FROM acl_restore_policy(getvariable('lines'));
+
+query I
+SELECT count(*) FROM (FROM one.acl.relations EXCEPT FROM four.acl.relations);
+----
+0

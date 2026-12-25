@@ -1530,6 +1530,18 @@ arena_ptr<TransformResultValue> FinalizeLoadPolicy(PEGTransformer &transformer, 
 	return LoadPolicyCall(transformer, parse_result.Cast<ListParseResult>().GetChild(2), "acl_load_policy");
 }
 
+// AclRestorePolicy <- 'RESTORE' 'POLICY' AclLoadSource (spec 239): a backup's lines
+arena_ptr<TransformResultValue> FinalizeRestorePolicy(PEGTransformer &transformer, ParseResult &parse_result) {
+	return LoadPolicyCall(transformer, parse_result.Cast<ListParseResult>().GetChild(2), "acl_restore_policy");
+}
+
+// AclBackupPolicy <- 'BACKUP' 'POLICY'
+arena_ptr<TransformResultValue> FinalizeBackupPolicy(PEGTransformer &transformer, ParseResult &) {
+	auto data = Call("acl_backup_policy");
+	data->table_call = true;
+	return MgmtResult(transformer, std::move(data));
+}
+
 arena_ptr<TransformResultValue> FinalizeCheckLoad(PEGTransformer &transformer, ParseResult &parse_result) {
 	return LoadPolicyCall(transformer, parse_result.Cast<ListParseResult>().GetChild(3), "acl_check_policy_load");
 }
@@ -3559,6 +3571,9 @@ public:
 		changes.push_back(GrammarChange::AddRule("AclExportAsSql <- 'AS' 'SQL'"));
 		changes.push_back(GrammarChange::AddRule("AclExportPolicy <- 'EXPORT' 'POLICY' AclExportOf? AclExportAsSql?",
 		                                         Start<FinalizeExportPolicy>));
+		changes.push_back(GrammarChange::AddRule("AclBackupPolicy <- 'BACKUP' 'POLICY'", Start<FinalizeBackupPolicy>));
+		changes.push_back(GrammarChange::AddRule("AclRestorePolicy <- 'RESTORE' 'POLICY' AclLoadSource",
+		                                         Start<FinalizeRestorePolicy>));
 		changes.push_back(GrammarChange::AddRule("AclSetRight <- 'PLAN' / 'SYNC'"));
 		changes.push_back(GrammarChange::AddRule(
 		    "AclGrantPolicySet <- 'GRANT' AclSetRight 'ON' 'POLICY' 'SET' AclName 'TO' 'ROLE' AclName",
@@ -3937,7 +3952,9 @@ public:
 		    "AclAlterReference / AclAlterCatalog / AclAlterView / AclAlterFunction / AclAlterTable / AclAlterSchema / "
 		    "AclCommentReference / AclCommentFunction / AclCommentObject / AclCheckCatalog / AclLoadPolicy / "
 		    "AclCheckLoad / AclCreatePolicySet / AclAlterPolicySet / AclDropPolicySet / AclPlanPolicySet / "
-		    "AclSyncPolicySet / AclPlanPolicySets / AclSyncPolicySets / AclExportPolicy / AclGrantPolicySet / "
+		    "AclSyncPolicySet / AclPlanPolicySets / AclSyncPolicySets / AclExportPolicy / AclBackupPolicy / "
+		    "AclRestorePolicy / "
+		    "AclGrantPolicySet / "
 		    "AclRevokePolicySet / "
 		    "AclRepairTable / "
 		    "AclAnalyzeCatalog / "
@@ -4995,7 +5012,8 @@ public:
 		// COMMENT [ON] VIRTUAL (duckdb owns COMMENT ON <object>)
 		changes.push_back(GrammarChange::AddRule(
 		    "AclRouteWords <- 'ADD' / 'GRANT' / 'REVOKE' / 'MAP' / 'DENY' ('FUNCTION' / 'VIEW') / ('CHECK' / "
-		    "'REPAIR') 'VIRTUAL' / 'LOAD' 'POLICY' / 'EXPORT' 'POLICY' / 'CHECK' 'POLICY' 'LOAD' / ('CREATE' / 'ALTER' "
+		    "'REPAIR') 'VIRTUAL' / 'LOAD' 'POLICY' / 'EXPORT' 'POLICY' / 'BACKUP' 'POLICY' / 'RESTORE' 'POLICY' / "
+		    "'CHECK' 'POLICY' 'LOAD' / ('CREATE' / 'ALTER' "
 		    "/ 'DROP' / "
 		    "'PLAN' / 'SYNC') 'POLICY' ('SET' / 'SETS') / ('PROFILE' / 'KILL') 'SESSION' / "
 		    "('DRAIN' / 'RESUME') 'NODE' / 'MIGRATE' 'POLICY' "
@@ -5117,6 +5135,8 @@ public:
 		changes.push_back(GrammarChange::AddRule("AclFormPolicySet <- ('CREATE' / 'ALTER' / 'DROP') 'POLICY'"));
 		changes.push_back(GrammarChange::AddRule("AclFormSync <- 'PLAN' / 'SYNC'"));
 		changes.push_back(GrammarChange::AddRule("AclFormExport <- 'EXPORT'"));
+		changes.push_back(GrammarChange::AddRule("AclFormBackup <- 'BACKUP'"));
+		changes.push_back(GrammarChange::AddRule("AclFormRestore <- 'RESTORE'"));
 		changes.push_back(GrammarChange::AddRule("AclFormCheck <- 'CHECK'"));
 		changes.push_back(GrammarChange::AddRule("AclFormRepair <- 'REPAIR'"));
 		changes.push_back(GrammarChange::AddRule("AclFormAnalyze <- 'ANALYZE'"));
@@ -5154,7 +5174,7 @@ public:
 		    "AclFormAlterVirtualReference / AclFormAlterVirtualCatalog / "
 		    "AclFormAlterVirtualView / AclFormAlterVirtualSchema / AclFormAlterVirtualFunction / "
 		    "AclFormAlterVirtualTable / AclFormAlterVirtual / AclFormAlterOther / AclFormComment / AclFormLoad / "
-		    "AclFormSync / AclFormExport / "
+		    "AclFormSync / AclFormExport / AclFormBackup / AclFormRestore / "
 		    "AclFormCheck / "
 		    "AclFormRepair / AclFormAnalyze / AclFormDropRelation / AclFormDropResource / AclFormDropCategory / "
 		    "AclFormDropReference / AclFormDropRole / AclFormDropUser / AclFormDropIdentity / AclFormDropMap / "

@@ -345,7 +345,8 @@ The catalog is ordinary tables in the database you chose, so its backup is that 
 a duckdb file is copied or `EXPORT DATABASE`d, PostgreSQL is dumped. Keep the two `meta` rows: a
 restored schema without `schema_version` is refused as not an acl schema, and `policy_version` is what
 every node's cache is keyed on (a restore that *lowers* it still changes it, which clears the caches
-- any change does).
+- any change does). [`BACKUP POLICY`](management-sql.md#backing-up-and-restoring-a-policy) writes the policy as lines of
+JSON instead, for another database of another kind.
 
 To move a catalog, attach it under its new home and point the node at it with init disabled:
 `acl_use_db('newstore', 'acl', false)`. The version check applies as on any open. The schema name is

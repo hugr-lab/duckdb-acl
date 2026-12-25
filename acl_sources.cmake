@@ -51,6 +51,7 @@ set(EXTENSION_SOURCES
     ${ACL_ROOT}/src/acl_policy_chunks.cpp
     ${ACL_ROOT}/src/acl_policy_load.cpp
     ${ACL_ROOT}/src/acl_policy_sets.cpp
+    ${ACL_ROOT}/src/acl_policy_backup.cpp
     ${ACL_ROOT}/src/acl_policy_export.cpp
     ${ACL_ROOT}/src/acl_policy_things.cpp
     ${ACL_ROOT}/src/acl_catalog_admin.cpp

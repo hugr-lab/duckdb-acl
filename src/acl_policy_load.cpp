@@ -8,6 +8,7 @@
 #include "acl_name_path.hpp"
 #include "acl_platform.hpp"
 #include "acl_policy_catalog.hpp"
+#include "acl_policy_backup.hpp"
 #include "acl_policy_export.hpp"
 #include "acl_policy_sets.hpp"
 #include "acl_policy_things.hpp"
@@ -1315,6 +1316,10 @@ public:
 	vector<HeldThing> Holdings(const PolicySet &set);
 	//! The rows of a policy table as they were read
 	unique_ptr<QueryResult> Rows(const string &table, const string &order);
+	//! The policy's rows as the lines of a backup
+	vector<string> Backup();
+	//! A backup's rows on the copy, beside the first administrator's. Answers {table, how many}
+	vector<std::pair<string, idx_t>> Restore(const PolicyBackup &backup);
 	//! What the sets wrote, as of now, and their repository
 	void KeepSets(const PolicySets &sets, const NamedThings &named, const string &repository);
 	//! One value of a query on the copy
@@ -1370,6 +1375,8 @@ private:
 	vector<Table> tables;
 	int64_t version = -1;
 	int64_t config_version = -1;
+	//! a restore: any table may differ, and the change is the whole policy's
+	bool restored = false;
 };
 
 constexpr const char *COPY_SCHEMA = "acl_policy_copy";
@@ -1538,10 +1545,10 @@ bool PolicyWorkingCopy::Compare() {
 		auto counted = Run(*con, "SELECT (SELECT count(*) FROM " + At(REMOVED, table.name) +
 		                             ") + (SELECT count(*) FROM " + At(ADDED, table.name) + ")");
 		table.differs = ResultRows(*counted).GetValue(0, 0).GetValue<int64_t>() > 0;
-		if (table.differs && (!LoadedTables().count(table.name) || table.key.empty())) {
+		if (table.differs && !restored && (!LoadedTables().count(table.name) || table.key.empty())) {
 			throw InternalException("acl: a policy load changed \"%s\"", table.name);
 		}
-		if (table.differs && table.name == "platform_grants") {
+		if (table.differs && !restored && table.name == "platform_grants") {
 			// a role's sources are a file's to say; the rest of the table is administration
 			auto other = Run(*con, "SELECT 1 FROM (FROM " + At(REMOVED, table.name) + " UNION ALL FROM " +
 			                           At(ADDED, table.name) + ") WHERE \"kind\" <> 'source' LIMIT 1");
@@ -1811,6 +1818,144 @@ vector<UnnamedThing> PolicyWorkingCopy::Unnamed(const PolicySets &sets, const Na
 
 unique_ptr<QueryResult> PolicyWorkingCopy::Rows(const string &table, const string &order) {
 	return Run(*Open(), "SELECT * FROM " + At(BEFORE, table) + (order.empty() ? "" : " ORDER BY " + order));
+}
+
+//! No rows of the policy: the copy's versions, and the log a node reads its changes from
+static bool IsBookkeeping(const string &table) {
+	return table == "meta" || table == "policy_changes";
+}
+
+vector<string> PolicyWorkingCopy::Backup() {
+	auto con = Open();
+	vector<string> lines;
+	for (auto &table : tables) {
+		if (IsBookkeeping(table.name)) {
+			continue;
+		}
+		auto result = Rows(table.name, "ALL");
+		ResultRows rows(*result);
+		for (idx_t at = 0; at < rows.Count(); at++) {
+			BackupRow row;
+			for (idx_t column = 0; column < table.columns.size(); column++) {
+				auto value = rows.GetValue(column, at);
+				if (!value.IsNull()) {
+					row[table.columns[column]] = value.ToString();
+				}
+			}
+			lines.push_back(BackupLine(table.name, row));
+		}
+	}
+	auto schema = Ask("SELECT \"value\" FROM " + At(COPY_SCHEMA, "meta") + " WHERE \"key\" = 'schema_version'");
+	lines.insert(lines.begin(), BackupHead(schema, lines.size()));
+	return lines;
+}
+
+vector<std::pair<string, idx_t>> PolicyWorkingCopy::Restore(const PolicyBackup &backup) {
+	constexpr const char *RESTORED = "restored";
+	// what a platform's first administrator is made of (hugr-node spec 015): it may stand, and it stays
+	static const std::set<string> FIRST = {"roles",          "role_claims",     "admins",
+	                                       "issuers",        "clients",         "role_mappings",
+	                                       "role_act_for",   "resource_groups", "role_resource_groups",
+	                                       "platform_grants"};
+	auto schema = Ask("SELECT \"value\" FROM " + At(COPY_SCHEMA, "meta") + " WHERE \"key\" = 'schema_version'");
+	if (backup.schema_version != schema) {
+		throw BinderException("acl admin: the backup is of a policy of schema version %s, and this one is %s - restore "
+		                      "it with a node of that version, and open the policy with this one",
+		                      backup.schema_version, schema);
+	}
+	auto con = Open();
+	vector<string> standing;
+	for (auto &table : tables) {
+		if (IsBookkeeping(table.name) || FIRST.count(table.name)) {
+			continue;
+		}
+		// the categories a new policy is seeded with, and their grants to everyone, are replaced by the backup's
+		string own = table.name == "function_categories" ? " WHERE \"builtin\" IS NOT TRUE"
+		             : table.name == "function_grants"   ? " WHERE \"role\" <> ''"
+		             : table.name == "function_category_members"
+		                 ? " WHERE \"category\" IN (SELECT \"category\" FROM " + At(BEFORE, "function_categories") +
+		                       " WHERE \"builtin\" IS NOT TRUE)"
+		                 : string();
+		auto held = Ask("SELECT count(*) FROM " + At(BEFORE, table.name) + own);
+		if (held != "0") {
+			standing.push_back(table.name + " (" + held + ")");
+		}
+	}
+	if (!standing.empty()) {
+		throw BinderException("acl admin: a backup is restored into a new policy, and this one holds rows of its own: "
+		                      "%s - nothing is restored",
+		                      StringUtil::Join(standing, ", "));
+	}
+	for (auto &rows : backup.tables) {
+		bool known = false;
+		for (auto &table : tables) {
+			known = known || (table.name == rows.first && !IsBookkeeping(table.name));
+		}
+		if (!known) {
+			throw InvalidInputException("acl admin: the backup holds rows of \"%s\", which is no table of the policy",
+			                            rows.first);
+		}
+	}
+	Run(*con, "CREATE SCHEMA " + Ident(database) + "." + RESTORED);
+	vector<std::pair<string, idx_t>> out;
+	for (auto &table : tables) {
+		if (IsBookkeeping(table.name)) {
+			continue;
+		}
+		auto target = At(COPY_SCHEMA, table.name), read = At(RESTORED, table.name);
+		if (!FIRST.count(table.name)) {
+			Run(*con, "DELETE FROM " + target); // a new policy's seed
+		}
+		auto rows = backup.tables.find(table.name);
+		if (rows == backup.tables.end()) {
+			continue;
+		}
+		Run(*con, "CREATE TABLE " + read + " AS SELECT * FROM " + target + " LIMIT 0");
+		auto described = Run(*con, "SELECT * FROM " + read);
+		{
+			Appender appender(*con, Identifier(database), Identifier(RESTORED), Identifier(table.name));
+			for (auto &row : rows->second) {
+				idx_t taken = 0;
+				appender.BeginRow();
+				for (idx_t column = 0; column < described->ColumnCount(); column++) {
+					auto cell = row.find(described->ColumnName(column).GetIdentifierName());
+					taken += cell != row.end();
+					appender.Append(cell == row.end()
+					                    ? Value(described->GetTypes()[column])
+					                    : Value(cell->second).DefaultCastAs(described->GetTypes()[column]));
+				}
+				appender.EndRow();
+				if (taken != row.size()) {
+					throw InvalidInputException(
+					    "acl admin: a row of the backup's \"%s\" has a column the policy's has not", table.name);
+				}
+			}
+			appender.Close();
+		}
+		if (table.name == "resource_groups") {
+			Run(*con, "UPDATE " + target + " SET \"is_default\" = false WHERE EXISTS (SELECT 1 FROM " + read +
+			              " WHERE \"is_default\")"); // there is one, and the backup says which
+		}
+		if (FIRST.count(table.name)) {
+			// a row of the same name is the backup's
+			vector<string> same;
+			for (auto &column : table.key) {
+				same.push_back(KeyFoldSql("r." + Ident(column)) + " = " + KeyFoldSql("t." + Ident(column)));
+			}
+			Run(*con, "DELETE FROM " + target + " t USING " + read + " r WHERE " + StringUtil::Join(same, " AND "));
+		}
+		Run(*con, "INSERT INTO " + target + " SELECT * FROM " + read);
+		out.emplace_back(table.name, rows->second.size());
+	}
+	auto twice = Run(*con, "SELECT string_agg(\"name\", ', ' ORDER BY \"name\") FROM " + At(COPY_SCHEMA, "issuers") +
+	                           " GROUP BY \"url\" HAVING count(*) > 1");
+	if (twice->RowCount() > 0) {
+		throw BinderException("acl admin: the policy's issuer and the backup's are one address under two names (%s): a "
+		                      "token would be of either - drop the policy's own first",
+		                      ResultRows(*twice).GetValue(0, 0).ToString());
+	}
+	restored = true;
+	return out;
 }
 
 vector<HeldThing> PolicyWorkingCopy::Holdings(const PolicySet &set) {
@@ -2115,7 +2260,46 @@ public:
 		return said;
 	}
 
+	//! spec 239: the policy's rows, a line each
+	vector<string> RunBackup() {
+		NeedCatalog();
+		ReadRights();
+		NeedPassthrough("BACKUP POLICY");
+		return PolicyWorkingCopy(db, *store).Backup();
+	}
+
+	//! ... written into a new policy, as one version: {table, how many rows}
+	vector<std::pair<string, idx_t>> RunRestore(const string &document, const string &query) {
+		NeedCatalog();
+		ReadRights();
+		NeedPassthrough("RESTORE POLICY");
+		PolicyBackup backup;
+		if (query.empty()) {
+			backup.Read(document);
+		} else {
+			Texts(query, "RESTORE POLICY", [&](const string &text) { backup.Read(text); });
+		}
+		backup.Finish();
+		vector<std::pair<string, idx_t>> out;
+		Judge([&] {
+			PolicyWorkingCopy working(db, *store);
+			ReadRights();
+			NeedPassthrough("RESTORE POLICY");
+			out = working.Restore(backup);
+			if (working.Compare()) {
+				WriteDifference(working, {}, true);
+			}
+		});
+		return out;
+	}
+
 private:
+	void NeedPassthrough(const char *what) const {
+		if (!rights.passthrough) {
+			throw BinderException("acl admin: %s needs passthrough: administration and identity are in it", what);
+		}
+	}
+
 	bool Manages(const string &catalog) const {
 		for (auto &managed : rights.catalogs) {
 			if (NamePath::KeyEquals(managed, catalog)) {
@@ -2196,10 +2380,13 @@ private:
 	//! The query's rows as entries: a row of one JSON or text column is a document, any other row an entry whose
 	//! fields are the columns
 	void ReadQuery(DocumentReader &reader, const string &query) {
+		Texts(query, "LOAD POLICY", [&](const string &text) { reader.Read(text); });
+	}
+	void Texts(const string &query, const string &what, const std::function<void(const string &)> &read) {
 		Connection con(db);
 		auto described = con.Query("DESCRIBE (" + query + "\n)");
 		if (described->HasError()) {
-			described->ThrowError("acl admin: LOAD POLICY's query: ");
+			described->ThrowError("acl admin: " + what + "'s query: ");
 		}
 		ResultRows columns(*described);
 		bool texts = columns.Count() == 1 &&
@@ -2208,13 +2395,13 @@ private:
 		auto result = con.Query("SELECT CAST(" + string(texts ? "q." + name : "to_json(q)") + " AS VARCHAR) FROM (" +
 		                        query + "\n) AS q");
 		if (result->HasError()) {
-			result->ThrowError("acl admin: LOAD POLICY's query: ");
+			result->ThrowError("acl admin: " + what + "'s query: ");
 		}
 		ResultRows rows(*result);
 		for (idx_t row = 0; row < rows.Count(); row++) {
 			auto text = rows.GetValue(0, row);
 			if (!text.IsNull()) {
-				reader.Read(text.ToString());
+				read(text.ToString());
 			}
 		}
 	}
@@ -3142,10 +3329,93 @@ void ExportScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 	output.SetChildCardinality(count);
 }
 
+//===--------------------------------------------------------------------===//
+// acl_backup_policy, acl_restore_policy
+//===--------------------------------------------------------------------===//
+
+struct BackupBindData : TableFunctionData {
+	shared_ptr<PolicyStore> store;
+	string document;
+	string query;
+};
+
+struct BackupState : GlobalTableFunctionState {
+	vector<string> lines;
+	vector<std::pair<string, idx_t>> tables;
+	idx_t next = 0;
+};
+
+//! acl_backup_policy(): the lines
+unique_ptr<FunctionData> BackupBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                    vector<Identifier> &names) {
+	names.emplace_back("entry");
+	types = {LogicalType::VARCHAR};
+	auto bind = make_uniq<BackupBindData>();
+	bind->store = input.info->Cast<LoadInfo>().store;
+	return std::move(bind);
+}
+
+//! acl_restore_policy(document[, query]): how many rows of each table
+unique_ptr<FunctionData> RestoreBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                     vector<Identifier> &names) {
+	names.emplace_back("table");
+	names.emplace_back("rows");
+	types = {LogicalType::VARCHAR, LogicalType::BIGINT};
+	auto bind = make_uniq<BackupBindData>();
+	bind->store = input.info->Cast<LoadInfo>().store;
+	bind->document = input.inputs[0].IsNull() ? string() : input.inputs[0].ToString();
+	bind->query = input.inputs.size() < 2 || input.inputs[1].IsNull() ? string() : input.inputs[1].ToString();
+	return std::move(bind);
+}
+
+unique_ptr<GlobalTableFunctionState> BackupInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto state = make_uniq<BackupState>();
+	state->lines = PolicyLoad(context, input.bind_data->Cast<BackupBindData>().store, false, true).RunBackup();
+	return std::move(state);
+}
+
+unique_ptr<GlobalTableFunctionState> RestoreInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<BackupBindData>();
+	auto state = make_uniq<BackupState>();
+	state->tables = PolicyLoad(context, bind.store, false, false).RunRestore(bind.document, bind.query);
+	return std::move(state);
+}
+
+void BackupScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<BackupState>();
+	idx_t count = 0;
+	while (state.next < state.lines.size() && count < STANDARD_VECTOR_SIZE) {
+		output.data[0].SetValue(count++, Value(state.lines[state.next++]));
+	}
+	output.SetChildCardinality(count);
+}
+
+void RestoreScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<BackupState>();
+	idx_t count = 0;
+	while (state.next < state.tables.size() && count < STANDARD_VECTOR_SIZE) {
+		auto &table = state.tables[state.next++];
+		output.data[0].SetValue(count, Value(table.first));
+		output.data[1].SetValue(count++, Value::BIGINT(NumericCast<int64_t>(table.second)));
+	}
+	output.SetChildCardinality(count);
+}
+
 } // namespace
 
 void RegisterAclPolicyLoad(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {
 	const LogicalType &v = LogicalType::VARCHAR;
+	TableFunction backup(Identifier("acl_backup_policy"), {}, BackupScan, BackupBind, BackupInit);
+	backup.function_info = make_shared_ptr<LoadInfo>(store, true);
+	loader.RegisterFunction(backup);
+	TableFunctionSet restores(Identifier("acl_restore_policy"));
+	for (idx_t count = 1; count <= 2; count++) {
+		TableFunction function(Identifier("acl_restore_policy"), vector<LogicalType>(count, v), RestoreScan,
+		                       RestoreBind, RestoreInit);
+		function.function_info = make_shared_ptr<LoadInfo>(store, false);
+		restores.AddFunction(function);
+	}
+	loader.RegisterFunction(restores);
 	TableFunctionSet exports(Identifier("acl_export_policy"));
 	for (idx_t count = 0; count <= 4; count++) {
 		vector<LogicalType> arguments(count, v);

@@ -235,6 +235,8 @@ const char *FormUsage(const string &form) {
 	                    "POLICY SET <set> FROM (<query>) | '<json>' | EMPTY [REPOSITORY '<name>'] [PLAN '<id>'] - "
 	                    "SETS FROM (<query>) | '<json>' plans and syncs several, each entry with its \"set\""},
 	    {"AclFormExport", "write EXPORT POLICY [SET <set> | CATALOG <catalog>] [AS SQL]"},
+	    {"AclFormBackup", "write BACKUP POLICY"},
+	    {"AclFormRestore", "write RESTORE POLICY FROM (<query>) | '<the backup's lines>'"},
 	    {"AclFormCheck", "write CHECK VIRTUAL CATALOG <catalog>"},
 	    {"AclFormRepair", "write REPAIR VIRTUAL TABLE <catalog>.<name> REMAP (<expression> AS <column>, ...) | DROP "
 	                      "MISSING COLUMNS [AND MASKS]"},
