@@ -148,6 +148,14 @@ public:
 				prepared.push_back(item.kind + " " + item.name + (item.scope.empty() ? "" : " in " + item.scope));
 			}
 		};
+		store->node_traits.profile_sql = [](const acl::PolicyStore::ClusterItem &item) {
+			auto in_group = item.scope.empty() ? string() : " IN GROUP " + item.scope;
+			if (item.kind == "extension") {
+				return "CLUSTER INSTALL EXTENSION " + item.name + in_group;
+			}
+			auto value = item.spec.substr(string("{\"value\": \"").size());
+			return "CLUSTER SET " + item.name + " = '" + value.substr(0, value.find('"')) + "'" + in_group;
+		};
 	}
 	std::string Name() override {
 		return "toy_node";
@@ -270,11 +278,25 @@ int main() {
 		}
 	});
 
+	Scenario("the profile is exported in its own statements, and plans as no difference", [&] {
+		Exec(con, "ACL ADMIN CLUSTER SET threads = '2' IN GROUP etl");
+		auto sql = Rows(con, "SELECT file, entry FROM acl_export_policy('nodes', '', 'sql') ORDER BY ALL");
+		Check(sql == "nodes/_cluster.sql|CLUSTER INSTALL EXTENSION mssql;\nnodes/_cluster.sql|CLUSTER SET threads = "
+		             "'9';\nnodes/etl.sql|CLUSTER SET threads = '2' IN GROUP etl;\n",
+		      sql);
+		Exec(con, "CREATE TABLE exported AS SELECT entry FROM acl_export_policy('nodes')");
+		auto plan = Rows(con, "SELECT DISTINCT action, before, after FROM acl_plan_policy_set('', 'SELECT entry FROM "
+		                      "memory.exported', 'nodes') WHERE action <> 'plan'");
+		Check(plan == "adopt|NULL|NULL\n", "adopted as it stands: " + plan);
+	});
+
 	Scenario("the cluster bundle is needed beside the right to the set", [&] {
 		Exec(con, "ACL ADMIN CREATE ROLE ci");
 		Exec(con, "ACL ADMIN GRANT SYNC ON POLICY SET nodes TO ROLE ci");
 		auto refused = Rows(con, "ACL ROLE \"ci\" PLAN POLICY SET nodes " + files);
 		Check(Has(refused, "requires the cluster bundle"), "without it: " + refused);
+		auto hidden = Rows(con, "ACL ROLE \"ci\" EXPORT POLICY SET nodes");
+		Check(hidden.empty(), "nor is the profile exported: " + hidden);
 		Exec(con, "ACL ADMIN GRANT ADMIN CLUSTER TO ROLE ci");
 		auto allowed = Rows(con, "ACL ROLE \"ci\" PLAN POLICY SET nodes " + files);
 		Check(Has(allowed, "|plan|") || Has(allowed, "plan|"), "with it: " + allowed);

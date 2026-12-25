@@ -240,7 +240,7 @@ SELECT acl_grant_object('writer', 'c2', 't', '{"select": true}', '', 'note', '',
 query T
 SELECT masks FROM store.acl.role_object_caps WHERE vcat = 'c2' AND role = 'writer';
 ----
-note AS CAST((upper(note)) AS VARCHAR)
+note AS CAST(upper(note) AS VARCHAR)
 
 statement error
 SELECT acl_grant_object('writer', 'c2', 't', '{"select": true}', '', 'initials', '', 'initials AS substr(note, 1, 1)');

@@ -146,7 +146,7 @@ ACL ROLE "ana" SELECT * FROM raw.v;
 query TTT
 SELECT vname, columns, masks FROM acl_object_grants() WHERE role = 'r' AND vname = 'raw.t';
 ----
-raw.t	id, ssn	ssn AS CAST(('***') AS VARCHAR)
+raw.t	id, ssn	ssn AS CAST('***' AS VARCHAR)
 
 query T
 SELECT count(*) FROM acl_grants() WHERE role = 'r' AND versions IS NULL;

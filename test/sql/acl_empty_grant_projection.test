@@ -371,7 +371,7 @@ true	1 entry changed
 query II
 SELECT columns, coalesce(masks, '') FROM store.acl.role_object_caps WHERE role = 'mr' AND vname = 'mk';
 ----
-"old"	"old" AS CAST((0) AS INTEGER)
+"old"	"old" AS CAST(0 AS INTEGER)
 
 statement error
 ACL ROLE "mr" SELECT * FROM mk;

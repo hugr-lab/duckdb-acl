@@ -142,7 +142,7 @@ ACL ADMIN GRANT OBJECT c.orders TO ROLE analyst CAPS '{"select": true}' COLUMNS 
 query TT
 SELECT "columns", masks FROM store.acl.role_object_caps WHERE role = 'analyst' AND vname = 'orders';
 ----
-id, amount	amount AS CAST((0) AS INTEGER)
+id, amount	amount AS CAST(0 AS INTEGER)
 
 query II
 ACL ROLE "analyst" SELECT * FROM c.orders;

@@ -76,7 +76,7 @@ ACL ADMIN GRANT TABLE c.odd TO ROLE r MASK ("(SELECT max(id) FROM ppl)" AS (SELE
 query T
 SELECT masks FROM store.acl.role_object_caps WHERE vname = 'odd';
 ----
-"(SELECT max(id) FROM ppl)" AS CAST(((SELECT max(id) FROM memory.main.ppl)) AS INTEGER)
+"(SELECT max(id) FROM ppl)" AS CAST((SELECT max(id) FROM memory.main.ppl) AS INTEGER)
 
 query II
 ACL ROLE "r" SELECT * FROM odd;

@@ -1224,6 +1224,8 @@ struct PolicyStore {
 		//! before any node reads them (an extension fetched into the platform's store); a throw writes nothing. The
 		//! writers themselves, run on the load's working copy, touch nothing but its rows (OnWorkingCopy)
 		std::function<void(const vector<ClusterItem> &items)> profile_prepare;
+		//! spec 239: the CLUSTER statement that writes an item of the profile as it stands, for an export
+		std::function<string(const ClusterItem &item)> profile_sql;
 		//! spec 232: this node adopted a later policy version - what it changed, as `policy_changes` says it (the rows
 		//! that drop acl's own caches), or `everything` (the first version read, a version with no rows, too many). On
 		//! the thread of the statement that read the version: it notes and returns, it never blocks, queries or throws

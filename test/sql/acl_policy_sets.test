@@ -560,3 +560,19 @@ query TT
 SELECT payload->'datasets'->(payload->'outputs'->>0)::INT->>'name', payload->'datasets'->(payload->'outputs'->>0)::INT->>'lifecycle' FROM acl_lineage_events() ORDER BY seq;
 ----
 fc.main.t	DROP
+
+# --- the same capabilities written another way are no change
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG spelled;
+
+statement ok
+ACL ADMIN GRANT CATALOG spelled TO ROLE anyone CAPS '{"insert":false,"update":true,"select":true}';
+
+statement ok
+ACL ADMIN CREATE POLICY SET spelled CONTAINS (grants) IN (CATALOG spelled);
+
+query TTT
+SELECT action, before, after FROM acl_plan_policy_set('{"kind": "grant", "role": "anyone", "catalog": "spelled", "caps": ["select", "update"]}', '', 'spelled') WHERE action <> 'plan';
+----
+adopt	NULL	NULL

@@ -63,7 +63,7 @@ id IN (SELECT k FROM memory.main.tenants)
 query TT
 SELECT columns, masks FROM store.acl.role_object_caps WHERE vname = 'm';
 ----
-id, note	note AS CAST(((SELECT CAST(max(k) AS VARCHAR) FROM memory.main.tenants)) AS VARCHAR)
+id, note	note AS CAST((SELECT CAST(max(k) AS VARCHAR) FROM memory.main.tenants) AS VARCHAR)
 
 query T
 SELECT view_sql FROM store.acl.relations WHERE vname = 'v';

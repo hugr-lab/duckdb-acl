@@ -3,10 +3,12 @@
 #include "acl_policy_load.hpp"
 
 #include "acl_admin_sql.hpp"
+#include "acl_door_common.hpp"
 #include "acl_grammar_util.hpp"
 #include "acl_name_path.hpp"
 #include "acl_platform.hpp"
 #include "acl_policy_catalog.hpp"
+#include "acl_policy_export.hpp"
 #include "acl_policy_sets.hpp"
 #include "acl_policy_things.hpp"
 #include "acl_profile.hpp"
@@ -913,6 +915,9 @@ private:
 			stated = true;
 			sql += " RETURNS TABLE (" + TypedColumns(returns, "returns", comments) + ")";
 		}
+		if (!scalar) {
+			ReadColumnComments(entry, "returns", comments);
+		}
 		if (!of_macro && stated) {
 			throw InvalidInputException("a function with a \"source\" has that function's own parameters and result");
 		}
@@ -1039,6 +1044,20 @@ private:
 		return StringUtil::Join(parts, ", ");
 	}
 
+	//! `column_comments` of what states no result of its own: the columns are its body's
+	static void ReadColumnComments(Fields &entry, const char *field, vector<std::pair<string, string>> &comments) {
+		vector<std::pair<string, string>> said;
+		if (!entry.Pairs("column_comments", said) || said.empty()) {
+			return;
+		}
+		if (entry.Take(field)) {
+			throw InvalidInputException("\"column_comments\" are of an entry without \"%s\" - an item of the list has "
+			                            "its own \"comment\"",
+			                            field);
+		}
+		comments = std::move(said);
+	}
+
 	void ReadCatalog(Fields &entry) {
 		auto catalog = entry.Required("name");
 		shown = catalog;
@@ -1073,7 +1092,7 @@ private:
 	}
 
 	//! A table's own list as duckdb's SELECT list, and the comments of its columns
-	string DeclaredColumns(yyjson_val *columns, vector<std::pair<string, string>> &comments) {
+	string DeclaredColumns(yyjson_val *columns, vector<std::pair<string, string>> &comments, bool &starred) {
 		vector<string> parts;
 		idx_t number = 0;
 		for (auto value : Fields::Items(columns)) {
@@ -1082,6 +1101,7 @@ private:
 			bool named = column.Text("name", name);
 			bool computed = column.Text("expr", expression);
 			if (computed && StringUtil::CIEquals(expression, "*") && !named) {
+				starred = true;
 				string star = "*";
 				vector<string> exclude;
 				vector<std::pair<string, string>> replace, rename;
@@ -1160,13 +1180,13 @@ private:
 		auto sql =
 		    "CREATE OR REPLACE VIRTUAL TABLE " + name + " AS " + SqlName(entry.Required("source"), "a physical table");
 		vector<std::pair<string, string>> comments;
-		bool listed = false;
+		bool listed = false, starred = false;
 		if (auto columns = entry.Take("columns")) {
 			if (!yyjson_is_arr(columns) || yyjson_arr_size(columns) == 0) {
 				throw InvalidInputException("\"columns\" is a list of one column or more");
 			}
 			listed = true;
-			sql += " COLUMNS " + Lit(DeclaredColumns(columns, comments));
+			sql += " COLUMNS " + Lit(DeclaredColumns(columns, comments, starred));
 		}
 		string rls;
 		if (entry.Text("rls", rls) && !rls.empty()) {
@@ -1176,10 +1196,10 @@ private:
 		auto &item = Add(Step::TABLE, kind, key);
 		item.statements.push_back(std::move(sql));
 		ReadTypes(entry, item, "TABLE", name);
-		if (entry.Pairs("column_comments", comments) && listed) {
+		if (entry.Pairs("column_comments", comments) && listed && !starred) {
 			throw InvalidInputException(
-			    "\"column_comments\" are of a table without \"columns\" - an item of the list has "
-			    "its own \"comment\"");
+			    "\"column_comments\" are of a table without \"columns\", or with a star in them - an item of the "
+			    "list has its own \"comment\"");
 		}
 		ObjectComments(entry, item, "TABLE", name, comments);
 		ReadGrants(entry, string(), catalog, object);
@@ -1196,6 +1216,7 @@ private:
 		if (auto columns = entry.Take("columns")) {
 			sql += " (" + TypedColumns(columns, "columns", comments) + ")";
 		}
+		ReadColumnComments(entry, "columns", comments);
 		sql += KeyClause(entry) + " AS " + entry.Required("query");
 		auto &item = Add(Step::VIEW, kind, key);
 		item.statements.push_back(std::move(sql));
@@ -1290,6 +1311,10 @@ public:
 	vector<UnnamedThing> Unnamed(const PolicySets &sets, const NamedThings &named);
 	//! The plan's lines: `named` are the things the files state, `removed` those taken away
 	vector<PlanRow> PlanOf(const PolicySets &sets, const NamedThings &named, const std::set<string> &removed);
+	//! The things the policy holds that `set` may hold (after TakeFacts), but those of another set
+	vector<HeldThing> Holdings(const PolicySet &set);
+	//! The rows of a policy table as they were read
+	unique_ptr<QueryResult> Rows(const string &table, const string &order);
 	//! What the sets wrote, as of now, and their repository
 	void KeepSets(const PolicySets &sets, const NamedThings &named, const string &repository);
 	//! One value of a query on the copy
@@ -1784,6 +1809,45 @@ vector<UnnamedThing> PolicyWorkingCopy::Unnamed(const PolicySets &sets, const Na
 	return out;
 }
 
+unique_ptr<QueryResult> PolicyWorkingCopy::Rows(const string &table, const string &order) {
+	return Run(*Open(), "SELECT * FROM " + At(BEFORE, table) + (order.empty() ? "" : " ORDER BY " + order));
+}
+
+vector<HeldThing> PolicyWorkingCopy::Holdings(const PolicySet &set) {
+	auto con = Open();
+	auto result =
+	    Run(*con, "SELECT t.\"space\", t.\"id\", t.\"vcat\", t.\"vname\", t.\"role\", t.\"pieces\", "
+	              "coalesce(o.\"set\", ''), t.\"bare\" AND EXISTS (SELECT 1 FROM " +
+	                  At(FACTS, "things_before") +
+	                  " g WHERE g.\"role\" = t.\"role\" AND g.\"vcat\" = t.\"vcat\" AND g.\"space\" IN "
+	                  "('schema_grant', 'object_grant')) FROM " +
+	                  At(FACTS, "things_before") + " t LEFT JOIN (SELECT " + ITEM_KEY + " AS \"key\", \"set\" FROM " +
+	                  At(BEFORE, "policy_set_items") + ") o ON o.\"key\" = t.\"key\" ORDER BY t.\"key\"");
+	ResultRows rows(*result);
+	vector<HeldThing> out;
+	string why;
+	for (idx_t row = 0; row < rows.Count(); row++) {
+		auto cell = [&](idx_t column) {
+			return rows.GetValue(column, row).ToString();
+		};
+		auto owner = cell(6);
+		if ((!set.name.empty() && !owner.empty() && owner != set.name) || !set.Holds(cell(0), cell(1), cell(4), why) ||
+		    rows.GetValue(7, row).GetValue<bool>()) {
+			continue; // the last: a catalog's grant of nothing comes with the grant it was made for
+		}
+		HeldThing thing;
+		thing.space = cell(0);
+		thing.vcat = cell(2);
+		thing.vname = cell(3);
+		thing.role = cell(4);
+		thing.pieces = cell(5);
+		out.push_back(std::move(thing));
+	}
+	std::stable_sort(out.begin(), out.end(),
+	                 [](const HeldThing &a, const HeldThing &b) { return SpaceOrder(a.space) < SpaceOrder(b.space); });
+	return out;
+}
+
 vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySets &sets, const NamedThings &named,
                                           const std::set<string> &removed) {
 	auto text = [](const char *side) {
@@ -1991,7 +2055,106 @@ public:
 		return out;
 	}
 
+	//! spec 239: what the policy holds, as the entries that would state it; `sql` - as management statements
+	vector<ExportEntry> RunExport(const string &set_name, const string &catalog, bool sql) {
+		NeedCatalog();
+		PolicyWorkingCopy working(db, *store);
+		ReadRights();
+		PolicySet scope;
+		if (!set_name.empty()) {
+			if (!working.ReadSet(set_name, scope)) {
+				throw BinderException("acl admin: there is no policy set \"%s\"", set_name);
+			}
+			if (!rights.Policy()) {
+				if (!rights.PolicySetRight(scope.name, false)) {
+					throw BinderException("acl admin: EXPORT POLICY SET %s needs the policy bundle, or PLAN on the set",
+					                      scope.name);
+				}
+				if (!rights.PolicySetRight(scope.name, true)) {
+					scope.parts.erase("scripts"); // as in a plan: a script's text is shown to who may sync the set
+				}
+			}
+		} else if (!catalog.empty()) {
+			if (!rights.Policy() && !Manages(catalog)) {
+				throw BinderException("acl admin: EXPORT POLICY CATALOG %s needs manage on the catalog", catalog);
+			}
+			scope.parts = {"objects", "grants"};
+			scope.within = {KeyFold(catalog)};
+		} else {
+			if (!rights.Policy()) {
+				throw BinderException("acl admin: EXPORT POLICY needs the policy bundle - EXPORT POLICY CATALOG "
+				                      "<catalog> needs manage on it, EXPORT POLICY SET <set> PLAN on the set");
+			}
+			scope.parts = ReadSetParts("[\"all\", \"scripts\", \"bootstrap\"]");
+		}
+		if (!rights.cluster && !rights.passthrough) {
+			scope.parts.erase("bootstrap"); // the profile is the cluster bundle's to read
+		}
+		working.TakeFacts(false);
+		auto out = ExportEntries(
+		    working.Holdings(scope),
+		    [&](const string &table, const string &order) { return working.Rows(table, order); },
+		    store->node_traits.profile_sql);
+		vector<ExportEntry> said;
+		for (auto &entry : out) {
+			auto role = entry.kind == "role" ? entry.name : string();
+			if (!role.empty() && working.Administers(role)) {
+				entry.json = entry.sql = string();
+				entry.note = "left out: the role holds administration, and who administers is not a file's to say";
+			}
+			if (!entry.json.empty() && (sql || !entry.unstated.empty())) {
+				entry.sql = StatementsOf(entry);
+			}
+			if (!sql && !entry.sql.empty()) {
+				entry.json = "{\"kind\": \"sql\", \"sql\": " + JsonQuote(entry.sql) + "}";
+			}
+			if (entry.unstated.empty() || !entry.sql.empty() || !entry.note.empty()) {
+				said.push_back(std::move(entry)); // the rest had only what the export does not state
+			}
+		}
+		return said;
+	}
+
 private:
+	bool Manages(const string &catalog) const {
+		for (auto &managed : rights.catalogs) {
+			if (NamePath::KeyEquals(managed, catalog)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//! An entry's statements, as the load that reads it runs them on a policy that holds nothing
+	static string StatementsOf(const ExportEntry &entry) {
+		vector<Item> made;
+		vector<SqlFile> none;
+		vector<LoadRow> unread;
+		DocumentReader reader(made, none, unread, false);
+		reader.Read(entry.json);
+		if (!unread.empty()) {
+			throw InternalException("acl: the export of %s \"%s\" does not read: %s", entry.kind, entry.name,
+			                        unread[0].message);
+		}
+		string out;
+		auto add = [&](const vector<string> &statements) {
+			for (auto &statement : statements) {
+				out += (out.empty() ? "" : "\n") + statement + ";";
+			}
+		};
+		ReadCopy nothing = [](const CopyRows &) {
+			return vector<string>();
+		};
+		for (auto &item : made) {
+			if (entry.unstated.count(item.step)) {
+				continue;
+			}
+			add(item.statements);
+			add(item.later ? item.later(nothing) : vector<string>());
+		}
+		return out;
+	}
+
 	void NeedCatalog() const {
 		if (!store->catalog || store->catalog->FunctionMode()) {
 			throw BinderException("acl admin: a policy is loaded into a policy catalog - run acl_use_db() first");
@@ -2293,11 +2456,7 @@ private:
 		ReadCopy read = [&](const CopyRows &rows) {
 			return working.Read(rows);
 		};
-		for (idx_t at = 0; at < items.size(); at++) {
-			auto &item = items[at];
-			if (item.refused || skip.count(at)) {
-				continue;
-			}
+		auto run_item = [&](Item &item) {
 			if (context.IsInterrupted()) {
 				throw InterruptException(); // minutes for a big document: a cancelled load stops here
 			}
@@ -2323,9 +2482,49 @@ private:
 				run(kept);
 				run(item.later ? item.later(read) : vector<string>());
 			} catch (std::exception &ex) {
-				Refuse(item, ErrorData(ex).RawMessage());
+				return ErrorData(ex).RawMessage();
+			}
+			return string();
+		};
+		// a source may load through one a later line states: held, and run again while any of them goes
+		vector<std::pair<idx_t, string>> held;
+		auto run_held = [&]() {
+			for (bool moved = true; moved && !held.empty();) {
+				vector<std::pair<idx_t, string>> still;
+				for (auto &source : held) {
+					auto why = run_item(items[source.first]);
+					if (!why.empty()) {
+						still.emplace_back(source.first, std::move(why));
+					}
+				}
+				moved = still.size() < held.size();
+				held = std::move(still);
+			}
+			for (auto &source : held) {
+				Refuse(items[source.first], source.second);
+			}
+			held.clear();
+		};
+		for (idx_t at = 0; at < items.size(); at++) {
+			auto &item = items[at];
+			if (item.refused || skip.count(at)) {
+				continue;
+			}
+			bool source = item.thing.space == "source";
+			if (!source) {
+				run_held();
+			}
+			auto why = run_item(item);
+			if (why.empty()) {
+				continue;
+			}
+			if (source) {
+				held.emplace_back(at, std::move(why));
+			} else {
+				Refuse(item, why);
 			}
 		}
+		run_held();
 		if (then) {
 			then(con);
 		}
@@ -2875,10 +3074,89 @@ void SetScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 	output.SetChildCardinality(count);
 }
 
+//===--------------------------------------------------------------------===//
+// acl_export_policy
+//===--------------------------------------------------------------------===//
+
+struct ExportBindData : TableFunctionData {
+	shared_ptr<PolicyStore> store;
+	string set;
+	string catalog;
+	bool sql = false;
+	bool judged = false;
+};
+
+struct ExportState : GlobalTableFunctionState {
+	vector<ExportEntry> rows;
+	idx_t next = 0;
+	bool sql = false;
+};
+
+//! acl_export_policy([set[, catalog[, form[, judged]]]]): `form` is json (or '') or sql
+unique_ptr<FunctionData> ExportBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                    vector<Identifier> &names) {
+	for (auto name : {"file", "kind", "catalog", "name", "role", "entry", "note"}) {
+		names.emplace_back(name);
+	}
+	types = vector<LogicalType>(names.size(), LogicalType::VARCHAR);
+	auto text = [&](idx_t index) {
+		return index < input.inputs.size() && !input.inputs[index].IsNull() ? input.inputs[index].ToString() : string();
+	};
+	auto bind = make_uniq<ExportBindData>();
+	bind->store = input.info->Cast<LoadInfo>().store;
+	bind->set = text(0);
+	bind->catalog = text(1);
+	auto form = StringUtil::Lower(text(2));
+	if (!form.empty() && form != "json" && form != "sql") {
+		throw InvalidInputException("acl admin: a policy is exported as json or sql, not \"%s\"", form);
+	}
+	if (!bind->set.empty() && !bind->catalog.empty()) {
+		throw InvalidInputException("acl admin: a policy is exported by a set or by a catalog, not both");
+	}
+	bind->sql = form == "sql";
+	bind->judged = text(3) == "true";
+	return std::move(bind);
+}
+
+unique_ptr<GlobalTableFunctionState> ExportInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<ExportBindData>();
+	auto state = make_uniq<ExportState>();
+	state->sql = bind.sql;
+	state->rows = PolicyLoad(context, bind.store, bind.judged, true).RunExport(bind.set, bind.catalog, bind.sql);
+	return std::move(state);
+}
+
+void ExportScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<ExportState>();
+	idx_t count = 0;
+	while (state.next < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
+		auto &row = state.rows[state.next++];
+		auto file = row.file + (state.sql ? ".sql" : ".json");
+		idx_t column = 0;
+		for (auto part :
+		     {&file, &row.kind, &row.catalog, &row.name, &row.role, state.sql ? &row.sql : &row.json, &row.note}) {
+			output.data[column++].SetValue(count, part->empty() ? Value(LogicalType::VARCHAR) : Value(*part));
+		}
+		count++;
+	}
+	output.SetChildCardinality(count);
+}
+
 } // namespace
 
 void RegisterAclPolicyLoad(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {
 	const LogicalType &v = LogicalType::VARCHAR;
+	TableFunctionSet exports(Identifier("acl_export_policy"));
+	for (idx_t count = 0; count <= 4; count++) {
+		vector<LogicalType> arguments(count, v);
+		if (count == 4) {
+			arguments[3] = LogicalType::BOOLEAN;
+		}
+		TableFunction function(Identifier("acl_export_policy"), arguments, ExportScan, ExportBind, ExportInit);
+		function.function_info = make_shared_ptr<LoadInfo>(store, true);
+		exports.AddFunction(function);
+	}
+	loader.RegisterFunction(exports);
 	for (bool check : {false, true}) {
 		Identifier name(check ? "acl_check_policy_load" : "acl_load_policy");
 		TableFunctionSet set(name);

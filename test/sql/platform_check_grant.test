@@ -49,7 +49,7 @@ ACL ROLE "boss" SELECT * FROM platform.check_grant('analyst', 'sales', 'orders',
 caps	{"select": true}	NULL	ok	NULL
 rls	tenant = acl_claim('tenant')	NULL	ok	NULL
 columns	id, amount, ssn, address	NULL	ok	NULL
-masks	ssn AS CAST((42) AS VARCHAR), address AS CAST((struct_update(address, zip := CAST(NULL AS VARCHAR))) AS STRUCT(city VARCHAR, zip VARCHAR))	NULL	ok	NULL
+masks	ssn AS CAST(42 AS VARCHAR), address AS CAST(struct_update(address, zip := CAST(NULL AS VARCHAR)) AS STRUCT(city VARCHAR, zip VARCHAR))	NULL	ok	NULL
 column	id	INTEGER	ok	NULL
 column	amount	INTEGER	ok	NULL
 column	ssn	VARCHAR	ok	CAST(42 AS VARCHAR)

@@ -1662,6 +1662,23 @@ arena_ptr<TransformResultValue> FinalizeSyncPolicySets(PEGTransformer &transform
 	return MgmtResult(transformer, std::move(data));
 }
 
+// AclExportPolicy <- 'EXPORT' 'POLICY' AclExportOf? AclExportAsSql?, where AclExportOf <- ('SET' / 'CATALOG') AclName:
+// (set, catalog, form) of a table function
+arena_ptr<TransformResultValue> FinalizeExportPolicy(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto data = Call("acl_export_policy");
+	data->table_call = true;
+	data->args = {Value(""), Value(""), Value(list.Child<OptionalParseResult>(3).HasResult() ? "sql" : "json")};
+	auto &of = list.Child<OptionalParseResult>(2);
+	if (of.HasResult()) {
+		auto &part = Strip(of.GetResult()).Cast<ListParseResult>();
+		bool set = KeywordOf(part.GetChild(0)) == "set";
+		data->args[set ? 0 : 1] =
+		    Value(set ? NameOf(part.GetChild(1), "a set's name") : CatalogKeyOf(part.GetChild(1)));
+	}
+	return MgmtResult(transformer, std::move(data));
+}
+
 // AclGrantPolicySet <- 'GRANT' AclSetRight 'ON' 'POLICY' 'SET' AclName 'TO' 'ROLE' AclName / AclRevokePolicySet <-
 // 'REVOKE' AclSetRight 'ON' 'POLICY' 'SET' AclName 'FROM' 'ROLE' AclName; AclSetRight <- 'PLAN' / 'SYNC'
 arena_ptr<TransformResultValue> FinalizePolicySetRight(PEGTransformer &transformer, ParseResult &parse_result) {
@@ -3537,6 +3554,11 @@ public:
 		changes.push_back(GrammarChange::AddRule(
 		    "AclSyncPolicySets <- 'SYNC' 'POLICY' 'SETS' AclLoadSource AclSetRepository? AclSetPlan?",
 		    Start<FinalizeSyncPolicySets>));
+		changes.push_back(GrammarChange::AddRule("AclExportKind <- 'SET' / 'CATALOG'"));
+		changes.push_back(GrammarChange::AddRule("AclExportOf <- AclExportKind AclName"));
+		changes.push_back(GrammarChange::AddRule("AclExportAsSql <- 'AS' 'SQL'"));
+		changes.push_back(GrammarChange::AddRule("AclExportPolicy <- 'EXPORT' 'POLICY' AclExportOf? AclExportAsSql?",
+		                                         Start<FinalizeExportPolicy>));
 		changes.push_back(GrammarChange::AddRule("AclSetRight <- 'PLAN' / 'SYNC'"));
 		changes.push_back(GrammarChange::AddRule(
 		    "AclGrantPolicySet <- 'GRANT' AclSetRight 'ON' 'POLICY' 'SET' AclName 'TO' 'ROLE' AclName",
@@ -3915,7 +3937,8 @@ public:
 		    "AclAlterReference / AclAlterCatalog / AclAlterView / AclAlterFunction / AclAlterTable / AclAlterSchema / "
 		    "AclCommentReference / AclCommentFunction / AclCommentObject / AclCheckCatalog / AclLoadPolicy / "
 		    "AclCheckLoad / AclCreatePolicySet / AclAlterPolicySet / AclDropPolicySet / AclPlanPolicySet / "
-		    "AclSyncPolicySet / AclPlanPolicySets / AclSyncPolicySets / AclGrantPolicySet / AclRevokePolicySet / "
+		    "AclSyncPolicySet / AclPlanPolicySets / AclSyncPolicySets / AclExportPolicy / AclGrantPolicySet / "
+		    "AclRevokePolicySet / "
 		    "AclRepairTable / "
 		    "AclAnalyzeCatalog / "
 		    "AclAnalyzeObject / AclDropRelation / AclDropReference / AclDropCatalog / AclDropSchema / "
@@ -4972,7 +4995,8 @@ public:
 		// COMMENT [ON] VIRTUAL (duckdb owns COMMENT ON <object>)
 		changes.push_back(GrammarChange::AddRule(
 		    "AclRouteWords <- 'ADD' / 'GRANT' / 'REVOKE' / 'MAP' / 'DENY' ('FUNCTION' / 'VIEW') / ('CHECK' / "
-		    "'REPAIR') 'VIRTUAL' / 'LOAD' 'POLICY' / 'CHECK' 'POLICY' 'LOAD' / ('CREATE' / 'ALTER' / 'DROP' / "
+		    "'REPAIR') 'VIRTUAL' / 'LOAD' 'POLICY' / 'EXPORT' 'POLICY' / 'CHECK' 'POLICY' 'LOAD' / ('CREATE' / 'ALTER' "
+		    "/ 'DROP' / "
 		    "'PLAN' / 'SYNC') 'POLICY' ('SET' / 'SETS') / ('PROFILE' / 'KILL') 'SESSION' / "
 		    "('DRAIN' / 'RESUME') 'NODE' / 'MIGRATE' 'POLICY' "
 		    "/ 'SET' 'SESSION' (StringLiteral / 'VIEW' 'AS' / 'TRACE') / 'RESET' 'SESSION' ('VIEW' 'AS' / 'TRACE' / "
@@ -5092,6 +5116,7 @@ public:
 		changes.push_back(GrammarChange::AddRule("AclFormLoad <- 'LOAD' / 'CHECK' 'POLICY'"));
 		changes.push_back(GrammarChange::AddRule("AclFormPolicySet <- ('CREATE' / 'ALTER' / 'DROP') 'POLICY'"));
 		changes.push_back(GrammarChange::AddRule("AclFormSync <- 'PLAN' / 'SYNC'"));
+		changes.push_back(GrammarChange::AddRule("AclFormExport <- 'EXPORT'"));
 		changes.push_back(GrammarChange::AddRule("AclFormCheck <- 'CHECK'"));
 		changes.push_back(GrammarChange::AddRule("AclFormRepair <- 'REPAIR'"));
 		changes.push_back(GrammarChange::AddRule("AclFormAnalyze <- 'ANALYZE'"));
@@ -5129,7 +5154,7 @@ public:
 		    "AclFormAlterVirtualReference / AclFormAlterVirtualCatalog / "
 		    "AclFormAlterVirtualView / AclFormAlterVirtualSchema / AclFormAlterVirtualFunction / "
 		    "AclFormAlterVirtualTable / AclFormAlterVirtual / AclFormAlterOther / AclFormComment / AclFormLoad / "
-		    "AclFormSync / "
+		    "AclFormSync / AclFormExport / "
 		    "AclFormCheck / "
 		    "AclFormRepair / AclFormAnalyze / AclFormDropRelation / AclFormDropResource / AclFormDropCategory / "
 		    "AclFormDropReference / AclFormDropRole / AclFormDropUser / AclFormDropIdentity / AclFormDropMap / "
