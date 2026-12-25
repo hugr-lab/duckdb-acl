@@ -424,16 +424,6 @@ private:
 		return Json().Text("kind", entry.kind).Text("catalog", entry.catalog).Text("name", entry.name);
 	}
 
-	//! What a user's own statement made carries its author: a file has no word for one, and its replay would be another
-	//! object - one the loader made
-	static bool UsersOwn(ExportEntry &entry, const Row &row) {
-		if (row["created_by"].empty()) {
-			return false;
-		}
-		entry.note = "left out: a user made it (" + row["created_by"] + "), and it stays theirs";
-		return true;
-	}
-
 	void Category(const string &name) {
 		auto row = tables.One("function_categories", {"category"}, {name});
 		if (row.True("builtin")) {
@@ -533,7 +523,10 @@ private:
 		auto row = tables.One("relations", {"vcat", "vname"}, {thing.vcat, thing.vname});
 		bool view = row["form"] == "view";
 		auto &entry = Object(thing, view ? "view" : "table");
-		if (UsersOwn(entry, row)) {
+		// spec 169: a principal's own CREATE VIEW reads under each reader's grants, and a file's view under none.
+		// `created_by` alone says nothing: whatever is defined with a token has it, by an administrator or a sync too
+		if (!row["query"].empty()) {
+			entry.note = "left out: a user made this view, and it reads what each of its readers may";
 			return;
 		}
 		auto json = Begin(entry);
@@ -594,9 +587,6 @@ private:
 		string kind = scalar ? "scalar" : "table";
 		auto row = tables.One("functions", {"vcat", "vname", "kind"}, {thing.vcat, thing.vname, kind});
 		auto &entry = Object(thing, thing.space);
-		if (UsersOwn(entry, row)) {
-			return;
-		}
 		auto json = Begin(entry);
 		json.Said("comment", row["comment"]);
 		if (row["form"] == "alias") {
@@ -628,9 +618,6 @@ private:
 	void Reference(const HeldThing &thing) {
 		auto row = tables.One("references", {"vcat", "name"}, {thing.vcat, thing.vname});
 		auto &entry = Object(thing, thing.space);
-		if (UsersOwn(entry, row)) {
-			return;
-		}
 		bool function = row["to_kind"] != "relation";
 		auto json = Begin(entry);
 		json.Said("comment", row["comment"]).Text("from", NamePath::JoinKeys(thing.vcat, row["from_vname"]));

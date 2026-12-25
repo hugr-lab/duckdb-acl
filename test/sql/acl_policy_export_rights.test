@@ -216,3 +216,46 @@ SELECT coalesce(name, catalog) FROM acl_export_policy('orders') WHERE entry IS N
 copied.events
 orders
 sales
+
+# --- what somebody defined with a token or a role of their own is the policy's like the rest: only a view a user made
+# with CREATE VIEW, which reads what each of its readers may, has no words in a file
+
+statement ok
+ACL ADMIN GRANT SOURCE phys TO ROLE sales_owner;
+
+statement ok
+ACL ROLE "sales_owner" CREATE VIRTUAL TABLE sales.own AS phys.main.orders;
+
+statement ok
+ACL ROLE "sales_owner" CREATE VIRTUAL TABLE FUNCTION sales.own_f(n) AS 'SELECT * FROM phys.main.orders WHERE id = n';
+
+statement ok
+ACL ROLE "sales_owner" CREATE VIRTUAL REFERENCE sales.own_r FROM sales.own TO sales.orders ON (id = id);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA sales.vs AS phys.raw;
+
+statement ok
+ACL ADMIN CREATE ROLE maker;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE maker CAPS '{"select": true}' MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA sales.vs TO ROLE maker CAPS '{"select": true, "create": true}';
+
+statement ok
+ACL ROLE "maker" CREATE VIEW sales.vs.mine AS SELECT id FROM sales.orders;
+
+query II
+SELECT count(*), count(created_by) FROM store.acl.relations WHERE vname IN ('own', 'vs.mine');
+----
+2	2
+
+query TT
+SELECT name, coalesce(note, 'exported') FROM acl_export_policy('', 'sales', 'sql') WHERE name IN ('own', 'own_f', 'own_r', 'vs.mine') ORDER BY ALL;
+----
+own	exported
+own_f	exported
+own_r	exported
+vs.mine	left out: a user made this view, and it reads what each of its readers may

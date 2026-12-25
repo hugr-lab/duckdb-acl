@@ -1862,9 +1862,10 @@ ACL ADMIN SYNC POLICY SET sales_model FROM (…);   -- every line is an `adopt` 
 - `SET` answers what the set may hold and no other set holds; `CATALOG`, a catalog's objects and the grants on them.
 - Several entries may share a `file`: a role's grants in one catalog do. Join them in the order they come.
 - What is exported plans as no difference, and loaded into an empty policy it is the same policy.
-- **What a file cannot say is left out**, and its row says why in `note`: a role that administers, an object a user made
-  with their own `CREATE`, an expansion of a schema. Issuers, clients, users and administration are not a file's at all.
-  The built-in function categories are every policy's, and are not listed.
+- **What a file cannot say is left out**, and its row says why in `note`: a role that administers, a view a user
+  made with their own `CREATE VIEW` (it reads what each of its readers may), an expansion of a schema. Issuers, clients,
+  users and administration are not a file's at all. The built-in function categories are every policy's, and are not
+  listed.
 - It needs the `policy` bundle; `CATALOG` needs `manage` on it, `SET` a right to the set. A script's text is answered to
   who may sync the set. The cluster profile (`bootstrap`) is answered to the `cluster` bundle.
 
