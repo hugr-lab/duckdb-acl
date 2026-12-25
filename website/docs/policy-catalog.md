@@ -94,7 +94,7 @@ object of booleans (`{"select": true, "manage": true}`), extensible without a mi
 | `resource_groups` | spec 085: a group's limits (`window_start`, `window_max`, `batch_bytes`, `max_result_rows`, `queue_priority`, `max_sessions`; NULL = the node's setting), comment and session script (spec 181) |
 | `role_resource_groups` | which roles are in which groups, and the session script of that grant (spec 181) |
 | `admins` | administration scopes keyed `(role, scope, vcat)` - a role holds several bundles (spec 117) - optionally per catalog; a scope this build does not know grants nothing but keeps the role privileged |
-| `platform_grants` | point grants and denies on the `platform` catalog's objects (`role, object, kind, allowed`; kind `view`, `function` or `source`; specs 117, 118.3) |
+| `platform_grants` | point grants and denies on the `platform` catalog's objects (`role, object, kind, allowed`; kind `view`, `function`, `source`, or `plan_policy_set` / `sync_policy_set`; specs 117, 118.3, 239) |
 | `issuers` | JWT issuers (spec 095): name, URL, the name of an `oidc_issuer` secret with its service - never a key -, and `kubernetes` (spec 225) |
 | `clients` | which tokens of an issuer count and what they become: audiences, azp, requires, roles from/constant, unmapped, attributes, subject, token type, client id, flows, an `oidc_client` secret's name, implicit - never a credential |
 | `role_mappings` | external value → role, scoped to a client or an issuer (`scope_kind`, `scope_name`), per source (`group` / `claim-value`) |

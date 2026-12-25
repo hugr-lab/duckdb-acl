@@ -331,6 +331,7 @@ ACL ROLE "keeper" CHECK POLICY LOAD '[
  {"kind": "scalar_function", "catalog": "sales", "name": "fine", "macro": "1 + 1"}]';
 ----
 refused	1	role	analyst	NULL	<REGEX>:.*manage scope.*
+refused	1	session_script	NULL	analyst	<REGEX>:.*needs the policy bundle.*
 refused	2	resource_group	etl	NULL	<REGEX>:.*manage scope.*
 refused	3	function_category	sequences	NULL	<REGEX>:.*manage scope.*
 refused	4	everyone	function CATEGORY "readers"	NULL	<REGEX>:.*manage scope.*

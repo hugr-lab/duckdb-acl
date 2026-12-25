@@ -1,6 +1,6 @@
 # Spec 239: policy as code - sets, scopes, a plan, an export
 
-- **Status**: draft - stage 1 implemented; before the release, together with spec 234 (the owner, 2026-12-24)
+- **Status**: draft - stages 1 and 2 implemented (`bootstrap` is hugr-node's); before the release, together with spec 234 (the owner, 2026-12-24)
 - **Date**: 2026-12-23
 - **Author**: Claude, on the owner's question: how an update goes, and how what is no longer in the files is removed
 - **Builds on**: spec 234 (the load, its JSON)
@@ -58,12 +58,16 @@ ACL ADMIN CREATE POLICY SET everything   CONTAINS (all);
 - Scopes may overlap; a thing still belongs to one set. `sales_model` and `sales_eu` may both hold `sales.eu.orders`, and
   whoever wrote it first keeps it until it leaves that set's files.
 - **The right to a set**: `GRANT PLAN | SYNC ON POLICY SET <s> TO ROLE <r>`. `SYNC` writes what the set's scope allows and
-  nothing else; `PLAN` compares and writes nothing. Without it CI for one catalog's grants would hold the whole policy:
+  nothing else; `PLAN` compares and writes nothing. It is a row of `platform_grants`, so its role administers: no file
+  defines it, and it is mapped by `passthrough`. Without it CI for one catalog's grants would hold the whole policy:
   a catalog's `manage` does not give grants, only the `policy` bundle does. Making a set and granting one is the `policy`
-  bundle's, and a set is never made wider than who makes it.
+  bundle's alone, never a point grant's.
+- **The right replaces what a single statement needs, and nothing else.** The role's own sources and functions still bound
+  a body, a table, `INTO` and `GRANT SOURCE`; `ACT FOR` stays the bundle's. The difference is judged too, whatever statement
+  made it: a catalog's `manage` is neither given nor taken, and a side effect lies in the plan's sets.
 - **Scripts run as the node**, so they are administration and a part of their own: a set without `scripts` refuses an
   entry that holds one, and a repository of roles can be left to an ordinary pipeline. `bootstrap` needs the `cluster`
-  bundle as well. `all` holds neither: each is named. The statement that grants `SYNC` on such a set says what it gives.
+  bundle as well. `all` holds neither: each is named. `SYNC` on a set of scripts gives the node's power, and the docs say so.
 - **A script is a thing of the set's**, apart from its role's entry: taken out of the files, it is a `remove` of the plan.
 
 ### Files in SQL
@@ -141,6 +145,7 @@ ACL ADMIN PLAN POLICY SETS FROM (
 
 All of them are one plan, one transaction and one version, so an object may leave `sales_model` in the change that takes
 its grants out of `sales_access`. Sets named by no row are not touched: a folder that vanished is not an empty set.
+A thing named by one of them and written by another moves (`adopt`).
 Repositories apart are synced apart: an object still granted by another repository's set refuses its removal and says
 whose grant it is.
 
@@ -236,7 +241,8 @@ A repository's pipeline signs in as itself, plans on a pull request and syncs af
   ACL ADMIN CREATE ISSUER ghe URL 'https://github.corp.example/_services/token';
   ACL ADMIN CREATE CLIENT sales_policy ISSUER ghe AUDIENCES ('hugr-policy')
       REQUIRE (repository = 'corp/sales-policy', environment = 'policy') ROLES CONSTANT ('sales_policy_ci');
-  ACL ADMIN GRANT SYNC ON POLICY SET sales_model, sales_access TO ROLE sales_policy_ci;
+  ACL ADMIN GRANT SYNC ON POLICY SET sales_model TO ROLE sales_policy_ci;
+  ACL ADMIN GRANT SYNC ON POLICY SET sales_access TO ROLE sales_policy_ci;
   ```
 
   The nodes read the issuer's keys from its host, so they must reach it; it need not reach them.
@@ -282,6 +288,8 @@ are those, planned and synced as the `bootstrap` part.
 
 ## Testing
 
+- The right to a set (`acl_policy_set_rights.test`): each refusal of the list above, the single statement and `LOAD
+  POLICY` still refused, the right gone with its set, a second set under the name.
 - An entry of each part outside a set's scope, a grant inside an object's entry among them: refused, named.
 - Two folders in one sync: an object and its grants removed together; one folder gone, its set untouched.
 - An export of a policy that uses every kind and field: it plans no difference; restored into an empty catalog it is equal.

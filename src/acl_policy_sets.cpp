@@ -6,6 +6,7 @@
 #include "acl_name_path.hpp"
 #include "acl_policy_catalog.hpp"
 #include "acl_policy_things.hpp"
+#include "acl_result_rows.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "yyjson.hpp"
@@ -54,7 +55,9 @@ vector<string> ReadTexts(const string &json) {
 	return out;
 }
 
+//! `all` is these; `scripts` run as the node, so it is named
 const char *const PARTS[] = {"resource_groups", "functions", "roles", "objects", "grants"};
+const char *const SCRIPTS = "scripts";
 
 //! The part of the policy a thing is of
 const char *PartOf(const string &space, const string &role) {
@@ -63,6 +66,9 @@ const char *PartOf(const string &space, const string &role) {
 	}
 	if (space == "function_category") {
 		return "functions";
+	}
+	if (space == "session_script" || space == "user_context_script") {
+		return SCRIPTS;
 	}
 	if (space == "category_grant" || space == "function_grant") {
 		return role.empty() ? "functions" : "roles"; // what every role may call, or a role's own
@@ -88,13 +94,15 @@ std::set<string> ReadSetParts(const string &json) {
 	for (auto &part : ReadTexts(json)) {
 		if (part == "all") {
 			parts.insert(std::begin(PARTS), std::end(PARTS));
-		} else if (std::find_if(std::begin(PARTS), std::end(PARTS), [&](const char *known) { return part == known; }) !=
-		           std::end(PARTS)) {
+		} else if (part == SCRIPTS || std::find_if(std::begin(PARTS), std::end(PARTS), [&](const char *known) {
+			                              return part == known;
+		                              }) != std::end(PARTS)) {
 			parts.insert(part);
 		} else {
-			throw InvalidInputException("acl admin: a policy set contains resource_groups, functions, roles, objects, "
-			                            "grants or all, not \"%s\"",
-			                            part);
+			throw InvalidInputException(
+			    "acl admin: a policy set contains resource_groups, functions, roles, scripts, objects, "
+			    "grants or all, not \"%s\"",
+			    part);
 		}
 	}
 	if (parts.empty()) {
@@ -269,7 +277,17 @@ const vector<FactTable> &FactTables() {
 		     "",
 		     "",
 		     "column"},
-		    {"roles", "'role'", "\"role\"", "''", "\"role\"", "''", "''", {"role"}, {}, "", ""},
+		    {"roles",
+		     "'role'",
+		     "\"role\"",
+		     "''",
+		     "\"role\"",
+		     "''",
+		     "''",
+		     {"role", "session_script", "session_on_error", "call_script", "call_on_error"},
+		     {},
+		     "",
+		     ""},
 		    {"role_claims",
 		     "'role'",
 		     "\"role\"",
@@ -348,7 +366,17 @@ const vector<FactTable> &FactTables() {
 		     {},
 		     "",
 		     "concat_ws(chr(31), \"database\", \"schema\", \"name\", \"kind\")"},
-		    {"resource_groups", "'resource_group'", "\"group\"", "''", "\"group\"", "''", "''", {"group"}, {}, "", ""},
+		    {"resource_groups",
+		     "'resource_group'",
+		     "\"group\"",
+		     "''",
+		     "\"group\"",
+		     "''",
+		     "''",
+		     {"group", "session_script", "session_on_error", "call_script", "call_on_error"},
+		     {},
+		     "",
+		     ""},
 		    {"role_resource_groups",
 		     "'group_grant'",
 		     "\"group\"",
@@ -356,7 +384,7 @@ const vector<FactTable> &FactTables() {
 		     "\"group\"",
 		     "\"role\"",
 		     "''",
-		     {"role", "group"},
+		     {"role", "group", "session_script", "session_on_error", "call_script", "call_on_error"},
 		     {},
 		     "",
 		     ""},
@@ -396,6 +424,30 @@ const vector<FactTable> &FactTables() {
 		     "",
 		     "concat_ws(chr(31), \"source\", \"external_value\", \"scope_kind\", \"scope_name\")"},
 		};
+		// spec 239 stage 2: a script is a thing apart from what it is of
+		for (auto owner : {"roles", "resource_groups", "role_resource_groups"}) {
+			for (bool call : {false, true}) {
+				bool of_group = owner != string("roles"), of_role = owner != string("resource_groups");
+				string script = call ? "call_script" : "session_script";
+				std::set<string> named {"role",           "group",       "comment",      "window_start",
+				                        "window_max",     "batch_bytes", "max_sessions", "max_result_rows",
+				                        "queue_priority", "is_default"};
+				named.insert(call ? "session_script" : "call_script");
+				named.insert(call ? "session_on_error" : "call_on_error");
+				string group = of_group ? "\"group\"" : "''";
+				tables.push_back({owner,
+				                  call ? "'user_context_script'" : "'session_script'",
+				                  group,
+				                  "''",
+				                  group,
+				                  of_role ? "\"role\"" : "''",
+				                  "''",
+				                  named,
+				                  {},
+				                  "\"" + script + "\" IS NOT NULL",
+				                  ""});
+			}
+		}
 		return tables;
 	}();
 	return TABLES;
@@ -440,9 +492,10 @@ namespace {
 
 //! Every kind, a thing before what needs it
 const char *const SPACES[] = {
-    "function_category", "resource_group",  "role",           "catalog",       "schema",       "relation",
-    "table_function",    "scalar_function", "reference",      "catalog_grant", "schema_grant", "object_grant",
-    "group_grant",       "category_grant",  "function_grant", "source_grant",  "act_for",      "mapping"};
+    "function_category", "resource_group",     "role",           "catalog",       "schema",       "relation",
+    "table_function",    "scalar_function",    "reference",      "catalog_grant", "schema_grant", "object_grant",
+    "group_grant",       "category_grant",     "function_grant", "source_grant",  "act_for",      "mapping",
+    "session_script",    "user_context_script"};
 
 } // namespace
 
@@ -514,6 +567,13 @@ string RemovalOf(const HeldThing &thing) {
 	if (space == "act_for") {
 		return "ALTER ROLE " + Ident(thing.role) + " DROP ACT FOR";
 	}
+	if (space == "session_script" || space == "user_context_script") {
+		return "ALTER " +
+		       (thing.vname.empty() ? "ROLE " + Ident(thing.role)
+		                            : "RESOURCE GROUP " + Ident(thing.vname) +
+		                                  (thing.role.empty() ? string() : " FOR ROLE " + Ident(thing.role))) +
+		       (space == "session_script" ? " DROP SESSION SCRIPT" : " DROP USER CONTEXT SCRIPT");
+	}
 	auto pieces = StringUtil::Split(thing.pieces, '\x1f');
 	if (space == "function_grant" && pieces.size() == 4) {
 		return "REVOKE FUNCTION " + Ident(pieces[0]) + "." + Ident(pieces[1]) + "." + Ident(pieces[2]) +
@@ -530,6 +590,10 @@ string RemovalOf(const HeldThing &thing) {
 // The sets' writers
 //===--------------------------------------------------------------------===//
 
+string SetNamedSql(const string &name) {
+	return KeyFoldSql("\"set\"") + " = " + KeyFoldSql(Lit(name));
+}
+
 namespace {
 
 //! What a set is and wrote shapes no right: a kind no cache asks for, without a name - the nodes adopt the version and
@@ -538,8 +602,12 @@ vector<CatalogBackend::PolicyChange> SetChanges() {
 	return {{string(), string(), "set"}};
 }
 
+bool SetStands(CatalogBackend &catalog, const ReadFn &read, const string &name) {
+	return read("SELECT 1 FROM " + catalog.Tbl("policy_sets") + " WHERE " + SetNamedSql(name))->RowCount() > 0;
+}
+
 void RequireSet(CatalogBackend &catalog, const ReadFn &read, const string &name) {
-	if (read("SELECT 1 FROM " + catalog.Tbl("policy_sets") + " WHERE \"set\" = " + Lit(name))->RowCount() == 0) {
+	if (!SetStands(catalog, read, name)) {
 		throw BinderException("acl admin: policy set \"%s\" does not exist", name);
 	}
 }
@@ -556,7 +624,7 @@ void PolicyStore::CatalogCreatePolicySet(const string &name, const string &parts
 	ReadSetParts(parts);
 	auto changes = SetChanges();
 	auto write = [&](const ReadFn &read, vector<string> &statements) {
-		if (read("SELECT 1 FROM " + catalog->Tbl("policy_sets") + " WHERE \"set\" = " + Lit(name))->RowCount() > 0) {
+		if (SetStands(*catalog, read, name)) {
 			if (if_not_exists) {
 				return;
 			}
@@ -585,7 +653,7 @@ void PolicyStore::CatalogAlterPolicySet(const string &name, const string &proper
 	auto changes = SetChanges();
 	auto write = [&](const ReadFn &read, vector<string> &statements) {
 		RequireSet(*catalog, read, name);
-		statements.push_back("UPDATE " + catalog->Tbl("policy_sets") + " SET " + set + " WHERE \"set\" = " + Lit(name));
+		statements.push_back("UPDATE " + catalog->Tbl("policy_sets") + " SET " + set + " WHERE " + SetNamedSql(name));
 	};
 	catalog->WriteWithReads(write, nullptr, &changes);
 }
@@ -594,16 +662,38 @@ void PolicyStore::CatalogDropPolicySet(const string &name, bool if_exists) {
 	RequireCatalog(catalog, "acl_drop_policy_set");
 	auto changes = SetChanges();
 	auto write = [&](const ReadFn &read, vector<string> &statements) {
-		if (if_exists &&
-		    read("SELECT 1 FROM " + catalog->Tbl("policy_sets") + " WHERE \"set\" = " + Lit(name))->RowCount() == 0) {
+		if (if_exists && !SetStands(*catalog, read, name)) {
 			return;
 		}
 		RequireSet(*catalog, read, name);
 		// what it wrote stays, nobody's
-		statements.push_back("DELETE FROM " + catalog->Tbl("policy_set_items") + " WHERE \"set\" = " + Lit(name));
-		statements.push_back("DELETE FROM " + catalog->Tbl("policy_sets") + " WHERE \"set\" = " + Lit(name));
+		statements.push_back("DELETE FROM " + catalog->Tbl("policy_set_items") + " WHERE " + SetNamedSql(name));
+		statements.push_back("DELETE FROM " + catalog->Tbl("policy_sets") + " WHERE " + SetNamedSql(name));
+		// the rights to it go too: a set made later under the name is another one
+		auto rights = " FROM " + catalog->Tbl("platform_grants") + " WHERE \"object\" = " + Lit(KeyFold(name)) +
+		              " AND \"kind\" IN (" + Lit(PLAN_SET_KIND) + ", " + Lit(SYNC_SET_KIND) + ")";
+		auto held = read("SELECT DISTINCT \"role\"" + rights);
+		ResultRows roles(*held);
+		for (idx_t row = 0; row < roles.Count(); row++) {
+			changes.push_back({string(), roles.GetValue(0, row).ToString(), "role"});
+		}
+		statements.push_back("DELETE" + rights);
 	};
 	catalog->WriteWithReads(write, nullptr, &changes);
+}
+
+void PolicyStore::CatalogPolicySetRight(const string &role, const string &right, const string &name, bool remove) {
+	RequireCatalog(catalog, remove ? "acl_revoke_policy_set" : "acl_grant_policy_set");
+	if (right != "plan" && right != "sync") {
+		throw BinderException("acl admin: the right to a policy set is PLAN or SYNC, not \"%s\"", right);
+	}
+	ReadFn read = [&](const string &sql) {
+		return catalog->Query(sql);
+	};
+	if (!remove) {
+		RequireSet(*catalog, read, name);
+	}
+	CatalogWritePlatformGrant(role, right == "sync" ? SYNC_SET_KIND : PLAN_SET_KIND, KeyFold(name), true, remove);
 }
 
 } // namespace acl

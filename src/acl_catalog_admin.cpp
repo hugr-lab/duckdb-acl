@@ -1158,7 +1158,12 @@ const char *const POLICY_TABLES[] = {"meta",
                                      "role_resource_groups",
                                      "role_act_for",
                                      "cluster_items",
-                                     "cluster_deps"};
+                                     "cluster_deps",
+                                     "column_comments",
+                                     "policy_changes",
+                                     "policy_sets",
+                                     "policy_set_items",
+                                     "source_cache_reset"};
 
 bool IsPolicyTable(const string &name) {
 	for (auto table : POLICY_TABLES) {
@@ -3888,10 +3893,16 @@ void PolicyStore::CatalogDropRole(const string &role) {
 		    read("SELECT 1 FROM " + catalog->Tbl("role_mappings") + " WHERE \"role\" = " + Lit(role) + " LIMIT 1");
 		if (mapped->RowCount() == 0) {
 			changes.push_back({string(), role, "role"});
+			if (read("SELECT 1 FROM " + catalog->Tbl("function_grants") + " WHERE \"role\" = " + Lit(role) + " LIMIT 1")
+			        ->RowCount() > 0) {
+				changes.push_back({string(), role, "function_grants"});
+			}
 		}
-		// everything that points at a role goes with it - nothing may dangle
-		for (auto table : {"role_claims", "role_catalogs", "role_object_caps", "role_schemas", "admins",
-		                   "role_mappings", "role_resource_groups", "role_act_for"}) {
+		// everything that points at a role goes with it - nothing may dangle, and a role made later under the name
+		// begins with nothing (spec 239: its rights on `platform` and to functions stayed)
+		for (auto table :
+		     {"role_claims", "role_catalogs", "role_object_caps", "role_schemas", "admins", "platform_grants",
+		      "function_grants", "role_mappings", "role_resource_groups", "role_act_for"}) {
 			statements.push_back("DELETE FROM " + catalog->Tbl(table) + " WHERE \"role\" = " + Lit(role));
 		}
 		// spec 223: a pool's right to act for the role goes too - each such pool's role is a change (none declared when

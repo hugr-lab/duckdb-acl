@@ -82,7 +82,8 @@ const char *SpaceOf(PolicyStep step) {
 	case PolicyStep::GRANT_OBJECT:
 		return "object_grant";
 	case PolicyStep::LINK:
-		break; // a link says its own (Link)
+	case PolicyStep::SCRIPT:
+		break; // these say their own (Link, ScriptThing)
 	}
 	return "";
 }
@@ -132,17 +133,6 @@ PolicyThing PartOf(CallArgs &args, const string &kind, string facet) {
 	return Thing(PolicyStep::VIEW, "object", name, std::move(facet)); // after both a table's and a view's CREATE
 }
 
-PolicyThing Script(CallArgs &args) {
-	auto group = args.Text(0);
-	auto role = args.Text(1);
-	auto facet = args.Text(4) + " script";
-	if (role.empty()) {
-		return Thing(PolicyStep::GROUP, "resource_group", group, facet);
-	}
-	return group.empty() ? Thing(PolicyStep::ROLE, "role", role, facet)
-	                     : Link("group_grant", group, "resource group " + group, role, facet);
-}
-
 const std::unordered_map<string, Describe> &Statements() {
 	using S = PolicyStep;
 	static const std::unordered_map<string, Describe> STATEMENTS = {
@@ -179,7 +169,10 @@ const std::unordered_map<string, Describe> &Statements() {
 	     [](CallArgs &a) {
 		     return Thing(S::ROLE, "role", a.Text(0), "claims");
 	     }},
-	    {"acl_set_session_script", Script},
+	    {"acl_set_session_script",
+	     [](CallArgs &a) {
+		     return ScriptThing(a.Text(4) == "call", a.Text(0), a.Text(1));
+	     }},
 	    {"acl_create_catalog",
 	     [](CallArgs &a) {
 		     a.Set(2, "skip"); // a catalog is not replaced: its objects are its own entries
@@ -299,6 +292,13 @@ PolicyThing NamedThing(PolicyStep step, const string &name, const string &role) 
 	}
 	return StringUtil::StartsWith(name, group) ? Link("group_grant", name.substr(group.size()), name, role)
 	                                           : Link("act_for", string(), name, role);
+}
+
+PolicyThing ScriptThing(bool call, const string &group, const string &role) {
+	auto kind = call ? "user_context_script" : "session_script";
+	auto thing = Thing(PolicyStep::SCRIPT, kind, group, string(), role);
+	thing.space = kind;
+	return thing;
 }
 
 PolicyThing DescribeFileStatement(SQLStatement &statement) {

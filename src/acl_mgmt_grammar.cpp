@@ -1643,6 +1643,35 @@ arena_ptr<TransformResultValue> FinalizeSyncPolicySet(PEGTransformer &transforme
 	return MgmtResult(transformer, std::move(data));
 }
 
+// AclPlanPolicySets <- 'PLAN' 'POLICY' 'SETS' AclLoadSource AclSetRepository? / AclSyncPolicySets <- 'SYNC' 'POLICY'
+// 'SETS' AclLoadSource AclSetRepository? AclSetPlan?: each entry says its set - (document, query, repository, plan)
+arena_ptr<TransformResultValue> FinalizeSyncPolicySets(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	bool sync = KeywordOf(list.GetChild(0)) == "sync";
+	auto data = Call(sync ? "acl_sync_policy_sets" : "acl_plan_policy_sets");
+	data->table_call = true;
+	data->args = {Value(""), Value(""), Value(""), Value("")};
+	LoadSourceInto(transformer, Strip(list.GetChild(3)), *data);
+	for (idx_t option = 0; option < (sync ? 2 : 1); option++) {
+		auto &part = list.Child<OptionalParseResult>(4 + option);
+		if (part.HasResult()) {
+			data->args[2 + option] = Value(Quoted(transformer, Strip(part.GetResult()).Cast<ListParseResult>(), 1,
+			                                      option ? "a plan's id" : "a repository's name", *data));
+		}
+	}
+	return MgmtResult(transformer, std::move(data));
+}
+
+// AclGrantPolicySet <- 'GRANT' AclSetRight 'ON' 'POLICY' 'SET' AclName 'TO' 'ROLE' AclName / AclRevokePolicySet <-
+// 'REVOKE' AclSetRight 'ON' 'POLICY' 'SET' AclName 'FROM' 'ROLE' AclName; AclSetRight <- 'PLAN' / 'SYNC'
+arena_ptr<TransformResultValue> FinalizePolicySetRight(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto data = Call(KeywordOf(list.GetChild(0)) == "grant" ? "acl_grant_policy_set" : "acl_revoke_policy_set");
+	data->args = {Value(NameOf(list.GetChild(8), "a role name")), Value(KeywordOf(list.GetChild(1))),
+	              Value(NameOf(list.GetChild(5), "a set's name"))};
+	return MgmtResult(transformer, std::move(data));
+}
+
 // AclRepairTable <- 'REPAIR' 'VIRTUAL' 'TABLE' AclPath AclRepairAction (spec 039) - REMAP (v = expr, ...) | DROP
 // MISSING COLUMNS [AND MASKS]
 arena_ptr<TransformResultValue> FinalizeRepairTable(PEGTransformer &transformer, ParseResult &parse_result) {
@@ -3502,6 +3531,19 @@ public:
 		changes.push_back(GrammarChange::AddRule(
 		    "AclSyncPolicySet <- 'SYNC' 'POLICY' 'SET' AclName AclSetSource AclSetRepository? AclSetPlan?",
 		    Start<FinalizeSyncPolicySet>));
+		changes.push_back(
+		    GrammarChange::AddRule("AclPlanPolicySets <- 'PLAN' 'POLICY' 'SETS' AclLoadSource AclSetRepository?",
+		                           Start<FinalizeSyncPolicySets>));
+		changes.push_back(GrammarChange::AddRule(
+		    "AclSyncPolicySets <- 'SYNC' 'POLICY' 'SETS' AclLoadSource AclSetRepository? AclSetPlan?",
+		    Start<FinalizeSyncPolicySets>));
+		changes.push_back(GrammarChange::AddRule("AclSetRight <- 'PLAN' / 'SYNC'"));
+		changes.push_back(GrammarChange::AddRule(
+		    "AclGrantPolicySet <- 'GRANT' AclSetRight 'ON' 'POLICY' 'SET' AclName 'TO' 'ROLE' AclName",
+		    Start<FinalizePolicySetRight>));
+		changes.push_back(GrammarChange::AddRule(
+		    "AclRevokePolicySet <- 'REVOKE' AclSetRight 'ON' 'POLICY' 'SET' AclName 'FROM' 'ROLE' AclName",
+		    Start<FinalizePolicySetRight>));
 		changes.push_back(GrammarChange::AddRule("AclRemap <- 'REMAP' AclDeclaredList"));
 		changes.push_back(GrammarChange::AddRule("AclAndMasks <- 'AND' 'MASKS'"));
 		changes.push_back(GrammarChange::AddRule("AclDropMissing <- 'DROP' 'MISSING' 'COLUMNS' AclAndMasks?"));
@@ -3873,7 +3915,8 @@ public:
 		    "AclAlterReference / AclAlterCatalog / AclAlterView / AclAlterFunction / AclAlterTable / AclAlterSchema / "
 		    "AclCommentReference / AclCommentFunction / AclCommentObject / AclCheckCatalog / AclLoadPolicy / "
 		    "AclCheckLoad / AclCreatePolicySet / AclAlterPolicySet / AclDropPolicySet / AclPlanPolicySet / "
-		    "AclSyncPolicySet / AclRepairTable / "
+		    "AclSyncPolicySet / AclPlanPolicySets / AclSyncPolicySets / AclGrantPolicySet / AclRevokePolicySet / "
+		    "AclRepairTable / "
 		    "AclAnalyzeCatalog / "
 		    "AclAnalyzeObject / AclDropRelation / AclDropReference / AclDropCatalog / AclDropSchema / "
 		    "AclDropFunction / AclDropObject / AclGrantCatalog / AclGrantSchema / AclGrantObject / AclRevokeCatalog / "
@@ -4930,7 +4973,7 @@ public:
 		changes.push_back(GrammarChange::AddRule(
 		    "AclRouteWords <- 'ADD' / 'GRANT' / 'REVOKE' / 'MAP' / 'DENY' ('FUNCTION' / 'VIEW') / ('CHECK' / "
 		    "'REPAIR') 'VIRTUAL' / 'LOAD' 'POLICY' / 'CHECK' 'POLICY' 'LOAD' / ('CREATE' / 'ALTER' / 'DROP' / "
-		    "'PLAN' / 'SYNC') 'POLICY' 'SET' / ('PROFILE' / 'KILL') 'SESSION' / "
+		    "'PLAN' / 'SYNC') 'POLICY' ('SET' / 'SETS') / ('PROFILE' / 'KILL') 'SESSION' / "
 		    "('DRAIN' / 'RESUME') 'NODE' / 'MIGRATE' 'POLICY' "
 		    "/ 'SET' 'SESSION' (StringLiteral / 'VIEW' 'AS' / 'TRACE') / 'RESET' 'SESSION' ('VIEW' 'AS' / 'TRACE' / "
 		    "StringLiteral 'TRACE') / 'ANALYZE' 'VIRTUAL' "
@@ -5007,6 +5050,7 @@ public:
 		changes.push_back(GrammarChange::AddRule("AclFormAddFunction <- 'ADD' ('SCALAR' / 'TABLE' 'FUNCTION')"));
 		changes.push_back(GrammarChange::AddRule("AclFormAddTable <- 'ADD' 'TABLE'"));
 		changes.push_back(GrammarChange::AddRule("AclFormAdd <- 'ADD'"));
+		changes.push_back(GrammarChange::AddRule("AclFormGrantSet <- ('GRANT' / 'REVOKE') ('PLAN' / 'SYNC')"));
 		changes.push_back(GrammarChange::AddRule("AclFormGrantSecret <- 'GRANT' 'SECRET'"));
 		changes.push_back(GrammarChange::AddRule("AclFormGrantSource <- 'GRANT' 'SOURCE'"));
 		changes.push_back(GrammarChange::AddRule("AclFormGrantResource <- 'GRANT' 'RESOURCE'"));
@@ -5074,7 +5118,8 @@ public:
 		    "AclFormCreateVirtualView / AclFormCreateVirtualFunction / AclFormCreateVirtualTable / "
 		    "AclFormCreateVirtual / AclFormCreateRole / AclFormCreateUser / AclFormCreateResource / "
 		    "AclFormCreateCategory / AclFormCreateClient / AclFormCreateIssuer / AclFormCreateOther / AclFormAddView / "
-		    "AclFormAddSchema / AclFormAddFunction / AclFormAddTable / AclFormAdd / AclFormGrantSecret / "
+		    "AclFormAddSchema / AclFormAddFunction / AclFormAddTable / AclFormAdd / AclFormGrantSet / "
+		    "AclFormGrantSecret / "
 		    "AclFormGrantSource / AclFormGrantResource / AclFormGrantAdmin / AclFormGrantFunction / "
 		    "AclFormGrantCatalog / AclFormGrantSchema / AclFormGrantObject / AclFormGrant / AclFormRevokeSecret / "
 		    "AclFormRevokeSource / AclFormRevokeAdmin / AclFormRevokeResource / AclFormRevokeFunction / "

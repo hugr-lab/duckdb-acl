@@ -1127,6 +1127,8 @@ struct PolicyStore {
 	                                const string &comment, const string &is_default = string());
 	void CatalogSetDefaultResourceGroup(const string &name, bool is_default);
 	void CatalogDropResourceGroup(const string &name, bool if_exists);
+	//! spec 239: a role's right (`plan` | `sync`) to a policy set
+	void CatalogPolicySetRight(const string &role, const string &right, const string &name, bool remove);
 	//! spec 239: a set of files and what they may hold (acl_policy_sets.cpp); `parts` and `within` are JSON lists
 	void CatalogCreatePolicySet(const string &name, const string &parts, const string &within, const string &comment,
 	                            bool if_not_exists);
@@ -1867,6 +1869,9 @@ struct PolicyStore {
 	//! What a principal may do with the ACL - a SET of bundles, never an order (spec 117).
 	//! `unrestricted_manage` is a separate flag rather than a sentinel inside `catalogs`: an empty/odd
 	//! catalog name must never widen a grant (spec 009).
+	//! spec 239: the kinds `platform_grants` holds a role's rights to a policy set under
+	static constexpr const char *PLAN_SET_KIND = "plan_policy_set";
+	static constexpr const char *SYNC_SET_KIND = "sync_policy_set";
 	struct AdminRights {
 		//! the break-glass: everything, `ACL NATIVE`, grants on `platform` and the bundles
 		bool passthrough = false;
@@ -1897,6 +1902,8 @@ struct PolicyStore {
 		bool Policy() const {
 			return passthrough || unrestricted_manage;
 		}
+		//! spec 239: GRANT PLAN | SYNC ON POLICY SET - `plan` is held with either
+		bool PolicySetRight(const string &set, bool sync) const;
 		//! a point grant: 1 granted, 0 denied, -1 none
 		int PlatformGrant(const string &kind, const string &object) const;
 		//! may run a management statement at all (spec 097's "may administer"): a bundle that writes, a
