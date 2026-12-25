@@ -225,7 +225,7 @@ const char *FormUsage(const string &form) {
 	    {"AclFormLoad", "write LOAD POLICY '<json>' | FROM (<query>), or CHECK POLICY LOAD '<json>' | FROM (<query>)"},
 	    {"AclFormPolicySet",
 	     "write CREATE POLICY SET [IF NOT EXISTS] <set> CONTAINS (resource_groups | functions | roles | scripts | "
-	     "objects | "
+	     "bootstrap | objects | "
 	     "grants "
 	     "| all, ...) [IN (CATALOG <catalog> | SCHEMA <catalog>.<schema>, ...)] [COMMENT '<text>'], ALTER POLICY SET "
 	     "<set> SET CONTAINS (...) [IN (...)] | SET REPOSITORY '<name>' | DROP REPOSITORY | SET COMMENT '<text>', or "

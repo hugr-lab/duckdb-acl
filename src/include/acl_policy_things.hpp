@@ -18,6 +18,12 @@ enum class PolicyStep : uint8_t {
 	CATEGORY,
 	GROUP,
 	ROLE,
+	//! the cluster profile's (hugr-node spec 074)
+	EXTENSION,
+	SOURCE,
+	NODE_SETTING,
+	NODE_SCRIPT,
+	SOURCE_SET,
 	CATALOG,
 	SCHEMA,
 	TABLE,

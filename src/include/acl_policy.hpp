@@ -1220,12 +1220,18 @@ struct PolicyStore {
 		//! call PolicyNotice. The version only, never what changed: a node reads that from the store's log. On the
 		//! writer's thread, under acl's write lock: it queues and returns, it never blocks or writes the policy
 		std::function<void(int64_t version)> policy_written;
+		//! hugr-node spec 074: a load or a sync is about to write these items into the cluster profile - what they need
+		//! before any node reads them (an extension fetched into the platform's store); a throw writes nothing. The
+		//! writers themselves, run on the load's working copy, touch nothing but its rows (OnWorkingCopy)
+		std::function<void(const vector<ClusterItem> &items)> profile_prepare;
 		//! spec 232: this node adopted a later policy version - what it changed, as `policy_changes` says it (the rows
 		//! that drop acl's own caches), or `everything` (the first version read, a version with no rows, too many). On
 		//! the thread of the statement that read the version: it notes and returns, it never blocks, queries or throws
 		std::function<void(const vector<PolicyTouched> &changes, bool everything)> policy_adopted;
 	};
 	NodeTraits node_traits;
+	//! spec 234: this store is a load's working copy: what runs on it is judged and its rows are compared, nothing else
+	bool OnWorkingCopy() const;
 	//! spec 213 D: the platform tells this node a policy write made `version` (hugr-node calls it per notice). Noted,
 	//! not read: the next statement whose freshness check is due reads the version and the log past the node's own and
 	//! applies all of it at once - with acl_policy_notices at most once per acl_version_check_interval, the poll off.

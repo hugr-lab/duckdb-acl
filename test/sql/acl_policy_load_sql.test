@@ -172,10 +172,10 @@ ACL ADMIN CHECK POLICY LOAD '[
 ----
 refused	1	sql	NULL	NULL	<REGEX>:a.sql:3: a policy file says what there is, never what goes.*
 refused	2	sql	NULL	NULL	<REGEX>:b.sql:2: a policy file says what there is.*
-refused	2	sql	NULL	NULL	<REGEX>:b.sql:3: a policy file holds roles, objects and grants.*
-refused	2	sql	NULL	NULL	<REGEX>:b.sql:4: a policy file holds roles, objects and grants.*
+refused	2	sql	NULL	NULL	<REGEX>:b.sql:3: a policy file holds roles, objects, grants.*
+refused	2	sql	NULL	NULL	<REGEX>:b.sql:4: a policy file holds roles, objects, grants.*
 refused	2	sql	NULL	NULL	<REGEX>:b.sql:5: a policy file says what there is.*
-refused	2	sql	NULL	NULL	<REGEX>:b.sql:6: a policy file holds roles, objects and grants.*
+refused	2	sql	NULL	NULL	<REGEX>:b.sql:6: a policy file holds roles, objects, grants.*
 refused	3	sql	NULL	NULL	<REGEX>:c.sql:2: .*(roll|ROLL|CREATE).*
 refused	4	sql	NULL	NULL	<REGEX>:d.sql.*
 refused	5	sql	NULL	NULL	<REGEX>:e.sql:1: .*unknown management statement.*

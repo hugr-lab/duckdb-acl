@@ -43,7 +43,7 @@ ACL ADMIN CREATE POLICY SET IF NOT EXISTS people CONTAINS (all);
 statement error
 ACL ADMIN CREATE POLICY SET x CONTAINS (tables);
 ----
-resource_groups, functions, roles, scripts, objects, grants or all, not "tables"
+resource_groups, functions, roles, scripts, bootstrap, objects, grants or all, not "tables"
 
 statement error
 ACL ADMIN CREATE POLICY SET x CONTAINS (grants) IN (SCHEMA sales);

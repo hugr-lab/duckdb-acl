@@ -321,4 +321,8 @@ POLICY SET` deletes them), read by `AdminRights::PolicySetRight`. Such a set is 
 stands for `AuthorizeMgmt` alone - sources, bodies and role targets are judged as ever - and `PlanOf` refuses a difference
 that gives or takes a catalog's `manage` or lies in no set of the plan. A new management call a file may hold: is it safe
 under the right alone (`PolicyBundleOnly`, `AuthorizeSources`)? Test `acl_policy_set_rights.test`.
+**The cluster profile** is the part `bootstrap` (`IsProfileSpace`; the writers and `CLUSTER` are hugr-node's, its spec
+074): `INFRASTRUCTURE` calls, so the `cluster` bundle's under a right too. A platform writer does nothing but rows where
+`OnWorkingCopy()`; `NodeTraits::profile_prepare` runs before the write; `Compare` gives the items that differ the next
+`config_version`, `Write` bumps it in the same transaction. Test `test/cpp/test_acl_profile_set.cpp`.
 The copy's database is bookkeeping to the lineage hook while the load runs (`PolicyStore::NoteWorkingCopy`).
