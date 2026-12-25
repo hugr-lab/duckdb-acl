@@ -1796,6 +1796,7 @@ The files are those of a load, in SQL or JSON. They are judged as a load is, or 
 | `grants` | grants on catalogs, schemas and objects |
 | `all` | all of these |
 | `scripts` | the session and user context scripts of roles, resource groups, and roles in a group; not in `all` |
+| `bootstrap` | on a platform node, the cluster profile: extensions, sources, settings, node scripts, a group's sources (`CLUSTER …`); not in `all`, and it needs the `cluster` bundle too |
 
 `IN` confines the objects and the grants. An entry outside is refused - a grant written inside a table's entry too, when
 the set does not contain `grants`. A script runs as the node, so `scripts` is always named, and an entry that holds one

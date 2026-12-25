@@ -29,6 +29,9 @@ struct PolicySet {
 	bool Holds(const string &space, const string &id, const string &role, string &why) const;
 };
 
+//! hugr-node spec 074: a thing of the cluster profile (`cluster_items`), written by the platform part's functions
+bool IsProfileSpace(const string &space);
+
 //! `CONTAINS (...)` and `IN (...)` as stored, read back. Throws for a part there is not
 std::set<string> ReadSetParts(const string &json);
 vector<string> ReadSetPlaces(const string &json);

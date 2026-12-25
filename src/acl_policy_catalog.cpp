@@ -3912,6 +3912,10 @@ string PolicyStore::SessionScriptGroup(const ResourceLimits &limits) {
 	return limits.groups.size() == 1 ? limits.groups[0] : string();
 }
 
+bool PolicyStore::OnWorkingCopy() const {
+	return catalog && !catalog->origin_db_name.empty();
+}
+
 uint64_t PolicyStore::CatalogLocalWrites() {
 	return catalog ? catalog->local_writes.load() : 0;
 }

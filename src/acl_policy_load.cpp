@@ -1279,6 +1279,8 @@ public:
 	vector<std::pair<string, string>> Granted();
 	//! The difference into the real store: one transaction, one version. Throws PolicyMoved when another write got in
 	int64_t Write(const vector<CatalogBackend::PolicyChange> &changes);
+	//! hugr-node spec 074: the items of the cluster profile the load writes anew or changes
+	vector<PolicyStore::ClusterItem> ProfileItems();
 
 	//! spec 239: the set as the policy holds it; false when there is none of that name
 	bool ReadSet(const string &name, PolicySet &set);
@@ -1314,6 +1316,14 @@ private:
 		}
 		return result;
 	}
+	bool ProfileDiffers() const {
+		for (auto &table : tables) {
+			if (table.differs && StringUtil::StartsWith(table.name, "cluster_")) {
+				return true;
+			}
+		}
+		return false;
+	}
 	string At(const char *schema, const string &table) const {
 		return Ident(database) + "." + Ident(schema) + "." + Ident(table);
 	}
@@ -1334,6 +1344,7 @@ private:
 	shared_ptr<PolicyStore> copy;
 	vector<Table> tables;
 	int64_t version = -1;
+	int64_t config_version = -1;
 };
 
 constexpr const char *COPY_SCHEMA = "acl_policy_copy";
@@ -1374,6 +1385,8 @@ const case_insensitive_map_t<vector<string>> &LoadedTables() {
 	    {"schema_dropped", {}},
 	    {"policy_sets", {"'set', '', ''"}}, // spec 239: no right is read from them
 	    {"policy_set_items", {"'set', '', ''"}},
+	    {"cluster_items", {"'set', '', ''"}}, // hugr-node spec 074: the profile has a version of its own (Write)
+	    {"cluster_deps", {"'set', '', ''"}},
 	};
 	return TABLES;
 }
@@ -1429,6 +1442,11 @@ void PolicyWorkingCopy::Fill() {
 		throw BinderException("acl catalog: the store holds no policy_version");
 	}
 	version = ResultRows(*stored).GetValue(0, 0).GetValue<int64_t>();
+	auto configured = Run(*con, "SELECT CAST(\"value\" AS BIGINT) FROM " + store.catalog->Tbl("meta") +
+	                                " WHERE \"key\" = 'config_version'");
+	if (configured->RowCount() == 1) {
+		config_version = ResultRows(*configured).GetValue(0, 0).GetValue<int64_t>();
+	}
 	for (auto &table : tables) {
 		if (table.name == "policy_changes") {
 			continue;
@@ -1472,6 +1490,18 @@ bool PolicyWorkingCopy::Administers(const string &role) {
 bool PolicyWorkingCopy::Compare() {
 	bool any = false;
 	auto con = Open();
+	// an item of the profile carries the version that wrote it: one stated as it stood was not written, and the others
+	// are the next version's, however many statements wrote the copy
+	auto items = At(COPY_SCHEMA, "cluster_items"), stood = At(BEFORE, "cluster_items");
+	const string same = "i.\"scope\" = b.\"scope\" AND i.\"kind\" = b.\"kind\" AND i.\"name\" = b.\"name\" AND "
+	                    "i.\"spec\" IS NOT DISTINCT FROM b.\"spec\" AND coalesce(i.\"comment\", '') = "
+	                    "coalesce(b.\"comment\", '')";
+	Run(*con, "UPDATE " + items + " i SET \"version\" = " + std::to_string(config_version + 1) +
+	              " WHERE NOT EXISTS (SELECT 1 FROM " + stood + " b WHERE " + same + ")");
+	Run(*con, "UPDATE " + items +
+	              " i SET \"version\" = b.\"version\", \"class\" = b.\"class\", \"pos\" = b.\"pos\", \"comment\" = "
+	              "b.\"comment\" FROM " +
+	              stood + " b WHERE " + same);
 	for (auto &table : tables) {
 		if (table.name == "policy_changes" || table.name == "meta") {
 			continue; // the copy's own versions
@@ -1539,6 +1569,26 @@ vector<std::pair<string, string>> PolicyWorkingCopy::Granted() {
 	return objects;
 }
 
+vector<PolicyStore::ClusterItem> PolicyWorkingCopy::ProfileItems() {
+	vector<PolicyStore::ClusterItem> items;
+	if (!ProfileDiffers()) {
+		return items;
+	}
+	auto con = Open();
+	auto result = Run(*con, "SELECT \"scope\", \"kind\", \"name\", \"spec\" FROM " + At(ADDED, "cluster_items") +
+	                            " ORDER BY \"pos\"");
+	ResultRows rows(*result);
+	for (idx_t row = 0; row < rows.Count(); row++) {
+		PolicyStore::ClusterItem item;
+		item.scope = rows.GetValue(0, row).ToString();
+		item.kind = rows.GetValue(1, row).ToString();
+		item.name = rows.GetValue(2, row).ToString();
+		item.spec = rows.GetValue(3, row).ToString();
+		items.push_back(std::move(item));
+	}
+	return items;
+}
+
 int64_t PolicyWorkingCopy::Write(const vector<CatalogBackend::PolicyChange> &changes) {
 	auto &real = *store.catalog;
 	return real.WriteWithReads(
@@ -1557,6 +1607,17 @@ int64_t PolicyWorkingCopy::Write(const vector<CatalogBackend::PolicyChange> &cha
 		    if (versions != 0 &&
 		        (rows.GetValue(1, 0).GetValue<int64_t>() != versions || rows.GetValue(2, 0).GetValue<int64_t>() != 0)) {
 			    throw PolicyMoved();
+		    }
+		    if (ProfileDiffers()) {
+			    // the profile's own version, in this transaction: its row is held as the policy's is
+			    read("UPDATE " + real.Tbl("meta") +
+			         " SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR) "
+			         "WHERE \"key\" = 'config_version'");
+			    auto now = read("SELECT CAST(\"value\" AS BIGINT) - 1 FROM " + real.Tbl("meta") +
+			                    " WHERE \"key\" = 'config_version'");
+			    if (ResultRows(*now).GetValue(0, 0).GetValue<int64_t>() != config_version) {
+				    throw PolicyMoved();
+			    }
 		    }
 		    for (auto &table : tables) {
 			    if (!table.differs) {
@@ -1666,6 +1727,17 @@ bool ByRight(const PolicySets &sets, optional_ptr<const PolicySet> judge) {
 		}
 	}
 	return false;
+}
+
+//! hugr-node spec 074: when the nodes take a line of the profile, by the item's class
+string ProfileNote(const string &kind, const string &action) {
+	if (kind == "node_setting" || kind == "node_script" || (kind == "extension" && action != "create")) {
+		return "each node takes it at its restart";
+	}
+	if (kind == "source" && action != "create") {
+		return "a node that has it in use takes it once drained";
+	}
+	return "each node takes it at its next tick";
 }
 
 bool AnyHolds(const PolicySets &sets, const string &space, const string &id, const string &role) {
@@ -1845,6 +1917,8 @@ vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySets &sets, const NamedThi
 				line.note = why;
 			} else if (flag(18)) {
 				line.note += (line.note.empty() ? "" : "; ") + string("no role is defined by this name");
+			} else if (IsProfileSpace(line.kind) && (line.action != "adopt" || changed)) {
+				line.note += (line.note.empty() ? "" : "; ") + ProfileNote(line.kind, line.action);
 			}
 		}
 		plan.emplace_back(order, std::move(line));
@@ -2267,6 +2341,10 @@ private:
 		if (changes.size() > acl_detail::DECLARED_CHANGES_MAX) {
 			everything = true;
 		}
+		auto profile = working.ProfileItems();
+		if (!profile.empty() && store->node_traits.profile_prepare) {
+			store->node_traits.profile_prepare(profile);
+		}
 		auto version = working.Write(everything ? vector<CatalogBackend::PolicyChange>() : changes);
 		for (auto &change : changes) {
 			if (change.kind == "object" && !dropped.count({change.vcat, change.vname})) {
@@ -2361,35 +2439,64 @@ private:
 				none.insert(item.thing.Key()); // the entry took it away itself
 			}
 		}
-		for (auto &gone : working.Unnamed(sets, named)) {
-			auto &set = sets.at(gone.set);
-			auto &thing = gone.thing;
-			string why;
-			if (!set.Holds(thing.space, gone.id, thing.role, why)) {
-				continue; // released (PlanOf)
-			}
-			try {
-				auto role = thing.space == "role" ? thing.vname : thing.role;
-				if (thing.space.find("grant") == string::npos && !role.empty() && working.Administers(role)) {
-					throw BinderException("the role holds administration, and who administers is not a file's to say");
+		// a source another loads through is held until that one is gone: again, while any of them goes
+		auto rest = working.Unnamed(sets, named);
+		while (!rest.empty()) {
+			vector<UnnamedThing> held;
+			vector<LoadRow> why_held;
+			for (auto &gone : rest) {
+				auto why = RemoveOne(working, con, sets.at(gone.set), gone, none.count(gone.key) > 0, removed, dropped);
+				if (why.empty()) {
+					continue;
 				}
-				if (!none.count(gone.key)) {
-					Execute(con, working.Copy(), ReadOne(RemovalOf(thing)), set);
-				}
-				removed.insert(gone.key);
-				if (thing.space == "relation" || StringUtil::EndsWith(thing.space, "_function")) {
-					dropped[{thing.vcat, thing.vname}] = thing.space == "relation";
-				}
-			} catch (std::exception &ex) {
 				LoadRow row;
-				row.kind = thing.space;
-				row.name = thing.vcat.empty() ? thing.vname : NamePath::JoinKeys(thing.vcat, thing.vname);
-				row.role = thing.role;
+				row.kind = gone.thing.space;
+				row.name =
+				    gone.thing.vcat.empty() ? gone.thing.vname : NamePath::JoinKeys(gone.thing.vcat, gone.thing.vname);
+				row.role = gone.thing.role;
 				row.set = gone.set;
-				row.message = "the files no longer hold it, and it is not removed: " + ErrorData(ex).RawMessage();
-				refused.push_back(std::move(row));
+				row.message = "the files no longer hold it, and it is not removed: " + why;
+				if (gone.thing.space == "source") {
+					held.push_back(gone);
+					why_held.push_back(std::move(row));
+				} else {
+					refused.push_back(std::move(row));
+				}
 			}
+			if (held.size() == rest.size()) {
+				for (auto &row : why_held) {
+					refused.push_back(std::move(row));
+				}
+				return;
+			}
+			rest = std::move(held);
 		}
+	}
+
+	//! One of them; '' when it is gone, or released. `none`: an entry took it away itself
+	string RemoveOne(PolicyWorkingCopy &working, Connection &con, const PolicySet &set, const UnnamedThing &gone,
+	                 bool none, std::set<string> &removed, Dropped &dropped) {
+		auto &thing = gone.thing;
+		string why;
+		if (!set.Holds(thing.space, gone.id, thing.role, why)) {
+			return string(); // released (PlanOf)
+		}
+		try {
+			auto role = thing.space == "role" ? thing.vname : thing.role;
+			if (thing.space.find("grant") == string::npos && !role.empty() && working.Administers(role)) {
+				throw BinderException("the role holds administration, and who administers is not a file's to say");
+			}
+			if (!none) {
+				Execute(con, working.Copy(), ReadOne(RemovalOf(thing)), set);
+			}
+		} catch (std::exception &ex) {
+			return ErrorData(ex).RawMessage();
+		}
+		removed.insert(gone.key);
+		if (thing.space == "relation" || StringUtil::EndsWith(thing.space, "_function")) {
+			dropped[{thing.vcat, thing.vname}] = thing.space == "relation";
+		}
+		return string();
 	}
 
 	//! spec 239: the files of a set, or of several. What they state is written, what the sets wrote and they no longer

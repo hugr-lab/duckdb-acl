@@ -1,6 +1,6 @@
 # Spec 239: policy as code - sets, scopes, a plan, an export
 
-- **Status**: draft - stages 1 and 2 implemented (`bootstrap` is hugr-node's); before the release, together with spec 234 (the owner, 2026-12-24)
+- **Status**: draft - stages 1 and 2 implemented (`bootstrap`'s writers are hugr-node's, its spec 074); before the release, together with spec 234 (the owner, 2026-12-24)
 - **Date**: 2026-12-23
 - **Author**: Claude, on the owner's question: how an update goes, and how what is no longer in the files is removed
 - **Builds on**: spec 234 (the load, its JSON)
@@ -266,7 +266,11 @@ are those, planned and synced as the `bootstrap` part.
 
 - One sync is one `config_version`. Nodes take a new source or extension while they run; a setting, a script or a changed
   extension waits for a restart, and the plan's note says which rows do.
-- The `CLUSTER` rules are hugr-node's module, and so are the writers: that part is built there, over the sets of this spec.
+- The `CLUSTER` rules are hugr-node's module, and so are the writers (its spec 074). Here are the part, the facts of
+  `cluster_items` / `cluster_deps`, and `config_version`, bumped in the sync's one transaction when an item differs. On
+  the working copy a writer writes rows and nothing else (`PolicyStore::OnWorkingCopy`); `NodeTraits::profile_prepare`
+  is told the items before the write, and what it throws writes nothing.
+- `LOAD POLICY` takes the same statements, with the `cluster` bundle.
 - Not in the files: the policy database's address, tresor and the first policy. A node needs them before it can read
   anything else; they are the chart's.
 
@@ -290,6 +294,7 @@ are those, planned and synced as the `bootstrap` part.
 
 - The right to a set (`acl_policy_set_rights.test`): each refusal of the list above, the single statement and `LOAD
   POLICY` still refused, the right gone with its set, a second set under the name.
+- The profile's part, with a module in small for the platform's (`test/cpp/test_acl_profile_set.cpp`).
 - An entry of each part outside a set's scope, a grant inside an object's entry among them: refused, named.
 - Two folders in one sync: an object and its grants removed together; one folder gone, its set untouched.
 - An export of a policy that uses every kind and field: it plans no difference; restored into an empty catalog it is equal.

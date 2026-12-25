@@ -1912,6 +1912,10 @@ void AuthorizeAdminCall(SQLStatement &statement, const PolicyStore::AdminRights 
 void AuthorizeSetCall(SQLStatement &statement, const PolicyStore::AdminRights &rights, bool scripts) {
 	auto name = StringUtil::Lower(CompiledCall(statement).FunctionName().GetIdentifierName());
 	auto function = PlatformFunctionByTarget(name);
+	if (function && function->right == PlatformRight::INFRASTRUCTURE) {
+		AuthorizeAdminCall(statement, rights); // the cluster profile: the cluster bundle's, beside the right to the set
+		return;
+	}
 	if (!function || (function->right != PlatformRight::CATALOG && function->right != PlatformRight::POLICY &&
 	                  function->right != PlatformRight::HANDS_OUT)) {
 		throw BinderException("acl admin: a right to a policy set does not reach \"%s\"", name);

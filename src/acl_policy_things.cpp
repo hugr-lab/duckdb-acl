@@ -9,6 +9,7 @@
 
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/extension_helper.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -62,6 +63,16 @@ const char *SpaceOf(PolicyStep step) {
 		return "resource_group";
 	case PolicyStep::ROLE:
 		return "role";
+	case PolicyStep::EXTENSION:
+		return "extension";
+	case PolicyStep::SOURCE:
+		return "source";
+	case PolicyStep::NODE_SETTING:
+		return "node_setting";
+	case PolicyStep::NODE_SCRIPT:
+		return "node_script";
+	case PolicyStep::SOURCE_SET:
+		return "source_set";
 	case PolicyStep::CATALOG:
 		return "catalog";
 	case PolicyStep::SCHEMA:
@@ -110,6 +121,21 @@ PolicyThing Link(const char *space, string id, const string &name, const string 
 	return thing;
 }
 
+//! hugr-node spec 074: an item of the cluster profile - the whole cluster's, or a resource group's. A file states an
+//! item with the verb that writes it (`install`, `set`, `add`) alone
+PolicyThing ProfileItem(CallArgs &args, PolicyStep step, const string &name, idx_t scope, const char *verb) {
+	if (verb && !StringUtil::CIEquals(args.Text(0), verb)) {
+		throw BinderException(
+		    "a policy file says what the nodes have, never what changes or goes - write the item with "
+		    "CLUSTER INSTALL EXTENSION, ATTACH, SET or ADD SCRIPT, or take it out of the files");
+	}
+	auto kind = SpaceOf(step);
+	auto group = args.Text(scope);
+	auto thing = Thing(step, kind, group.empty() ? name : name + " in group " + group);
+	thing.id = KeyFold(name) + (group.empty() ? "" : " in group " + group);
+	return thing;
+}
+
 //! A CREATE whose mode is argument `mode`
 Describe Creates(PolicyStep step, const char *kind, idx_t mode) {
 	return [step, kind, mode](CallArgs &args) {
@@ -155,6 +181,27 @@ const std::unordered_map<string, Describe> &Statements() {
 	    {"acl_alter_resource_group",
 	     [](CallArgs &a) {
 		     return Thing(S::GROUP, "resource_group", a.Text(0), a.Text(1));
+	     }},
+	    {"acl_cluster_extension",
+	     [](CallArgs &a) {
+		     // `postgres` is the item `postgres_scanner`, as its writer keeps it
+		     return ProfileItem(a, S::EXTENSION, ExtensionHelper::ApplyExtensionAlias(a.Text(2)), 1, "install");
+	     }},
+	    {"acl_cluster_attach",
+	     [](CallArgs &a) {
+		     return ProfileItem(a, S::SOURCE, a.Text(1), 0, nullptr);
+	     }},
+	    {"acl_cluster_setting",
+	     [](CallArgs &a) {
+		     return ProfileItem(a, S::NODE_SETTING, a.Text(2), 1, "set");
+	     }},
+	    {"acl_cluster_script",
+	     [](CallArgs &a) {
+		     return ProfileItem(a, S::NODE_SCRIPT, a.Text(2), 1, "add");
+	     }},
+	    {"acl_cluster_sources",
+	     [](CallArgs &a) {
+		     return ProfileItem(a, S::SOURCE_SET, "sources", 1, "set");
 	     }},
 	    {"acl_define_role",
 	     [](CallArgs &a) {
@@ -309,7 +356,7 @@ PolicyThing DescribeFileStatement(SQLStatement &statement) {
 		CallArgs args(*call);
 		return known->second(args);
 	}
-	for (auto removes : {"acl_drop_", "acl_revoke_", "acl_function_category_remove"}) {
+	for (auto removes : {"acl_drop_", "acl_revoke_", "acl_function_category_remove", "acl_cluster_detach"}) {
 		if (StringUtil::StartsWith(function, removes)) {
 			throw BinderException(
 			    "a policy file says what there is, never what goes - take the thing out of the files");
@@ -319,8 +366,8 @@ PolicyThing DescribeFileStatement(SQLStatement &statement) {
 		throw BinderException("an expansion of a schema is a moment's copy of its source, not a file's: write the live "
 		                      "schema (AS <schema>), or its tables");
 	}
-	throw BinderException("a policy file holds roles, objects and grants - administration, users, identity and what a "
-	                      "node does are not a file's");
+	throw BinderException("a policy file holds roles, objects, grants and the cluster's profile - administration, "
+	                      "users, identity and what one node does are not a file's");
 }
 
 string StatedComment(SQLStatement &statement) {

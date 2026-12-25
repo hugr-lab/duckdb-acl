@@ -58,6 +58,8 @@ vector<string> ReadTexts(const string &json) {
 //! `all` is these; `scripts` run as the node, so it is named
 const char *const PARTS[] = {"resource_groups", "functions", "roles", "objects", "grants"};
 const char *const SCRIPTS = "scripts";
+//! ... and what every node runs at its start is the cluster's (hugr-node spec 074)
+const char *const BOOTSTRAP = "bootstrap";
 
 //! The part of the policy a thing is of
 const char *PartOf(const string &space, const string &role) {
@@ -69,6 +71,9 @@ const char *PartOf(const string &space, const string &role) {
 	}
 	if (space == "session_script" || space == "user_context_script") {
 		return SCRIPTS;
+	}
+	if (IsProfileSpace(space)) {
+		return BOOTSTRAP;
 	}
 	if (space == "category_grant" || space == "function_grant") {
 		return role.empty() ? "functions" : "roles"; // what every role may call, or a role's own
@@ -89,19 +94,24 @@ bool Lies(const string &id, const string &place) {
 
 } // namespace
 
+bool IsProfileSpace(const string &space) {
+	return space == "extension" || space == "source" || space == "node_setting" || space == "node_script" ||
+	       space == "source_set";
+}
+
 std::set<string> ReadSetParts(const string &json) {
 	std::set<string> parts;
 	for (auto &part : ReadTexts(json)) {
 		if (part == "all") {
 			parts.insert(std::begin(PARTS), std::end(PARTS));
-		} else if (part == SCRIPTS || std::find_if(std::begin(PARTS), std::end(PARTS), [&](const char *known) {
-			                              return part == known;
-		                              }) != std::end(PARTS)) {
+		} else if (part == SCRIPTS || part == BOOTSTRAP ||
+		           std::find_if(std::begin(PARTS), std::end(PARTS), [&](const char *known) { return part == known; }) !=
+		               std::end(PARTS)) {
 			parts.insert(part);
 		} else {
 			throw InvalidInputException(
-			    "acl admin: a policy set contains resource_groups, functions, roles, scripts, objects, "
-			    "grants or all, not \"%s\"",
+			    "acl admin: a policy set contains resource_groups, functions, roles, scripts, bootstrap, "
+			    "objects, grants or all, not \"%s\"",
 			    part);
 		}
 	}
@@ -424,6 +434,38 @@ const vector<FactTable> &FactTables() {
 		     "",
 		     "concat_ws(chr(31), \"source\", \"external_value\", \"scope_kind\", \"scope_name\")"},
 		};
+		// hugr-node spec 074: the cluster profile's items; `pieces` is the statement that takes one away
+		const string GROUP = "CASE \"scope\" WHEN '' THEN '' ELSE ' in group ' || \"scope\" END";
+		const string IN_GROUP = "CASE \"scope\" WHEN '' THEN '' ELSE ' IN GROUP \"' || replace(\"scope\", '\"', "
+		                        "'\"\"') || '\"' END";
+		const string NAMED = "'\"' || replace(\"name\", '\"', '\"\"') || '\"'";
+		tables.push_back({"cluster_items",
+		                  "CASE \"kind\" WHEN 'setting' THEN 'node_setting' WHEN 'script' THEN 'node_script' WHEN "
+		                  "'sources' THEN 'source_set' ELSE \"kind\" END",
+		                  KeyFoldSql("\"name\"") + " || " + GROUP,
+		                  "''",
+		                  "\"name\" || " + GROUP,
+		                  "''",
+		                  "''",
+		                  {"scope", "kind", "name", "class", "version", "pos"},
+		                  {},
+		                  "",
+		                  "CASE \"kind\" WHEN 'setting' THEN 'CLUSTER RESET ' || \"name\" WHEN 'script' THEN 'CLUSTER "
+		                  "DROP SCRIPT ' || " +
+		                      NAMED +
+		                      " WHEN 'sources' THEN 'CLUSTER RESET SOURCES' WHEN 'source' THEN 'CLUSTER DETACH ' || " +
+		                      NAMED + " ELSE 'CLUSTER REMOVE EXTENSION ' || " + NAMED + " END || " + IN_GROUP});
+		tables.push_back({"cluster_deps",
+		                  "'source'",
+		                  KeyFoldSql("\"name\"") + " || " + GROUP,
+		                  "''",
+		                  "\"name\" || " + GROUP,
+		                  "''",
+		                  "'depends on ' || \"depends_on\"",
+		                  {"scope", "name", "depends_on"},
+		                  {},
+		                  "",
+		                  "'CLUSTER DETACH ' || " + NAMED + " || " + IN_GROUP});
 		// spec 239 stage 2: a script is a thing apart from what it is of
 		for (auto owner : {"roles", "resource_groups", "role_resource_groups"}) {
 			for (bool call : {false, true}) {
@@ -492,10 +534,11 @@ namespace {
 
 //! Every kind, a thing before what needs it
 const char *const SPACES[] = {
-    "function_category", "resource_group",     "role",           "catalog",       "schema",       "relation",
-    "table_function",    "scalar_function",    "reference",      "catalog_grant", "schema_grant", "object_grant",
-    "group_grant",       "category_grant",     "function_grant", "source_grant",  "act_for",      "mapping",
-    "session_script",    "user_context_script"};
+    "function_category",  "resource_group", "role",          "extension",    "source",       "node_setting",
+    "node_script",        "source_set",     "catalog",       "schema",       "relation",     "table_function",
+    "scalar_function",    "reference",      "catalog_grant", "schema_grant", "object_grant", "group_grant",
+    "category_grant",     "function_grant", "source_grant",  "act_for",      "mapping",      "session_script",
+    "user_context_script"};
 
 } // namespace
 
@@ -519,6 +562,9 @@ string RemovalOf(const HeldThing &thing) {
 	};
 	auto from = " FROM " + (thing.role.empty() ? string("ALL ROLES") : "ROLE " + Ident(thing.role));
 	auto &space = thing.space;
+	if (IsProfileSpace(space)) {
+		return thing.pieces;
+	}
 	if (space == "function_category") {
 		return "DROP FUNCTION CATEGORY " + Ident(thing.vname);
 	}
