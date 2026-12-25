@@ -375,6 +375,8 @@ private:
 			entry.sql = profile ? profile(item) : string();
 			if (entry.sql.empty()) {
 				entry.note = "left out: this node does not write the statement of an item of the cluster profile";
+			} else {
+				entry.sql += ";"; // as every statement of a file
 			}
 			return;
 		}

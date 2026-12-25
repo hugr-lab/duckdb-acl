@@ -281,8 +281,8 @@ int main() {
 	Scenario("the profile is exported in its own statements, and plans as no difference", [&] {
 		Exec(con, "ACL ADMIN CLUSTER SET threads = '2' IN GROUP etl");
 		auto sql = Rows(con, "SELECT file, entry FROM acl_export_policy('nodes', '', 'sql') ORDER BY ALL");
-		Check(sql == "nodes/_cluster.sql|CLUSTER INSTALL EXTENSION mssql\nnodes/_cluster.sql|CLUSTER SET threads = "
-		             "'9'\nnodes/etl.sql|CLUSTER SET threads = '2' IN GROUP etl\n",
+		Check(sql == "nodes/_cluster.sql|CLUSTER INSTALL EXTENSION mssql;\nnodes/_cluster.sql|CLUSTER SET threads = "
+		             "'9';\nnodes/etl.sql|CLUSTER SET threads = '2' IN GROUP etl;\n",
 		      sql);
 		Exec(con, "CREATE TABLE exported AS SELECT entry FROM acl_export_policy('nodes')");
 		auto plan = Rows(con, "SELECT DISTINCT action, before, after FROM acl_plan_policy_set('', 'SELECT entry FROM "

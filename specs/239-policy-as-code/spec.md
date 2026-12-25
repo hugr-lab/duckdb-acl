@@ -199,6 +199,7 @@ ACL ADMIN EXPORT POLICY CATALOG sales;
 - What is exported plans as no difference, in either form. This is a test over the whole format.
 - A row is `file, kind, catalog, name, role, entry, note`. The SQL is the JSON entry read by the load itself. A set's
   export holds what the set may hold and no other set does.
+- The order of a load's entries does not matter for sources either: one that loads through a later one is run again.
 - What a file cannot say is a row without an entry, and its note says why: a role that administers, an object a user made
   (its replay would be the loader's), an expansion of a schema. The built-in categories are not listed.
 - It needs the `policy` bundle, `manage` on the catalog, or a right to the set; a script's text, `SYNC` on it; the

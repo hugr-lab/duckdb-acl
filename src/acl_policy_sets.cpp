@@ -178,9 +178,9 @@ struct FactTable {
 string SameCaps(const string &caps) {
 	return "CASE WHEN trim(" + caps +
 	       ") LIKE '{%' THEN '{' || array_to_string(list_transform(list_sort(list_distinct("
-	       "regexp_extract_all(lower(" +
-	       caps +
-	       "), '\"([a-z0-9_]+)\"\\s*:\\s*true', 1))), lambda c: '\"' || c || '\": "
+	       "regexp_extract_all(" +
+	       KeyFoldSql(caps) +
+	       ", '\"([a-z0-9_]+)\"\\s*:\\s*true', 1))), lambda c: '\"' || c || '\": "
 	       "true'), ', ') || '}' ELSE " +
 	       caps + " END";
 }

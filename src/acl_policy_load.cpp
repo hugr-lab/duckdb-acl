@@ -2456,11 +2456,7 @@ private:
 		ReadCopy read = [&](const CopyRows &rows) {
 			return working.Read(rows);
 		};
-		for (idx_t at = 0; at < items.size(); at++) {
-			auto &item = items[at];
-			if (item.refused || skip.count(at)) {
-				continue;
-			}
+		auto run_item = [&](Item &item) {
 			if (context.IsInterrupted()) {
 				throw InterruptException(); // minutes for a big document: a cancelled load stops here
 			}
@@ -2486,9 +2482,49 @@ private:
 				run(kept);
 				run(item.later ? item.later(read) : vector<string>());
 			} catch (std::exception &ex) {
-				Refuse(item, ErrorData(ex).RawMessage());
+				return ErrorData(ex).RawMessage();
+			}
+			return string();
+		};
+		// a source may load through one a later line states: held, and run again while any of them goes
+		vector<std::pair<idx_t, string>> held;
+		auto run_held = [&]() {
+			for (bool moved = true; moved && !held.empty();) {
+				vector<std::pair<idx_t, string>> still;
+				for (auto &source : held) {
+					auto why = run_item(items[source.first]);
+					if (!why.empty()) {
+						still.emplace_back(source.first, std::move(why));
+					}
+				}
+				moved = still.size() < held.size();
+				held = std::move(still);
+			}
+			for (auto &source : held) {
+				Refuse(items[source.first], source.second);
+			}
+			held.clear();
+		};
+		for (idx_t at = 0; at < items.size(); at++) {
+			auto &item = items[at];
+			if (item.refused || skip.count(at)) {
+				continue;
+			}
+			bool source = item.thing.space == "source";
+			if (!source) {
+				run_held();
+			}
+			auto why = run_item(item);
+			if (why.empty()) {
+				continue;
+			}
+			if (source) {
+				held.emplace_back(at, std::move(why));
+			} else {
+				Refuse(item, why);
 			}
 		}
+		run_held();
 		if (then) {
 			then(con);
 		}
