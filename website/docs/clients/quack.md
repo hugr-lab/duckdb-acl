@@ -18,6 +18,50 @@ INSERT INTO remote.main.orders SELECT * FROM payload;  -- bulk SEND_DATA drain, 
   positional on the wire.
 - The client's own `CREATE TEMP TABLE` is local to the client and never reaches the server.
 
+## Three ways to send a statement
+
+The same query reaches the node in one of three ways, and they differ in the transaction it runs in:
+
+| How | Where it runs | Transaction on the node |
+| --- | --- | --- |
+| `SELECT … FROM remote.main.orders` | on the node when every table of the query is the attached catalog's, else the client reads the tables and joins them | the client sends `BEGIN`, the query, `COMMIT` |
+| `CONNECT remote;` … `DISCONNECT;` | on the node, each statement as you wrote it | none added: each statement commits by itself |
+| `FROM quack_query_by_name('remote', '<sql>')` | on the node, the text as you wrote it | none added |
+
+```sql
+CONNECT remote;
+SELECT region, sum(amount) FROM orders JOIN customers USING (customer_id) GROUP BY ALL;
+DISCONNECT;
+```
+
+The `BEGIN` and the `COMMIT` are two more round trips to the node for each query, so many small queries run faster the
+other two ways.
+
+**A batch in a `CONNECT` block is not one transaction.** The client sends its statements one at a time and each commits
+by itself. When one fails, what ran before it stays written and the rest of that batch does not run. Write
+`BEGIN; … COMMIT;` in the block to make it one transaction.
+
+**A read of an external database** (SQL Server, PostgreSQL) sees the difference:
+
+- In a transaction, the source's connection is held until the `COMMIT` arrives.
+- SQL Server: a transaction has one connection to a source. A join or an aggregate that SQL Server can run itself is
+  sent there whole and loses nothing. When the node has to join two tables of that source itself (a function SQL Server
+  does not have, for example), it first copies what it reads of each to the node (in its buffer pool, spilling to disk)
+  instead of streaming it.
+- PostgreSQL: a transaction that only reads still scans a large table in parallel. One that has written to the source
+  reads it on one thread.
+
+So send a heavy read of SQL Server in a `CONNECT` block or through `quack_query_by_name`, with no `BEGIN` around it.
+
+**Python.** duckdb's Python client gives no Arrow result in a `CONNECT` block (`to_arrow_table()`, `to_arrow_reader()`):
+read the rows with `fetchall()` / `fetchmany()`, or use `quack_query_by_name`, whose result comes as Arrow too.
+
+**An error of the client.** With quack for DuckDB 2.0.1, a query over the attached catalog can rarely fail with
+`INTERNAL Error: TransactionContext::ActiveTransaction called without active transaction`: the client's heartbeat held
+its connection at the moment of the `COMMIT`. The node is not affected, but the client's database is unusable after it:
+open a new one, attach again and repeat the read. Check a write before you repeat it. A statement in a `CONNECT` block
+or in `quack_query_by_name` has no such `COMMIT`. quack's main branch no longer has the code that fails.
+
 ## OIDC without hand-carried tokens
 
 The `oidc` provider runs a real flow at `CREATE SECRET` and stores the minted token where quack
