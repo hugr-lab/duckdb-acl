@@ -1,6 +1,6 @@
 # Spec 239: policy as code - sets, scopes, a plan, an export
 
-- **Status**: draft - stages 1 and 2 implemented (`bootstrap`'s writers are hugr-node's, its spec 074), of stage 3 `EXPORT`; before the release, together with spec 234 (the owner, 2026-12-24)
+- **Status**: draft - stages 1 to 3 implemented (`bootstrap`'s writers are hugr-node's, its spec 074); before the release, together with spec 234 (the owner, 2026-12-24)
 - **Date**: 2026-12-23
 - **Author**: Claude, on the owner's question: how an update goes, and how what is no longer in the files is removed
 - **Builds on**: spec 234 (the load, its JSON)
@@ -206,10 +206,16 @@ ACL ADMIN EXPORT POLICY CATALOG sales;
   cluster profile, the `cluster` bundle.
 - It begins a repository for a policy written by hand: export, create the set, sync - every row is an `adopt` that changes
   nothing.
-- **A backup** (the owner, 2026-12-24: a statement of its own) is more than the files hold: identity, administration, users. `EXPORT POLICY FULL`, for `passthrough`,
-  adds the issuers, clients, mappings and administration as kinds only a restore reads; users come without passwords and
-  secrets are only named. `RESTORE POLICY FROM (…)` runs on the operator's connection into an empty catalog. A dump of the
-  policy database stays the exact backup, versions and all.
+- **A backup** (the owner, 2026-12-24: a statement of its own) is more than the files hold: identity, administration,
+  the sets, users' own objects. `BACKUP POLICY` answers the policy's rows as they lie, one JSON object a line, and
+  `RESTORE POLICY FROM (…)` writes them as one version (the owner, 2026-12-25: tables, not kinds of entries only a
+  restore reads). Both are grammar rules over functions, as every statement here, and both are passthrough's.
+  - The first line has the schema's version and the number of rows. Another version, a missing line or a second backup
+    among the lines is refused.
+  - Into a new policy only: rows of its own are refused by name. What the platform's first administrator is made of may
+    stand and stays (hugr-node spec 015). The seeded categories are replaced: a category the backup took from everyone
+    is not given back by the seed.
+  - No secret and no user: they are the secrets service's. A dump of the policy's database is the other backup.
 
 ### In CI
 
@@ -285,7 +291,7 @@ are those, planned and synced as the `bootstrap` part.
 
 1. Sets with their scope, `PLAN` and `SYNC` with removals, over SQL and JSON; `$$`.
 2. The rights to a set, several sets at once, `scripts`; `bootstrap` in hugr-node.
-3. `EXPORT` in both forms, `EXPORT POLICY FULL` and `RESTORE`.
+3. `EXPORT` in both forms, `BACKUP` and `RESTORE`.
 4. `hugr-policy`, with the examples for Azure DevOps and Gitea.
 
 ## Enforcement & security
@@ -304,7 +310,8 @@ are those, planned and synced as the `bootstrap` part.
 - The profile's part, with a module in small for the platform's (`test/cpp/test_acl_profile_set.cpp`).
 - An entry of each part outside a set's scope, a grant inside an object's entry among them: refused, named.
 - Two folders in one sync: an object and its grants removed together; one folder gone, its set untouched.
-- An export of a policy that uses every kind and field: it plans no difference; restored into an empty catalog it is equal.
+- An export of a policy that uses every kind and field: it plans no difference; loaded into an empty catalog it is equal.
+- A backup restored into a new policy: every table equal, and it decides the same (`acl_policy_backup.test`).
 - No password, secret or claim value in any export.
 - The tool against a node, with a GitHub-shaped token (`test/idp`), an Entra-shaped one and a service account's: the right
   repository and environment, another branch, a fork; no difference, a difference, a refusal by their exit codes; a policy changed between the plan and the sync.

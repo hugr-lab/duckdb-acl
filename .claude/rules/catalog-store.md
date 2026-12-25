@@ -331,5 +331,9 @@ under the right alone (`PolicyBundleOnly`, `AuthorizeSources`)? Test `acl_policy
 `DocumentReader` (`StatementsOf`) - no second writer of statements. A policy table, column or entry field added needs its
 field there: `acl_policy_export.test` loads an export into an empty policy, in both forms, and compares every table.
 What a file cannot say has a row with a `note`. The profile's statements are hugr-node's (`NodeTraits::profile_sql`).
+**A backup** is the policy's rows, not entries: `acl_backup_policy()` / `acl_restore_policy(document, query)`
+(`PolicyWorkingCopy::Backup` / `Restore`, the lines in `acl_policy_backup.cpp`; platform's, passthrough's alone). A table
+or a column the schema gains is in it with no code; a table a first administrator needs goes to `Restore`'s FIRST list,
+or a platform's own first policy refuses the restore. `acl_policy_backup.test`.
 `caps` are one fact however they are spelled (`SameCaps`). Rights: `acl_policy_export_rights.test`.
 The copy's database is bookkeeping to the lineage hook while the load runs (`PolicyStore::NoteWorkingCopy`).
