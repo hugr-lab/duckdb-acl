@@ -59,6 +59,10 @@ the PR; hence `AdmittedColumns`, a check in `test_acl_physical_tags.cpp` and one
   a nested quoted name, a live alias, another case; hidden columns; two roles united; a grant under a live alias; an
   alias under an alias; a stranger; a role's grant keeps the description, the object's change does not.
 - `test/e2e/flight/run.sh`: the origins of spec 143, and the lateral alias above.
+- `test/cpp/test_acl_pool_cache.cpp`: descriptions while the pool drops every entry. The first version walked the kept
+  listing rows without holding them (`for (auto &row : *catalog->ListingObjectRows(...))`: the pointer is a temporary),
+  so a policy change that dropped them left it reading freed memory: under load with a changing policy the serving
+  nodes of hugr-node v0.6.17 died with SIGSEGV in `DescribeObject` (2026-12-25).
 
 The table above after the change (same catalog, same machine):
 

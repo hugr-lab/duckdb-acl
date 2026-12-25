@@ -1799,7 +1799,8 @@ shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(con
 	auto listed = Listed(principal);
 	string vcat, vname, alias, phys;
 	std::set<std::pair<string, string>> lists; // the grants' column lists that read it: a catalog's, an object's
-	for (auto &row : *catalog->ListingObjectRows(listed.roles, scope, -1, false)) {
+	auto rows = catalog->ListingObjectRows(listed.roles, scope, -1, false); // held: a range-for would not
+	for (auto &row : *rows) {
 		vcat = row[0].ToString();
 		vname = row[1].ToString();
 		lists.insert({StatedList(row[6]), StatedList(row[7])});
