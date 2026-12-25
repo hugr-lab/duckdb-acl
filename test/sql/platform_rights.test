@@ -195,7 +195,7 @@ ACL ROLE "helper" SELECT * FROM platform.roles;
 query T
 ACL ROLE "helper" SELECT list(function_name ORDER BY function_name) FROM duckdb_functions() WHERE database_name = 'platform';
 ----
-[check_policy_load, console_info, create_role, load_policy, plan_policy_set, sync_policy_set]
+[check_policy_load, console_info, create_role, load_policy, plan_policy_set, plan_policy_sets, sync_policy_set, sync_policy_sets]
 
 # spec 234: a load judges each entry as the statement it stands for - the point right writes a role, and no catalog
 query TITTTT

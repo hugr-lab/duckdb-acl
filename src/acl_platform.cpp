@@ -1197,6 +1197,24 @@ vector<PlatformFunction> BuildFunctions() {
 	     false,
 	     B,
 	     "forget a policy set; what it wrote stays"},
+	    {"grant_policy_set",
+	     "acl_grant_policy_set",
+	     {role, A("right"), A("set_name")},
+	     {3},
+	     -1,
+	     PR::HANDS_OUT,
+	     false,
+	     B,
+	     "let a role plan or sync a policy set: 'plan' or 'sync' (spec 239)"},
+	    {"revoke_policy_set",
+	     "acl_revoke_policy_set",
+	     {role, A("right"), A("set_name")},
+	     {3},
+	     -1,
+	     PR::HANDS_OUT,
+	     false,
+	     B,
+	     "take back a role's right to a policy set"},
 	    // spec 223: the roles a pool's role may act for - the policy bundle's alone (PolicyBundleOnly)
 	    {"set_act_for",
 	     "acl_set_act_for",
@@ -1387,6 +1405,24 @@ vector<PlatformFunction> BuildFunctions() {
 	     true,
 	     "TABLE",
 	     "write the difference a set's plan shows (spec 239)"},
+	    {"plan_policy_sets",
+	     "acl_plan_policy_sets",
+	     {A("document"), P("query"), P("repository"), P("plan")},
+	     {1, 2, 3},
+	     -1,
+	     PR::EACH_ENTRY,
+	     true,
+	     "TABLE",
+	     "plan_policy_set for several sets at once: each entry says its set (spec 239)"},
+	    {"sync_policy_sets",
+	     "acl_sync_policy_sets",
+	     {A("document"), P("query"), P("repository"), P("plan")},
+	     {1, 2, 3, 4},
+	     -1,
+	     PR::EACH_ENTRY,
+	     true,
+	     "TABLE",
+	     "write several sets' difference as one version (spec 239)"},
 	    // read: table functions in FROM
 	    {"check_catalog",
 	     "acl_check_catalog",
@@ -1521,10 +1557,12 @@ optional_ptr<const PlatformFunction> PlatformFunctionByTarget(const string &targ
 }
 
 bool PolicyBundleOnly(const string &target) {
-	static const char *ONLY[] = {"acl_session_view_as", "acl_set_session_script",  "acl_drop_session_script",
-	                             "acl_session_scripts", "acl_try_session_script",  "acl_create_user",
-	                             "acl_alter_user",      "acl_reset_user_password", "acl_drop_user",
-	                             "acl_set_act_for",     "acl_drop_act_for"};
+	static const char *ONLY[] = {
+	    "acl_session_view_as", "acl_set_session_script", "acl_drop_session_script", "acl_session_scripts",
+	    "acl_try_session_script", "acl_create_user", "acl_alter_user", "acl_reset_user_password", "acl_drop_user",
+	    "acl_set_act_for", "acl_drop_act_for",
+	    // spec 239: whoever says what a set may hold, or who syncs it, says what a role may write
+	    "acl_create_policy_set", "acl_alter_policy_set", "acl_grant_policy_set", "acl_revoke_policy_set"};
 	for (auto name : ONLY) {
 		if (StringUtil::CIEquals(target, name)) {
 			return true;
@@ -1562,6 +1600,10 @@ int PolicyStore::AdminRights::PlatformGrant(const string &kind, const string &ob
 	return entry->second ? 1 : 0;
 }
 
+bool PolicyStore::AdminRights::PolicySetRight(const string &set, bool sync) const {
+	return PlatformGrant(SYNC_SET_KIND, set) == 1 || (!sync && PlatformGrant(PLAN_SET_KIND, set) == 1);
+}
+
 bool PolicyStore::AdminRights::MayAdminister() const {
 	if (passthrough || unrestricted_manage || operate || cluster || !catalogs.empty()) {
 		return true;
@@ -1571,6 +1613,10 @@ bool PolicyStore::AdminRights::MayAdminister() const {
 			if (FindPlatformFunction(grant.first.substr(9))) {
 				return true; // a read function too: CHECK VIRTUAL CATALOG is check_catalog's grammar
 			}
+		}
+		if (grant.second && (StringUtil::StartsWith(grant.first, string(PLAN_SET_KIND) + ":") ||
+		                     StringUtil::StartsWith(grant.first, string(SYNC_SET_KIND) + ":"))) {
+			return true; // spec 239: its files are judged by the set
 		}
 	}
 	return false;
@@ -1767,8 +1813,8 @@ void AuthorizeAdminCall(SQLStatement &statement, const PolicyStore::AdminRights 
 	if (PolicyBundleOnly(name) && name != "acl_session_view_as" && !rights.unrestricted_manage) {
 		// spec 181: a session script runs as the node - the policy bundle's alone, a point grant (one written before
 		// the rule, or by hand) reaches nothing (view-as is judged by its own rule, ViewAsRefusal)
-		throw BinderException("acl admin: platform.%s needs the policy bundle (an unrestricted manage scope) - a "
-		                      "session script runs as the node, and no grant by name reaches it",
+		throw BinderException("acl admin: platform.%s needs the policy bundle (an unrestricted manage scope) - no "
+		                      "grant by name reaches it",
 		                      function->name);
 	}
 	if (function->right == PlatformRight::EACH_ENTRY) {
@@ -1780,6 +1826,8 @@ void AuthorizeAdminCall(SQLStatement &statement, const PolicyStore::AdminRights 
 			                      name == "acl_load_policy"         ? "LOAD POLICY"
 			                      : name == "acl_check_policy_load" ? "CHECK POLICY LOAD"
 			                      : name == "acl_plan_policy_set"   ? "PLAN POLICY SET"
+			                      : name == "acl_plan_policy_sets"  ? "PLAN POLICY SETS"
+			                      : name == "acl_sync_policy_sets"  ? "SYNC POLICY SETS"
 			                                                        : "SYNC POLICY SET");
 		}
 		auto &arguments = call.GetArgumentsMutable();
@@ -1859,6 +1907,29 @@ void AuthorizeAdminCall(SQLStatement &statement, const PolicyStore::AdminRights 
 		}
 	}
 	throw BinderException("acl admin: no manage scope for catalog \"%s\"", vcat);
+}
+
+void AuthorizeSetCall(SQLStatement &statement, const PolicyStore::AdminRights &rights, bool scripts) {
+	auto name = StringUtil::Lower(CompiledCall(statement).FunctionName().GetIdentifierName());
+	auto function = PlatformFunctionByTarget(name);
+	if (!function || (function->right != PlatformRight::CATALOG && function->right != PlatformRight::POLICY &&
+	                  function->right != PlatformRight::HANDS_OUT)) {
+		throw BinderException("acl admin: a right to a policy set does not reach \"%s\"", name);
+	}
+	if (function->catalog_arg >= 0 &&
+	    IsPlatformCatalog(
+	        ConstantArgument(CompiledCall(statement), NumericCast<idx_t>(function->catalog_arg), function->name))) {
+		throw BinderException("acl admin: the system catalog of administration is no policy set's");
+	}
+	if (rights.PlatformGrant("function", function->name) == 0) {
+		throw BinderException("acl admin: platform.%s is denied to the principal", function->name);
+	}
+	bool of_script = name == "acl_set_session_script" || name == "acl_drop_session_script";
+	if (PolicyBundleOnly(name) && !(of_script && scripts)) {
+		throw BinderException("acl admin: platform.%s needs the policy bundle - a right to a policy set does not "
+		                      "include it",
+		                      function->name);
+	}
 }
 
 namespace {
@@ -2135,6 +2206,10 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 		} else if (target == "acl_add_schema_alias" || target == "acl_expand_schema" ||
 		           target == "acl_alter_schema_alias") {
 			names.emplace_back(2, true, false);
+		} else if (target == "acl_grant_schema") {
+			names.emplace_back(5, true, false); // spec 239: where a role's CREATE lands (INTO)
+		} else if (target == "acl_grant_source") {
+			names.emplace_back(1, true, false); // ... and no source is handed on by who was not given it
 		} else if (target == "acl_add_table_function_alias" || target == "acl_add_scalar_alias") {
 			names.emplace_back(2, false, true);
 		} else if (target == "acl_alter_relation") {
@@ -2166,7 +2241,7 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 		}
 		for (auto &entry : names) {
 			string name;
-			if (!text_of(call, std::get<0>(entry), name)) {
+			if (!text_of(call, std::get<0>(entry), name) || name.empty()) {
 				continue;
 			}
 			auto parts = parts_of(name);

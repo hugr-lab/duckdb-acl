@@ -53,10 +53,12 @@ struct LoadRow {
 	string outcome; // refused | written | would write | unchanged
 	string message;
 	idx_t line = 0; // of the entry's file
+	string set;
 };
 
 //! A line of a set's plan (spec 239)
 struct PlanRow {
+	string set;    // the set the line is of: shown where several are planned at once
 	string action; // create | change | adopt | remove | release | refused; the last row: plan | synced | unchanged
 	string kind;
 	string catalog;
@@ -70,6 +72,8 @@ struct PlanRow {
 //! What a set is asked for
 struct SetRequest {
 	string set;
+	//! several sets: each entry says its own
+	bool several = false;
 	string repository;
 	string plan;
 	bool empty = false;
@@ -242,6 +246,8 @@ struct Item {
 	Item &operator=(Item &&) = default;
 
 	idx_t entry = 0;
+	//! the policy set it is of, where a document holds several's
+	string set;
 	Step step = Step::ROLE;
 	string kind;
 	string name;
@@ -270,6 +276,10 @@ struct Item {
 	//! The entry states the thing, not a part of one alone
 	bool States() const {
 		return said.count(string()) && !compiled.empty();
+	}
+	//! ... or that there is none (`"act_for": []`)
+	bool StatesNone() const {
+		return said.count(string()) && compiled.empty();
 	}
 };
 
@@ -395,14 +405,16 @@ string CapsClause(Fields &grant) {
 //! A file of management SQL, as an entry carries it: read by the grammar, whole
 struct SqlFile {
 	idx_t entry = 0;
+	string set;
 	string file;
 	string sql;
 };
 
 class DocumentReader {
 public:
-	DocumentReader(vector<Item> &items_p, vector<SqlFile> &files_p, vector<LoadRow> &refused_p)
-	    : items(items_p), files(files_p), refused(refused_p) {
+	//! `sets_p`: each entry says the policy set it is of
+	DocumentReader(vector<Item> &items_p, vector<SqlFile> &files_p, vector<LoadRow> &refused_p, bool sets_p)
+	    : items(items_p), files(files_p), refused(refused_p), sets(sets_p) {
 	}
 
 	//! A document: an entry, or a list of them (a list in a list is read through - files put together)
@@ -433,6 +445,7 @@ private:
 		}
 		entries++;
 		kind.clear();
+		set.clear();
 		shown.clear();
 		auto first = items.size();
 		try {
@@ -441,6 +454,7 @@ private:
 			items.resize(first); // an entry is read whole or not at all
 			LoadRow row;
 			row.entry = entries;
+			row.set = set;
 			row.kind = kind;
 			row.name = shown;
 			row.outcome = "refused";
@@ -452,6 +466,7 @@ private:
 	Item &Add(Step step, const string &item_kind, const string &name, const string &role = string()) {
 		Item item;
 		item.entry = entries;
+		item.set = set;
 		item.step = step;
 		item.kind = item_kind;
 		item.name = name;
@@ -463,10 +478,12 @@ private:
 	void ReadEntry(yyjson_val *value) {
 		Fields entry(value, "the entry");
 		kind = entry.Required("kind");
+		set = sets ? entry.Required("set") : string();
 		entry.Take("note"); // the file's own: why, a ticket - not stored
 		if (kind == "sql") {
 			SqlFile file;
 			file.entry = entries;
+			file.set = set;
 			entry.Text("file", file.file);
 			shown = file.file;
 			file.sql = entry.Required("sql");
@@ -633,25 +650,26 @@ private:
 		if (entry.Text("comment", comment)) {
 			item.statements.push_back("ALTER ROLE " + Ident(role) + " SET COMMENT " + Lit(comment));
 		}
-		ReadScripts(entry, item, "ALTER ROLE " + Ident(role), "roles", "\"role\" = " + Lit(role));
+		ReadScripts(entry, string(), role, "ALTER ROLE " + Ident(role), "roles", "\"role\" = " + Lit(role));
 		ReadGrants(entry, role, string(), string());
 		ReadLinks(entry, role);
 	}
 
 	//! `session_script` and `user_context_script` of a role, a group, or a role's grant of a group: {sql, on_error}.
-	//! Left out, a script stays; `{}` takes it off
-	void ReadScripts(Fields &entry, Item &item, const string &alter, const string &table, const string &where) {
+	//! Left out, a script stays; `{}` takes it off. Each is a thing of its own
+	void ReadScripts(Fields &entry, const string &group, const string &role, const string &alter, const string &table,
+	                 const string &where) {
 		struct Kind {
 			const char *field;
-			const char *kind;
+			bool call;
 			const char *words;
 			const char *column;
 			const char *fails;
 			const char *fail_words;
 		};
 		static constexpr Kind KINDS[] = {
-		    {"session_script", "session", "SESSION SCRIPT", "session_script", "fail_session", "FAIL SESSION"},
-		    {"user_context_script", "call", "USER CONTEXT SCRIPT", "call_script", "fail_call", "FAIL CALL"}};
+		    {"session_script", false, "SESSION SCRIPT", "session_script", "fail_session", "FAIL SESSION"},
+		    {"user_context_script", true, "USER CONTEXT SCRIPT", "call_script", "fail_call", "FAIL CALL"}};
 		for (auto &kind_of : KINDS) {
 			auto script = entry.Object(kind_of.field);
 			if (!script) {
@@ -661,11 +679,14 @@ private:
 			script->Text("sql", sql);
 			bool stated = script->Text("on_error", on_error);
 			script->Finish();
+			auto &item = Add(Step::SCRIPT, kind_of.field, group, role);
+			item.defines_role = !role.empty();
+			item.thing = ScriptThing(kind_of.call, group, role);
 			if (sql.empty()) {
 				if (stated) {
 					throw InvalidInputException("%s has \"on_error\" and no \"sql\"", script->what);
 				}
-				item.facets.push_back(string(kind_of.kind) + " script");
+				item.facets.emplace_back();
 				auto drop = alter + " DROP " + kind_of.words;
 				CopyRows held {"'held'", table, where + " AND \"" + kind_of.column + "\" IS NOT NULL"};
 				Later(item, [drop, held](const ReadCopy &read) {
@@ -728,7 +749,7 @@ private:
 			auto name = group.Required("group");
 			auto &item = AddLink("resource group " + name, role);
 			item.statements.push_back("GRANT RESOURCE GROUP " + Ident(name) + to_role);
-			ReadScripts(group, item, "ALTER RESOURCE GROUP " + Ident(name) + " FOR ROLE " + Ident(role),
+			ReadScripts(group, name, role, "ALTER RESOURCE GROUP " + Ident(name) + " FOR ROLE " + Ident(role),
 			            "role_resource_groups", "\"role\" = " + Lit(role) + " AND \"group\" = " + Lit(name));
 			group.Finish();
 		}
@@ -849,7 +870,8 @@ private:
 			item.statements.push_back("ALTER RESOURCE GROUP " + group +
 			                          (yyjson_get_bool(marked) ? " SET DEFAULT" : " DROP DEFAULT"));
 		}
-		ReadScripts(entry, item, "ALTER RESOURCE GROUP " + group, "resource_groups", "\"group\" = " + Lit(name));
+		ReadScripts(entry, name, string(), "ALTER RESOURCE GROUP " + group, "resource_groups",
+		            "\"group\" = " + Lit(name));
 	}
 
 	void ReadFunction(Fields &entry, bool scalar) {
@@ -1185,6 +1207,8 @@ private:
 	vector<Item> &items;
 	vector<SqlFile> &files;
 	vector<LoadRow> &refused;
+	bool sets;
+	string set;
 	idx_t entries = 0;
 	//! the entry being read, for its refusal
 	string kind;
@@ -1199,6 +1223,18 @@ private:
 struct PolicyMoved : std::runtime_error {
 	PolicyMoved() : std::runtime_error("the policy changed") {
 	}
+};
+
+//! The sets a plan is of, by name; the things their files state, by key, each with its set
+using PolicySets = std::map<string, PolicySet>;
+using NamedThings = std::map<string, string>;
+
+//! A thing of a set that its files do not state
+struct UnnamedThing {
+	string set;
+	string key;
+	string id;
+	HeldThing thing;
 };
 
 //! The policy in a database of this node's memory: `before`, as it was read, and the store the load writes to. Gone
@@ -1248,12 +1284,12 @@ public:
 	bool ReadSet(const string &name, PolicySet &set);
 	//! What the policy says of each thing, before the load ran or as the copy stands now (PolicyFactsSql)
 	void TakeFacts(bool after);
-	//! The set's things that stand and `named` does not hold, those that need others first
-	vector<std::pair<string, HeldThing>> Unnamed(const string &set, const std::set<string> &named);
+	//! The sets' things that stand and `named` does not hold, those that need others first
+	vector<UnnamedThing> Unnamed(const PolicySets &sets, const NamedThings &named);
 	//! The plan's lines: `named` are the things the files state, `removed` those taken away
-	vector<PlanRow> PlanOf(const PolicySet &set, const std::set<string> &named, const std::set<string> &removed);
-	//! What the set wrote, as of now, and its repository
-	void KeepSet(const PolicySet &set, const std::set<string> &named, const string &repository);
+	vector<PlanRow> PlanOf(const PolicySets &sets, const NamedThings &named, const std::set<string> &removed);
+	//! What the sets wrote, as of now, and their repository
+	void KeepSets(const PolicySets &sets, const NamedThings &named, const string &repository);
 	//! One value of a query on the copy
 	string Ask(const string &sql) {
 		auto result = Run(*Open(), sql);
@@ -1552,13 +1588,13 @@ constexpr const char *FACTS = "facts";
 
 bool PolicyWorkingCopy::ReadSet(const string &name, PolicySet &set) {
 	auto con = Open();
-	auto result = Run(*con, "SELECT \"parts\", coalesce(\"within\", ''), coalesce(\"repository\", '') FROM " +
-	                            At(BEFORE, "policy_sets") + " WHERE \"set\" = " + Lit(name));
+	auto result = Run(*con, "SELECT \"parts\", coalesce(\"within\", ''), coalesce(\"repository\", ''), \"set\" FROM " +
+	                            At(BEFORE, "policy_sets") + " WHERE " + SetNamedSql(name));
 	ResultRows rows(*result);
 	if (rows.Count() == 0) {
 		return false;
 	}
-	set.name = name;
+	set.name = rows.GetValue(3, 0).ToString();
 	set.parts = ReadSetParts(rows.GetValue(0, 0).ToString());
 	set.within = ReadSetPlaces(rows.GetValue(1, 0).ToString());
 	set.repository = rows.GetValue(2, 0).ToString();
@@ -1589,50 +1625,94 @@ void PolicyWorkingCopy::TakeFacts(bool after) {
 	        "'view'), false) AS \"is_view\", md5(coalesce(string_agg(\"label\" || '=' || \"value\", chr(10) ORDER "
 	        "BY \"label\", \"value\") FILTER (NOT \"probed\"), '')) AS \"state\", any_value(\"space\") = "
 	        "'catalog_grant' AND bool_and(\"label\" = '' OR \"label\" = 'caps' AND \"value\" = '{}' OR "
-	        "\"label\" = 'is_main' AND \"value\" = 'false') AS \"bare\" FROM " +
+	        "\"label\" = 'is_main' AND \"value\" = 'false') AS \"bare\", coalesce(max(\"value\") FILTER "
+	        "(\"space\" = 'catalog_grant' AND \"label\" = 'caps'), '') AS \"caps\" FROM " +
 	        At(FACTS, "facts" + suffix) + " GROUP BY \"key\"");
 }
 
 namespace {
 
-string KeyTable(const std::set<string> &keys) {
+//! ("key", "set") of the things named
+string KeyTable(const NamedThings &named) {
 	vector<string> values;
-	for (auto &key : keys) {
-		values.push_back("(" + Lit(key) + ")");
+	for (auto &thing : named) {
+		values.push_back("(" + Lit(thing.first) + ", " + Lit(thing.second) + ")");
 	}
-	return values.empty() ? "(SELECT '' AS \"key\" WHERE false)"
-	                      : "(SELECT * FROM (VALUES " + StringUtil::Join(values, ", ") + ") v(\"key\"))";
+	return values.empty() ? "(SELECT '' AS \"key\", '' AS \"set\" WHERE false)"
+	                      : "(SELECT * FROM (VALUES " + StringUtil::Join(values, ", ") + ") v(\"key\", \"set\"))";
+}
+
+string SetList(const PolicySets &sets) {
+	vector<string> names;
+	for (auto &set : sets) {
+		names.push_back(Lit(set.first));
+	}
+	return "(" + StringUtil::Join(names, ", ") + ")";
+}
+
+//! A catalog's grant that lets its role administer the catalog
+bool HandsOutManage(const string &caps) {
+	return !caps.empty() && acl_detail::ParseCaps(caps).count("manage") > 0;
+}
+
+//! The line's set, or any of the plan's when it is of none, is written by a right to it
+bool ByRight(const PolicySets &sets, optional_ptr<const PolicySet> judge) {
+	if (judge) {
+		return judge->by_right;
+	}
+	for (auto &set : sets) {
+		if (set.second.by_right) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool AnyHolds(const PolicySets &sets, const string &space, const string &id, const string &role) {
+	string why;
+	for (auto &set : sets) {
+		if (set.second.Holds(space, id, role, why)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 const char *const ITEM_KEY = "\"kind\" || chr(31) || \"id\" || chr(31) || \"role\"";
 
 } // namespace
 
-vector<std::pair<string, HeldThing>> PolicyWorkingCopy::Unnamed(const string &set, const std::set<string> &named) {
+vector<UnnamedThing> PolicyWorkingCopy::Unnamed(const PolicySets &sets, const NamedThings &named) {
 	auto con = Open();
-	auto result = Run(*con, "SELECT \"key\", \"space\", \"vcat\", \"vname\", \"role\", \"pieces\" FROM " +
-	                            At(FACTS, "things_before") + " WHERE \"key\" IN (SELECT " + ITEM_KEY + " FROM " +
-	                            At(BEFORE, "policy_set_items") + " WHERE \"set\" = " + Lit(set) +
-	                            ") AND \"key\" NOT IN " + KeyTable(named) + " ORDER BY \"key\" DESC");
+	auto result =
+	    Run(*con, "SELECT t.\"key\", t.\"space\", t.\"vcat\", t.\"vname\", t.\"role\", t.\"pieces\", "
+	              "t.\"id\", o.\"set\" FROM " +
+	                  At(FACTS, "things_before") + " t JOIN (SELECT " + ITEM_KEY + " AS \"key\", \"set\" FROM " +
+	                  At(BEFORE, "policy_set_items") + " WHERE \"set\" IN " + SetList(sets) +
+	                  ") o ON o.\"key\" = t.\"key\" WHERE t.\"key\" NOT IN (SELECT \"key\" FROM " + KeyTable(named) +
+	                  ") ORDER BY t.\"key\" DESC");
 	ResultRows rows(*result);
-	vector<std::pair<string, HeldThing>> out;
+	vector<UnnamedThing> out;
 	for (idx_t row = 0; row < rows.Count(); row++) {
-		HeldThing thing;
+		UnnamedThing found;
+		found.key = rows.GetValue(0, row).ToString();
+		found.id = rows.GetValue(6, row).ToString();
+		found.set = rows.GetValue(7, row).ToString();
+		auto &thing = found.thing;
 		thing.space = rows.GetValue(1, row).ToString();
 		thing.vcat = rows.GetValue(2, row).ToString();
 		thing.vname = rows.GetValue(3, row).ToString();
 		thing.role = rows.GetValue(4, row).ToString();
 		thing.pieces = rows.GetValue(5, row).ToString();
-		out.emplace_back(rows.GetValue(0, row).ToString(), std::move(thing));
+		out.push_back(std::move(found));
 	}
-	std::stable_sort(out.begin(), out.end(),
-	                 [](const std::pair<string, HeldThing> &a, const std::pair<string, HeldThing> &b) {
-		                 return SpaceOrder(a.second.space) > SpaceOrder(b.second.space);
-	                 });
+	std::stable_sort(out.begin(), out.end(), [](const UnnamedThing &a, const UnnamedThing &b) {
+		return SpaceOrder(a.thing.space) > SpaceOrder(b.thing.space);
+	});
 	return out;
 }
 
-vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySet &set, const std::set<string> &named,
+vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySets &sets, const NamedThings &named,
                                           const std::set<string> &removed) {
 	auto text = [](const char *side) {
 		string value = string("d.\"") + side + "\"";
@@ -1656,13 +1736,17 @@ vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySet &set, const std::set<s
 	        " AS \"after\" FROM d GROUP BY d.\"key\"), named AS " + KeyTable(named) + ", owned AS (SELECT " + ITEM_KEY +
 	        " AS \"key\", * FROM " + At(BEFORE, "policy_set_items") +
 	        "), every AS (SELECT \"key\" FROM changed UNION SELECT \"key\" FROM named UNION SELECT \"key\" FROM owned "
-	        "WHERE \"set\" = " +
-	        Lit(set.name) +
+	        "WHERE \"set\" IN " +
+	        SetList(sets) +
 	        ") SELECT e.\"key\", coalesce(a.\"space\", b.\"space\"), coalesce(a.\"vcat\", b.\"vcat\"), "
 	        "coalesce(a.\"vname\", b.\"vname\"), coalesce(a.\"role\", b.\"role\"), coalesce(a.\"is_view\", "
 	        "b.\"is_view\"), b.\"key\" IS NOT NULL, a.\"key\" IS NOT NULL, c.\"key\" IS NOT NULL, "
 	        "coalesce(c.\"before\", ''), coalesce(c.\"after\", ''), coalesce(o.\"set\", ''), coalesce(o.\"state\" <> "
-	        "b.\"state\", false), coalesce(a.\"bare\", b.\"bare\") FROM every e LEFT JOIN " +
+	        "b.\"state\", false), coalesce(a.\"bare\", b.\"bare\"), coalesce(b.\"caps\", ''), coalesce(a.\"caps\", "
+	        "''), coalesce(a.\"space\", b.\"space\"), coalesce(a.\"id\", b.\"id\"), coalesce(contains(a.\"space\", "
+	        "'_grant') "
+	        "AND a.\"role\" <> '' AND a.\"role\" NOT IN (SELECT \"id\" FROM " +
+	        At(FACTS, "things_after") + " WHERE \"space\" = 'role'), false) FROM every e LEFT JOIN " +
 	        At(FACTS, "things_before") + " b ON b.\"key\" = e.\"key\" LEFT JOIN " + At(FACTS, "things_after") +
 	        " a ON a.\"key\" = e.\"key\" LEFT JOIN changed c ON c.\"key\" = e.\"key\" LEFT JOIN owned o ON o.\"key\" = "
 	        "e.\"key\" WHERE a.\"key\" IS NOT NULL OR b.\"key\" IS NOT NULL ORDER BY e.\"key\"");
@@ -1678,8 +1762,9 @@ vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySet &set, const std::set<s
 		auto key = cell(0);
 		bool stood = flag(6), stands = flag(7), changed = flag(8), by_hand = flag(12), bare = flag(13);
 		auto owner = cell(11);
-		bool ours = owner == set.name;
+		bool ours = sets.count(owner) > 0;
 		PlanRow line;
+		line.set = owner;
 		line.kind = cell(1);
 		auto order = SpaceOrder(line.kind);
 		if (line.kind == "relation") {
@@ -1690,7 +1775,13 @@ vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySet &set, const std::set<s
 		line.role = cell(4);
 		line.before = cell(9);
 		line.after = cell(10);
-		if (named.count(key)) {
+		auto stated = named.find(key);
+		//! the set the line is judged by: whose files state the thing, else whose it is
+		optional_ptr<const PolicySet> judge;
+		if (stated != named.end()) {
+			line.set = stated->second;
+			judge = &sets.at(stated->second);
+			bool moves = ours && owner != line.set;
 			if (!owner.empty() && !ours) {
 				line.action = "refused";
 				line.before = line.after = string();
@@ -1701,6 +1792,9 @@ vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySet &set, const std::set<s
 			} else if (!stood) {
 				line.action = "create";
 				line.note = ours ? "it was removed by hand since the last sync" : "";
+			} else if (moves) {
+				line.action = "adopt";
+				line.note = "it was of the policy set \"" + owner + "\"";
 			} else if (!ours) {
 				line.action = "adopt";
 				line.note = changed ? "it stands, of no set, and is changed to what the files say" : "";
@@ -1711,6 +1805,7 @@ vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySet &set, const std::set<s
 				continue;
 			}
 		} else if (removed.count(key)) {
+			judge = ours ? &sets.at(owner) : nullptr;
 			line.action = "remove";
 			line.note = by_hand ? "it was changed by hand since the last sync" : "";
 		} else if (ours && stands) {
@@ -1733,6 +1828,25 @@ vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySet &set, const std::set<s
 			line.action = "change";
 			line.note = "it comes with another line";
 		}
+		if (line.action == "create" || line.action == "change" || line.action == "adopt" || line.action == "remove") {
+			// spec 239: under a right to a set the difference itself is judged, whatever statement made it
+			string why;
+			if (HandsOutManage(cell(14)) || HandsOutManage(cell(15))) {
+				if (ByRight(sets, judge)) {
+					why = "it is of a role that administers the catalog: that needs the policy bundle, not a right to "
+					      "the set";
+				}
+			} else if (!judge && ByRight(sets, judge) && !AnyHolds(sets, cell(16), cell(17), cell(4))) {
+				why = "it comes with another line, and no set of this plan may hold it";
+			}
+			if (!why.empty()) {
+				line.action = "refused";
+				line.before = line.after = string();
+				line.note = why;
+			} else if (flag(18)) {
+				line.note += (line.note.empty() ? "" : "; ") + string("no role is defined by this name");
+			}
+		}
 		plan.emplace_back(order, std::move(line));
 	}
 	std::stable_sort(
@@ -1745,18 +1859,17 @@ vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySet &set, const std::set<s
 	return out;
 }
 
-void PolicyWorkingCopy::KeepSet(const PolicySet &set, const std::set<string> &named, const string &repository) {
+void PolicyWorkingCopy::KeepSets(const PolicySets &sets, const NamedThings &named, const string &repository) {
 	auto con = Open();
 	auto items = At(COPY_SCHEMA, "policy_set_items");
-	Run(*con, "DELETE FROM " + items + " WHERE \"set\" = " + Lit(set.name));
+	Run(*con, "DELETE FROM " + items + " WHERE \"set\" IN " + SetList(sets));
 	Run(*con, "INSERT INTO " + items +
-	              " (\"kind\", \"id\", \"role\", \"set\", \"vcat\", \"vname\", \"state\") SELECT \"space\", \"id\", "
-	              "\"role\", " +
-	              Lit(set.name) + ", \"vcat\", \"vname\", \"state\" FROM " + At(FACTS, "things_after") +
-	              " WHERE \"key\" IN " + KeyTable(named));
-	if (set.repository.empty() && !repository.empty()) {
+	              " (\"kind\", \"id\", \"role\", \"set\", \"vcat\", \"vname\", \"state\") SELECT t.\"space\", "
+	              "t.\"id\", t.\"role\", n.\"set\", t.\"vcat\", t.\"vname\", t.\"state\" FROM " +
+	              At(FACTS, "things_after") + " t JOIN " + KeyTable(named) + " n ON n.\"key\" = t.\"key\"");
+	if (!repository.empty()) {
 		Run(*con, "UPDATE " + At(COPY_SCHEMA, "policy_sets") + " SET \"repository\" = " + Lit(repository) +
-		              " WHERE \"set\" = " + Lit(set.name));
+		              " WHERE coalesce(\"repository\", '') = '' AND \"set\" IN " + SetList(sets));
 	}
 }
 
@@ -1775,7 +1888,7 @@ public:
 	}
 
 	vector<LoadRow> Run(const string &document, const string &query) {
-		Read(document, query);
+		Read(document, query, false);
 		vector<LoadRow> out;
 		Judge([&] { out = Attempt(); });
 		return out;
@@ -1783,7 +1896,7 @@ public:
 
 	//! spec 239: the files of a set - `check` answers the plan, a sync writes it
 	vector<PlanRow> RunSet(const string &document, const string &query, const SetRequest &request) {
-		if (request.set.empty()) {
+		if (request.set.empty() && !request.several) {
 			throw InvalidInputException("acl admin: name the policy set");
 		}
 		if (request.empty) {
@@ -1792,8 +1905,8 @@ public:
 			}
 			NeedCatalog();
 		} else {
-			Read(document, query);
-			if (items.empty() && files.empty() && refused.empty()) {
+			Read(document, query, request.several);
+			if (items.empty() && refused.empty()) { // files of comments alone state nothing either
 				throw InvalidInputException(
 				    "acl admin: there are no files - a set is emptied by PLAN POLICY SET … EMPTY, "
 				    "never by a build that found none");
@@ -1811,9 +1924,9 @@ private:
 		}
 	}
 
-	void Read(const string &document, const string &query) {
+	void Read(const string &document, const string &query, bool sets) {
 		NeedCatalog();
-		DocumentReader reader(items, files, refused);
+		DocumentReader reader(items, files, refused, sets);
 		if (query.empty()) {
 			reader.Read(document);
 		} else {
@@ -1895,7 +2008,9 @@ private:
 			Said said;
 			said.item = std::move(item);
 			auto &own = said.item;
-			own.thing = NamedThing(own.step, own.name, own.role);
+			if (own.thing.space.empty()) {
+				own.thing = NamedThing(own.step, own.name, own.role);
+			}
 			try {
 				for (auto &sql : own.statements) {
 					own.compiled.push_back(ReadOne(sql));
@@ -1961,6 +2076,7 @@ private:
 		};
 		auto refuse = [&](Item &item, const optional_idx &offset, std::exception &ex) {
 			item.entry = file.entry;
+			item.set = file.set;
 			item.kind = item.kind.empty() ? "sql" : item.kind;
 			item.place = place(offset);
 			item.line = lines;
@@ -1981,6 +2097,7 @@ private:
 			try {
 				auto thing = DescribeFileStatement(*statements[i]);
 				item.entry = file.entry;
+				item.set = file.set;
 				item.step = thing.step;
 				item.kind = thing.kind;
 				item.name = thing.name;
@@ -2048,6 +2165,7 @@ private:
 	void Refuse(const Item &item, const string &why) {
 		LoadRow row;
 		row.entry = item.entry;
+		row.set = item.set;
 		row.kind = item.kind;
 		row.name = item.name;
 		row.role = item.role;
@@ -2057,12 +2175,17 @@ private:
 		refused.push_back(std::move(row));
 	}
 
-	//! One statement as the parser override runs a principal's: judged, run
-	void Execute(Connection &con, PolicyStore &copy, unique_ptr<SQLStatement> statement) {
+	//! One statement as the parser override runs a principal's: judged, run. `set`: the one whose files it is of
+	void Execute(Connection &con, PolicyStore &copy, unique_ptr<SQLStatement> statement,
+	             optional_ptr<const PolicySet> set) {
 		vector<unique_ptr<SQLStatement>> statements;
 		statements.push_back(std::move(statement));
 		// administration as the node's policy holds it: nothing a load writes says who may load
-		AuthorizeMgmt(statements, rights);
+		if (set && set->by_right) {
+			AuthorizeSetCall(*statements[0], rights, set->parts.count("scripts") > 0);
+		} else {
+			AuthorizeMgmt(statements, rights);
+		}
 		AuthorizeRoleTargets(statements, rights, copy);
 		WakeLazySourcesForCalls(statements, copy);
 		QualifyBodies(statements, copy);
@@ -2074,16 +2197,19 @@ private:
 		}
 	}
 
-	//! The entries run on the copy, one by one; `skip` those a set may not hold. `then` runs beside them, last
-	void RunItems(PolicyWorkingCopy &working, const std::set<idx_t> &skip,
-	              const std::function<void(Connection &)> &then) {
-		// read at each attempt: the write that had the load judged again may have taken them away
+	//! At each attempt: the write that had the load judged again may have taken them away
+	void ReadRights() {
 		if (has_principal) {
 			rights = store->AdminRightsOf(principal);
 		} else {
 			rights.passthrough = true; // the operator's own connection, or the anonymous administrator
 			rights.unrestricted_manage = true;
 		}
+	}
+
+	//! The entries run on the copy, one by one; `skip` those a set may not hold. `then` runs beside them, last
+	void RunItems(PolicyWorkingCopy &working, const PolicySets &sets, const std::set<idx_t> &skip,
+	              const std::function<void(Connection &)> &then) {
 		Connection con(db);
 		auto state = make_shared_ptr<WorkingCopyState>();
 		state->store = working.Shared();
@@ -2101,19 +2227,24 @@ private:
 			if (context.IsInterrupted()) {
 				throw InterruptException(); // minutes for a big document: a cancelled load stops here
 			}
+			auto of = sets.find(item.set);
+			optional_ptr<const PolicySet> set;
+			if (of != sets.end()) {
+				set = &of->second;
+			}
 			try {
 				if (item.defines_role && working.Administers(item.role.empty() ? item.name : item.role)) {
 					throw BinderException("the role holds administration, and who administers is not a file's to say");
 				}
 				auto run = [&](const vector<string> &made) {
 					for (auto &sql : made) {
-						Execute(con, working.Copy(), ReadOne(sql));
+						Execute(con, working.Copy(), ReadOne(sql), set);
 					}
 				};
 				auto kept = item.keep ? item.keep(read) : vector<string>();
 				run(item.before ? item.before(read) : vector<string>());
 				for (auto &statement : item.compiled) {
-					Execute(con, working.Copy(), statement->Copy()); // judging rewrites it, and it may run again
+					Execute(con, working.Copy(), statement->Copy(), set); // judging rewrites it, and it may run again
 				}
 				run(kept);
 				run(item.later ? item.later(read) : vector<string>());
@@ -2159,7 +2290,8 @@ private:
 
 	vector<LoadRow> Attempt() {
 		PolicyWorkingCopy working(db, *store);
-		RunItems(working, {}, nullptr);
+		ReadRights();
+		RunItems(working, {}, {}, nullptr);
 		if (!refused.empty()) {
 			return Refused();
 		}
@@ -2183,30 +2315,98 @@ private:
 		return {row};
 	}
 
-	//! spec 239: the files of a set. What they state is written, what the set wrote and they no longer state is taken
-	//! away, and nothing else changes: a line of the plan for each thing
+	//! The sets asked for, as the policy holds them, and how the caller may write them; an entry's `set` as it is
+	//! spelled
+	PolicySets RequestedSets(PolicyWorkingCopy &working, const SetRequest &request) {
+		std::set<string> asked;
+		if (request.several) {
+			for (auto &item : items) {
+				asked.insert(item.set);
+			}
+		} else {
+			asked.insert(request.set);
+		}
+		PolicySets sets;
+		std::map<string, string> spelled;
+		for (auto &name : asked) {
+			PolicySet set;
+			if (!working.ReadSet(name, set)) {
+				throw BinderException("acl admin: policy set \"%s\" does not exist - CREATE POLICY SET says what its "
+				                      "files may hold",
+				                      name);
+			}
+			if (!set.repository.empty() && !request.repository.empty() && set.repository != request.repository) {
+				throw BinderException(
+				    "acl admin: policy set \"%s\" is kept in the repository \"%s\", not \"%s\" - ALTER "
+				    "POLICY SET … SET REPOSITORY moves it",
+				    set.name, set.repository, request.repository);
+			}
+			// the policy bundle needs no right to a set; without one, each statement needs its own
+			set.by_right = !rights.Policy() && rights.PolicySetRight(set.name, !check);
+			spelled[name] = set.name;
+			sets.emplace(set.name, std::move(set));
+		}
+		for (auto &item : items) {
+			item.set = request.several ? spelled[item.set] : sets.begin()->first;
+		}
+		return sets;
+	}
+
+	//! What a set wrote and its files no longer state, taken away on the copy
+	void RemoveUnnamed(PolicyWorkingCopy &working, Connection &con, const PolicySets &sets, const NamedThings &named,
+	                   std::set<string> &removed, Dropped &dropped) {
+		std::set<string> none;
+		for (auto &item : items) {
+			if (item.StatesNone()) {
+				none.insert(item.thing.Key()); // the entry took it away itself
+			}
+		}
+		for (auto &gone : working.Unnamed(sets, named)) {
+			auto &set = sets.at(gone.set);
+			auto &thing = gone.thing;
+			string why;
+			if (!set.Holds(thing.space, gone.id, thing.role, why)) {
+				continue; // released (PlanOf)
+			}
+			try {
+				auto role = thing.space == "role" ? thing.vname : thing.role;
+				if (thing.space.find("grant") == string::npos && !role.empty() && working.Administers(role)) {
+					throw BinderException("the role holds administration, and who administers is not a file's to say");
+				}
+				if (!none.count(gone.key)) {
+					Execute(con, working.Copy(), ReadOne(RemovalOf(thing)), set);
+				}
+				removed.insert(gone.key);
+				if (thing.space == "relation" || StringUtil::EndsWith(thing.space, "_function")) {
+					dropped[{thing.vcat, thing.vname}] = thing.space == "relation";
+				}
+			} catch (std::exception &ex) {
+				LoadRow row;
+				row.kind = thing.space;
+				row.name = thing.vcat.empty() ? thing.vname : NamePath::JoinKeys(thing.vcat, thing.vname);
+				row.role = thing.role;
+				row.set = gone.set;
+				row.message = "the files no longer hold it, and it is not removed: " + ErrorData(ex).RawMessage();
+				refused.push_back(std::move(row));
+			}
+		}
+	}
+
+	//! spec 239: the files of a set, or of several. What they state is written, what the sets wrote and they no longer
+	//! state is taken away, and nothing else changes: a line of the plan for each thing
 	vector<PlanRow> SetAttempt(const SetRequest &request) {
 		PolicyWorkingCopy working(db, *store);
-		PolicySet set;
-		if (!working.ReadSet(request.set, set)) {
-			throw BinderException("acl admin: policy set \"%s\" does not exist - CREATE POLICY SET says what its files "
-			                      "may hold",
-			                      request.set);
-		}
-		if (!set.repository.empty() && !request.repository.empty() && set.repository != request.repository) {
-			throw BinderException("acl admin: policy set \"%s\" is kept in the repository \"%s\", not \"%s\" - ALTER "
-			                      "POLICY SET … SET REPOSITORY moves it",
-			                      set.name, set.repository, request.repository);
-		}
-		std::set<string> named;
+		ReadRights();
+		auto sets = RequestedSets(working, request);
+		NamedThings named;
 		for (auto &item : items) {
 			if (!item.refused && item.States()) {
-				named.insert(item.thing.Key());
+				named[item.thing.Key()] = item.set;
 			}
 		}
 		std::set<idx_t> skip;
 		for (idx_t at = 0; at < items.size(); at++) {
-			auto why = items[at].refused ? string() : NotTheSets(set, items[at], named);
+			auto why = items[at].refused ? string() : NotTheSets(sets.at(items[at].set), items[at], named);
 			if (!why.empty()) {
 				Refuse(items[at], why);
 				skip.insert(at);
@@ -2215,43 +2415,15 @@ private:
 		working.TakeFacts(false);
 		std::set<string> removed;
 		Dropped dropped;
-		RunItems(working, skip, [&](Connection &con) {
-			if (!refused.empty()) {
-				return; // what the files hold is not known: nothing is found gone by them
-			}
-			for (auto &gone : working.Unnamed(set.name, named)) {
-				auto &thing = gone.second;
-				string why;
-				auto id = gone.first.substr(thing.space.size() + 1);
-				id = id.substr(0, id.size() - thing.role.size() - 1);
-				if (!set.Holds(thing.space, id, thing.role, why)) {
-					continue; // released (PlanOf)
-				}
-				try {
-					auto role = thing.space == "role" ? thing.vname : thing.role;
-					if (thing.space.find("grant") == string::npos && !role.empty() && working.Administers(role)) {
-						throw BinderException(
-						    "the role holds administration, and who administers is not a file's to say");
-					}
-					Execute(con, working.Copy(), ReadOne(RemovalOf(thing)));
-					removed.insert(gone.first);
-					if (thing.space == "relation" || StringUtil::EndsWith(thing.space, "_function")) {
-						dropped[{thing.vcat, thing.vname}] = thing.space == "relation";
-					}
-				} catch (std::exception &ex) {
-					LoadRow row;
-					row.kind = thing.space;
-					row.name = thing.vcat.empty() ? thing.vname : NamePath::JoinKeys(thing.vcat, thing.vname);
-					row.role = thing.role;
-					row.message = "the files no longer hold it, and it is not removed: " + ErrorData(ex).RawMessage();
-					refused.push_back(std::move(row));
-				}
+		RunItems(working, sets, skip, [&](Connection &con) {
+			if (refused.empty()) { // else what the files hold is not known: nothing is found gone by them
+				RemoveUnnamed(working, con, sets, named, removed, dropped);
 			}
 		});
 		vector<PlanRow> plan;
 		if (refused.empty()) {
 			working.TakeFacts(true);
-			plan = working.PlanOf(set, named, removed);
+			plan = working.PlanOf(sets, named, removed);
 		}
 		std::map<string, idx_t> actions;
 		for (auto &line : plan) {
@@ -2260,7 +2432,7 @@ private:
 		if (!refused.empty() || actions.count("refused")) {
 			return RefusedPlan(plan);
 		}
-		working.KeepSet(set, named, request.repository);
+		working.KeepSets(sets, named, request.repository);
 		PlanRow last;
 		if (plan.empty()) {
 			last.action = "unchanged";
@@ -2276,25 +2448,27 @@ private:
 				}
 			}
 			last.note = StringUtil::Join(counts, ", ");
-			auto id = PlanId(working, set, plan);
+			auto id = PlanId(working, sets, request.several, plan);
 			if (check) {
+				HideScripts(sets, plan);
 				last.action = "plan";
 				last.name = id;
 				plan.push_back(std::move(last));
 				return plan;
 			}
+			auto words = request.several ? "PLAN POLICY SETS" : "PLAN POLICY SET";
 			if (!request.plan.empty() && request.plan != id) {
 				throw InvalidInputException(
 				    "acl admin: nothing is written - the plan \"%s\" is not what the sync would do "
-				    "now (%s): the files or the policy changed. PLAN POLICY SET shows it, its id "
+				    "now (%s): the files or the policy changed. %s shows it, its id "
 				    "is %s",
-				    request.plan, last.note, id);
+				    request.plan, last.note, words, id);
 			}
 			if (request.plan.empty() && actions.count("remove")) {
 				throw InvalidInputException(
 				    "acl admin: nothing is written - the sync would remove %s of the policy: see "
-				    "it with PLAN POLICY SET, and sync with PLAN '%s'",
-				    std::to_string(actions["remove"]), id);
+				    "it with %s, and sync with PLAN '%s'",
+				    std::to_string(actions["remove"]), words, id);
 			}
 			if (!working.Compare()) {
 				throw InternalException("acl: a policy set's plan has lines and no difference");
@@ -2309,16 +2483,23 @@ private:
 		return plan;
 	}
 
+	//! A script may name what the node reaches: its text is the policy bundle's to read, and who syncs the set wrote it
+	void HideScripts(const PolicySets &sets, vector<PlanRow> &plan) const {
+		for (auto &line : plan) {
+			if (rights.Policy() || !StringUtil::EndsWith(line.kind, "_script") ||
+			    rights.PolicySetRight(line.set, true)) {
+				continue;
+			}
+			line.before = line.before.empty() ? "" : "(a script)";
+			line.after = line.after.empty() ? "" : "(a script)";
+		}
+	}
+
 	//! Why the set may not hold an entry, '' when it may
-	string NotTheSets(const PolicySet &set, const Item &item, const std::set<string> &named) {
+	static string NotTheSets(const PolicySet &set, const Item &item, const NamedThings &named) {
 		string why;
 		if (!set.Holds(item.thing.space, item.thing.id, item.thing.role, why)) {
 			return why;
-		}
-		for (auto &part : item.said) {
-			if (StringUtil::EndsWith(part, " script")) {
-				return "a session or user context script runs as the node: a policy set holds none";
-			}
 		}
 		if (!item.States() && !named.count(item.thing.Key()) && !item.compiled.empty()) {
 			return "the files say a part of it, and not the thing itself";
@@ -2327,9 +2508,14 @@ private:
 	}
 
 	//! What was seen, in one short text: the sync of a plan does the same, or nothing
-	string PlanId(PolicyWorkingCopy &working, const PolicySet &set, const vector<PlanRow> &plan) {
-		string text = "1\x1e" + set.name;
+	static string PlanId(PolicyWorkingCopy &working, const PolicySets &sets, bool several,
+	                     const vector<PlanRow> &plan) {
+		string text = "1";
+		for (auto &set : sets) {
+			text += "\x1e" + set.first;
+		}
 		for (auto &line : plan) {
+			text += several ? "\x1f" + line.set : string();
 			for (auto part :
 			     {&line.action, &line.kind, &line.catalog, &line.name, &line.role, &line.before, &line.after}) {
 				text += "\x1f" + *part;
@@ -2350,6 +2536,7 @@ private:
 				                                : NamePath::JoinKeys(line.catalog, line.name);
 				row.role = line.role;
 				row.message = line.note;
+				row.set = line.set;
 				refused.push_back(std::move(row));
 			}
 		}
@@ -2357,6 +2544,7 @@ private:
 		for (auto &row : Refused()) {
 			PlanRow line;
 			line.action = "refused";
+			line.set = row.set;
 			line.kind = row.kind;
 			line.name = row.name;
 			line.role = row.role;
@@ -2455,10 +2643,13 @@ private:
 //===--------------------------------------------------------------------===//
 
 struct LoadInfo : TableFunctionInfo {
-	LoadInfo(shared_ptr<PolicyStore> store_p, bool check_p) : store(std::move(store_p)), check(check_p) {
+	LoadInfo(shared_ptr<PolicyStore> store_p, bool check_p, bool several_p = false)
+	    : store(std::move(store_p)), check(check_p), several(several_p) {
 	}
 	shared_ptr<PolicyStore> store;
 	bool check;
+	//! of several policy sets
+	bool several;
 };
 
 struct LoadBindData : TableFunctionData {
@@ -2529,12 +2720,18 @@ void LoadScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 	output.SetChildCardinality(count);
 }
 
-//! acl_plan_policy_set / acl_sync_policy_set(document, query, set[, repository[, plan[, empty[, judged]]]])
+//! acl_plan_policy_set / acl_sync_policy_set(document, query, set[, repository[, plan[, empty[, judged]]]]), and
+//! acl_plan_policy_sets / acl_sync_policy_sets(document[, query[, repository[, plan[, judged]]]]): an entry says its
+//! set
 unique_ptr<FunctionData> SetBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
                                  vector<Identifier> &names) {
 	auto result = LoadBind(context, input, types, names);
 	auto &bind = result->Cast<LoadBindData>();
 	names.clear();
+	bool several = input.info->Cast<LoadInfo>().several;
+	if (several) {
+		names.emplace_back("set");
+	}
 	for (auto name : {"action", "kind", "catalog", "name", "role", "before", "after", "note"}) {
 		names.emplace_back(name);
 	}
@@ -2543,20 +2740,25 @@ unique_ptr<FunctionData> SetBind(ClientContext &context, TableFunctionBindInput 
 		return index < input.inputs.size() && !input.inputs[index].IsNull() ? input.inputs[index].ToString() : string();
 	};
 	bind.of_set = true;
-	bind.request.set = text(2);
-	bind.request.repository = text(3);
-	bind.request.plan = text(4);
-	bind.request.empty = text(5) == "true";
-	bind.judged = text(6) == "true";
+	bind.request.several = several;
+	bind.request.set = several ? string() : text(2);
+	bind.request.repository = text(several ? 2 : 3);
+	bind.request.plan = text(several ? 3 : 4);
+	bind.request.empty = !several && text(5) == "true";
+	bind.judged = text(several ? 4 : 6) == "true";
 	return result;
 }
 
 void SetScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 	auto &state = data.global_state->Cast<LoadState>();
+	bool several = data.bind_data->Cast<LoadBindData>().request.several;
 	idx_t count = 0;
 	while (state.next < state.plan.size() && count < STANDARD_VECTOR_SIZE) {
 		auto &row = state.plan[state.next++];
 		idx_t column = 0;
+		if (several) {
+			output.data[column++].SetValue(count, row.set.empty() ? Value(LogicalType::VARCHAR) : Value(row.set));
+		}
 		for (auto part :
 		     {&row.action, &row.kind, &row.catalog, &row.name, &row.role, &row.before, &row.after, &row.note}) {
 			output.data[column++].SetValue(count, part->empty() ? Value(LogicalType::VARCHAR) : Value(*part));
@@ -2593,6 +2795,19 @@ void RegisterAclPolicyLoad(ExtensionLoader &loader, const shared_ptr<PolicyStore
 			sets.AddFunction(function);
 		}
 		loader.RegisterFunction(sets);
+
+		Identifier of_several(check ? "acl_plan_policy_sets" : "acl_sync_policy_sets");
+		TableFunctionSet many(of_several);
+		for (idx_t count = 1; count <= 5; count++) {
+			vector<LogicalType> arguments(count, v);
+			if (count == 5) {
+				arguments[4] = LogicalType::BOOLEAN;
+			}
+			TableFunction function(of_several, arguments, SetScan, SetBind, LoadInit);
+			function.function_info = make_shared_ptr<LoadInfo>(store, check, true);
+			many.AddFunction(function);
+		}
+		loader.RegisterFunction(many);
 	}
 }
 

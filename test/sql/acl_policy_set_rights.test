@@ -1,0 +1,480 @@
+# name: test/sql/acl_policy_set_rights.test
+# description: spec 239 stage 2 - the right to a set, several sets in one sync, scripts as a part of their own
+# group: [acl]
+
+require acl
+
+require json
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS other;
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT range AS id, 'p' || range AS phone FROM range(3);
+
+statement ok
+CREATE TABLE other.main.pay AS SELECT 1 AS id;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG sales;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG hr;
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE ROLE ci;
+
+statement ok
+ACL ADMIN CREATE ROLE looker;
+
+statement ok
+ACL ADMIN CREATE ROLE nobody;
+
+statement ok
+ACL ADMIN CREATE ROLE boss;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE boss;
+
+statement ok
+ACL ADMIN CREATE ROLE keeper;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE keeper WITH (select, manage);
+
+statement ok
+ACL ADMIN CREATE POLICY SET model CONTAINS (objects) IN (CATALOG sales);
+
+statement ok
+ACL ADMIN CREATE POLICY SET access CONTAINS (grants) IN (CATALOG sales);
+
+statement ok
+ACL ADMIN CREATE POLICY SET people CONTAINS (roles);
+
+statement ok
+ACL ADMIN CREATE POLICY SET jobs CONTAINS (scripts);
+
+# --- the right: by the policy bundle, to one role, for a set there is
+
+statement error
+ACL ADMIN GRANT SYNC ON POLICY SET nosuch TO ROLE ci;
+----
+policy set "nosuch" does not exist
+
+statement error
+ACL ADMIN GRANT WRITE ON POLICY SET model TO ROLE ci;
+----
+write GRANT
+
+statement error
+ACL ADMIN GRANT SYNC ON POLICY SET model TO ALL ROLES;
+----
+write GRANT PLAN | SYNC ON POLICY SET <set> TO ROLE <role>
+
+statement error
+ACL ROLE "keeper" GRANT SYNC ON POLICY SET model TO ROLE keeper;
+----
+needs the policy bundle
+
+statement error
+ACL ADMIN GRANT FUNCTION platform.grant_policy_set TO ROLE keeper;
+----
+is the policy bundle's
+
+statement error
+ACL ROLE "ci" PLAN POLICY SET model '{"kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.orders AS phys.main.orders"}';
+----
+no ACL administration scope
+
+statement ok
+ACL ROLE "boss" GRANT SYNC ON POLICY SET Model TO ROLE ci;
+
+statement ok
+ACL ROLE "boss" GRANT SYNC ON POLICY SET access TO ROLE ci;
+
+statement ok
+ACL ROLE "boss" GRANT PLAN ON POLICY SET access TO ROLE looker;
+
+# a set's name is one in any case: no second set lies under a right to the first
+statement error
+ACL ADMIN CREATE POLICY SET MODEL CONTAINS (all);
+----
+already exists
+
+# --- what it reaches: the set's scope, over the role's own sources and functions
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET model '{"kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.orders AS phys.main.orders"}';
+----
+outside the sources granted to the principal
+
+statement ok
+ACL ADMIN GRANT SOURCE phys TO ROLE ci;
+
+statement ok
+ACL ROLE "ci" SYNC POLICY SET model '{"kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.orders AS phys.main.orders"}';
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET model '[{"kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.orders AS phys.main.orders; CREATE VIRTUAL VIEW sales.v AS SELECT * FROM read_text(\u0027/x\u0027)"}]';
+----
+which its author may not call
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET model '[{"kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.orders AS phys.main.orders; CREATE VIRTUAL VIEW sales.v AS SELECT * FROM other.main.pay"}]';
+----
+outside the sources granted to the principal
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET model '[{"kind": "sql", "sql": "CREATE VIRTUAL TABLE hr.orders AS phys.main.orders"}]';
+----
+the set lies in sales alone
+
+# the single statement is still not the role's
+statement error
+ACL ROLE "ci" CREATE VIRTUAL TABLE sales.x AS phys.main.orders;
+----
+no manage scope for catalog "sales"
+
+statement error
+ACL ROLE "ci" LOAD POLICY '{"kind": "role", "name": "x"}';
+----
+needs an unrestricted manage scope
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET people '{"kind": "role", "name": "x"}';
+----
+needs an unrestricted manage scope
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET model FROM (SELECT 'role' AS kind, 'x' AS name);
+----
+requires a passthrough scope
+
+# --- grants: any role's in the catalog, never its administration
+
+query TTTT
+SELECT action, kind, name, note FROM acl_plan_policy_set('{"kind": "sql", "sql": "GRANT TABLE sales.orders TO ROLE nosuch WITH (select)"}', '', 'access') WHERE action <> 'plan';
+----
+create	object_grant	orders	no role is defined by this name
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET access '{"kind": "sql", "sql": "GRANT CATALOG sales TO ROLE ci WITH (select, manage)"}';
+----
+a role that administers the catalog
+
+# nor is an administrator's grant taken over
+statement error
+ACL ROLE "ci" SYNC POLICY SET access '{"kind": "sql", "sql": "GRANT CATALOG sales TO ROLE keeper WITH (select)"}';
+----
+a role that administers the catalog
+
+query T
+SELECT caps FROM store.acl.role_catalogs WHERE role = 'keeper';
+----
+{"select": true, "manage": true}
+
+statement ok
+CREATE SCHEMA other.landing;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA sales.live AS phys.main;
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET access '{"kind": "sql", "sql": "GRANT SCHEMA sales.live TO ROLE analyst WITH (select, create) INTO other.landing"}';
+----
+outside the sources granted to the principal
+
+statement ok
+ACL ROLE "ci" SYNC POLICY SET access '{"kind": "sql", "sql": "GRANT TABLE sales.orders TO ROLE analyst WITH (select) MASK (phone AS NULL)"}';
+
+query IT
+ACL ROLE "analyst" SELECT id, phone FROM sales.orders ORDER BY id LIMIT 1;
+----
+0	NULL
+
+# --- PLAN compares and writes nothing
+
+query TTTTTTTT
+ACL ROLE "looker" PLAN POLICY SET access '{"kind": "sql", "sql": "GRANT TABLE sales.orders TO ROLE analyst WITH (select) MASK (phone AS NULL); GRANT VIEW sales.orders TO ROLE nobody WITH (select)"}';
+----
+create	object_grant	sales	orders	nobody	NULL	caps: {"select": true}	NULL
+plan	NULL	NULL	<REGEX>:[0-9a-f]{16}	NULL	NULL	NULL	1 to create
+
+statement error
+ACL ROLE "looker" SYNC POLICY SET access '{"kind": "sql", "sql": "GRANT TABLE sales.orders TO ROLE boss WITH (select)"}';
+----
+requires an unrestricted manage
+
+# --- a set of roles: no administration, no source the role was not given
+
+statement ok
+ACL ADMIN GRANT SYNC ON POLICY SET people TO ROLE ci;
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET people '{"kind": "role", "name": "ci"}';
+----
+the role holds administration
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET people '{"kind": "role", "name": "nobody", "sources": ["other"]}';
+----
+outside the sources granted to the principal
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET people '{"kind": "role", "name": "nobody", "act_for": ["analyst"]}';
+----
+needs the policy bundle
+
+statement ok
+ACL ROLE "ci" SYNC POLICY SET people '{"kind": "role", "name": "nobody", "sources": ["phys"]}';
+
+# --- several sets: one plan, one version; an object leaves with the grants on it
+
+statement error
+ACL ADMIN SYNC POLICY SETS '[{"kind": "role", "name": "x"}]';
+----
+needs "set"
+
+statement error
+ACL ADMIN SYNC POLICY SET people '[{"set": "people", "kind": "role", "name": "x"}]';
+----
+has no field "set"
+
+statement error
+ACL ADMIN PLAN POLICY SETS '[{"set": "nosuch", "kind": "role", "name": "x"}]';
+----
+policy set "nosuch" does not exist
+
+query TTTT
+SELECT "set", action, kind, name FROM acl_plan_policy_sets('[{"set": "model", "kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.orders2 AS phys.main.orders"}, {"set": "ACCESS", "kind": "sql", "sql": "GRANT TABLE sales.orders2 TO ROLE analyst WITH (select)"}]');
+----
+model	remove	table	orders
+model	create	table	orders2
+access	remove	object_grant	orders
+access	create	object_grant	orders2
+NULL	plan	NULL	<REGEX>:[0-9a-f]{16}
+
+statement error
+ACL ROLE "ci" SYNC POLICY SETS '[{"set": "model", "kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.orders2 AS phys.main.orders"}, {"set": "access", "kind": "sql", "sql": "GRANT TABLE sales.orders2 TO ROLE analyst WITH (select)"}]';
+----
+see it with PLAN POLICY SETS, and sync with PLAN
+
+# one of them alone may not take the other's grant
+query TT
+SELECT action, note FROM acl_plan_policy_set('{"kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.orders2 AS phys.main.orders"}', '', 'model');
+----
+refused	it goes with what the files no longer hold, and is of the policy set "access"
+
+statement ok
+SET VARIABLE plan = (SELECT name FROM acl_plan_policy_sets('[{"set": "model", "kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.orders2 AS phys.main.orders"}, {"set": "access", "kind": "sql", "sql": "GRANT TABLE sales.orders2 TO ROLE analyst WITH (select)"}]') WHERE action = 'plan');
+
+statement ok
+SET VARIABLE before = (SELECT value::BIGINT FROM store.acl.meta WHERE key = 'policy_version');
+
+query TTTT
+SELECT "set", action, kind, name FROM acl_sync_policy_sets('[{"set": "model", "kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.orders2 AS phys.main.orders"}, {"set": "access", "kind": "sql", "sql": "GRANT TABLE sales.orders2 TO ROLE analyst WITH (select)"}]', '', 'corp/policy', getvariable('plan')) WHERE action <> 'synced';
+----
+model	remove	table	orders
+model	create	table	orders2
+access	remove	object_grant	orders
+access	create	object_grant	orders2
+
+query I
+SELECT value::BIGINT - getvariable('before') FROM store.acl.meta WHERE key = 'policy_version';
+----
+1
+
+query TT
+SELECT "set", repository FROM store.acl.policy_sets ORDER BY 1;
+----
+access	corp/policy
+jobs	NULL
+model	corp/policy
+people	NULL
+
+# a thing moves from one set to another when both are synced
+statement ok
+ACL ADMIN CREATE POLICY SET model_b CONTAINS (objects) IN (CATALOG sales);
+
+query TTTT
+SELECT "set", action, name, note FROM acl_plan_policy_sets('[{"set": "model_b", "kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.orders2 AS phys.main.orders"}, {"set": "model", "kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.more AS phys.main.orders"}]') WHERE action <> 'plan';
+----
+model	create	more	NULL
+model_b	adopt	orders2	it was of the policy set "model"
+
+# --- scripts: a part of their own, in neither `roles` nor `all`
+
+statement ok
+ACL ADMIN CREATE POLICY SET every CONTAINS (all);
+
+query T
+SELECT note FROM acl_plan_policy_set('{"kind": "sql", "file": "s.sql", "sql": "ALTER ROLE analyst SET SESSION SCRIPT $$SELECT 1$$"}', '', 'every');
+----
+s.sql:1: the set does not contain scripts
+
+query TTTTTTTT
+SELECT * REPLACE (replace("after", chr(10), '; ') AS "after") FROM acl_sync_policy_set('{"kind": "sql", "sql": "ALTER ROLE analyst SET SESSION SCRIPT $$SELECT 1$$ ON ERROR CONTINUE; ALTER ROLE analyst SET USER CONTEXT SCRIPT $$SELECT 2$$"}', '', 'jobs') WHERE action <> 'synced';
+----
+create	session_script	NULL	NULL	analyst	NULL	session_on_error: continue; session_script: SELECT 1	NULL
+create	user_context_script	NULL	NULL	analyst	NULL	call_script: SELECT 2	NULL
+
+query TTTTT
+SELECT kind, id, role, "set", vname FROM store.acl.policy_set_items WHERE "set" = 'jobs' ORDER BY 1;
+----
+session_script	(empty)	analyst	jobs	(empty)
+user_context_script	(empty)	analyst	jobs	(empty)
+
+# a role that administers takes no script from a file, and the text is read by whoever may write it
+statement ok
+ACL ADMIN GRANT PLAN ON POLICY SET jobs TO ROLE looker;
+
+query TTTTTTTT
+ACL ROLE "looker" PLAN POLICY SET jobs '{"kind": "sql", "sql": "ALTER ROLE analyst SET SESSION SCRIPT $$SELECT 3$$"}';
+----
+change	session_script	NULL	NULL	analyst	(a script)	(a script)	NULL
+remove	user_context_script	NULL	NULL	analyst	(a script)	NULL	NULL
+plan	NULL	NULL	<REGEX>:[0-9a-f]{16}	NULL	NULL	NULL	1 to change, 1 to remove
+
+statement error
+ACL ROLE "looker" SYNC POLICY SET jobs '{"kind": "sql", "sql": "ALTER ROLE analyst SET SESSION SCRIPT $$SELECT 3$$"}';
+----
+needs the policy bundle
+
+statement ok
+ACL ADMIN GRANT SYNC ON POLICY SET jobs TO ROLE ci;
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET jobs '{"kind": "sql", "sql": "ALTER ROLE boss SET SESSION SCRIPT $$SELECT 3$$"}';
+----
+the role holds administration
+
+statement ok
+SET VARIABLE plan = (SELECT name FROM acl_plan_policy_set('{"kind": "sql", "sql": "ALTER ROLE analyst SET USER CONTEXT SCRIPT $$SELECT 2$$"}', '', 'jobs') WHERE action = 'plan');
+
+query TTTT
+SELECT action, kind, role, replace("before", chr(10), '; ') FROM acl_sync_policy_set('{"kind": "sql", "sql": "ALTER ROLE analyst SET USER CONTEXT SCRIPT $$SELECT 2$$"}', '', 'jobs', '', getvariable('plan')) WHERE action <> 'synced';
+----
+remove	session_script	analyst	session_on_error: continue; session_script: SELECT 1
+
+query TT
+SELECT session_script, call_script FROM store.acl.roles WHERE role = 'analyst';
+----
+NULL	SELECT 2
+
+# a group's script, and a role's in the group; both are taken away; `{}` in a JSON entry says there is none
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP bi;
+
+statement ok
+ACL ADMIN GRANT RESOURCE GROUP bi TO ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE POLICY SET group_jobs CONTAINS (scripts, resource_groups);
+
+query TTTT
+SELECT action, kind, name, role FROM acl_sync_policy_set('{"kind": "sql", "sql": "ALTER RESOURCE GROUP bi FOR ROLE analyst SET USER CONTEXT SCRIPT $$SELECT 5$$; ALTER RESOURCE GROUP bi SET SESSION SCRIPT $$SELECT 4$$; CREATE RESOURCE GROUP bi"}', '', 'group_jobs') WHERE action <> 'synced';
+----
+adopt	resource_group	bi	NULL
+create	session_script	bi	NULL
+create	user_context_script	bi	analyst
+
+statement ok
+SET VARIABLE plan = (SELECT name FROM acl_plan_policy_set('{"kind": "resource_group", "name": "bi", "session_script": {}}', '', 'group_jobs') WHERE action = 'plan');
+
+query TTTT
+SELECT action, kind, name, role FROM acl_sync_policy_set('{"kind": "resource_group", "name": "bi", "session_script": {}}', '', 'group_jobs', '', getvariable('plan')) WHERE action <> 'synced';
+----
+remove	session_script	bi	NULL
+remove	user_context_script	bi	analyst
+
+query II
+SELECT (SELECT count(*) FROM store.acl.resource_groups WHERE session_script IS NOT NULL), (SELECT count(*) FROM store.acl.role_resource_groups WHERE call_script IS NOT NULL);
+----
+0	0
+
+# --- the right goes with the set, and by REVOKE
+
+statement error
+ACL ADMIN REVOKE PLAN ON POLICY SET jobs FROM ROLE nobody;
+----
+nothing to revoke
+
+statement ok
+ACL ADMIN REVOKE SYNC ON POLICY SET jobs FROM ROLE ci;
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET jobs '{"kind": "sql", "sql": "ALTER ROLE analyst SET SESSION SCRIPT $$SELECT 3$$"}';
+----
+needs the policy bundle
+
+statement ok
+ACL ADMIN DROP POLICY SET access;
+
+query TT
+SELECT kind, object FROM store.acl.platform_grants WHERE role IN ('ci', 'looker') ORDER BY ALL;
+----
+plan_policy_set	jobs
+source	phys
+sync_policy_set	model
+sync_policy_set	people
+
+statement ok
+ACL ADMIN CREATE POLICY SET access CONTAINS (all);
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET access '{"kind": "sql", "sql": "GRANT TABLE sales.orders2 TO ROLE ci WITH (select)"}';
+----
+requires an unrestricted manage
+
+# --- a role's rights on `platform` and to functions go with it: one made later under the name begins with nothing
+
+statement ok
+ACL ADMIN GRANT FUNCTION system.main.read_text TABLE TO ROLE ci;
+
+statement ok
+ACL ADMIN DROP ROLE ci;
+
+statement ok
+ACL ADMIN CREATE ROLE ci;
+
+query I
+SELECT (SELECT count(*) FROM store.acl.platform_grants WHERE role = 'ci') + (SELECT count(*) FROM store.acl.function_grants WHERE role = 'ci');
+----
+0
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET model '{"kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.orders AS phys.main.orders"}';
+----
+no ACL administration scope
+
+# --- a door's client writes them bare, on its bound connection
+
+statement ok
+ACL ADMIN GRANT PLAN ON POLICY SET people TO ROLE looker;
+
+statement ok con1
+SELECT acl_bind_role('looker');
+
+query TTTTTTTTT con1
+PLAN POLICY SETS '[{"set": "people", "kind": "role", "name": "fresh"}, {"set": "jobs", "kind": "sql", "sql": "ALTER ROLE fresh SET SESSION SCRIPT $$SELECT 1$$; ALTER ROLE analyst SET USER CONTEXT SCRIPT $$SELECT 2$$"}]';
+----
+people	create	role	NULL	fresh	NULL	NULL	NULL	NULL
+people	remove	role	NULL	nobody	NULL	NULL	NULL	NULL
+people	remove	source_grant	NULL	phys	nobody	allowed: true	NULL	NULL
+jobs	create	session_script	NULL	NULL	fresh	NULL	(a script)	NULL
+NULL	plan	NULL	NULL	<REGEX>:[0-9a-f]{16}	NULL	NULL	NULL	2 to create, 2 to remove

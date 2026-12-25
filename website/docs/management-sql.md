@@ -1764,6 +1764,10 @@ ALTER POLICY SET <set> SET CONTAINS (...) [IN (...)] | SET REPOSITORY '<name>' |
 DROP POLICY SET [IF EXISTS] <set>
 PLAN POLICY SET <set> FROM (<query>) | '<json>' | EMPTY [REPOSITORY '<name>']
 SYNC POLICY SET <set> FROM (<query>) | '<json>' | EMPTY [REPOSITORY '<name>'] [PLAN '<id>']
+PLAN POLICY SETS FROM (<query>) | '<json>' [REPOSITORY '<name>']
+SYNC POLICY SETS FROM (<query>) | '<json>' [REPOSITORY '<name>'] [PLAN '<id>']
+GRANT  PLAN | SYNC ON POLICY SET <set> TO ROLE <role>
+REVOKE PLAN | SYNC ON POLICY SET <set> FROM ROLE <role>
 ```
 
 `LOAD POLICY` adds and changes; it never removes. A **policy set** also removes: it remembers what its files wrote, so
@@ -1778,7 +1782,8 @@ ACL ADMIN PLAN POLICY SET sales_model FROM (SELECT 'sql' AS kind, filename AS fi
 ACL ADMIN SYNC POLICY SET sales_model FROM (…the same…) PLAN '9c435ee15b6a9da1';
 ```
 
-The files are those of a load, in SQL or JSON, and are judged with the same rights.
+The files are those of a load, in SQL or JSON. They are judged as a load is, or by a
+[right to the set](#the-right-to-a-set).
 
 **What a set may hold** is said on the node (the `policy` bundle), never in the files:
 
@@ -1790,9 +1795,11 @@ The files are those of a load, in SQL or JSON, and are judged with the same righ
 | `objects` | virtual catalogs, schemas, tables, views, functions, references, their comments |
 | `grants` | grants on catalogs, schemas and objects |
 | `all` | all of these |
+| `scripts` | the session and user context scripts of roles, resource groups, and roles in a group; not in `all` |
 
 `IN` confines the objects and the grants. An entry outside is refused - a grant written inside a table's entry too, when
-the set does not contain `grants`. Session and user context scripts run as the node, and no set holds them.
+the set does not contain `grants`. A script runs as the node, so `scripts` is always named, and an entry that holds one
+is refused in a set without it. A role that is not in the set may still have its script there.
 
 **The plan** has a line for each thing that differs: `action`, `kind`, `catalog`, `name`, `role`, `before`, `after`,
 `note`.
@@ -1806,7 +1813,8 @@ the set does not contain `grants`. Session and user context scripts run as the n
 | `release` | the set wrote it, and may not hold it any more (`SET CONTAINS`): it stays, of no set |
 | `refused` | why the sync would write nothing; the plan then holds the refusals alone |
 
-What is there and neither the files nor the set hold gets no line, and no sync touches it.
+What is there and neither the files nor the set hold gets no line, and no sync touches it. A grant to a role nobody
+defined is written, and the note says so: the name may be misspelt.
 
 - The last line is `plan`, with the plan's id in `name`, or `unchanged`.
 - **A sync that removes needs that id**: `PLAN '<id>'`. If the files or the policy changed since, the id is another one,
@@ -1821,7 +1829,48 @@ What is there and neither the files nor the set hold gets no line, and no sync t
   `REPOSITORY` leaves the name with the set, and another name is refused until `ALTER POLICY SET … SET REPOSITORY`.
 - `DROP POLICY SET` forgets the set and keeps what it wrote.
 
-`platform.policy_sets` and `platform.policy_set_items` show the sets and what each wrote.
+### Several sets in one sync
+
+Each entry says its `set`, and all of them are one plan and one version:
+
+```sql
+ACL ADMIN PLAN POLICY SETS FROM (SELECT split_part(filename, '/', 2) AS set, 'sql' AS kind, filename AS file,
+                                        content AS sql FROM read_text('sales/*/*.sql'));
+```
+
+- The plan has the line's `set` as its first column.
+- A table and the grants on it may go together, though they are of two sets. A thing may move from one set to the other.
+- A set no entry names is not touched. A set is emptied by itself, with `PLAN POLICY SET <set> EMPTY`.
+
+### The right to a set
+
+A sync needs, for each line, the right its single statement needs: a catalog's `manage` for its objects, the `policy`
+bundle for grants and roles. So that a pipeline need not hold that bundle, a role is given one set:
+
+```sql
+ACL ADMIN GRANT SYNC ON POLICY SET sales_access TO ROLE sales_policy_ci;    -- after the merge
+ACL ADMIN GRANT PLAN ON POLICY SET sales_access TO ROLE sales_policy_check; -- on a pull request
+```
+
+`SYNC` writes what the set may hold, and includes `PLAN`. `PLAN` compares and writes nothing. The `policy` bundle makes
+and changes the sets and gives the rights. `DROP POLICY SET` takes the rights to it away.
+
+| Under the right alone | |
+| --- | --- |
+| Sources | only those granted to the role: `GRANT SOURCE sales_pg TO ROLE sales_policy_ci`. For tables, for `GRANT SCHEMA … INTO`, and to grant one on |
+| A view's or a mask's functions | only those the role may call |
+| `manage` on a catalog | refused: neither given, nor taken from a role that has it |
+| `ACT FOR` | refused |
+| Mapping to a role that administers | refused, as for the `policy` bundle |
+| The role itself | not in the files: a role with a right to a set administers |
+
+- **The right is as wide as the set.** A set of `grants` may open its catalogs to any role. A set of `roles` may bind any
+  role that does not administer to anybody. A set of `scripts` runs SQL as the node, as passthrough does.
+- `SET CONTAINS` changes what the holders may write, at once.
+- A plan shows the predicates and masks of what it changes. A script's text it shows to who may sync the set.
+
+`platform.policy_sets` and `platform.policy_set_items` show the sets and what each wrote; `platform.platform_grants`, who may plan and
+sync them.
 
 ## Refreshing stored schemas
 

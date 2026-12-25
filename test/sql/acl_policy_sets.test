@@ -43,7 +43,7 @@ ACL ADMIN CREATE POLICY SET IF NOT EXISTS people CONTAINS (all);
 statement error
 ACL ADMIN CREATE POLICY SET x CONTAINS (tables);
 ----
-resource_groups, functions, roles, objects, grants or all, not "tables"
+resource_groups, functions, roles, scripts, objects, grants or all, not "tables"
 
 statement error
 ACL ADMIN CREATE POLICY SET x CONTAINS (grants) IN (SCHEMA sales);
@@ -402,17 +402,17 @@ SELECT repository, comment FROM store.acl.policy_sets WHERE "set" = 'people';
 ----
 NULL	roles
 
-# --- a script runs as the node: no set holds one
+# --- a script runs as the node: a set holds one where it says `scripts` (acl_policy_set_rights.test)
 
 query TTTTTTTT
 ACL ADMIN PLAN POLICY SET people '{"kind": "role", "name": "r", "session_script": {"sql": "SET threads = 1"}}';
 ----
-refused	role	NULL	r	NULL	NULL	NULL	a session or user context script runs as the node: a policy set holds none
+refused	session_script	NULL	NULL	r	NULL	NULL	the set does not contain scripts
 
 query TTTTTTTT
 ACL ADMIN PLAN POLICY SET people '{"kind": "sql", "file": "r.sql", "sql": "CREATE ROLE r;\nALTER ROLE r SET SESSION SCRIPT $$SELECT 1$$"}';
 ----
-refused	role	NULL	r	NULL	NULL	NULL	r.sql:2: a session or user context script runs as the node: a policy set holds none
+refused	session_script	NULL	NULL	r	NULL	NULL	r.sql:2: the set does not contain scripts
 
 # --- whose rights: every line is judged as the statement it stands for, a removal too; making a set is the policy bundle's
 

@@ -1544,6 +1544,26 @@ void AclAlterPolicySetFunc(DataChunk &args, ExpressionState &state, Vector &resu
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
 
+//! acl_grant_policy_set(role, 'plan' | 'sync', set) / acl_revoke_policy_set(...)
+void PolicySetRightFunc(DataChunk &args, ExpressionState &state, Vector &result, bool remove) {
+	auto fn = remove ? "acl_revoke_policy_set" : "acl_grant_policy_set";
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto role = OptionalArg(args, 0, row, "");
+		if (role.empty()) {
+			throw BinderException("%s: a policy set is planned and synced by one role - never by every role ('')", fn);
+		}
+		StoreOf(state).CatalogPolicySetRight(role, StringUtil::Lower(RequiredArg(args, 1, row, fn, "right")),
+		                                     RequiredArg(args, 2, row, fn, "set"), remove);
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+void AclGrantPolicySetFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	PolicySetRightFunc(args, state, result, false);
+}
+void AclRevokePolicySetFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	PolicySetRightFunc(args, state, result, true);
+}
+
 //! acl_drop_policy_set(name[, mode])
 void AclDropPolicySetFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -3116,6 +3136,8 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	                   AclCreatePolicySetFunc);
 	register_admin_set("acl_alter_policy_set", {{v, v, v}, {v, v, v, v}}, AclAlterPolicySetFunc);
 	register_admin_set("acl_drop_policy_set", {{v}, {v, v}}, AclDropPolicySetFunc);
+	register_admin_set("acl_grant_policy_set", {{v, v, v}}, AclGrantPolicySetFunc);
+	register_admin_set("acl_revoke_policy_set", {{v, v, v}}, AclRevokePolicySetFunc);
 	register_admin("acl_grant_resource_group", {v, v}, AclGrantResourceGroupFunc);
 	register_admin("acl_revoke_resource_group", {v, v}, AclRevokeResourceGroupFunc);
 	// spec 181; spec 212: a kind last - 'session' (the default) or 'call'

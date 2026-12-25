@@ -17,11 +17,13 @@ namespace acl {
 
 struct PolicySet {
 	string name;
-	//! what its files may hold: resource_groups, functions, roles, objects, grants
+	//! what its files may hold: resource_groups, functions, roles, scripts, objects, grants
 	std::set<string> parts;
 	//! the catalogs and schemas its objects and grants lie in, as folded keys; empty - anywhere
 	vector<string> within;
 	string repository;
+	//! the caller writes it by a right to the set (GRANT PLAN | SYNC ON POLICY SET), not by what each statement needs
+	bool by_right = false;
 
 	//! May the set hold a thing of this kind and name? `why` says what it lacks
 	bool Holds(const string &space, const string &id, const string &role, string &why) const;
@@ -30,6 +32,10 @@ struct PolicySet {
 //! `CONTAINS (...)` and `IN (...)` as stored, read back. Throws for a part there is not
 std::set<string> ReadSetParts(const string &json);
 vector<string> ReadSetPlaces(const string &json);
+
+//! `"set" = <name>`: sets are named in any case, and a right to one is held by its folded name - two sets never share
+//! it
+string SetNamedSql(const string &name);
 
 //! The facts of a policy as a SELECT over its tables: "key" (PolicyThing::KeyOf), "space", "id", "vcat", "vname",
 //! "role", "pieces" (what a name of several parts is made of, chr(31) between), "label", "value", "ord", "probed" (read

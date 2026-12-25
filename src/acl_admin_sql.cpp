@@ -157,6 +157,8 @@ const char *FormUsage(const string &form) {
 	                           "CACHE RESET [TABLE | SCHEMA | SOURCE]"},
 	    {"AclFormRefreshSource", "write REFRESH SOURCE <database>[.<schema>[.<table>]]"},
 	    {"AclFormGrantResource", "write GRANT RESOURCE GROUP <group> TO ROLE <role>"},
+	    {"AclFormGrantSet", "write GRANT PLAN | SYNC ON POLICY SET <set> TO ROLE <role>, or REVOKE PLAN | SYNC ON "
+	                        "POLICY SET <set> FROM ROLE <role>"},
 	    {"AclFormGrantAdmin", "write GRANT ADMIN <scope> TO ROLE <role>"},
 	    {"AclFormGrantFunction", "write GRANT FUNCTION [CATEGORY] <name> [TABLE | SCALAR] TO ROLE <role> | ALL ROLES"},
 	    {"AclFormGrantCatalog",
@@ -222,14 +224,16 @@ const char *FormUsage(const string &form) {
 	     "[COLUMN <column>] IS '<text>', or COMMENT ON VIRTUAL REFERENCE <catalog>.<name> IS '<text>'"},
 	    {"AclFormLoad", "write LOAD POLICY '<json>' | FROM (<query>), or CHECK POLICY LOAD '<json>' | FROM (<query>)"},
 	    {"AclFormPolicySet",
-	     "write CREATE POLICY SET [IF NOT EXISTS] <set> CONTAINS (resource_groups | functions | roles | objects | "
+	     "write CREATE POLICY SET [IF NOT EXISTS] <set> CONTAINS (resource_groups | functions | roles | scripts | "
+	     "objects | "
 	     "grants "
 	     "| all, ...) [IN (CATALOG <catalog> | SCHEMA <catalog>.<schema>, ...)] [COMMENT '<text>'], ALTER POLICY SET "
 	     "<set> SET CONTAINS (...) [IN (...)] | SET REPOSITORY '<name>' | DROP REPOSITORY | SET COMMENT '<text>', or "
 	     "DROP "
 	     "POLICY SET [IF EXISTS] <set>"},
 	    {"AclFormSync", "write PLAN POLICY SET <set> FROM (<query>) | '<json>' | EMPTY [REPOSITORY '<name>'], or SYNC "
-	                    "POLICY SET <set> FROM (<query>) | '<json>' | EMPTY [REPOSITORY '<name>'] [PLAN '<id>']"},
+	                    "POLICY SET <set> FROM (<query>) | '<json>' | EMPTY [REPOSITORY '<name>'] [PLAN '<id>'] - "
+	                    "SETS FROM (<query>) | '<json>' plans and syncs several, each entry with its \"set\""},
 	    {"AclFormCheck", "write CHECK VIRTUAL CATALOG <catalog>"},
 	    {"AclFormRepair", "write REPAIR VIRTUAL TABLE <catalog>.<name> REMAP (<expression> AS <column>, ...) | DROP "
 	                      "MISSING COLUMNS [AND MASKS]"},

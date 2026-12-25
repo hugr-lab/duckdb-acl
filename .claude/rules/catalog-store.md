@@ -313,4 +313,12 @@ every policy table's rows into (thing, label, value) - a policy table or a kind 
 `SpaceOrder`, `PartOf` and `RemovalOf`. `PlanOf` gives each difference its action; whatever vanishes that is not the
 set's refuses the sync. Items are written into the copy, so a sync is one transaction and one version; their change kind
 `set` drops no cache. A plan's id is a digest of its rows: a sync that removes needs it. Test `acl_policy_sets.test`.
+`… POLICY SETS` (`SetRequest::several`): each entry's `set`, one working copy, one plan; `NamedThings` says whose files
+state a thing, so it may move between them. A script is a thing (`ScriptThing`, `PolicyStep::SCRIPT`, part `scripts`,
+never of `all`), in a load too. **The right to a set** (`GRANT PLAN | SYNC ON POLICY SET`): rows of `platform_grants`
+(kinds `plan_policy_set` / `sync_policy_set`, the set's name folded - set names are one in any case, `SetNamedSql`; `DROP
+POLICY SET` deletes them), read by `AdminRights::PolicySetRight`. Such a set is `PolicySet::by_right`: `AuthorizeSetCall`
+stands for `AuthorizeMgmt` alone - sources, bodies and role targets are judged as ever - and `PlanOf` refuses a difference
+that gives or takes a catalog's `manage` or lies in no set of the plan. A new management call a file may hold: is it safe
+under the right alone (`PolicyBundleOnly`, `AuthorizeSources`)? Test `acl_policy_set_rights.test`.
 The copy's database is bookkeeping to the lineage hook while the load runs (`PolicyStore::NoteWorkingCopy`).

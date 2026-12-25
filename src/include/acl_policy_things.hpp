@@ -28,7 +28,8 @@ enum class PolicyStep : uint8_t {
 	GRANT_CATALOG,
 	GRANT_SCHEMA,
 	GRANT_OBJECT,
-	LINK
+	LINK,
+	SCRIPT
 };
 
 struct PolicyThing {
@@ -52,12 +53,15 @@ struct PolicyThing {
 	}
 	//! The statement speaks of a role's own entry, not of a grant to it
 	bool DefinesRole() const {
-		return !role.empty() && step == PolicyStep::LINK;
+		return !role.empty() && step >= PolicyStep::LINK;
 	}
 };
 
 //! The thing a JSON entry speaks of when no statement of it does (an empty `act_for`, a script taken off)
 PolicyThing NamedThing(PolicyStep step, const string &name, const string &role);
+
+//! A session script, or (`call`) a user context script: of a resource group, a role, or a role's grant of the group
+PolicyThing ScriptThing(bool call, const string &group, const string &role);
 
 //! What the statement of a policy file says. A CREATE is made one of `CREATE OR REPLACE` (a file is read again and
 //! again). Throws for a statement a file may not hold: it removes, or it is not the policy's
