@@ -107,7 +107,10 @@ binds its connection to (spec 207). So the pool session keeps, per user, a recor
   copied, no session scripts, the observers notified with the user's token (tresor exchanges it); door `flight`,
   acting marked by `principal.actor` and the detail `act_as`;
 - **ends** at its token's `exp` - judged on every use, whatever `acl_session_token_binding` says: the next call
-  carries a fresh token and opens a new record (a new grant; tresor spec 061 - a grant's ttl is the token's `exp`);
+  carries a fresh token and opens a new record (a new grant; tresor spec 061 - a grant's ttl is the token's `exp`).
+  A call whose token lives longer opens the new record as soon as the held one's `exp` is over, not only when the
+  clock skew is too: kept on the skew alone, the record ended under a result being read (`acl: the session ended`,
+  the load of 2026-12-25, one statement in 28,000);
   on a call whose principal differs (roles or claims changed: the new record first, then the old ends); idle
   (`acl_session_idle_timeout`); with the pool session (close, idle, kill, the pool's token swapped to another
   principal, the door's stop - every removal site of the pool session ends its records first); on `acl_session_kill`

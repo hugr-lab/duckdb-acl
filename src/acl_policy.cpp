@@ -823,6 +823,11 @@ string PolicyStore::SessionActing(const string &pool_handle, const string &token
 			if (record != sessions.end()) {
 				bool expired = record->second.expires_at > 0 && record->second.expires_at + skew < now;
 				bool stale = idle > 0 && record->second.last_used + idle < now;
+				// its token is over and lives on the clock skew alone, while this call's token lives longer: kept, the
+				// record would end under the statement that starts now
+				auto held_until = record->second.expires_at;
+				expired =
+				    expired || (held_until > 0 && held_until <= now && (expires_at == 0 || expires_at > held_until));
 				if (!expired && !stale && PrincipalIdentity(record->second.principal) == fingerprint) {
 					record->second.last_used = now;
 					pool_entry->second.last_used = now;

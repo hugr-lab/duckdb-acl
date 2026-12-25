@@ -55,8 +55,9 @@ def fields_of(payload):
 
 uri, pool, a, b, cut, none, admin, expired = sys.argv[1:9]
 # `lifecycle <short> <fresh>`: a pool session of its own for the records' lives - two users under a cap of one, then a
-# user whose first token expires and whose next token opens the next record
-lifecycle = sys.argv[9:12] if len(sys.argv) > 9 and sys.argv[9] == "lifecycle" else None
+# user whose first token expires and whose next token opens the next record; `<renewing> <renewed>` more: the first token
+# over but within the clock skew, a result started with the second is read past that skew
+lifecycle = sys.argv[9:14] if len(sys.argv) > 9 and sys.argv[9] == "lifecycle" else None
 client = flight.FlightClient(uri, middleware=[MemoryJarFactory()])
 
 
@@ -107,6 +108,23 @@ check("warm", lambda: run("SELECT 1 AS warm"))
 if lifecycle:
     import time
     short, fresh = lifecycle[1], lifecycle[2]
+    if len(lifecycle) > 3:
+        renewing, renewed = lifecycle[3], lifecycle[4]
+
+        def read_past_the_skew():
+            joined = ", ".join(f"c.orders t{i}" for i in range(24))  # millions of rows
+            info = client.get_flight_info(flight.FlightDescriptor.for_command(statement_query(
+                f"SELECT t0.id, t1.tenant FROM {joined}")), opts(renewed))
+            reader, got = client.do_get(info.endpoints[0].ticket, opts(renewed)), 0
+            for n in range(1000):
+                got += reader.read_chunk().data.num_rows
+                if n == 0:
+                    time.sleep(6)
+            return "read on" if got > 1000000 else f"only {got} rows"
+        check("renewing", lambda: run("SELECT DISTINCT tenant FROM c.orders ORDER BY 1", renewing))
+        time.sleep(3)
+        check("renewed", read_past_the_skew)
+        sys.exit(0)
     check("cap_a", lambda: run("SELECT DISTINCT tenant FROM c.orders ORDER BY 1", a))
     check("cap_b", lambda: run("SELECT DISTINCT tenant FROM c.orders ORDER BY 1", b))
     check("cap_a_again", lambda: run("SELECT DISTINCT tenant FROM c.orders ORDER BY 1", a))

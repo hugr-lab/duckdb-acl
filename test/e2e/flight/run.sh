@@ -1049,6 +1049,15 @@ expect cap_a_again "\['acme'\]"
 expect short "\['acme'\]"
 expect short_lapsed "refused: .*act_as"
 expect fresh "\['acme'\]"
+# a statement that starts within the clock skew after the record's token ended, with a token that lives on: it reads past
+# the skew to its end (the record was kept with the old token's exp, and the load of 2026-12-25 lost a result to it)
+echo "SET GLOBAL acl_jwt_clock_skew = 6;" >&3
+[ "$(server_says actskew "SELECT current_setting('acl_jwt_clock_skew')")" = 6 ] || fail "act_as: the clock skew was not set"
+RENEWING="$(mint "$(claims u-renew '["analyst"]' "$(( $(date +%s) + 2 ))")")"
+RENEWED="$(mint "$(claims u-renew '["analyst"]')")"
+got="$(python3 "$HERE/act_as_client.py" "$URI" "$POOL" "$TOKEN" "$USER_B" "$CUT" "$NONE" "$ADMIN" "$EXPIRED" lifecycle "$SHORT" "$FRESH" "$RENEWING" "$RENEWED" 2>&1 || true)"
+expect renewing "\['acme'\]"
+expect renewed "read on"
 server_says lifeflush "SELECT acl_audit_flush()::VARCHAR" >/dev/null
 evicted="$(server_says actcap "SELECT count(*) FROM acl_audit_events() WHERE kind = 'session' AND reason LIKE '%acl_max_acting_records%'")"
 [ "${evicted:-0}" -ge 1 ] || fail "act_as: a pool at its cap did not end its own oldest record: $evicted"
