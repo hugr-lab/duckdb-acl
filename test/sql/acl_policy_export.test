@@ -1,0 +1,300 @@
+# name: test/sql/acl_policy_export.test
+# description: spec 239 stage 3 - a policy exported as entries, or as management SQL: loaded into an empty policy it is
+#   the same rows, in either form; planned by a set it is no difference
+# group: [acl]
+
+require acl
+
+require json
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS one;
+
+statement ok
+ATTACH ':memory:' AS as_json;
+
+statement ok
+ATTACH ':memory:' AS as_sql;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT range AS id, range * 10 AS amount, 't' || (range % 2) AS tenant, 'n' || range AS note, 'u' AS author, range % 3 AS customer FROM range(6);
+
+statement ok
+CREATE TABLE phys.main.customers AS SELECT range AS id, 'c' || range AS name FROM range(3);
+
+statement ok
+CREATE TYPE phys.main.mood AS ENUM ('sad', 'glad');
+
+statement ok
+CREATE TABLE phys.main.moods AS SELECT 'sad'::phys.main.mood AS mood;
+
+statement ok
+CREATE SCHEMA phys.raw;
+
+statement ok
+CREATE TABLE phys.raw.live AS SELECT 7 AS x;
+
+statement ok
+SELECT acl_use_db('one', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE ROLE "an analyst" CLAIMS (tenant = 't1');
+
+statement ok
+ACL ADMIN ALTER ROLE "an analyst" SET COMMENT 'reads';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG sales COMMENT 'what is sold';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA sales.live AS phys.raw;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.eu.orders AS phys.main.orders COLUMNS (id, amount * 2 AS total, tenant, note AS "the note", author) RLS (id >= 0) PRIMARY KEY (id);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.plain AS phys.main.orders PRIMARY KEY (id) ON INSERT SET (author = acl_claim('tenant')) ON UPDATE SET (author = acl_claim('tenant'));
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE sales.eu.orders IS 'it''s orders';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE sales.eu.orders COLUMN total IS 'with VAT';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.starred AS phys.main.orders COLUMNS (* EXCLUDE (note) REPLACE (amount + 1 AS amount) RENAME (tenant AS firm));
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW sales.totals (tenant VARCHAR, total HUGEINT) AS SELECT tenant, sum(amount) AS total FROM phys.main.orders GROUP BY ALL;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE "an analyst" CAPS '{"select": true}' RLS (1 = 1) MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA sales.live TO ROLE "an analyst" CAPS '{"select": true, "create": true}' INTO phys.raw COMMENT 'raw data';
+
+statement ok
+ACL ADMIN GRANT OBJECT sales.eu.orders TO ROLE "an analyst" CAPS '{"select": true, "update": true}' RLS (tenant = acl_claim('tenant')) COLUMNS (id, total, tenant, "the note") MASK ("the note" AS left("the note", 1));
+
+statement ok
+ACL ADMIN GRANT OBJECT sales.starred TO ROLE "an analyst" COLUMNS (* EXCLUDE (author)) VERSIONS CURRENT;
+
+statement ok
+ACL ADMIN GRANT OBJECT sales.totals TO ROLE "an analyst";
+
+statement ok
+ACL ADMIN CREATE ISSUER kc URL 'https://kc.example/realm';
+
+statement ok
+ACL ADMIN CREATE FUNCTION CATEGORY sequences COMMENT 'read a sequence';
+
+statement ok
+ACL ADMIN ALTER FUNCTION CATEGORY sequences ADD (nextval, currval, read_text TABLE);
+
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP etl (window_max 8, batch_bytes '32MiB') COMMENT 'loads';
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl SET DEFAULT;
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl SET SESSION SCRIPT 'SET operator_memory_limit = ''2GB''';
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE ROLE pool;
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET SESSION SCRIPT 'SET VARIABLE a = 1' ON ERROR CONTINUE;
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET USER CONTEXT SCRIPT 'SET VARIABLE b = 1';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG shop;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE shop.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE shop.orders COLUMN amount IS 'in euro';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE shop.customers AS phys.main.customers;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE shop.moods AS phys.main.moods;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL TABLE shop.moods SET TYPES (enums = varchar);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION shop.big(threshold INTEGER) RETURNS TABLE (id BIGINT NOT NULL, amount BIGINT) PRIMARY KEY (id) COMMENT 'big orders' AS SELECT id, amount FROM phys.main.orders WHERE amount >= acl_arg(1);
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE FUNCTION shop.big COLUMN amount IS 'in euro';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION shop.numbers ALIAS OF range;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCALAR shop.shout(t VARCHAR) RETURNS VARCHAR COMMENT 'loud' AS upper(acl_arg(1));
+
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE shop.ordered_by FROM shop.orders TO shop.customers ON (customer = id) CARDINALITY many_to_one OPTIONAL COMMENT 'who ordered';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL REFERENCE shop.bigger FROM shop.orders TO FUNCTION shop.big (threshold => amount) CARDINALITY one_to_many;
+
+statement ok
+ACL ADMIN GRANT CATALOG shop TO ROLE analyst CAPS '{"select": true}' MAIN;
+
+statement ok
+ACL ADMIN GRANT OBJECT shop.big TO ROLE analyst CAPS '{"select": true}';
+
+statement ok
+ACL ADMIN GRANT RESOURCE GROUP etl TO ROLE analyst;
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl FOR ROLE analyst SET SESSION SCRIPT 'SET VARIABLE c = 1';
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY sequences TO ROLE analyst;
+
+statement ok
+ACL ADMIN DENY FUNCTION read_text TABLE TO ROLE analyst;
+
+statement ok
+ACL ADMIN GRANT FUNCTION read_parquet TABLE TO ROLE analyst AS USER;
+
+statement ok
+ACL ADMIN CREATE ROLE builder;
+
+statement ok
+ACL ADMIN GRANT SOURCE phys TO ROLE builder;
+
+statement ok
+ACL ADMIN MAP GROUP 'g-1' FROM ISSUER kc TO ROLE analyst;
+
+statement ok
+ACL ADMIN ALTER ROLE pool SET ACT FOR ROLES (analyst);
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY meta TO ALL ROLES;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW sales.open_view AS SELECT id FROM phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION sales.bare(n INTEGER) AS SELECT id FROM phys.main.orders WHERE id > acl_arg(1);
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL VIEW sales.open_view COLUMN id IS 'the "key"';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE sales.starred COLUMN firm IS 'the tenant';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE FUNCTION sales.bare COLUMN id IS 'the key';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales."a.b"."we ird" AS phys.main.orders COLUMNS (id, coalesce(note, ',') AS "x""y");
+
+statement ok
+ACL ADMIN GRANT OBJECT sales."a.b"."we ird" TO ROLE "an analyst" CAPS '{}' COMMENT 'nothing';
+
+statement ok
+ACL ADMIN GRANT SCHEMA sales.live TO ROLE "no such role" VIRTUAL ONLY;
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl FOR ROLE analyst SET USER CONTEXT SCRIPT 'SET VARIABLE d = ''x;y''' ON ERROR FAIL CALL;
+
+# --- as JSON: an empty policy it is loaded into holds the same rows
+
+statement ok
+CREATE TABLE exported AS FROM acl_export_policy();
+
+query I
+SELECT count(*) FROM exported WHERE note IS NOT NULL OR entry IS NULL;
+----
+0
+
+statement ok
+SELECT acl_use_db('as_json', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE ISSUER kc URL 'https://kc.example/realm';
+
+query T
+SELECT outcome FROM acl_load_policy('', 'SELECT entry FROM memory.exported');
+----
+written
+
+# --- as SQL, one file of all of it
+
+statement ok
+SELECT acl_use_db('one', 'acl', true);
+
+statement ok
+CREATE TABLE exported_sql AS FROM acl_export_policy('', '', 'sql');
+
+statement ok
+SELECT acl_use_db('as_sql', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE ISSUER kc URL 'https://kc.example/realm';
+
+query T
+SELECT outcome FROM acl_load_policy('', 'SELECT ''sql'' AS kind, ''all.sql'' AS file, string_agg(entry, chr(10)) AS sql FROM memory.exported_sql');
+----
+written
+
+foreach copy as_json as_sql
+
+foreach table roles role_claims catalogs role_catalogs schemas role_schemas relation_columns relation_types relation_write_values column_comments object_columns role_object_caps functions references cluster_items admins issuers clients role_mappings cluster_deps function_categories function_category_members function_grants platform_grants reference_columns resource_groups role_act_for role_resource_groups schema_dropped source_cache_reset
+
+query I
+SELECT count(*) FROM ((FROM one.acl."{table}" EXCEPT FROM {copy}.acl."{table}") UNION ALL (FROM {copy}.acl."{table}" EXCEPT FROM one.acl."{table}"));
+----
+0
+
+endloop
+
+# a row of these holds the moment it was written
+foreach table relations keys
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS('^.*([^a].|[^_]at|[^t])$') FROM one.acl."{table}" EXCEPT SELECT COLUMNS('^.*([^a].|[^_]at|[^t])$') FROM {copy}.acl."{table}") UNION ALL (SELECT COLUMNS('^.*([^a].|[^_]at|[^t])$') FROM {copy}.acl."{table}" EXCEPT SELECT COLUMNS('^.*([^a].|[^_]at|[^t])$') FROM one.acl."{table}"));
+----
+0
+
+endloop
+
+endloop
+
+# --- a set begun with it: each thing is adopted, nothing differs
+
+statement ok
+SELECT acl_use_db('one', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE POLICY SET everything CONTAINS (all, scripts);
+
+query TTT
+SELECT DISTINCT action, before, after FROM acl_plan_policy_set('', 'SELECT entry FROM memory.exported', 'everything') WHERE action <> 'plan';
+----
+adopt	NULL	NULL
+
+query TTT
+SELECT DISTINCT action, before, after FROM acl_plan_policy_set('', 'SELECT ''sql'' AS kind, file, entry AS sql FROM memory.exported_sql', 'everything') WHERE action <> 'plan';
+----
+adopt	NULL	NULL
+

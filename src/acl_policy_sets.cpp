@@ -173,6 +173,18 @@ struct FactTable {
 	string valued = string();
 };
 
+//! Capabilities are kept as they were written, and one set of them is written in many ways: the order, the spaces, a
+//! `false` that says nothing. As a fact they are one text
+string SameCaps(const string &caps) {
+	return "CASE WHEN trim(" + caps +
+	       ") LIKE '{%' THEN '{' || array_to_string(list_transform(list_sort(list_distinct("
+	       "regexp_extract_all(lower(" +
+	       caps +
+	       "), '\"([a-z0-9_]+)\"\\s*:\\s*true', 1))), lambda c: '\"' || c || '\": "
+	       "true'), ', ') || '}' ELSE " +
+	       caps + " END";
+}
+
 string Quoted(const string &column) {
 	return "'''' || replace(" + column + ", '''', '''''') || ''''";
 }
@@ -516,6 +528,9 @@ string PolicyFactsSql(const std::function<vector<string>(const string &)> &colum
 				continue;
 			}
 			auto value = "CAST(" + Ident(column) + " AS VARCHAR)";
+			if (column == "caps") {
+				value = SameCaps(value);
+			}
 			auto label = table.label == "''" ? Lit(column) : table.label + " || ' " + column + "'";
 			selects.push_back(thing + label + ", " + value + ", " + std::to_string(ord) + ", " +
 			                  (table.probed.count(column) ? "true" : "false") + from +

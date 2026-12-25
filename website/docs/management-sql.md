@@ -1843,6 +1843,34 @@ ACL ADMIN PLAN POLICY SETS FROM (SELECT split_part(filename, '/', 2) AS set, 'sq
 - A table and the grants on it may go together, though they are of two sets. A thing may move from one set to the other.
 - A set no entry names is not touched. A set is emptied by itself, with `PLAN POLICY SET <set> EMPTY`.
 
+### Exporting a policy
+
+```
+EXPORT POLICY [SET <set> | CATALOG <catalog>] [AS SQL]
+```
+
+The policy as the files that would state it: a row per entry, with `file` (a name for it), `kind`, `catalog`, `name`,
+`role`, `entry` and `note`. An entry is JSON, or management SQL with `AS SQL`. It is how the files of a policy written by
+hand are begun:
+
+```sql
+ACL ADMIN CREATE POLICY SET sales_model CONTAINS (objects) IN (CATALOG sales);
+ACL ADMIN EXPORT POLICY SET sales_model AS SQL;   -- write these to the repository
+ACL ADMIN SYNC POLICY SET sales_model FROM (…);   -- every line is an `adopt` that changes nothing
+```
+
+- `SET` answers what the set may hold and no other set holds; `CATALOG`, a catalog's objects and the grants on them.
+- Several entries may share a `file`: a role's grants in one catalog do. Join them in the order they come.
+- What is exported plans as no difference, and loaded into an empty policy it is the same policy.
+- **What a file cannot say is left out**, and its row says why in `note`: a role that administers, an object a user made
+  with their own `CREATE`, an expansion of a schema. Issuers, clients, users and administration are not a file's at all.
+  The built-in function categories are every policy's, and are not listed.
+- It needs the `policy` bundle; `CATALOG` needs `manage` on it, `SET` a right to the set. A script's text is answered to
+  who may sync the set. The cluster profile (`bootstrap`) is answered to the `cluster` bundle.
+
+Function: `acl_export_policy([set[, catalog[, 'json' | 'sql']]])`, for a query of the operator's:
+`COPY (SELECT entry FROM acl_export_policy('', '', 'sql')) TO 'policy.sql' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '')`.
+
 ### The right to a set
 
 A sync needs, for each line, the right its single statement needs: a catalog's `manage` for its objects, the `policy`

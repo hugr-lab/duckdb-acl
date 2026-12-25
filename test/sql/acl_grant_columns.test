@@ -69,7 +69,7 @@ ACL ADMIN GRANT TABLE c.t TO ROLE x COLUMNS (id, ssn) MASK (ssn AS 'x');
 query TT
 SELECT columns, masks FROM store.acl.role_object_caps WHERE role = 'a';
 ----
-* EXCLUDE ("secret", s)	ssn AS CAST((('***-' || "right"(ssn, 4))) AS VARCHAR)
+* EXCLUDE ("secret", s)	ssn AS CAST(('***-' || "right"(ssn, 4)) AS VARCHAR)
 
 query IIT
 ACL ROLE "a" SELECT * FROM t;

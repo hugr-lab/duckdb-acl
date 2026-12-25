@@ -1646,7 +1646,7 @@ ACL ADMIN GRANT TABLE granted.t TO ROLE grantee WITH (select) COLUMNS (* EXCLUDE
 query I
 SELECT "columns" || ' | ' || masks FROM aclcat.acl.role_object_caps WHERE role = 'grantee' AND vname = 't';
 ----
-* EXCLUDE (b) | tenant AS CAST((NULL) AS VARCHAR), a AS CAST(((a * 0)) AS INTEGER)
+* EXCLUDE (b) | tenant AS CAST(NULL AS VARCHAR), a AS CAST((a * 0) AS INTEGER)
 
 statement error
 ACL ADMIN GRANT TABLE granted.t TO ROLE grantee WITH (select) COLUMNS (* EXCLUDE (b)) MASK (b AS 0);
@@ -1676,7 +1676,7 @@ ACL ADMIN GRANT TABLE granted.t TO ROLE grantee WITH (select) RLS (a > 1) COLUMN
 query II
 SELECT "columns", replace(masks, chr(10), '|') FROM aclcat.acl.role_object_caps WHERE role = 'grantee' AND vname = 't';
 ----
-a	a AS CAST(((1 + length('XY'))) AS INTEGER)
+a	a AS CAST((1 + length('XY')) AS INTEGER)
 
 statement ok
 ACL ADMIN GRANT TABLE granted.t TO ROLE grantee WITH (select) RLS (a > 1) COLUMNS (a);
@@ -3644,7 +3644,7 @@ id, tags, s, m, items
 query I
 SELECT masks FROM aclcat.acl.role_object_caps WHERE role = 'r4e';
 ----
-tags AS CAST((list_value('m', 'n')) AS VARCHAR[]), s AS CAST((struct_pack(x := 9, y := 8)) AS STRUCT(x INTEGER, y INTEGER)), m AS CAST(("map"(list_value('z'), list_value(0))) AS MAP(VARCHAR, INTEGER)), items AS CAST((list_transform(items, (lambda e: struct_pack(price := 0, q := e.q)))) AS STRUCT(price INTEGER, q INTEGER)[])
+tags AS CAST(list_value('m', 'n') AS VARCHAR[]), s AS CAST(struct_pack(x := 9, y := 8) AS STRUCT(x INTEGER, y INTEGER)), m AS CAST("map"(list_value('z'), list_value(0)) AS MAP(VARCHAR, INTEGER)), items AS CAST(list_transform(items, (lambda e: struct_pack(price := 0, q := e.q))) AS STRUCT(price INTEGER, q INTEGER)[])
 
 query IIIII
 ACL ROLE "r4e" SELECT * FROM t;
@@ -3874,7 +3874,7 @@ ACL ADMIN GRANT TABLE c4e.t TO ROLE r4e WITH (select) COLUMNS (id, note) MASK (n
 query II
 SELECT columns, masks FROM aclcat.acl.role_object_caps WHERE role = 'r4e';
 ----
-id, note	note AS CAST((upper(note)) AS VARCHAR)
+id, note	note AS CAST(upper(note) AS VARCHAR)
 
 # what the role reads is the object grant's mask
 query II

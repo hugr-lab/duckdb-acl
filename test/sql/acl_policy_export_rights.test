@@ -1,0 +1,218 @@
+# name: test/sql/acl_policy_export_rights.test
+# description: spec 239 stage 3 - who may export what, what an export leaves out and says so, a set's own part alone
+# group: [acl]
+
+require acl
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT 1 AS id;
+
+statement ok
+CREATE SCHEMA phys.raw;
+
+statement ok
+CREATE TABLE phys.raw.events AS SELECT 1 AS id;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG sales;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG hr;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE hr.people AS phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA sales.copied FROM phys.raw;
+
+statement ok
+ACL ADMIN CREATE RESOURCE GROUP etl;
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET SESSION SCRIPT 'SET VARIABLE a = 1' ON ERROR CONTINUE;
+
+statement ok
+ACL ADMIN GRANT RESOURCE GROUP etl TO ROLE analyst;
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl FOR ROLE analyst SET SESSION SCRIPT 'SET VARIABLE b = 1';
+
+statement ok
+ACL ADMIN ALTER RESOURCE GROUP etl SET USER CONTEXT SCRIPT 'SET VARIABLE c = 1';
+
+statement ok
+ACL ADMIN GRANT OBJECT sales.orders TO ROLE analyst CAPS '{"select": true}';
+
+statement ok
+ACL ADMIN CREATE ROLE sales_owner;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE sales_owner CAPS '{"manage": true}';
+
+statement ok
+ACL ADMIN CREATE ROLE boss;
+
+statement ok
+ACL ADMIN GRANT ADMIN POLICY TO ROLE boss;
+
+# --- the statement; what is left out has no entry and says why
+
+query TTTTT
+SELECT file, kind, catalog, name, note FROM acl_export_policy('', '', 'sql') WHERE entry IS NULL ORDER BY ALL;
+----
+roles/boss.sql	role	NULL	boss	<REGEX>:left out: the role holds administration.*
+sales/copied/_schema.sql	schema	sales	copied	<REGEX>:left out: an expansion of a schema.*
+
+query TTTTTTT
+ACL ADMIN EXPORT POLICY CATALOG hr;
+----
+hr/_catalog.json	catalog	hr	NULL	NULL	{"kind": "catalog", "name": "hr"}	NULL
+hr/people.json	table	hr	people	NULL	{"kind": "table", "catalog": "hr", "name": "people", "source": "phys.main.orders"}	NULL
+
+query T
+SELECT entry FROM acl_export_policy('', 'SALES', 'sql') WHERE kind = 'grant' AND role = 'analyst';
+----
+GRANT OBJECT sales.orders TO ROLE "analyst" CAPS '{"select": true}';
+
+statement error
+ACL ADMIN EXPORT POLICY SET nobody;
+----
+there is no policy set "nobody"
+
+statement error
+ACL ADMIN EXPORT POLICY FOR sales;
+----
+write EXPORT POLICY [SET <set> | CATALOG <catalog>] [AS SQL]
+
+# --- a catalog's administrator: that catalog, and nothing else
+
+statement ok
+ACL ROLE "sales_owner" EXPORT POLICY CATALOG sales AS SQL;
+
+statement error
+ACL ROLE "sales_owner" EXPORT POLICY CATALOG hr;
+----
+needs manage on the catalog
+
+statement error
+ACL ROLE "sales_owner" EXPORT POLICY;
+----
+needs the policy bundle
+
+statement error
+ACL ROLE "analyst" EXPORT POLICY CATALOG sales;
+----
+admin
+
+statement ok
+ACL ROLE "boss" EXPORT POLICY;
+
+# --- a set: its own part. A script of a role the set does not hold is a statement of its own, in either form
+
+statement ok
+ACL ADMIN CREATE POLICY SET startup CONTAINS (scripts);
+
+query TTT
+SELECT file, name, entry FROM acl_export_policy('startup', '', 'sql') ORDER BY file;
+----
+resource_groups/etl.sql	etl	ALTER RESOURCE GROUP "etl" SET USER CONTEXT SCRIPT 'SET VARIABLE c = 1';
+roles/analyst.sql	analyst	ALTER ROLE "analyst" SET SESSION SCRIPT 'SET VARIABLE a = 1' ON ERROR CONTINUE;
+roles/analyst.sql	analyst	ALTER RESOURCE GROUP "etl" FOR ROLE "analyst" SET SESSION SCRIPT 'SET VARIABLE b = 1';
+
+query I
+SELECT count(*) FROM acl_export_policy('startup') WHERE starts_with(entry, '{"kind": "sql", ');
+----
+3
+
+# the group's grant is another set's: the script in it goes apart, and the role's other rights stay in its entry
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY meta TO ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE POLICY SET groups_of CONTAINS (roles);
+
+statement ok
+SELECT * FROM acl_sync_policy_set('{"kind": "sql", "sql": "GRANT RESOURCE GROUP etl TO ROLE analyst"}', '', 'groups_of');
+
+statement ok
+ACL ADMIN CREATE POLICY SET people CONTAINS (roles, scripts);
+
+query T
+SELECT replace(entry, chr(10), ' ') FROM acl_export_policy('people', '', 'sql') WHERE name = 'analyst';
+----
+CREATE OR REPLACE ROLE "analyst"; ALTER ROLE "analyst" SET SESSION SCRIPT 'SET VARIABLE a = 1' ON ERROR CONTINUE; GRANT FUNCTION CATEGORY "meta" TO ROLE "analyst";
+ALTER RESOURCE GROUP "etl" FOR ROLE "analyst" SET SESSION SCRIPT 'SET VARIABLE b = 1';
+
+# the text of a script is shown to who may sync the set, as in a plan
+
+statement ok
+ACL ADMIN CREATE ROLE checks;
+
+statement ok
+ACL ADMIN CREATE ROLE writes;
+
+statement ok
+ACL ADMIN GRANT PLAN ON POLICY SET startup TO ROLE checks;
+
+statement ok
+ACL ADMIN GRANT SYNC ON POLICY SET startup TO ROLE writes;
+
+query TTTTTTT
+ACL ROLE "checks" EXPORT POLICY SET startup;
+----
+
+statement ok
+ACL ROLE "writes" EXPORT POLICY SET startup;
+
+statement error
+ACL ROLE "writes" EXPORT POLICY;
+----
+needs the policy bundle
+
+statement error
+ACL ROLE "sales_owner" EXPORT POLICY SET startup;
+----
+needs the policy bundle, or PLAN on the set
+
+# --- a set to begin with holds what stands and is no other set's
+
+statement ok
+ACL ADMIN CREATE POLICY SET model CONTAINS (objects) IN (CATALOG sales);
+
+statement ok
+ACL ADMIN CREATE POLICY SET orders CONTAINS (objects) IN (CATALOG sales);
+
+statement ok
+SELECT * FROM acl_sync_policy_set('{"kind": "table", "catalog": "sales", "name": "orders", "source": "phys.main.orders"}', '', 'orders');
+
+query T
+SELECT coalesce(name, catalog) FROM acl_export_policy('model') WHERE entry IS NOT NULL ORDER BY ALL;
+----
+copied.events
+sales
+
+query T
+SELECT coalesce(name, catalog) FROM acl_export_policy('orders') WHERE entry IS NOT NULL ORDER BY ALL;
+----
+copied.events
+orders
+sales

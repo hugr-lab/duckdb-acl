@@ -325,4 +325,11 @@ under the right alone (`PolicyBundleOnly`, `AuthorizeSources`)? Test `acl_policy
 074): `INFRASTRUCTURE` calls, so the `cluster` bundle's under a right too. A platform writer does nothing but rows where
 `OnWorkingCopy()`; `NodeTraits::profile_prepare` runs before the write; `Compare` gives the items that differ the next
 `config_version`, `Write` bumps it in the same transaction. Test `test/cpp/test_acl_profile_set.cpp`.
+**An export** (stage 3): `EXPORT POLICY [SET | CATALOG] [AS SQL]` = `acl_export_policy(set, catalog, form)`.
+`PolicyWorkingCopy::Holdings` takes the things of the plan's own facts that a `PolicySet` may hold, `ExportEntries`
+(`acl_policy_export.cpp`) writes each as an entry of the load's document, and the SQL is that entry read by
+`DocumentReader` (`StatementsOf`) - no second writer of statements. A policy table, column or entry field added needs its
+field there: `acl_policy_export.test` loads an export into an empty policy, in both forms, and compares every table.
+What a file cannot say has a row with a `note`. The profile's statements are hugr-node's (`NodeTraits::profile_sql`).
+`caps` are one fact however they are spelled (`SameCaps`). Rights: `acl_policy_export_rights.test`.
 The copy's database is bookkeeping to the lineage hook while the load runs (`PolicyStore::NoteWorkingCopy`).

@@ -1,6 +1,6 @@
 # Spec 239: policy as code - sets, scopes, a plan, an export
 
-- **Status**: draft - stages 1 and 2 implemented (`bootstrap`'s writers are hugr-node's, its spec 074); before the release, together with spec 234 (the owner, 2026-12-24)
+- **Status**: draft - stages 1 and 2 implemented (`bootstrap`'s writers are hugr-node's, its spec 074), of stage 3 `EXPORT`; before the release, together with spec 234 (the owner, 2026-12-24)
 - **Date**: 2026-12-23
 - **Author**: Claude, on the owner's question: how an update goes, and how what is no longer in the files is removed
 - **Builds on**: spec 234 (the load, its JSON)
@@ -197,6 +197,12 @@ ACL ADMIN EXPORT POLICY CATALOG sales;
 - `EXPORT POLICY … AS SQL` answers the same as management SQL, a row per entry with the file it would stand in; without
   it, JSON.
 - What is exported plans as no difference, in either form. This is a test over the whole format.
+- A row is `file, kind, catalog, name, role, entry, note`. The SQL is the JSON entry read by the load itself. A set's
+  export holds what the set may hold and no other set does.
+- What a file cannot say is a row without an entry, and its note says why: a role that administers, an object a user made
+  (its replay would be the loader's), an expansion of a schema. The built-in categories are not listed.
+- It needs the `policy` bundle, `manage` on the catalog, or a right to the set; a script's text, `SYNC` on it; the
+  cluster profile, the `cluster` bundle.
 - It begins a repository for a policy written by hand: export, create the set, sync - every row is an `adopt` that changes
   nothing.
 - **A backup** (the owner, 2026-12-24: a statement of its own) is more than the files hold: identity, administration, users. `EXPORT POLICY FULL`, for `passthrough`,

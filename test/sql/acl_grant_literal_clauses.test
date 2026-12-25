@@ -66,8 +66,8 @@ ACL ADMIN GRANT TABLE c.people TO ROLE lit MASK 'ssn AS ''***-**-'' || right(ssn
 query II
 SELECT "role", masks FROM aclcat.acl.role_object_caps WHERE "role" IN ('paren', 'lit') ORDER BY "role";
 ----
-lit	ssn AS CAST((('***-**-' || "right"(ssn, 4))) AS VARCHAR)
-paren	ssn AS CAST((('***-**-' || "right"(ssn, 4))) AS VARCHAR)
+lit	ssn AS CAST(('***-**-' || "right"(ssn, 4)) AS VARCHAR)
+paren	ssn AS CAST(('***-**-' || "right"(ssn, 4)) AS VARCHAR)
 
 query II
 ACL ROLE "lit" SELECT id, ssn FROM people;

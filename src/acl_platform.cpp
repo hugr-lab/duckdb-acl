@@ -1423,6 +1423,15 @@ vector<PlatformFunction> BuildFunctions() {
 	     true,
 	     "TABLE",
 	     "write several sets' difference as one version (spec 239)"},
+	    {"export_policy",
+	     "acl_export_policy",
+	     {P("set_name"), P("catalog"), P("form")},
+	     {0, 1, 2, 3},
+	     -1,
+	     PR::EACH_ENTRY,
+	     true,
+	     "TABLE",
+	     "the policy, a set's or a catalog's, as the entries of a load - json or sql (spec 239)"},
 	    // read: table functions in FROM
 	    {"check_catalog",
 	     "acl_check_catalog",
@@ -1820,7 +1829,7 @@ void AuthorizeAdminCall(SQLStatement &statement, const PolicyStore::AdminRights 
 	if (function->right == PlatformRight::EACH_ENTRY) {
 		// spec 234: each entry is judged by the statement it stands for, on the connection the load runs it on - as
 		// this principal. The call says there must be one: run without it, it is refused, never the operator's
-		if (!ConstantArgument(call, 1, function->name).empty()) {
+		if (name != "acl_export_policy" && !ConstantArgument(call, 1, function->name).empty()) {
 			throw BinderException("acl admin: %s FROM (<query>) runs the query as the node and requires a passthrough "
 			                      "scope - send the entries themselves: '<json>'",
 			                      name == "acl_load_policy"         ? "LOAD POLICY"

@@ -1047,7 +1047,7 @@ NormalisedGrant NormaliseObjectGrant(CatalogBackend &catalog, const ReadFn &read
 				bool cast = parsed.size() == 1 && parsed[0]->GetExpressionClass() == ExpressionClass::CAST &&
 				            parsed[0]->Cast<CastExpression>().TargetType().ToString() == printed(cast_to);
 				if (!cast) {
-					mask.second = "CAST((" + mask.second + ") AS " + cast_to + ")";
+					mask.second = "CAST(" + mask.second + " AS " + cast_to + ")"; // one expression as duckdb prints it
 				}
 				break;
 			}
