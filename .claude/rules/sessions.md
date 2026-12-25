@@ -239,7 +239,8 @@ before `DeclaredViewAs`): `PolicyStore::SessionActing(pool, token, pool_client)`
 (`VerifySessionToken`, shared with `SessionOpenBody`), cuts the roles to the pool's set (role claims after the cut),
 and finds or opens the pool's **record** of that user - a `Session` with `acting_for` (no connection, no placement, the
 pool's limits with `charged` cleared, no scripts; the observers told with the user's token), keyed in the pool's
-`acting` by `<issuer>\x1f<subject>`, reused while `ActingIdentity` holds and its `exp` is ahead (`ExpJudged`: a record's
+`acting` by `<issuer>\x1f<subject>`, reused while `ActingIdentity` holds and its `exp` is ahead - past it, on the clock skew, only for a call whose own
+token ends no later - (`ExpJudged`: a record's
 `exp` is judged on every use), at `acl_max_acting_records` (256) the pool's own oldest idle record ends; records hold
 no seat (`acting_records`), stay out of `Tally`, end with their pool in `SessionClosed` (the cascade) and touch it in
 use (`TouchPoolLocked`). The door maps a record to its pool's connection (`acting_pools`, `ConnFor` / `ConnIfAny`,
