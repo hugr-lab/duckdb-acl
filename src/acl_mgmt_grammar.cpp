@@ -121,6 +121,19 @@ bool WrittenPlainlyOrBackticked(const string &query, const MatcherToken &token, 
 	       token.text == "`" + StringUtil::Replace(value, "`", "``") + "`";
 }
 
+//! spec 239: a text a person writes at length - a script, a comment, a policy document - may stand between `$$ … $$`
+//! (`$tag$ … $tag$`), as it is. A value that names or proves something (a session, a claim, an audience) may not
+bool WrittenInDollars(const string &query, const MatcherToken &token, const QuotedValue &quoted) {
+	static const case_insensitive_set_t TEXTS = {"comment", "session script", "user context script", "a reset script",
+	                                             "a policy document"};
+	if (token.text.empty() || token.text[0] != '$' || !TEXTS.count(quoted.what)) {
+		return false;
+	}
+	auto marker = token.text.substr(0, token.text.find('$', 1) + 1);
+	return token.offset + token.length <= query.size() && query.compare(token.offset, token.length, token.text) == 0 &&
+	       token.text == marker + quoted.value + marker;
+}
+
 //! A quoted value, kept for the check against its token
 string QuotedOf(PEGTransformer &transformer, ParseResult &result, const char *what, MgmtParseData &data) {
 	QuotedValue entry;
@@ -1496,16 +1509,20 @@ arena_ptr<TransformResultValue> FinalizeCheckCatalog(PEGTransformer &transformer
 // AclLoadPolicy <- 'LOAD' 'POLICY' AclLoadSource / AclCheckLoad <- 'CHECK' 'POLICY' 'LOAD' AclLoadSource (spec 234),
 // where AclLoadSource <- AclLoadQuery / AclQuotedValue and AclLoadQuery <- 'FROM' AclParenList: the document itself, or
 // the query that answers its entries - arguments (document, query) of a table function
+void LoadSourceInto(PEGTransformer &transformer, ParseResult &source, MgmtParseData &data) {
+	auto &node = Strip(source);
+	if (node.Name() == "AclLoadQuery") {
+		ParensInto(node.Cast<ListParseResult>().GetChild(1), 1, data);
+	} else {
+		data.args[0] = Value(QuotedOf(transformer, node, "a policy document", data));
+	}
+}
+
 arena_ptr<TransformResultValue> LoadPolicyCall(PEGTransformer &transformer, ParseResult &source, const char *function) {
 	auto data = Call(function);
 	data->table_call = true;
 	data->args = {Value(""), Value("")};
-	auto &node = Strip(source);
-	if (node.Name() == "AclLoadQuery") {
-		ParensInto(node.Cast<ListParseResult>().GetChild(1), 1, *data);
-	} else {
-		data->args[0] = Value(QuotedOf(transformer, node, "a policy document", *data));
-	}
+	LoadSourceInto(transformer, source, *data);
 	return MgmtResult(transformer, std::move(data));
 }
 
@@ -1515,6 +1532,115 @@ arena_ptr<TransformResultValue> FinalizeLoadPolicy(PEGTransformer &transformer, 
 
 arena_ptr<TransformResultValue> FinalizeCheckLoad(PEGTransformer &transformer, ParseResult &parse_result) {
 	return LoadPolicyCall(transformer, parse_result.Cast<ListParseResult>().GetChild(3), "acl_check_policy_load");
+}
+
+// --- policy as code (spec 239): the sets of files
+// ---------------------------------------------------------------------
+
+//! `AclSetParts <- 'CONTAINS' AclCapsList` and `AclSetWithin <- 'IN' '(' AclSetPlace AclSetPlaceMore* ')'` (AclSetPlace
+//! <- ('CATALOG' / 'SCHEMA') AclPath) as JSON arrays: the parts a set may hold, the catalogs and schemas it lies in
+string SetPartsJson(ParseResult &result) {
+	string out;
+	for (auto &part : ListEntries(Strip(result).Cast<ListParseResult>().GetChild(1))) {
+		out += (out.empty() ? "" : ",") + JsonQuote(StringUtil::Lower(NameOf(part, "a part of a policy")));
+	}
+	return "[" + out + "]";
+}
+string SetWithinJson(ListParseResult &list, idx_t index) {
+	auto &within = list.Child<OptionalParseResult>(index);
+	if (!within.HasResult()) {
+		return string();
+	}
+	auto &part = Strip(within.GetResult()).Cast<ListParseResult>();
+	vector<reference<ParseResult>> places {part.GetChild(2)};
+	vector<reference<ParseResult>> more;
+	grammar::Collect(part.GetChild(3), more);
+	for (auto &next : more) {
+		places.push_back(next.get().Cast<ListParseResult>().GetChild(1));
+	}
+	string out;
+	for (auto &place : places) {
+		auto &named = Strip(place.get()).Cast<ListParseResult>();
+		bool schema = KeywordOf(named.GetChild(0)) == "schema";
+		auto path = PathOf(named.GetChild(1));
+		string catalog, rest;
+		if (schema != NamePath::SplitHeadKey(path, catalog, rest)) {
+			throw BinderException(
+			    "acl admin: a policy set lies IN (CATALOG <catalog>, SCHEMA <catalog>.<schema>, ...)");
+		}
+		out += (out.empty() ? "" : ",") + JsonQuote(path);
+	}
+	return "[" + out + "]";
+}
+
+// AclCreatePolicySet <- 'CREATE' 'POLICY' 'SET' AclIfNotExists? AclName AclSetParts AclSetWithin? AclComment?
+arena_ptr<TransformResultValue> FinalizeCreatePolicySet(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto data = Call("acl_create_policy_set");
+	data->args = {Value(NameOf(list.GetChild(4), "a set's name")), Value(SetPartsJson(list.GetChild(5))),
+	              Value(SetWithinJson(list, 6)), Value(OptionalComment(transformer, list, 7, *data)),
+	              Value(DropMode(list, 3))};
+	return MgmtResult(transformer, std::move(data));
+}
+
+// AclAlterPolicySet <- 'ALTER' 'POLICY' 'SET' AclName AclSetChange; AclSetChange <- AclSetSetParts /
+// AclSetSetRepository / AclSetDropRepository / AclSetSetComment
+arena_ptr<TransformResultValue> FinalizeAlterPolicySet(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto data = Call("acl_alter_policy_set");
+	auto &change = Strip(list.GetChild(4));
+	auto &parts = change.Cast<ListParseResult>();
+	data->args = {Value(NameOf(list.GetChild(3), "a set's name")), Value("repository"), Value(string()),
+	              Value(string())};
+	if (change.Name() == "AclSetSetParts") {
+		data->args[1] = Value("contains");
+		data->args[2] = Value(SetPartsJson(parts.GetChild(1)));
+		data->args[3] = Value(SetWithinJson(parts, 2));
+	} else if (change.Name() == "AclSetSetRepository") {
+		data->args[2] = Value(Quoted(transformer, parts, 2, "a repository's name", *data));
+	} else if (change.Name() == "AclSetSetComment") {
+		data->args[1] = Value("comment");
+		data->args[2] =
+		    Value(Quoted(transformer, Strip(parts.GetChild(1)).Cast<ListParseResult>(), 1, "comment", *data));
+	}
+	return MgmtResult(transformer, std::move(data));
+}
+
+// AclDropPolicySet <- 'DROP' 'POLICY' 'SET' AclIfExists? AclName - forgets the set, keeps what it wrote
+arena_ptr<TransformResultValue> FinalizeDropPolicySet(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto data = Call("acl_drop_policy_set");
+	data->args = {Value(NameOf(list.GetChild(4), "a set's name")), Value(DropMode(list, 3))};
+	return MgmtResult(transformer, std::move(data));
+}
+
+// AclPlanPolicySet <- 'PLAN' 'POLICY' 'SET' AclName AclSetSource AclSetRepository? / AclSyncPolicySet <- 'SYNC'
+// 'POLICY' 'SET' AclName AclSetSource AclSetRepository? AclSetPlan?, where AclSetSource <- AclSetEmpty / AclLoadSource:
+// the files, or that there are none - (document, query, set, repository, plan, empty) of a table function
+arena_ptr<TransformResultValue> FinalizeSyncPolicySet(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	bool sync = KeywordOf(list.GetChild(0)) == "sync";
+	auto &source = Strip(list.GetChild(4));
+	bool empty = source.Name() == "AclSetEmpty" || source.type == ParseResultType::KEYWORD;
+	auto name = NameOf(list.GetChild(3), "a set's name");
+	auto data = Call(sync ? "acl_sync_policy_set" : "acl_plan_policy_set");
+	data->table_call = true;
+	data->args = {Value(""), Value(""), Value(name), Value(""), Value(""), Value(empty ? "true" : "")};
+	if (!empty) {
+		LoadSourceInto(transformer, source, *data);
+	}
+	auto option = [&](idx_t index, idx_t at, const char *what) {
+		auto &part = list.Child<OptionalParseResult>(index);
+		if (part.HasResult()) {
+			data->args[at] =
+			    Value(Quoted(transformer, Strip(part.GetResult()).Cast<ListParseResult>(), 1, what, *data));
+		}
+	};
+	option(5, 3, "a repository's name");
+	if (sync) {
+		option(6, 4, "a plan's id");
+	}
+	return MgmtResult(transformer, std::move(data));
 }
 
 // AclRepairTable <- 'REPAIR' 'VIRTUAL' 'TABLE' AclPath AclRepairAction (spec 039) - REMAP (v = expr, ...) | DROP
@@ -3347,6 +3473,35 @@ public:
 		    GrammarChange::AddRule("AclLoadPolicy <- 'LOAD' 'POLICY' AclLoadSource", Start<FinalizeLoadPolicy>));
 		changes.push_back(
 		    GrammarChange::AddRule("AclCheckLoad <- 'CHECK' 'POLICY' 'LOAD' AclLoadSource", Start<FinalizeCheckLoad>));
+		// spec 239: the sets of files
+		changes.push_back(GrammarChange::AddRule("AclSetParts <- 'CONTAINS' AclCapsList"));
+		changes.push_back(GrammarChange::AddRule("AclSetPlaceKind <- 'CATALOG' / 'SCHEMA'"));
+		changes.push_back(GrammarChange::AddRule("AclSetPlace <- AclSetPlaceKind AclPath"));
+		changes.push_back(GrammarChange::AddRule("AclSetPlaceMore <- ',' AclSetPlace"));
+		changes.push_back(GrammarChange::AddRule("AclSetWithin <- 'IN' '(' AclSetPlace AclSetPlaceMore* ')'"));
+		changes.push_back(GrammarChange::AddRule("AclCreatePolicySet <- 'CREATE' 'POLICY' 'SET' AclIfNotExists? "
+		                                         "AclName AclSetParts AclSetWithin? AclComment?",
+		                                         Start<FinalizeCreatePolicySet>));
+		changes.push_back(GrammarChange::AddRule("AclSetSetParts <- 'SET' AclSetParts AclSetWithin?"));
+		changes.push_back(GrammarChange::AddRule("AclSetSetRepository <- 'SET' 'REPOSITORY' AclQuotedValue"));
+		changes.push_back(GrammarChange::AddRule("AclSetDropRepository <- 'DROP' 'REPOSITORY'"));
+		changes.push_back(GrammarChange::AddRule("AclSetSetComment <- 'SET' AclComment"));
+		changes.push_back(GrammarChange::AddRule(
+		    "AclSetChange <- AclSetSetParts / AclSetSetRepository / AclSetDropRepository / AclSetSetComment"));
+		changes.push_back(GrammarChange::AddRule("AclAlterPolicySet <- 'ALTER' 'POLICY' 'SET' AclName AclSetChange",
+		                                         Start<FinalizeAlterPolicySet>));
+		changes.push_back(GrammarChange::AddRule("AclDropPolicySet <- 'DROP' 'POLICY' 'SET' AclIfExists? AclName",
+		                                         Start<FinalizeDropPolicySet>));
+		changes.push_back(GrammarChange::AddRule("AclSetEmpty <- 'EMPTY'"));
+		changes.push_back(GrammarChange::AddRule("AclSetSource <- AclSetEmpty / AclLoadSource"));
+		changes.push_back(GrammarChange::AddRule("AclSetRepository <- 'REPOSITORY' AclQuotedValue"));
+		changes.push_back(GrammarChange::AddRule("AclSetPlan <- 'PLAN' AclQuotedValue"));
+		changes.push_back(
+		    GrammarChange::AddRule("AclPlanPolicySet <- 'PLAN' 'POLICY' 'SET' AclName AclSetSource AclSetRepository?",
+		                           Start<FinalizeSyncPolicySet>));
+		changes.push_back(GrammarChange::AddRule(
+		    "AclSyncPolicySet <- 'SYNC' 'POLICY' 'SET' AclName AclSetSource AclSetRepository? AclSetPlan?",
+		    Start<FinalizeSyncPolicySet>));
 		changes.push_back(GrammarChange::AddRule("AclRemap <- 'REMAP' AclDeclaredList"));
 		changes.push_back(GrammarChange::AddRule("AclAndMasks <- 'AND' 'MASKS'"));
 		changes.push_back(GrammarChange::AddRule("AclDropMissing <- 'DROP' 'MISSING' 'COLUMNS' AclAndMasks?"));
@@ -3717,7 +3872,8 @@ public:
 		    "AclCreateFunction / AclCreateTable / AclAddView / AclAddSchema / AclAddFunction / AclAddTable / "
 		    "AclAlterReference / AclAlterCatalog / AclAlterView / AclAlterFunction / AclAlterTable / AclAlterSchema / "
 		    "AclCommentReference / AclCommentFunction / AclCommentObject / AclCheckCatalog / AclLoadPolicy / "
-		    "AclCheckLoad / AclRepairTable / "
+		    "AclCheckLoad / AclCreatePolicySet / AclAlterPolicySet / AclDropPolicySet / AclPlanPolicySet / "
+		    "AclSyncPolicySet / AclRepairTable / "
 		    "AclAnalyzeCatalog / "
 		    "AclAnalyzeObject / AclDropRelation / AclDropReference / AclDropCatalog / AclDropSchema / "
 		    "AclDropFunction / AclDropObject / AclGrantCatalog / AclGrantSchema / AclGrantObject / AclRevokeCatalog / "
@@ -4773,7 +4929,8 @@ public:
 		// COMMENT [ON] VIRTUAL (duckdb owns COMMENT ON <object>)
 		changes.push_back(GrammarChange::AddRule(
 		    "AclRouteWords <- 'ADD' / 'GRANT' / 'REVOKE' / 'MAP' / 'DENY' ('FUNCTION' / 'VIEW') / ('CHECK' / "
-		    "'REPAIR') 'VIRTUAL' / 'LOAD' 'POLICY' / 'CHECK' 'POLICY' 'LOAD' / ('PROFILE' / 'KILL') 'SESSION' / "
+		    "'REPAIR') 'VIRTUAL' / 'LOAD' 'POLICY' / 'CHECK' 'POLICY' 'LOAD' / ('CREATE' / 'ALTER' / 'DROP' / "
+		    "'PLAN' / 'SYNC') 'POLICY' 'SET' / ('PROFILE' / 'KILL') 'SESSION' / "
 		    "('DRAIN' / 'RESUME') 'NODE' / 'MIGRATE' 'POLICY' "
 		    "/ 'SET' 'SESSION' (StringLiteral / 'VIEW' 'AS' / 'TRACE') / 'RESET' 'SESSION' ('VIEW' 'AS' / 'TRACE' / "
 		    "StringLiteral 'TRACE') / 'ANALYZE' 'VIRTUAL' "
@@ -4889,6 +5046,8 @@ public:
 		changes.push_back(GrammarChange::AddRule("AclFormAlterOther <- 'ALTER' AclFormNoun?"));
 		changes.push_back(GrammarChange::AddRule("AclFormComment <- 'COMMENT'"));
 		changes.push_back(GrammarChange::AddRule("AclFormLoad <- 'LOAD' / 'CHECK' 'POLICY'"));
+		changes.push_back(GrammarChange::AddRule("AclFormPolicySet <- ('CREATE' / 'ALTER' / 'DROP') 'POLICY'"));
+		changes.push_back(GrammarChange::AddRule("AclFormSync <- 'PLAN' / 'SYNC'"));
 		changes.push_back(GrammarChange::AddRule("AclFormCheck <- 'CHECK'"));
 		changes.push_back(GrammarChange::AddRule("AclFormRepair <- 'REPAIR'"));
 		changes.push_back(GrammarChange::AddRule("AclFormAnalyze <- 'ANALYZE'"));
@@ -4909,7 +5068,8 @@ public:
 		}
 		changes.push_back(GrammarChange::AddRule("AclFormUnknown <- AclFormNoun / AclTailToken"));
 		changes.push_back(GrammarChange::AddRule(
-		    "AclForm <- AclFormProfile / AclFormKill / AclFormSet / AclFormReset / AclFormNode / AclFormMigrate / "
+		    "AclForm <- AclFormPolicySet / AclFormProfile / AclFormKill / AclFormSet / AclFormReset / AclFormNode / "
+		    "AclFormMigrate / "
 		    "AclFormDeny / AclFormCreateVirtualCatalog / AclFormCreateVirtualReference / AclFormCreateVirtualSchema / "
 		    "AclFormCreateVirtualView / AclFormCreateVirtualFunction / AclFormCreateVirtualTable / "
 		    "AclFormCreateVirtual / AclFormCreateRole / AclFormCreateUser / AclFormCreateResource / "
@@ -4924,6 +5084,7 @@ public:
 		    "AclFormAlterVirtualReference / AclFormAlterVirtualCatalog / "
 		    "AclFormAlterVirtualView / AclFormAlterVirtualSchema / AclFormAlterVirtualFunction / "
 		    "AclFormAlterVirtualTable / AclFormAlterVirtual / AclFormAlterOther / AclFormComment / AclFormLoad / "
+		    "AclFormSync / "
 		    "AclFormCheck / "
 		    "AclFormRepair / AclFormAnalyze / AclFormDropRelation / AclFormDropResource / AclFormDropCategory / "
 		    "AclFormDropReference / AclFormDropRole / AclFormDropUser / AclFormDropIdentity / AclFormDropMap / "
@@ -5096,7 +5257,8 @@ MgmtParsed FinishMgmtStatement(const string &text, const TokenIterator &tokens, 
 	}
 	for (auto &quoted : data.quoted) {
 		auto index = quoted.offset.IsValid() ? TokenIndexAt(tokens, quoted.offset.GetIndex()) : optional_idx();
-		if (!index.IsValid() || !WrittenPlainlyOrBackticked(text, tokens.GetToken(index.GetIndex()), quoted.value)) {
+		if (!index.IsValid() || (!WrittenPlainlyOrBackticked(text, tokens.GetToken(index.GetIndex()), quoted.value) &&
+		                         !WrittenInDollars(text, tokens.GetToken(index.GetIndex()), quoted))) {
 			throw BinderException("acl admin: expected %s, quoted ('...', \"...\" or `...`) as one plain literal",
 			                      quoted.what);
 		}
@@ -5185,7 +5347,7 @@ optional_ptr<const MgmtParsed> ManagementStatementOf(SQLStatement &statement) {
 }
 
 vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, const string &text,
-                                      const ParserOptions &options) {
+                                      const ParserOptions &options, optional_ptr<optional_idx> at) {
 	ParserOptions inner = options;
 	inner.compiled_grammar = compiled;
 	auto owned = make_uniq<vector<MatcherToken>>();
@@ -5197,6 +5359,9 @@ vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, cons
 		// the tokenizer keeps a dollar-quoted string nobody closed as one literal to the end of the text: it would
 		// take every statement after it into the one it starts (`AS SELECT $x$; REVOKE …` stored the REVOKE as SQL)
 		if (tokens.GetToken(index).unterminated) {
+			if (at) {
+				*at = tokens.GetToken(index).offset;
+			}
 			throw BinderException("acl admin: an unterminated quoted string - the batch is refused");
 		}
 	}
@@ -5205,6 +5370,10 @@ vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, cons
 	vector<MgmtParsed> result;
 	while (cursor.Current()) {
 		auto start = cursor.Position();
+		auto offset = tokens.GetToken(start).offset;
+		if (at) {
+			*at = offset;
+		}
 		unique_ptr<SQLStatement> statement;
 		try {
 			statement = parser.ParseTopLevelStatement(cursor);
@@ -5222,6 +5391,7 @@ vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, cons
 			auto &last = tokens.GetToken(end - 1);
 			MgmtParsed parsed;
 			parsed.unread = true;
+			parsed.offset = offset;
 			parsed.hint = NameHint(ErrorData(refusal), tokens, compiled->GetKeywordHelper());
 			parsed.text =
 			    text.substr(tokens.GetToken(start).offset, last.offset + last.length - tokens.GetToken(start).offset);
@@ -5238,6 +5408,7 @@ vector<MgmtParsed> ReadMgmtStatements(shared_ptr<CompiledGrammar> compiled, cons
 			throw BinderException("acl admin: a management rule answered no management call");
 		}
 		result.push_back(FinishMgmtStatement(text, tokens, start, cursor.Position(), *data_ptr, options, compiled));
+		result.back().offset = offset;
 	}
 	return result;
 }

@@ -420,6 +420,14 @@ vector<PlatformView> BuildViews() {
 	      {"call_script", V},
 	      {"call_on_error", V}},
 	     "the resource groups (spec 085)"},
+	    {"policy_sets",
+	     PV::POLICY,
+	     {{"set", V}, {"parts", LV}, {"within", LV}, {"repository", V}, {"comment", V}},
+	     "the sets of files the policy is kept in, and what each may hold (spec 239)"},
+	    {"policy_set_items",
+	     PV::POLICY,
+	     {{"set", V}, {"kind", V}, {"catalog", V}, {"name", V}, {"role", V}},
+	     "what each set wrote (spec 239)"},
 	    {"role_resource_groups",
 	     PV::POLICY,
 	     {{"role", V},
@@ -1161,6 +1169,34 @@ vector<PlatformFunction> BuildFunctions() {
 	     false,
 	     B,
 	     "drop a resource group"},
+	    // spec 239: the sets of files
+	    {"create_policy_set",
+	     "acl_create_policy_set",
+	     {A("set_name"), A("parts"), P("within"), comment, mode},
+	     {2, 3, 4, 5},
+	     -1,
+	     PR::POLICY,
+	     false,
+	     B,
+	     "a set of files and what they may hold - JSON lists (spec 239)"},
+	    {"alter_policy_set",
+	     "acl_alter_policy_set",
+	     {A("set_name"), A("property"), P("value"), P("within")},
+	     {3, 4},
+	     -1,
+	     PR::POLICY,
+	     false,
+	     B,
+	     "change a policy set: contains, repository or comment"},
+	    {"drop_policy_set",
+	     "acl_drop_policy_set",
+	     {A("set_name"), mode},
+	     {1, 2},
+	     -1,
+	     PR::POLICY,
+	     false,
+	     B,
+	     "forget a policy set; what it wrote stays"},
 	    // spec 223: the roles a pool's role may act for - the policy bundle's alone (PolicyBundleOnly)
 	    {"set_act_for",
 	     "acl_set_act_for",
@@ -1332,6 +1368,25 @@ vector<PlatformFunction> BuildFunctions() {
 	     true,
 	     "TABLE",
 	     "what load_policy would answer, nothing written (spec 234)"},
+	    // spec 239: a set's files
+	    {"plan_policy_set",
+	     "acl_plan_policy_set",
+	     {A("document"), P("query"), P("set_name"), P("repository"), P("plan"), P("empty")},
+	     {3, 4, 5, 6},
+	     -1,
+	     PR::EACH_ENTRY,
+	     true,
+	     "TABLE",
+	     "what a set's files would create, change and remove (spec 239)"},
+	    {"sync_policy_set",
+	     "acl_sync_policy_set",
+	     {A("document"), P("query"), P("set_name"), P("repository"), P("plan"), P("empty")},
+	     {3, 4, 5, 6},
+	     -1,
+	     PR::EACH_ENTRY,
+	     true,
+	     "TABLE",
+	     "write the difference a set's plan shows (spec 239)"},
 	    // read: table functions in FROM
 	    {"check_catalog",
 	     "acl_check_catalog",
@@ -1722,13 +1777,16 @@ void AuthorizeAdminCall(SQLStatement &statement, const PolicyStore::AdminRights 
 		if (!ConstantArgument(call, 1, function->name).empty()) {
 			throw BinderException("acl admin: %s FROM (<query>) runs the query as the node and requires a passthrough "
 			                      "scope - send the entries themselves: '<json>'",
-			                      name == "acl_load_policy" ? "LOAD POLICY" : "CHECK POLICY LOAD");
+			                      name == "acl_load_policy"         ? "LOAD POLICY"
+			                      : name == "acl_check_policy_load" ? "CHECK POLICY LOAD"
+			                      : name == "acl_plan_policy_set"   ? "PLAN POLICY SET"
+			                                                        : "SYNC POLICY SET");
 		}
 		auto &arguments = call.GetArgumentsMutable();
-		while (arguments.size() < 2) {
+		while (arguments.size() < function->params.size()) {
 			arguments.emplace_back(ConstantExpression::FromValue(Value("")));
 		}
-		while (arguments.size() > 2) {
+		while (arguments.size() > function->params.size()) {
 			arguments.pop_back();
 		}
 		arguments.emplace_back(ConstantExpression::FromValue(Value::BOOLEAN(true)));
@@ -3077,6 +3135,16 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 		return "SELECT \"group\", \"window_start\", \"window_max\", \"batch_bytes\", \"max_result_rows\", "
 		       "\"queue_priority\", \"max_sessions\", \"comment\", \"is_default\", " +
 		       ScriptColumnsSql(scripts_shown) + " FROM " + table("resource_groups");
+	}
+	if (view == "policy_sets") {
+		return "SELECT \"set\", acl_platform_list(\"parts\") AS \"parts\", acl_platform_list(\"within\") AS "
+		       "\"within\", \"repository\", \"comment\" FROM " +
+		       table("policy_sets");
+	}
+	if (view == "policy_set_items") {
+		return "SELECT \"set\", \"kind\", nullif(\"vcat\", '') AS \"catalog\", nullif(\"vname\", '') AS \"name\", "
+		       "nullif(\"role\", '') AS \"role\" FROM " +
+		       table("policy_set_items");
 	}
 	if (view == "role_resource_groups") {
 		return "SELECT \"role\", \"group\", " + ScriptColumnsSql(scripts_shown) + " FROM " +

@@ -1,0 +1,233 @@
+# name: test/sql/acl_policy_load_sql.test
+# description: spec 239 - a policy's files in management SQL: read by duckdb's parser whole, one load with the JSON's entries
+# group: [acl]
+
+require acl
+
+require json
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT range AS id, range % 3 AS customer, 'p' || range AS phone FROM range(6);
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+CREATE TABLE files (file VARCHAR, sql VARCHAR);
+
+# --- a file of every kind, its statements in no order, each `;` that ends none of them
+
+statement ok
+INSERT INTO files VALUES ('access/analyst.sql', $f$
+-- what the analysts read; DROP ROLE analyst
+GRANT TABLE sales.orders TO ROLE analyst WITH (select) COLUMNS (id, phone) MASK (phone AS ';') COMMENT 'ticket; 7';
+GRANT CATALOG sales TO ROLE analyst WITH (select);
+MAP GROUP 'staff' FROM CLIENT portal TO ROLE analyst;
+GRANT RESOURCE GROUP bi TO ROLE analyst;
+GRANT FUNCTION CATEGORY own TO ROLE analyst;
+GRANT SOURCE phys TO ROLE analyst
+$f$), ('model/sales.sql', $f$
+COMMENT ON VIRTUAL TABLE sales.orders COLUMN id IS 'the number; of an order';
+COMMENT ON VIRTUAL VIEW sales.big IS 'a view';
+CREATE VIRTUAL VIEW sales.big PRIMARY KEY (id) AS SELECT id, ';' AS mark /* ; */ FROM phys.main.orders WHERE id > 3;
+CREATE VIRTUAL TABLE sales.orders AS phys.main.orders COMMENT 'orders';
+CREATE VIRTUAL TABLE sales.customers AS phys.main.orders COLUMNS (customer AS id) ;;
+CREATE VIRTUAL TABLE FUNCTION sales.of(c BIGINT) COMMENT 'by customer' AS SELECT id FROM phys.main.orders WHERE customer = c;
+CREATE VIRTUAL SCALAR sales.twice(x BIGINT) RETURNS BIGINT AS x * 2;
+CREATE VIRTUAL REFERENCE sales.r FROM orders TO customers ON (customer = id) COMMENT 'joined';
+CREATE VIRTUAL SCHEMA sales.live AS phys.main;
+CREATE VIRTUAL CATALOG sales COMMENT 'sales';
+$f$), ('roles/analyst.sql', $f$
+ALTER ROLE analyst SET SESSION SCRIPT $$
+SET threads = 2; -- a script's own `;`
+SELECT 'it''s';
+$$ ON ERROR CONTINUE;
+ALTER ROLE analyst SET COMMENT 'Sales analysts';
+CREATE ROLE analyst CLAIMS (tenant = 't1');
+CREATE RESOURCE GROUP bi (max_sessions 5) COMMENT 'BI tools';
+ALTER FUNCTION CATEGORY own ADD (system.main.lower SCALAR);
+ALTER FUNCTION CATEGORY own ADD (system.main.upper SCALAR);
+CREATE FUNCTION CATEGORY own COMMENT 'ours';
+$f$);
+
+statement ok
+ACL ADMIN CREATE ISSUER kc URL 'https://kc.example/realms/x';
+
+statement ok
+ACL ADMIN CREATE CLIENT portal ISSUER kc AUDIENCES ('portal') ROLES FROM ('groups');
+
+query TT
+SELECT outcome, message FROM acl_check_policy_load('', 'SELECT ''sql'' AS kind, * FROM memory.files');
+----
+would write	<REGEX>:changes of the policy.*
+
+statement ok
+CREATE TEMP TABLE was AS SELECT value::BIGINT AS v FROM store.acl.meta WHERE key = 'policy_version';
+
+query T
+SELECT outcome FROM acl_load_policy('', 'SELECT ''sql'' AS kind, * FROM memory.files');
+----
+written
+
+# three files, some thirty statements: one version, so a node adopts it once and drops its caches once
+query II
+SELECT value::BIGINT - (SELECT v FROM was), (SELECT count(DISTINCT version) FROM store.acl.policy_changes WHERE version > (SELECT v FROM was)) <= 1 FROM store.acl.meta WHERE key = 'policy_version';
+----
+1	true
+
+query TITTTT
+ACL ADMIN LOAD POLICY FROM (SELECT 'sql' AS kind, * FROM memory.files);
+----
+unchanged	NULL	NULL	NULL	NULL	the policy holds all of it
+
+query TTTT
+SELECT r.comment, r.session_script, r.session_on_error, c.value FROM store.acl.roles r JOIN store.acl.role_claims c USING ("role") WHERE "role" = 'analyst';
+----
+Sales analysts	<REGEX>:\nSET threads = 2; -- a script's own `;`\nSELECT 'it''s';\n	continue	t1
+
+query TTT
+SELECT vname, comment, form FROM store.acl.relations ORDER BY ALL;
+----
+big	a view	view
+customers	NULL	alias
+orders	orders	alias
+
+query T
+SELECT comment FROM store.acl.catalogs;
+----
+sales
+
+query TTT
+SELECT columns, masks, comment FROM store.acl.role_object_caps;
+----
+id, phone	<REGEX>:.*';'.*	ticket; 7
+
+query T
+SELECT name FROM store.acl.function_category_members WHERE category = 'own' ORDER BY 1;
+----
+lower
+upper
+
+query IT
+ACL ROLE "analyst" SELECT * FROM sales.orders ORDER BY id LIMIT 1;
+----
+0	;
+
+# --- the same policy as JSON says nothing new
+
+query TITTTT
+ACL ADMIN CHECK POLICY LOAD '[
+ {"kind": "table", "catalog": "sales", "name": "orders", "source": "phys.main.orders", "comment": "orders", "column_comments": {"id": "the number; of an order"},
+  "grants": [{"role": "analyst", "caps": ["select"], "columns": ["id", "phone"], "masks": {"phone": "'';''"}, "comment": "ticket; 7"}]},
+ {"kind": "role", "name": "analyst", "claims": {"tenant": "t1"}, "comment": "Sales analysts", "sources": ["phys"], "mapped_from": [{"group": "staff", "client": "portal"}]},
+ {"kind": "function_category", "name": "own", "functions": [{"name": "system.main.upper"}, {"name": "system.main.lower"}]}]';
+----
+unchanged	NULL	NULL	NULL	NULL	the policy holds all of it
+
+# --- read again without its comments, a file keeps them; a category holds the members its file states
+
+query TITTTT
+ACL ADMIN LOAD POLICY '{"kind": "sql", "sql": "CREATE FUNCTION CATEGORY own; ALTER FUNCTION CATEGORY own ADD (system.main.upper SCALAR); CREATE RESOURCE GROUP bi (max_sessions 5); CREATE VIRTUAL CATALOG sales; CREATE VIRTUAL REFERENCE sales.r FROM orders TO customers ON (customer = id); CREATE VIRTUAL TABLE FUNCTION sales.of(c BIGINT) AS SELECT id FROM phys.main.orders WHERE customer = c"}';
+----
+written	NULL	NULL	NULL	NULL	<REGEX>:.*
+
+query T
+SELECT comment FROM (SELECT comment FROM store.acl.function_categories WHERE category = 'own' UNION ALL SELECT comment FROM store.acl.resource_groups WHERE "group" = 'bi' UNION ALL SELECT comment FROM store.acl.catalogs UNION ALL SELECT comment FROM store.acl."references" UNION ALL SELECT comment FROM store.acl.functions WHERE vname = 'of') ORDER BY 1;
+----
+BI tools
+by customer
+joined
+ours
+sales
+
+query T
+SELECT name FROM store.acl.function_category_members WHERE category = 'own';
+----
+upper
+
+# --- a refusal names the file, the line and why; what a file may not hold
+
+query TITTTT
+ACL ADMIN CHECK POLICY LOAD '[
+ {"kind": "sql", "file": "a.sql", "sql": "CREATE ROLE a;\n\nDROP ROLE analyst;"},
+ {"kind": "sql", "file": "b.sql", "sql": "CREATE ROLE b;\nREVOKE CATALOG sales FROM ROLE analyst;\nGRANT ADMIN policy TO ROLE b;\nCREATE USER u PASSWORD ''x'';\nALTER FUNCTION CATEGORY own DROP (system.main.upper SCALAR);\nKILL SESSION ''s''"},
+ {"kind": "sql", "file": "c.sql", "sql": "CREATE ROLE c;\nCREATE ROLL d;\nCREATE ROLE e"},
+ {"kind": "sql", "file": "d.sql", "sql": "CREATE ROLE f;\nALTER ROLE f SET COMMENT ''open"},
+ {"kind": "sql", "file": "e.sql", "sql": "SELECT 1"},
+ {"kind": "sql", "file": "f.sql", "sql": "\nACL NATIVE SELECT 1"},
+ {"kind": "sql", "file": "f2.sql", "sql": "CREATE ROLE z;\nACL ADMIN CREATE ROLE zz"},
+ {"kind": "sql", "file": "g.sql", "sql": "CREATE VIRTUAL SCHEMA sales.copy FROM phys.main"},
+ {"kind": "sql", "file": "h.sql", "sql": "\nGRANT TABLE sales.nosuch TO ROLE analyst WITH (select)"},
+ {"kind": "sql", "sql": "\nDROP ROLE analyst"},
+ {"kind": "sql", "file": "i.sql", "sql": ""}]';
+----
+refused	1	sql	NULL	NULL	<REGEX>:a.sql:3: a policy file says what there is, never what goes.*
+refused	2	sql	NULL	NULL	<REGEX>:b.sql:2: a policy file says what there is.*
+refused	2	sql	NULL	NULL	<REGEX>:b.sql:3: a policy file holds roles, objects and grants.*
+refused	2	sql	NULL	NULL	<REGEX>:b.sql:4: a policy file holds roles, objects and grants.*
+refused	2	sql	NULL	NULL	<REGEX>:b.sql:5: a policy file says what there is.*
+refused	2	sql	NULL	NULL	<REGEX>:b.sql:6: a policy file holds roles, objects and grants.*
+refused	3	sql	NULL	NULL	<REGEX>:c.sql:2: .*(roll|ROLL|CREATE).*
+refused	4	sql	NULL	NULL	<REGEX>:d.sql.*
+refused	5	sql	NULL	NULL	<REGEX>:e.sql:1: .*unknown management statement.*
+refused	6	sql	NULL	NULL	<REGEX>:f.sql:2: .*
+refused	7	sql	NULL	NULL	<REGEX>:f2.sql:2: .*
+refused	8	sql	NULL	NULL	<REGEX>:g.sql:1: an expansion of a schema.*
+refused	9	grant	sales.nosuch	analyst	<REGEX>:h.sql:2: .*nosuch.*
+refused	10	sql	NULL	NULL	<REGEX>:line 2: a policy file says what there is.*
+refused	11	sql	i.sql	NULL	the entry needs "sql"
+
+# --- one thing said twice, whichever form says it
+
+query TITTTT
+ACL ADMIN CHECK POLICY LOAD '[
+ {"kind": "role", "name": "x", "comment": "here"},
+ {"kind": "sql", "file": "x.sql", "sql": "CREATE ROLE x"},
+ {"kind": "sql", "file": "y.sql", "sql": "ALTER ROLE x SET COMMENT ''there'';\nCREATE ROLE y;\nCREATE ROLE y;\nGRANT CATALOG sales TO ROLE y;\nGRANT CATALOG SALES TO ROLE y"},
+ {"kind": "function_category", "name": "own", "functions": []},
+ {"kind": "sql", "file": "z.sql", "sql": "ALTER FUNCTION CATEGORY own ADD (system.main.lower SCALAR)"}]';
+----
+refused	2	role	x	NULL	x.sql:1: entry 1 writes it too
+refused	3	role	x	NULL	y.sql:1: entry 1 writes it too
+refused	3	role	y	NULL	y.sql:3: the file writes it twice
+refused	3	grant	SALES	y	y.sql:5: the file writes it twice
+refused	5	function_category	own	NULL	z.sql:1: entry 4 writes it too
+
+# --- what may be written in `$$` is a value of a management statement, never a principal
+
+statement error
+ACL ROLE $$analyst$$ SELECT 1;
+----
+requires a quoted value
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET COMMENT $tag$a $$ in it$tag$;
+
+query T
+SELECT comment FROM store.acl.roles WHERE "role" = 'analyst';
+----
+a $$ in it
+
+query TITTTT
+ACL ADMIN CHECK POLICY LOAD $$[{"kind": "role", "name": "analyst", "claims": {"tenant": "t1"}, "comment": "a $"}]$$;
+----
+would write	NULL	NULL	NULL	NULL	1 role
+
+statement error
+ACL ADMIN ALTER ROLE analyst SET CLAIMS (tenant = $$t2$$);
+----
+plain literal
+
+statement error
+ACL ADMIN ALTER ROLE analyst SET COMMENT $$never closed;
+----
+<REGEX>:.*unterminated.*

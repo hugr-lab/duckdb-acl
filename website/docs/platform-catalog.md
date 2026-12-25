@@ -165,6 +165,8 @@ Policy views (the `policy` bundle; marked *c* - also a catalog admin, narrowed):
 | `function_status` | database, schema, name, kind, function_type, categories VARCHAR[], status, present BOOLEAN |
 | `resource_groups` | group, window_start, window_max, batch_bytes, max_result_rows, queue_priority, max_sessions (BIGINT), comment, is_default BOOLEAN, session_script, session_on_error (spec 181) |
 | `role_resource_groups` | role, group, session_script, session_on_error (a grant's session script, spec 181) |
+| `policy_sets` | set, parts VARCHAR[], within VARCHAR[] (NULL: everywhere), repository, comment (spec 239) |
+| `policy_set_items` | set, kind, catalog, name, role - what each set wrote |
 | `cluster_items` † | scope, kind, name, spec `MAP(VARCHAR, VARCHAR)`, class, version BIGINT, depends_on VARCHAR[], comment |
 | `cluster_effective` † | the same, what applies to this node (spec 096) |
 | `catalog_schema` | build, build_min_reader, catalog, min_reader (BIGINT), mode |

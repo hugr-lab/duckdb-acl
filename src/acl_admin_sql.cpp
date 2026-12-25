@@ -221,6 +221,15 @@ const char *FormUsage(const string &form) {
 	     "write COMMENT ON VIRTUAL TABLE | VIEW | SCHEMA | SCALAR | TABLE FUNCTION <catalog>.<name> "
 	     "[COLUMN <column>] IS '<text>', or COMMENT ON VIRTUAL REFERENCE <catalog>.<name> IS '<text>'"},
 	    {"AclFormLoad", "write LOAD POLICY '<json>' | FROM (<query>), or CHECK POLICY LOAD '<json>' | FROM (<query>)"},
+	    {"AclFormPolicySet",
+	     "write CREATE POLICY SET [IF NOT EXISTS] <set> CONTAINS (resource_groups | functions | roles | objects | "
+	     "grants "
+	     "| all, ...) [IN (CATALOG <catalog> | SCHEMA <catalog>.<schema>, ...)] [COMMENT '<text>'], ALTER POLICY SET "
+	     "<set> SET CONTAINS (...) [IN (...)] | SET REPOSITORY '<name>' | DROP REPOSITORY | SET COMMENT '<text>', or "
+	     "DROP "
+	     "POLICY SET [IF EXISTS] <set>"},
+	    {"AclFormSync", "write PLAN POLICY SET <set> FROM (<query>) | '<json>' | EMPTY [REPOSITORY '<name>'], or SYNC "
+	                    "POLICY SET <set> FROM (<query>) | '<json>' | EMPTY [REPOSITORY '<name>'] [PLAN '<id>']"},
 	    {"AclFormCheck", "write CHECK VIRTUAL CATALOG <catalog>"},
 	    {"AclFormRepair", "write REPAIR VIRTUAL TABLE <catalog>.<name> REMAP (<expression> AS <column>, ...) | DROP "
 	                      "MISSING COLUMNS [AND MASKS]"},
@@ -314,10 +323,14 @@ unique_ptr<SQLStatement> CompileMgmtStatement(MgmtParsed entry, const string &cu
 }
 
 vector<unique_ptr<SQLStatement>> ParseMgmtBatch(const string &text, const string &current_session,
-                                                AclGrammarCache &grammar, const ParserOptions &options) {
+                                                AclGrammarCache &grammar, const ParserOptions &options,
+                                                optional_ptr<BatchPlaces> places) {
 	auto routes = grammar.RouteStatements(text);
-	RefuseRepeatedPrefix(routes);
-	if (!BatchIsAllMgmt(routes) && BatchHasMgmtStatement(routes)) {
+	// a file (spec 239, `places`) is read by the management rules alone: what is none of them is refused at its line
+	if (!places) {
+		RefuseRepeatedPrefix(routes);
+	}
+	if (!places && !BatchIsAllMgmt(routes) && BatchHasMgmtStatement(routes)) {
 		// spec 117: a batch is all management or all queries - a mix would run half of it in each world
 		throw BinderException("acl admin: a batch mixing management statements and queries is refused - send each "
 		                      "kind in a batch of its own");
@@ -331,7 +344,8 @@ vector<unique_ptr<SQLStatement>> ParseMgmtBatch(const string &text, const string
 	};
 	vector<Piece> pieces;
 	try {
-		for (auto &parsed : grammar.ReadManagement(text, options)) {
+		for (auto &parsed :
+		     grammar.ReadManagement(text, options, places ? optional_ptr<optional_idx>(&places->refused) : nullptr)) {
 			pieces.push_back(Piece {std::move(parsed), nullptr});
 		}
 	} catch (ParserException &batch_refusal) {
@@ -344,6 +358,7 @@ vector<unique_ptr<SQLStatement>> ParseMgmtBatch(const string &text, const string
 		for (auto &piece : grammar.SplitManagement(text)) {
 			try {
 				for (auto &parsed : grammar.ReadManagement(piece, options)) {
+					parsed.offset = optional_idx(); // the piece's, not the text's
 					pieces.push_back(Piece {std::move(parsed), nullptr});
 				}
 			} catch (ParserException &refusal) {
@@ -368,6 +383,9 @@ vector<unique_ptr<SQLStatement>> ParseMgmtBatch(const string &text, const string
 	vector<unique_ptr<SQLStatement>> statements;
 	for (auto &piece : pieces) {
 		auto &entry = piece.parsed;
+		if (places) {
+			places->refused = entry.offset;
+		}
 		if (entry.secrets || (entry.unread && IsSecretsStart(grammar.RouteStatements(entry.text)))) {
 			throw BinderException("acl admin: GRANT / REVOKE SECRET goes in a batch of its own - its right is the "
 			                      "secrets capability, not an administration scope");
@@ -392,6 +410,9 @@ vector<unique_ptr<SQLStatement>> ParseMgmtBatch(const string &text, const string
 			continue;
 		}
 		statements.push_back(CompileMgmtStatement(entry, current_session));
+		if (places) {
+			places->starts.push_back(entry.offset);
+		}
 	}
 	if (statements.empty()) {
 		throw BinderException("acl admin: empty management batch");

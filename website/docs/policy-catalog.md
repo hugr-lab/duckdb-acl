@@ -176,6 +176,7 @@ another engine. The shipped steps are:
 | `v29` | 181 | adds `session_script` / `session_on_error` to `roles`, `resource_groups`, `role_resource_groups`; keeps `min_reader_version` 28 |
 | `v35` | 225 | adds `kubernetes` to `issuers` (an older build reads such an issuer without the service account, so it trusts no token of it); keeps `min_reader_version` 34 |
 | `v36` | 234 | adds `comment` to `role_catalogs` and `role_object_caps` (no right reads it); keeps `min_reader_version` 34 |
+| `v37` | 239 | adds `policy_sets` and `policy_set_items` (the sets of files the policy is kept in, and what each wrote; no right reads them); keeps `min_reader_version` 34 |
 
 **The platform catalog needs v21 or later** (spec 117): `admins` is keyed `(role, scope, vcat)` - a role holds
 several bundles - and `platform_grants` is new. The v21 step reads the rows spec 009 wrote as bundles (`manage` →

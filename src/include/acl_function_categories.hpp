@@ -45,6 +45,9 @@ struct FunctionKey {
 	}
 };
 
+//! The function a spec names (`[<database>.[<schema>.]]<name> [SCALAR | TABLE]`), as a grant of it is stored
+FunctionKey FunctionKeyOf(const string &spec, const char *fn);
+
 //! The set that is never callable under a principal, whatever the data says: each of these either
 //! runs SQL past the rewriter - here or on another server under the node's credentials - or
 //! dereferences a pointer. Whoever needs one needs ACL NATIVE, and has it. In code, not in data, so

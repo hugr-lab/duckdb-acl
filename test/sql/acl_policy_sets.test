@@ -1,0 +1,562 @@
+# name: test/sql/acl_policy_sets.test
+# description: spec 239 - sets of files: their scope, the plan of each kind of difference, a sync that writes it and removes
+# group: [acl]
+
+require acl
+
+require json
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT range AS id, range % 3 AS customer, 'p' || range AS phone FROM range(6);
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+# --- what a set may hold is said on the node
+
+statement ok
+ACL ADMIN CREATE POLICY SET model CONTAINS (objects) IN (CATALOG sales) COMMENT 'the sales model';
+
+statement ok
+ACL ADMIN CREATE POLICY SET access CONTAINS (grants) IN (CATALOG sales, SCHEMA hr.open);
+
+statement ok
+ACL ADMIN CREATE POLICY SET people CONTAINS (roles, resource_groups, functions);
+
+statement error
+ACL ADMIN CREATE POLICY SET people CONTAINS (all);
+----
+already exists
+
+statement ok
+ACL ADMIN CREATE POLICY SET IF NOT EXISTS people CONTAINS (all);
+
+statement error
+ACL ADMIN CREATE POLICY SET x CONTAINS (tables);
+----
+resource_groups, functions, roles, objects, grants or all, not "tables"
+
+statement error
+ACL ADMIN CREATE POLICY SET x CONTAINS (grants) IN (SCHEMA sales);
+----
+IN (CATALOG <catalog>, SCHEMA <catalog>.<schema>, ...)
+
+statement error
+ACL ADMIN CREATE POLICY SET x;
+----
+write CREATE POLICY SET
+
+statement error
+ACL ADMIN SYNC POLICY SET x;
+----
+or SYNC POLICY SET
+
+query TTTTT
+SELECT "set", parts, "within", repository, comment FROM store.acl.policy_sets ORDER BY 1;
+----
+access	["grants"]	["sales","hr.open"]	NULL	NULL
+model	["objects"]	["sales"]	NULL	the sales model
+people	["roles","resource_groups","functions"]	NULL	NULL	NULL
+
+query TTTTTTTT
+ACL ADMIN PLAN POLICY SET model FROM (SELECT 'sql' AS kind, 'm.sql' AS file, 'CREATE VIRTUAL CATALOG sales;
+CREATE VIRTUAL CATALOG hr;
+CREATE ROLE r;
+GRANT CATALOG sales TO ROLE r;
+COMMENT ON VIRTUAL TABLE sales.none IS ''x''' AS sql);
+----
+refused	catalog	NULL	hr	NULL	NULL	NULL	m.sql:2: the set lies in sales alone
+refused	role	NULL	r	NULL	NULL	NULL	m.sql:3: the set does not contain roles
+refused	grant	NULL	sales	r	NULL	NULL	m.sql:4: the set does not contain grants
+refused	object	NULL	sales.none	NULL	NULL	NULL	m.sql:5: the files say a part of it, and not the thing itself
+
+statement error
+ACL ADMIN SYNC POLICY SET model '{"kind": "role", "name": "r"}';
+----
+nothing is written, 1 refused
+
+statement error
+ACL ADMIN PLAN POLICY SET nosuch '{"kind": "role", "name": "r"}';
+----
+policy set "nosuch" does not exist
+
+statement error
+ACL ADMIN PLAN POLICY SET model '[]';
+----
+there are no files
+
+statement error
+ACL ADMIN PLAN POLICY SET model FROM (SELECT 1 WHERE false);
+----
+there are no files
+
+# --- create, and the same files again
+
+statement ok
+CREATE TABLE f (part VARCHAR, sql VARCHAR);
+
+statement ok
+INSERT INTO f VALUES
+ ('people', 'CREATE ROLE analyst CLAIMS (tenant = ''t1''); CREATE ROLE support; CREATE RESOURCE GROUP bi (max_sessions 5); GRANT RESOURCE GROUP bi TO ROLE analyst; CREATE FUNCTION CATEGORY own; ALTER FUNCTION CATEGORY own ADD (system.main.lower SCALAR); GRANT FUNCTION CATEGORY own TO ROLE analyst; GRANT FUNCTION system.main.upper TO ROLE analyst; GRANT SOURCE phys TO ROLE analyst; ALTER ROLE analyst SET ACT FOR ROLES (support)'),
+ ('model', 'CREATE VIRTUAL CATALOG sales; CREATE VIRTUAL TABLE sales.orders AS phys.main.orders COMMENT ''orders''; CREATE VIRTUAL VIEW sales.big AS SELECT id FROM phys.main.orders WHERE id > 3; CREATE VIRTUAL SCALAR sales.twice(x BIGINT) RETURNS BIGINT AS x * 2; CREATE VIRTUAL TABLE FUNCTION sales.of(c BIGINT) AS SELECT id FROM phys.main.orders WHERE customer = c; CREATE VIRTUAL REFERENCE sales.r FROM big TO orders ON (id = id); CREATE VIRTUAL SCHEMA sales.live AS phys.main'),
+ ('access', 'GRANT CATALOG sales TO ROLE analyst WITH (select) MAIN; GRANT TABLE sales.orders TO ROLE analyst WITH (select) COLUMNS (id, phone) MASK (phone AS ''x''); GRANT SCHEMA sales.live TO ROLE analyst WITH (select)');
+
+query TTTTTTTT
+SELECT * FROM acl_plan_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''people''', 'people') WHERE action <> 'plan';
+----
+create	function_category	NULL	own	NULL	NULL	member system.main.lower scalar	NULL
+create	resource_group	NULL	bi	NULL	NULL	max_sessions: 5	NULL
+create	role	NULL	analyst	NULL	NULL	claim tenant: t1	NULL
+create	role	NULL	support	NULL	NULL	NULL	NULL
+create	group_grant	NULL	bi	analyst	NULL	NULL	NULL
+create	category_grant	NULL	own	analyst	NULL	allowed: true	NULL
+create	function_grant	NULL	system.main.upper scalar	analyst	NULL	allowed: true	NULL
+create	source_grant	NULL	phys	analyst	NULL	allowed: true	NULL
+create	act_for	NULL	NULL	analyst	NULL	role support	NULL
+
+query TT
+SELECT action, note FROM acl_sync_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''people''', 'people') WHERE action <> 'create';
+----
+synced	9 to create
+
+query TTTT
+SELECT action, kind, name, note FROM acl_sync_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''model''', 'model');
+----
+create	catalog	NULL	NULL
+create	schema	live	NULL
+create	view	big	NULL
+create	table	orders	NULL
+create	table_function	of	NULL
+create	scalar_function	twice	NULL
+create	reference	r	NULL
+synced	NULL	<REGEX>:policy version \d+	7 to create
+
+query TTTT
+SELECT action, kind, name, note FROM acl_sync_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''access''', 'access');
+----
+create	catalog_grant	NULL	NULL
+create	schema_grant	live	NULL
+create	object_grant	orders	NULL
+synced	NULL	<REGEX>:policy version \d+	3 to create
+
+foreach set people model access
+
+query TTTTTTTT
+SELECT * FROM acl_plan_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''{set}''', '{set}');
+----
+unchanged	NULL	NULL	NULL	NULL	NULL	NULL	the policy holds what the files say
+
+endloop
+
+query I
+SELECT count(*) FROM store.acl.policy_set_items;
+----
+19
+
+query IT
+ACL ROLE "analyst" SELECT * FROM sales.orders ORDER BY id LIMIT 1;
+----
+0	x
+
+# --- a change, one made by hand, one of nobody's
+
+statement ok
+UPDATE f SET sql = replace(sql, 'COMMENT ''orders''', 'COMMENT ''what is ordered''') || '; CREATE VIRTUAL TABLE sales.byhand AS phys.main.orders' WHERE part = 'model';
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.byhand AS phys.main.orders;
+
+statement ok
+ACL ADMIN DROP VIRTUAL SCALAR sales.twice;
+
+statement ok
+ACL ADMIN CREATE OR REPLACE VIRTUAL VIEW sales.big AS SELECT id FROM phys.main.orders WHERE id > 4;
+
+query TTTTTTTT
+SELECT action, kind, catalog, name, role, replace(before, chr(10), '; '), replace(after, chr(10), '; '), note FROM acl_plan_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''model''', 'model') WHERE action <> 'plan' AND name <> 'big';
+----
+adopt	table	sales	byhand	NULL	NULL	NULL	NULL
+change	table	sales	orders	NULL	comment: orders	comment: what is ordered	NULL
+create	scalar_function	sales	twice	NULL	NULL	<REGEX>:.*result 1 .*	it was removed by hand since the last sync
+
+query TTTT
+SELECT action, before LIKE '%id > 4%', after LIKE '%id > 3%', note FROM acl_plan_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''model''', 'model') WHERE name = 'big';
+----
+change	1	1	it was changed by hand since the last sync
+
+query TT
+SELECT action, note FROM acl_sync_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''model''', 'model') WHERE action = 'synced';
+----
+synced	1 to create, 2 to change, 1 to adopt
+
+# another set's thing is not taken, whoever's files name it
+
+statement ok
+ACL ADMIN CREATE POLICY SET wide CONTAINS (all);
+
+query TTTTTTTT
+ACL ADMIN PLAN POLICY SET wide '[{"kind": "table", "catalog": "sales", "name": "orders", "source": "phys.main.orders"}, {"kind": "role", "name": "fresh"}]';
+----
+refused	table	NULL	sales.orders	NULL	NULL	NULL	it is of the policy set "model"
+
+# --- what the files no longer hold is removed: only what the set wrote, and only by its plan
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE sales.mine AS phys.main.orders;
+
+statement ok
+UPDATE f SET sql = replace(replace(sql, 'CREATE VIRTUAL REFERENCE sales.r FROM big TO orders ON (id = id);', ''), 'CREATE VIRTUAL VIEW sales.big AS SELECT id FROM phys.main.orders WHERE id > 3;', '') WHERE part = 'model';
+
+statement ok
+CREATE TEMP TABLE plan AS SELECT * FROM acl_plan_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''model''', 'model');
+
+query TTTTT
+SELECT action, kind, name, after, note FROM plan;
+----
+remove	view	big	NULL	NULL
+remove	reference	r	NULL	NULL
+plan	NULL	<REGEX>:[0-9a-f]{16}	NULL	2 to remove
+
+statement error
+SELECT * FROM acl_sync_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''model''', 'model');
+----
+the sync would remove 2 of the policy: see it with PLAN POLICY SET, and sync with PLAN
+
+statement ok
+SET VARIABLE id = (SELECT name FROM plan WHERE action = 'plan');
+
+# the policy moved since the plan was seen: its id is no more
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE sales.orders IS 'by hand';
+
+statement error
+SELECT * FROM acl_sync_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''model''', 'model', '', getvariable('id'));
+----
+is not what the sync would do now
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE sales.orders IS 'what is ordered';
+
+statement ok
+CREATE TEMP TABLE was AS SELECT value::BIGINT AS v FROM store.acl.meta WHERE key = 'policy_version';
+
+query T
+SELECT note FROM acl_sync_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''model''', 'model', '', getvariable('id')) WHERE action = 'synced';
+----
+2 to remove
+
+query II
+SELECT value::BIGINT - (SELECT v FROM was), (SELECT count(*) FROM store.acl.relations WHERE vname = 'mine') FROM store.acl.meta WHERE key = 'policy_version';
+----
+1	1
+
+query T
+SELECT vname FROM store.acl.relations ORDER BY 1;
+----
+byhand
+mine
+orders
+
+# a sync repeated with the same plan: nothing to do, no version
+query T
+SELECT action FROM acl_sync_policy_set('', 'SELECT ''sql'' AS kind, sql FROM memory.f WHERE part = ''model''', 'model', '', getvariable('id'));
+----
+unchanged
+
+# a removal that would take what others wrote is refused, each named: a grant of the set `access`, a table of nobody's
+
+query TTTTTTTT
+ACL ADMIN PLAN POLICY SET model '{"kind": "catalog", "name": "sales"}';
+----
+refused	schema_grant	NULL	sales.live	analyst	NULL	NULL	it goes with what the files no longer hold, and is of the policy set "access"
+refused	object_grant	NULL	sales.orders	analyst	NULL	NULL	it goes with what the files no longer hold, and is of the policy set "access"
+
+query TTTTTTTT
+ACL ADMIN PLAN POLICY SET model EMPTY;
+----
+refused	table	NULL	sales.mine	NULL	NULL	NULL	it goes with what the files no longer hold, and is of no set
+refused	catalog_grant	NULL	sales	analyst	NULL	NULL	it goes with what the files no longer hold, and is of the policy set "access"
+refused	schema_grant	NULL	sales.live	analyst	NULL	NULL	it goes with what the files no longer hold, and is of the policy set "access"
+refused	object_grant	NULL	sales.orders	analyst	NULL	NULL	it goes with what the files no longer hold, and is of the policy set "access"
+
+query TTTTTTTT
+ACL ADMIN PLAN POLICY SET people '[{"kind": "role", "name": "support"}, {"kind": "resource_group", "name": "bi", "max_sessions": 5}]';
+----
+refused	catalog_grant	NULL	sales	analyst	NULL	NULL	it goes with what the files no longer hold, and is of the policy set "access"
+refused	schema_grant	NULL	sales.live	analyst	NULL	NULL	it goes with what the files no longer hold, and is of the policy set "access"
+refused	object_grant	NULL	sales.orders	analyst	NULL	NULL	it goes with what the files no longer hold, and is of the policy set "access"
+
+# --- a set emptied, one after another: every kind goes
+
+foreach set access people
+
+statement ok
+CREATE OR REPLACE TEMP TABLE plan AS SELECT * FROM acl_plan_policy_set('', '', '{set}', '', '', 'true');
+
+query I
+SELECT count(*) FROM plan WHERE action NOT IN ('remove', 'plan');
+----
+0
+
+statement ok
+SET VARIABLE id = (SELECT name FROM plan WHERE action = 'plan');
+
+query T
+SELECT DISTINCT action FROM acl_sync_policy_set('', '', '{set}', '', getvariable('id'), 'true') ORDER BY 1;
+----
+remove
+synced
+
+query I
+SELECT count(*) FROM store.acl.policy_set_items WHERE "set" = '{set}';
+----
+0
+
+endloop
+
+query IIIIII
+SELECT (SELECT count(*) FROM store.acl.roles), (SELECT count(*) FROM store.acl.resource_groups), (SELECT count(*) FROM store.acl.role_object_caps) + (SELECT count(*) FROM store.acl.role_catalogs) + (SELECT count(*) FROM store.acl.role_schemas), (SELECT count(*) FROM store.acl.function_grants WHERE "role" <> ''), (SELECT count(*) FROM store.acl.function_categories WHERE NOT coalesce(builtin, false)), (SELECT count(*) FROM store.acl.platform_grants) + (SELECT count(*) FROM store.acl.role_act_for);
+----
+0	0	0	0	0	0
+
+# --- a narrower set lets go of what lies outside it; a dropped one of everything
+
+statement ok
+ACL ADMIN ALTER POLICY SET model SET CONTAINS (objects) IN (SCHEMA sales.eu);
+
+query TTT
+SELECT action, kind, name FROM acl_sync_policy_set('{"kind": "table", "catalog": "sales", "name": "eu.orders", "source": "phys.main.orders"}', '', 'model') WHERE action <> 'synced';
+----
+release	catalog	NULL
+release	schema	live
+release	table	byhand
+create	table	eu.orders
+release	table	orders
+release	table_function	of
+release	scalar_function	twice
+
+query TT
+SELECT kind, id FROM store.acl.policy_set_items;
+----
+relation	sales.eu.orders
+
+statement ok
+ACL ADMIN DROP POLICY SET model;
+
+query II
+SELECT (SELECT count(*) FROM store.acl.policy_set_items), (SELECT count(*) FROM store.acl.relations);
+----
+0	4
+
+statement error
+ACL ADMIN DROP POLICY SET model;
+----
+does not exist
+
+statement ok
+ACL ADMIN DROP POLICY SET IF EXISTS model;
+
+# --- a set keeps to one repository
+
+query T
+SELECT action FROM acl_sync_policy_set('{"kind": "role", "name": "r"}', '', 'people', 'corp/people');
+----
+create
+synced
+
+query TTTTTTTT
+ACL ADMIN PLAN POLICY SET people '{"kind": "role", "name": "r"}' REPOSITORY 'corp/people';
+----
+unchanged	NULL	NULL	NULL	NULL	NULL	NULL	the policy holds what the files say
+
+statement error
+ACL ADMIN SYNC POLICY SET people '{"kind": "role", "name": "r"}' REPOSITORY 'corp/other';
+----
+policy set "people" is kept in the repository "corp/people", not "corp/other"
+
+statement ok
+ACL ADMIN ALTER POLICY SET people SET REPOSITORY 'corp/other';
+
+query TTTTTTTT
+ACL ADMIN SYNC POLICY SET people '{"kind": "role", "name": "r"}' REPOSITORY 'corp/other';
+----
+unchanged	NULL	NULL	NULL	NULL	NULL	NULL	the policy holds what the files say
+
+statement ok
+ACL ADMIN ALTER POLICY SET people DROP REPOSITORY;
+
+statement ok
+ACL ADMIN ALTER POLICY SET people SET COMMENT 'roles';
+
+query TT
+SELECT repository, comment FROM store.acl.policy_sets WHERE "set" = 'people';
+----
+NULL	roles
+
+# --- a script runs as the node: no set holds one
+
+query TTTTTTTT
+ACL ADMIN PLAN POLICY SET people '{"kind": "role", "name": "r", "session_script": {"sql": "SET threads = 1"}}';
+----
+refused	role	NULL	r	NULL	NULL	NULL	a session or user context script runs as the node: a policy set holds none
+
+query TTTTTTTT
+ACL ADMIN PLAN POLICY SET people '{"kind": "sql", "file": "r.sql", "sql": "CREATE ROLE r;\nALTER ROLE r SET SESSION SCRIPT $$SELECT 1$$"}';
+----
+refused	role	NULL	r	NULL	NULL	NULL	r.sql:2: a session or user context script runs as the node: a policy set holds none
+
+# --- whose rights: every line is judged as the statement it stands for, a removal too; making a set is the policy bundle's
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG hr;
+
+statement ok
+ACL ADMIN CREATE ROLE keeper;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE keeper WITH (manage) MAIN;
+
+statement ok
+ACL ADMIN GRANT SOURCE phys TO ROLE keeper;
+
+statement ok
+ACL ADMIN CREATE ROLE boss;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE boss;
+
+statement ok
+ACL ADMIN CREATE POLICY SET two CONTAINS (objects) IN (CATALOG sales, CATALOG hr);
+
+statement error
+ACL ROLE "keeper" CREATE POLICY SET own CONTAINS (all);
+----
+<REGEX>:.*(requires|needs).*
+
+statement error
+ACL ROLE "keeper" ALTER POLICY SET two SET CONTAINS (all);
+----
+<REGEX>:.*(requires|needs).*
+
+statement error
+ACL ROLE "keeper" DROP POLICY SET two;
+----
+<REGEX>:.*(requires|needs).*
+
+statement error
+ACL ROLE "keeper" PLAN POLICY SET two FROM (SELECT 1);
+----
+PLAN POLICY SET FROM (<query>) runs the query as the node and requires a passthrough scope
+
+statement ok
+ACL ROLE "boss" SYNC POLICY SET two '[{"kind": "table", "catalog": "sales", "name": "s1", "source": "phys.main.orders"}, {"kind": "table", "catalog": "hr", "name": "h1", "source": "phys.main.orders"}]';
+
+query TTTTTTTT
+ACL ROLE "keeper" PLAN POLICY SET two '[{"kind": "table", "catalog": "sales", "name": "s2", "source": "phys.main.orders"}, {"kind": "table", "catalog": "hr", "name": "h1", "source": "phys.main.orders"}]';
+----
+refused	table	NULL	hr.h1	NULL	NULL	NULL	<REGEX>:.*
+
+# what the files no longer hold, in a catalog that is not the caller's: named, and nothing is said of what it was
+query TTTTTTTT
+ACL ROLE "keeper" PLAN POLICY SET two '{"kind": "table", "catalog": "sales", "name": "s2", "source": "phys.main.orders"}';
+----
+refused	relation	NULL	hr.h1	NULL	NULL	NULL	<REGEX>:the files no longer hold it, and it is not removed: .*
+
+statement error
+ACL ROLE "keeper" SYNC POLICY SET two EMPTY;
+----
+nothing is written
+
+query I
+SELECT count(*) FROM store.acl.relations WHERE vname IN ('s1', 'h1');
+----
+2
+
+# a principal that administers nothing
+statement error
+ACL ROLE "r" PLAN POLICY SET two EMPTY;
+----
+the principal has no ACL administration scope
+
+# a role that administers is nobody's file's, removed or not
+statement ok
+SET VARIABLE id = (SELECT name FROM acl_plan_policy_set('{"kind": "role", "name": "later"}', '', 'people') WHERE action = 'plan');
+
+query TT
+SELECT action, note FROM acl_sync_policy_set('{"kind": "role", "name": "later"}', '', 'people', '', getvariable('id')) WHERE action = 'synced';
+----
+synced	1 to create, 1 to remove
+
+statement ok
+ACL ADMIN GRANT ADMIN observe TO ROLE later;
+
+query TTTTTTTT
+ACL ADMIN PLAN POLICY SET people EMPTY;
+----
+refused	role	NULL	later	NULL	NULL	NULL	the files no longer hold it, and it is not removed: the role holds administration, and who administers is not a file's to say
+
+query TT
+ACL ROLE "boss" SELECT "set", parts FROM platform.policy_sets ORDER BY 1;
+----
+access	[grants]
+people	[roles, resource_groups, functions]
+two	[objects]
+wide	[all]
+
+query TTTTT
+ACL ROLE "boss" SELECT * FROM platform.policy_set_items ORDER BY ALL;
+----
+people	role	NULL	later	NULL
+two	relation	hr	h1	NULL
+two	relation	sales	s1	NULL
+
+# --- a grant inside a table's entry needs the set to contain grants
+
+query TTTTTTTT
+ACL ADMIN PLAN POLICY SET two '{"kind": "table", "catalog": "sales", "name": "s9", "source": "phys.main.orders", "grants": [{"role": "r", "caps": ["select"]}]}';
+----
+refused	grant	NULL	sales.s9	r	NULL	NULL	the set does not contain grants
+
+# --- the same policy in SQL and in JSON is one policy
+
+statement ok
+ACL ADMIN CREATE POLICY SET form CONTAINS (all);
+
+statement ok
+ACL ADMIN SYNC POLICY SET form '{"kind": "sql", "sql": "CREATE ROLE f1 CLAIMS (k = ''v''); ALTER ROLE f1 SET COMMENT $$one$$; CREATE VIRTUAL CATALOG fc; CREATE VIRTUAL TABLE fc.t AS phys.main.orders COMMENT ''a table''; GRANT CATALOG fc TO ROLE f1 WITH (select); GRANT TABLE fc.t TO ROLE f1 WITH (select) COLUMNS (id, phone) RLS (id > 1) MASK (phone AS ''x'')"}';
+
+query TTTTTTTT
+ACL ADMIN PLAN POLICY SET form '[{"kind": "role", "name": "f1", "claims": {"k": "v"}, "comment": "one"}, {"kind": "catalog", "name": "fc"}, {"kind": "grant", "catalog": "fc", "role": "f1", "caps": ["select"]}, {"kind": "table", "catalog": "fc", "name": "t", "source": "phys.main.orders", "comment": "a table", "grants": [{"role": "f1", "caps": ["select"], "columns": ["id", "phone"], "rls": "id > 1", "masks": {"phone": "''x''"}}]}]';
+----
+unchanged	NULL	NULL	NULL	NULL	NULL	NULL	the policy holds what the files say
+
+# --- what a sync removes is a DROP to the lineage, not a definition
+
+statement ok
+SET GLOBAL acl_lineage_level = 'on';
+
+statement ok
+SET GLOBAL acl_lineage_namespace = 'acl://test';
+
+statement ok
+SET VARIABLE id = (SELECT name FROM acl_plan_policy_set('', '', 'form', '', '', 'true') WHERE action = 'plan');
+
+statement ok
+SELECT * FROM acl_sync_policy_set('', '', 'form', '', getvariable('id'), 'true');
+
+statement ok
+SELECT acl_lineage_flush();
+
+query TT
+SELECT payload->'datasets'->(payload->'outputs'->>0)::INT->>'name', payload->'datasets'->(payload->'outputs'->>0)::INT->>'lifecycle' FROM acl_lineage_events() ORDER BY seq;
+----
+fc.main.t	DROP
