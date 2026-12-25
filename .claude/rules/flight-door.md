@@ -151,10 +151,11 @@ is said to be - its row, its columns' snapshot, its source's comments and tags -
 (`CatalogBackend::DescribeRelation` / `DescribePhysical`: the policy's rows of one name, the physical readers with one
 key) and kept per OBJECT (`acl_description`: epoch + the name's generation, `KeptOnce`, `acl_policy_cache_ttl`), so a
 role's grant describes nothing again. What the principal sees of it is asked at each call from the kept listing rows
-(`ListingObjectRows` / `ListingAliasRows`): no row - no description, and `AdmittedColumns` drops the columns no reading
-grant's list admits - never skip it: a lateral alias may carry a hidden column's name. `DescribeListed` is the old way
-through the listing: the platform catalog's views, and the parity test's other side (`test_acl_physical_tags.cpp`). The
-rule of a column read by name is one SQL text for both (`ReadsByNameSql`, `ReadNameSql`).
+(`ListingObjectRows` / `ListingAliasRows`; held while they are read - the pool may drop them): no row - no
+description, and `AdmittedColumns` drops the columns no reading grant's list admits - never skip it: a lateral alias
+may carry a hidden column's name. `DescribeListed` is the old way through the listing: the platform catalog's views,
+and the parity test's other side (`test_acl_physical_tags.cpp`). The rule of a column read by name is one SQL text for
+both (`ReadsByNameSql`, `ReadNameSql`).
 
 **Spec 153 — a client's DDL over Flight runs as text**: `acl::ClientTextIsDdl` (acl_admin_sql, beside
 `ClientTextIsMgmt`: past the client's markers, ONE CREATE - not a SECRET, which answers a row -, DROP or ALTER, no

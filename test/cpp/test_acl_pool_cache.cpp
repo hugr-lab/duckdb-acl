@@ -12,6 +12,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
+#include <atomic>
 #include <thread>
 
 using namespace duckdb;
@@ -110,6 +111,42 @@ int main() {
 			one.roles = {string("analyst\x1f") + "clerk"}; // one role, spelled as the two joined by the old separator
 			Check(store->DescribeObject(one, "c", "main", "orders") == nullptr,
 			      "a role holding nothing is described nothing - never the role set its joined name spelled");
+		});
+
+		Scenario("a description holds the rows it reads while the pool drops them (spec 242)", [&]() {
+			// a policy change or the pool's eviction drops the principal's kept rows at any moment: a description that
+			// reads them without holding them reads freed memory - a node died of it under a changing policy
+			auto store = acl::PolicyStore::Of(*db.instance);
+			acl::Principal analyst;
+			analyst.roles = {"analyst"};
+			std::atomic<bool> stop {false};
+			std::atomic<idx_t> wrong {0}, described {0};
+			vector<std::thread> threads;
+			for (idx_t i = 0; i < 4; i++) {
+				threads.emplace_back([&]() {
+					while (!stop) {
+						auto description = store->DescribeObject(analyst, "c", "main", "orders");
+						if (!description || description->table != "orders" || description->columns.size() != 3) {
+							wrong++;
+						}
+						described++;
+					}
+				});
+			}
+			for (idx_t i = 0; i < 2; i++) {
+				threads.emplace_back([&]() {
+					while (!stop) {
+						object_cache.EvictToReduceMemory(NumericLimits<idx_t>::Maximum());
+					}
+				});
+			}
+			std::this_thread::sleep_for(std::chrono::seconds(3));
+			stop = true;
+			for (auto &thread : threads) {
+				thread.join();
+			}
+			Check(described > 0 && wrong == 0, "every description is the object's: " + std::to_string(wrong.load()) +
+			                                       " wrong of " + std::to_string(described.load()));
 		});
 
 		Scenario("a role set's rights are an entry of the object cache (spec 203)", [&]() {
