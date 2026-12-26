@@ -640,8 +640,9 @@ pool (specs 080, 187), so `memory_limit` bounds them with everything else.
 
 Computing - sorts, joins, aggregations - is a node's main work, and duckdb divides the memory among computations and
 spills what does not fit. A read, a statement that hands a table's rows to its client as the client takes them, is
-different: duckdb cannot spill the buffers of its scan, and a slow client holds them long. So reads wait for each other,
-and computations do not wait for reads. The statement's plan says which it is:
+different: duckdb cannot spill the buffers of its scan, and a slow client holds them long. So reads wait for each other
+within a part of the pool, and a computation waits only if its session has an `operator_memory_limit` that does not fit
+`memory_limit` beside all that was promised. The statement's plan says which it is:
 
 | the statement | what it asks before it starts |
 | --- | --- |
@@ -651,11 +652,11 @@ and computations do not wait for reads. The statement's plan says which it is:
 | anything else: `SELECT 1`, a listing, a table of less than one row group (122,880 rows) | nothing |
 
 A read starts when it asks at most `acl_read_free_percent` of the memory that is free, and the running reads, it
-included, ask at most `acl_read_max_percent` of `memory_limit`. The caches duckdb evicts by itself count as free. A read
-always runs when no other does. Otherwise it waits, by the group's `queue_priority` and then arrival among the reads
-with the same `acl_read_max_percent`, for up to
-`acl_stream_queue_timeout`; then it fails with `acl: node at capacity ...` (`UNAVAILABLE` at the Flight door). In an open
-transaction that failure ends the transaction, as any error does.
+included, ask at most `acl_read_max_percent` of `memory_limit`. The caches duckdb evicts by itself count as free. A
+read always runs when no other does. Otherwise it waits, by the group's `queue_priority` and then arrival among the
+reads with the same `acl_read_max_percent`, for up to `acl_stream_queue_timeout`; then it fails with `acl: node at
+capacity ...` (`UNAVAILABLE` at the Flight door). In an open transaction that failure ends the transaction, as any
+error does.
 
 These are defaults, not limits of the product. Set your own for the node with `SET GLOBAL`, or for the sessions of a
 role or a resource group in its [session script](management-sql.md#session-scripts):

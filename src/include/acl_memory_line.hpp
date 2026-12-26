@@ -3,8 +3,9 @@
 //
 // What a statement asks is told by its plan (acl_stream_place.hpp): a READ - rows that come from a scan as the client
 // takes them - asks its scan's buffers, which duckdb cannot spill; a COMPUTATION - a sort, a join, an aggregation -
-// asks its session's operator_memory_limit, and nothing without one. Computing is a node's main work: it waits for
-// other computations only, the reads for each other within a limit that moves with the free memory. Each kind has its
+// asks its session's operator_memory_limit, and nothing without one. Computing is a node's main work: it waits
+// only when all that was promised does not fit the pool, the reads for each other within a limit that moves with the
+// free memory. Each kind has its
 // own order (priority, then arrival; spec 085), so a read that waits holds no computation back.
 // Header-only: tested on its own (test/cpp/test_acl_memory_line.cpp).
 //===----------------------------------------------------------------------===//
