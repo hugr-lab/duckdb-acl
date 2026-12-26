@@ -66,6 +66,10 @@ PATCHES = {
     # spec 245: a client's batch waits as it came, and the scan decodes one chunk of it at a time
     "quack_scan_from_client.cpp": [
         (
+            "\t                                                    QuackServerStreamBufferBytes(*context.db));\n",
+            "\t                                                    acl::AclQuackStreamBufferBytes(context));\n",
+        ),
+        (
             '#include "quack_insert_stream.hpp"\n',
             '#include "acl_quack_load.hpp"\n#include "quack_insert_stream.hpp"\n',
         ),
@@ -96,6 +100,12 @@ PATCHES = {
         ),
     ],
     "quack_server.cpp": [
+        # spec 246: a stream's buffer keeps within the session's own memory limit too
+        (
+            "make_shared_ptr<QuackResultStream>(QuackServerStreamBufferBytes(db));\n",
+            "make_shared_ptr<QuackResultStream>(\n"
+            "\t\t    acl::AclQuackStreamBufferBytes(*connection.duckdb_connection->context));\n",
+        ),
         # spec 245: the rows of a bulk load stay in the request's body, counted in the pool
         (
             "\tauto received_message = QuackMessage::DeserializeMessage(deserializer, header);\n",

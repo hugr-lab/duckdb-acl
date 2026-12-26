@@ -76,6 +76,12 @@ never a short one). Schema and batches are built from ONE `ClientProperties` sna
 `denied/unavailable`, `door` event `ingest_cancelled`). The e2e is `test/e2e/flight/stream.sh` (pyarrow client; server
 answers read through its own stdin) — the 200M-row view, the ms to the first batch, and each outcome.
 
+**Spec 246 — a read waits for its promise**: `StreamStatement` takes a `FlightStreamPlace` (`PlaceFor`) before it submits a
+read of a session with `operator_memory_limit`; the place is the `ResultStream`'s and goes with `Close()`. No room within
+`acl_stream_queue_timeout`: UNAVAILABLE, audit `stream_refused` / `at_capacity`. While the line's head waits for promised
+memory (`StreamLineShortOfPromise`) the keeper ends reads unpulled for `acl_flight_stream_idle` s, the longest first
+(`EndForgottenReads`, `gave_way`). Writes and loads take no place. Test: `stream.sh`.
+
 **Spec 226 — a pull that computes is watched**: a pull blocks until its chunk exists, so `AclResultReader` cannot look at
 its own call while an aggregate computes its first one. The door's `PullWatch` (one thread, started with the first
 stream, a look each 100 ms at the streams being pulled) interrupts a pull whose call is cancelled (`stream_cancelled`) or

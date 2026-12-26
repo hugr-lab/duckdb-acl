@@ -797,7 +797,8 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 			connection.query_started_at = Timestamp::GetCurrentTimestamp();
 		}
 
-		auto stream = make_shared_ptr<QuackResultStream>(QuackServerStreamBufferBytes(db));
+		auto stream =
+		    make_shared_ptr<QuackResultStream>(acl::AclQuackStreamBufferBytes(*connection.duckdb_connection->context));
 		// Internal catalog traffic carries uuid 0. It must never displace the client's retained result.
 		bool client_query = prepare_request_message.QueryUUID() != hugeint_t {0, 0};
 		bool retain_result = client_query && ServerCachingEnabled(db);

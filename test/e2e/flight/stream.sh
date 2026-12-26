@@ -397,6 +397,73 @@ pooled="$(server_says "SELECT ((SELECT memory_usage_bytes FROM duckdb_memory() W
 [ "$pooled" = "0" ] || fail "duckdb_memory() still counts $pooled EXTENSION bytes of the loads after every load"
 echo "  pass a batch past acl_flight_max_message_bytes is refused; a load's batches are the pool's until freed"
 
+# --- spec 246: reads wait for the memory their role's operator_memory_limit promises them ----------------
+script_of() { # <the role's session script, '' for none>
+	echo "SET GLOBAL acl_allow_anonymous_admin=true;" >&3
+	if [ -n "$1" ]; then
+		echo "ACL ADMIN ALTER ROLE analyst SET SESSION SCRIPT '$1';" >&3
+	else
+		echo "ACL ADMIN ALTER ROLE analyst DROP SESSION SCRIPT;" >&3
+	fi
+	echo "SET GLOBAL acl_allow_anonymous_admin=false;" >&3
+	server_says "SELECT 1" >/dev/null
+}
+line_says() { server_says "SELECT $1 FROM (SELECT acl_node_load()::JSON->'streams' AS s)"; }
+hold() { # <pause s> <file>: a client that reads one batch and stops
+	ACL_STREAM_PAUSE="$1" python3 "$HERE/stream_client.py" "$URI" killed "SELECT * FROM big" >"$2" 2>&1 3>&- &
+	HOLD_PID=$!
+	for _ in $(seq 1 100); do
+		grep -q "^held" "$2" 2>/dev/null && return 0
+		sleep 0.1
+	done
+	cat "$2" >&2
+	fail "the client never held its stream"
+}
+echo "SET memory_limit = '4GB';" >&3
+echo "SET GLOBAL acl_flight_stream_idle = 0;" >&3
+echo "SET GLOBAL acl_stream_queue_timeout = 1;" >&3
+script_of "SET operator_memory_limit = ''3GB''"
+hold 30 "$TMP/room1.out"
+got="$(line_says "(s->>'reading')::INT, (s->>'promised_bytes')::BIGINT, (s->>'producing')::INT, (s->>'demand_bytes')::BIGINT > 0")"
+[ "$got" = "1,3000000000,0,true" ] || fail "the open read's promise is not in the report: $got"
+got="$(client consume "SELECT 1 AS ok")"
+echo "$got" | grep -q "node at capacity - no room for another stream" || fail "3 GB beside 3 GB of 4 ran: $got"
+got="$(server_says "SELECT verdict, reason_code FROM acl_audit_events() WHERE kind = 'door' AND detail = 'stream_refused'")"
+[ "$got" = "denied,at_capacity" ] || fail "the refusal is not in the audit once: $got"
+echo "  pass a read waits for the memory promised to another, and is told why"
+
+# ... a read nobody pulls gives way to one that waits, and its client is told
+echo "SET GLOBAL acl_stream_queue_timeout = 25;" >&3
+echo "SET GLOBAL acl_flight_stream_idle = 2;" >&3
+got="$(client consume "SELECT 1 AS ok")"
+echo "$got" | grep -q "'rows': 1}" || fail "the read did not run once the forgotten one gave way: $got"
+kill "$HOLD_PID" 2>/dev/null || true
+wait "$HOLD_PID" 2>/dev/null || true
+hold 5 "$TMP/room2.out"
+got="$(client consume "SELECT 1 AS ok")"
+echo "$got" | grep -q "'rows': 1}" || fail "the read did not run once the forgotten one gave way: $got"
+wait "$HOLD_PID" 2>/dev/null || true
+grep -q "another statement needed its memory" "$TMP/room2.out" ||
+	{ tail -1 "$TMP/room2.out" >&2; fail "the read that gave way does not say why"; }
+echo "  pass a read nobody pulls gives way to one that waits, and says so"
+
+# ... one that nobody waits for is left alone, and without a limit there is no line at all
+hold 5 "$TMP/room3.out"
+sleep 3
+got="$(line_says "(s->>'reading')::INT")"
+[ "$got" = "1" ] || fail "an open read was ended with nobody waiting: $got"
+kill "$HOLD_PID" 2>/dev/null || true
+wait "$HOLD_PID" 2>/dev/null || true
+script_of ""
+hold 30 "$TMP/room4.out"
+got="$(line_says "(s->>'reading')::INT, (s->>'promised_bytes')::BIGINT")"
+[ "$got" = "0,0" ] || fail "a read without a limit took a place: $got"
+got="$(client consume "SELECT 1 AS ok")"
+echo "$got" | grep -q "'rows': 1}" || fail "a read without a limit waited: $got"
+kill "$HOLD_PID" 2>/dev/null || true
+wait "$HOLD_PID" 2>/dev/null || true
+echo "  pass nobody waiting ends nothing, and no limit means no line"
+
 # --- spec 084's addendum: the serving process exits with the door serving and a stream open ------------
 # The CLI reads its statements from our fifo, so closing it ends the CLI's input: it exits without
 # acl_flight_stop while one client holds a stream and another reads one as fast as it can. It used to abort

@@ -14,6 +14,7 @@
 #include "acl_admin_functions.hpp"
 #include "acl_placement.hpp"
 #include "acl_pool_bytes.hpp"
+#include "acl_stream_place.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
@@ -23,6 +24,7 @@
 #include "quack_fetch_collector.hpp"
 #include "quack_rebalancer_sink.hpp"
 #include "quack_settings.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "quack_server.hpp"
 #include "acl_lineage.hpp"
 #include "acl_quack_batch.hpp"
@@ -424,6 +426,16 @@ idx_t AclQuackStreamAdmitBytes(DatabaseInstance &db, const ResourceLimits *limit
 	return batch * (threads + 1);
 }
 
+idx_t AclQuackStreamBufferBytes(ClientContext &context) {
+	auto bytes = QuackServerStreamBufferBytes(*context.db);
+	// through the client's own buffer manager, which knows the session's operator_memory_limit
+	auto cap = BufferManager::GetBufferManager(context).GetOperatorMemoryLimit() / 4;
+	if (cap == 0) {
+		return bytes;
+	}
+	return bytes == 0 ? cap : MinValue(bytes, cap);
+}
+
 idx_t AclNodeStreamBudget(DatabaseInstance &db) {
 	auto limit = BufferManager::GetBufferManager(db).GetOperatorMemoryLimit();
 	auto budget = SettingOr(db, "acl_node_stream_budget", 0);
@@ -503,10 +515,16 @@ shared_ptr<StreamPool::Stream> LoadLedgerOf(ClientContext &context, const shared
 
 } // namespace
 
-bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing) {
+bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing, idx_t promise, idx_t promised) {
 	auto store = PolicyStore::Of(db);
 	if (!store) {
 		return true;
+	}
+	if (!StreamPromiseFits(db, promise, promised)) {
+		return false;
+	}
+	if (producing == 0) {
+		return true; // only Flight reads run: no batch of theirs is in the budget, and a statement alone always runs
 	}
 	// the streams producing will each grow to what they hold at least, whatever they hold now: each is promised it
 	auto budget = AclNodeStreamBudget(db);
@@ -748,32 +766,36 @@ AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection) {
 	auto limits = AclQuackLimitsOf(context);
 	auto want = AclQuackStreamAdmitBytes(db, limits.get());
 	auto timeout = std::chrono::seconds(SettingOr(db, "acl_stream_queue_timeout", 25));
+	promise = StreamPromiseOf(context);
 	bool interrupted = false;
 	// spec 085: the session's group's priority orders the line (aging keeps a low one from starving)
 	auto priority = limits ? limits->queue_priority : 0;
-	if (!store->stream_budget.Acquire([&db, want](idx_t producing) { return AclQuackStreamRoom(db, want, producing); },
-	                                  timeout, [&context]() { return context.IsInterrupted(); }, interrupted,
-	                                  priority)) {
+	auto room = [&db, want, this](idx_t producing, idx_t promised) {
+		return AclQuackStreamRoom(db, want, producing, promise, promised);
+	};
+	if (!store->stream_budget.Acquire(
+	        room, timeout, [&context]() { return context.IsInterrupted(); }, interrupted, priority, promise)) {
 		if (interrupted) {
 			throw InterruptException();
 		}
 		auto budget = AclNodeStreamBudget(db);
 		auto &buffers = BufferManager::GetBufferManager(db);
+		auto line = store->stream_budget.Now();
 		throw InvalidInputException(
 		    "acl: node at capacity - no room for another stream for %llu s (streams hold %s of their %s, the pool %s "
-		    "of "
-		    "%s, %llu producing statements); try again or another node",
+		    "of %s, %llu producing statements, promised %s by their operator_memory_limit); try again or another node",
 		    NumericCast<idx_t>(timeout.count()), StringUtil::BytesToHumanReadableString(store->stream_pool->Now().held),
 		    StringUtil::BytesToHumanReadableString(budget),
 		    StringUtil::BytesToHumanReadableString(buffers.GetUsedMemory()),
-		    StringUtil::BytesToHumanReadableString(buffers.GetMaxMemory()), store->stream_budget.Now().producing);
+		    StringUtil::BytesToHumanReadableString(buffers.GetMaxMemory()), line.producing,
+		    StringUtil::BytesToHumanReadableString(line.promised));
 	}
 	admitted = true;
 }
 
 AclQuackStreamSlot::~AclQuackStreamSlot() {
 	if (store && admitted) {
-		store->stream_budget.Release();
+		store->stream_budget.Release(promise);
 	}
 }
 

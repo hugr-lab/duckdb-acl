@@ -40,7 +40,7 @@ struct Room {
 bool Acquire(StreamBudget &budget, Room &room, idx_t bytes, ms wait, int64_t priority = 0,
              const std::function<bool()> &interrupted = nullptr, bool *was = nullptr) {
 	bool interrupted_now = false;
-	auto fits = [&room, bytes](idx_t) {
+	auto fits = [&room, bytes](idx_t, idx_t) {
 		return room.total == 0 || room.held + bytes <= room.total;
 	};
 	if (!budget.Acquire(fits, wait, interrupted, interrupted_now, priority)) {
@@ -233,12 +233,77 @@ int main(int argc, char *argv[]) {
 			bool interrupted = false;
 			Check(budget.Acquire(nullptr, ms(0), nullptr, interrupted), "the first is admitted");
 			int asked = 0;
-			auto changes = [&asked](idx_t) {
+			auto changes = [&asked](idx_t, idx_t) {
 				return asked++ == 0;
 			};
 			Check(budget.Acquire(changes, ms(0), nullptr, interrupted), "the second fitted, so it is admitted");
 			Check(asked == 1, "and the room was asked once: " + std::to_string(asked));
 			Check(budget.Now().refused == 0, "nothing was refused");
+		});
+
+		Scenario("promises: the producing statements' promises are added up and given back (spec 246)", [] {
+			StreamBudget budget;
+			bool interrupted = false;
+			auto take = [&](idx_t promise) {
+				auto fits = [promise](idx_t, idx_t promised) {
+					return promised + promise <= 10;
+				};
+				return budget.Acquire(fits, ms(0), nullptr, interrupted, 0, promise);
+			};
+			Check(take(6), "6 of 10");
+			Check(!take(6), "another 6 does not fit");
+			Check(take(4), "4 does: each counts its own");
+			Check(budget.Now().promised == 10, "a refused one promised nothing");
+			budget.Release(6);
+			Check(budget.Now().promised == 4 && budget.Now().producing == 1, "the first gave its 6 back");
+			Check(take(6), "so the 6 fits now");
+		});
+
+		Scenario("a Flight read shares the promises and not the batches' count (spec 246)", [] {
+			StreamBudget budget;
+			bool interrupted = false;
+			idx_t told = 99;
+			auto take = [&](idx_t promise, bool batches) {
+				auto fits = [&told, promise](idx_t producing, idx_t promised) {
+					told = producing;
+					return promised + promise <= 10;
+				};
+				return budget.Acquire(fits, ms(0), nullptr, interrupted, 0, promise, batches);
+			};
+			Check(take(7, false), "a read alone runs");
+			Check(budget.Now().reading == 1 && budget.Now().producing == 0, "it is no quack statement");
+			Check(!take(7, true), "a quack statement waits for the read's memory");
+			Check(told == 0, "and is not told of it as a producer of batches");
+			Check(take(3, true), "one that fits runs beside it");
+			Check(!take(3, false), "and a read waits for both");
+			budget.Release(7, false);
+			Check(budget.Now().reading == 0 && budget.Now().producing == 1 && budget.Now().promised == 3,
+			      "the read gave its own back");
+		});
+
+		Scenario("demand: the average of what is promised and asked, a wait between two looks included (spec 246)", [] {
+			StreamBudget budget;
+			budget.demand_window = ms(200);
+			bool interrupted = false;
+			auto fits = [](idx_t, idx_t promised) {
+				return promised + 8 <= 10;
+			};
+			Check(budget.Now().demand == 0 && budget.Now().head_promise == 0, "an idle node asks nothing");
+			Check(budget.Acquire(fits, ms(0), nullptr, interrupted, 0, 8), "the first runs");
+			std::thread waiter([&] {
+				bool stopped = false;
+				budget.Acquire(fits, ms(600), nullptr, stopped, 0, 8);
+			});
+			std::this_thread::sleep_for(ms(300));
+			Check(budget.Now().head_promise == 8, "the line says what its head asks");
+			waiter.join();
+			auto now = budget.Now();
+			Check(now.queued == 0, "nobody waits at this look");
+			Check(now.demand > 10 && now.demand <= 16,
+			      "and the demand still shows more than the pool: " + std::to_string(now.demand));
+			budget.Release(8);
+			std::this_thread::sleep_for(ms(1500));
+			Check(budget.Now().demand == 0, "it fades once nothing is asked");
 		});
 
 		// --- the door ------------------------------------------------------------------------------
@@ -303,6 +368,47 @@ int main(int argc, char *argv[]) {
 				          json.find("\"producing\":0") != std::string::npos,
 				      "the report counts the refusal and nothing producing now: " + json);
 			}
+		});
+		// spec 246: the limit a role's session script sets is what its statements are promised. The budget has room for
+		// both statements: only the promises can hold the second back
+		Exec(con, "RESET GLOBAL acl_node_stream_budget");
+		Exec(con, "SET memory_limit = '4GB'");
+		struct Beside {
+			std::string error;
+			std::string load;
+		};
+		auto beside_a_heavy_one = [&](const std::string &script) {
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
+			Exec(con, "ACL ADMIN ALTER ROLE analyst " + script);
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+			std::atomic<bool> heavy_ok {false};
+			std::thread heavy([&] {
+				Connection holder(db);
+				heavy_ok = !holder.Query(through("heavy"))->HasError();
+			});
+			std::this_thread::sleep_for(ms(400));
+			Beside seen;
+			// the report first: the heavy statement alone is in it
+			seen.load = con.Query("SELECT acl_node_load()::VARCHAR")->Collection().GetValue(0, 0).ToString();
+			Connection second(db);
+			auto result = second.Query(through("light"));
+			seen.error = result->HasError() ? result->GetError() : std::string();
+			heavy.join();
+			Check(heavy_ok, "the holder finished");
+			return seen;
+		};
+		Scenario("the door: a role's operator_memory_limit is promised to each of its statements (spec 246)", [&] {
+			auto big = beside_a_heavy_one("SET SESSION SCRIPT 'SET operator_memory_limit = ''3GB'''");
+			Check(big.load.find("\"producing\":1,\"promised_bytes\":3000000000") != std::string::npos,
+			      "the report shows the promise: " + big.load);
+			Check(big.error.find("no room for another stream") != std::string::npos &&
+			          big.error.find("operator_memory_limit") != std::string::npos,
+			      "3 GB beside 3 GB of 4: it waits and is told why: " + big.error);
+			auto small = beside_a_heavy_one("SET SESSION SCRIPT 'SET operator_memory_limit = ''1GB'''");
+			Check(small.error.empty(), "1 GB beside 1 GB: both run: " + small.error);
+			auto none = beside_a_heavy_one("DROP SESSION SCRIPT");
+			Check(none.error.empty() && none.load.find("\"producing\":1,\"promised_bytes\":0") != std::string::npos,
+			      "no limit: no promise, as before: " + none.error + none.load);
 		});
 		Exec(con, "SELECT acl_quack_stop('quack:localhost:31598')");
 	});

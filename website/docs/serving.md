@@ -618,9 +618,33 @@ pool (specs 080, 187), so `memory_limit` bounds them with everything else.
   produces. It waits on the node,
   by priority then arrival, for up to `acl_stream_queue_timeout`. It then fails with the reason: `acl: node at
   capacity - no room for another stream ...`.
+- **What a read's scan holds.** A read keeps its scan's buffers while it waits for its client, and the batches do not
+  show that. State it as `operator_memory_limit` in the role's or the resource group's
+  [session script](management-sql.md#session-scripts): each statement of the session is then promised that much, and it
+  starts only when the promises of all producing statements fit `memory_limit`. A statement alone on the node always
+  runs. Without the limit a session promises nothing, and a small node can start more reads than its pool holds: they
+  fail with `Out of Memory`.
+  - Set it to what a heavy read takes, not lower. duckdb does not hold a parquet scan to this limit, so a limit that is
+    too small lets too many reads start. A read of a wide parquet table took 0.6-0.9 GB with 4 threads; with 768 MB
+    stated, 8 clients on a 2 GB node ran without a failure.
+  - Every statement of the session is promised as much, a small one too. Give the role of small, frequent queries a
+    smaller limit than the role of heavy reads.
+  - Flight reads wait in the same line, for up to the same `acl_stream_queue_timeout`: the promises of both doors are
+    added up. A read holds its promise until its stream ends. One that nobody has pulled for `acl_flight_stream_idle`
+    seconds is ended when a waiting statement needs its memory, and its client is told so; with nobody waiting it stays.
+    A read refused after the wait is `UNAVAILABLE`, `acl: node at capacity ...`. A client that opens a second read
+    before it finishes the first needs room for both. A session without the limit does not wait. Writes and bulk loads
+    of the Flight door take no place in the line.
 - **Visibility.** The load report's `streams` section and `admit.new_stream` show this, and so do the
   `acl.streams.*` gauges:
   - `held_bytes`: what the streams hold;
+  - `promised_bytes`: what the producing statements were promised by their `operator_memory_limit`;
+  - `reading`: the Flight reads among them (`producing` counts quack's statements);
+  - `queued`: the statements that wait, of both doors;
+  - `demand_bytes`: what the producing statements were promised plus what the waiting ones ask, averaged over about
+    30 seconds. Divide it by `memory_limit` to scale by it: near 1 the node's memory is spoken for, above 1 statements
+    wait. Unlike `queued`, it also shows waits that came and went between two looks. It is 0 while no session has the
+    limit;
   - `parked`: batches that waited for room;
   - `forced`: batches admitted over the room as their stream's next one;
   - `released`: results released because their client went silent.
@@ -691,7 +715,7 @@ report success and change nothing); the session, token and key settings are
 | `acl_metadata_max_rows` | 1000000 | rows a metadata surface (information_schema, duckdb_*, SHOW, the Flight catalog RPCs, quack's catalog load) answers a principal; above it the statement is refused, never cut; `0` = unlimited; a session may lower it for itself, never raise it (spec 119) |
 | `acl_max_result_rows` | 0 | rows one Flight statement may hand out: exactly that many go out, then the stream ends in a refusal; `0` = unlimited (spec 070) |
 | `acl_door_certificate_refresh` | 60 | seconds between a door's re-reads of its certificate and key when they were given as local files; a renewed pair that checks serves the new connections; `0` = read once, at serve. GLOBAL (spec 140) |
-| `acl_flight_stream_idle` | 30 | seconds a Flight result stream may sit unpulled (since its last pull returned) before the session's next statement ends it and runs; a stream being pulled is never ended - the statement waits; `0` = never - the statement waits for the stream's own end (spec 070) |
+| `acl_flight_stream_idle` | 30 | seconds a Flight result stream may sit unpulled (since its last pull returned) before the session's next statement ends it and runs, or another session's statement that waits for its memory (spec 246); a stream being pulled is never ended - the statement waits; `0` = never - the statement waits for the stream's own end (spec 070) |
 | `acl_flight_prepared_lifetime` | 0 | seconds a Flight prepared statement runs as it was decided at its Prepare, whatever the policy became; past them its next execution prepares it again, under the policy of then, and is refused if the right is gone; `0` = as long as its session lives. To cut it off at once end the session (`acl_session_kill`): the client's next execution is decided anew. GLOBAL (spec 238) |
 | `acl_allow_anonymous_admin` | false | a bare `ACL ADMIN` with no principal; must be off to serve |
 

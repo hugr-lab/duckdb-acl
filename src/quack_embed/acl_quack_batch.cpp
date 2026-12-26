@@ -37,6 +37,15 @@ data_ptr_t BatchReallocate(PrivateAllocatorData *data, data_ptr_t pointer, idx_t
 	return Blocks(data).ReallocateData(pointer, old_size, size);
 }
 
+//! What the rebalancer cuts at: the session's setting (a resource group's limit is written into it)
+idx_t TargetBatchBytes(ClientContext &context) {
+	Value value;
+	if (!context.TryGetCurrentSetting("acl_quack_target_batch_bytes", value) || value.IsNull()) {
+		return 0;
+	}
+	return value.GetValue<uint64_t>();
+}
+
 } // namespace
 
 SerializationOptions AclQuackWireOptions() {
@@ -50,9 +59,21 @@ AclQuackBatchAllocator::AclQuackBatchAllocator(shared_ptr<DatabaseInstance> db_p
       allocator(BatchAllocate, BatchFree, BatchReallocate, make_uniq<BatchAllocatorData>(BlockAllocator::Get(*db))) {
 }
 
+idx_t AclQuackBatchCapacity(idx_t target, idx_t previous) {
+	constexpr idx_t LEAST = 65536;
+	if (previous > LEAST) {
+		return previous + previous / 8;
+	}
+	auto capacity = target + target / 8;
+	while (capacity / 2 >= LEAST) {
+		capacity = (capacity + 1) / 2;
+	}
+	return MaxValue(capacity, LEAST);
+}
+
 AclQuackPayloadWriter::AclQuackPayloadWriter(ClientContext &context, idx_t capacity_hint) {
-	auto capacity = NextPowerOfTwo(MaxValue<idx_t>(capacity_hint, 65536));
-	stream = make_uniq<AclQuackBatchStream>(context.db, capacity);
+	stream =
+	    make_uniq<AclQuackBatchStream>(context.db, AclQuackBatchCapacity(TargetBatchBytes(context), capacity_hint));
 	// the blob starts after the header space; the header itself is written at emit time
 	stream->SetPosition(QUACK_PAYLOAD_HEADER_BYTES);
 	serializer = make_uniq<BinarySerializer>(*stream, AclQuackWireOptions());

@@ -60,6 +60,7 @@
 #include "acl_session_scripts.hpp"
 #include "acl_placement.hpp"
 #include "acl_session_state.hpp"
+#include "acl_stream_place.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/setting_info.hpp"
 #include "duckdb/main/valid_checker.hpp"
@@ -320,6 +321,10 @@ struct FlightDoorState {
 		//! spec 223: the session whose statement made it - a pool's record of a user when the pool acted for one, so a
 		//! record that ends ends its own stream on the pool's connection, never the pool's
 		string owner;
+		//! spec 246: its place in the line, what its session's operator_memory_limit promises it; goes with the query
+		unique_ptr<FlightStreamPlace> place;
+		//! spec 246: ended because nobody pulled it and a statement waited for its memory
+		bool gave_way = false;
 
 		bool Open() const {
 			return stream || handle;
@@ -353,6 +358,7 @@ struct FlightDoorState {
 			}
 			stream.reset();
 			handle.reset();
+			place.reset();
 		}
 	};
 	struct SessionConn {
@@ -793,6 +799,14 @@ struct FlightDoorState {
 		std::unique_lock<std::mutex> guard(lock);
 		while (!keeper_stopping) {
 			keeper_wake.wait_for(guard, LOOK);
+			if (!keeper_stopping && StreamLineShortOfPromise(db, *store)) {
+				guard.unlock();
+				try {
+					EndForgottenReads();
+				} catch (std::exception &) { // NOLINT: looked at again
+				}
+				guard.lock();
+			}
 			auto ended = store->SessionsEnded();
 			auto now = NowMillis();
 			bool all = ended != seen || now - last >= 60000;
@@ -809,6 +823,42 @@ struct FlightDoorState {
 			} catch (std::exception &) { // NOLINT: looked at again
 			}
 			guard.lock();
+		}
+	}
+
+	//! spec 246: a statement waits for memory that open reads were promised. One that nobody has pulled for
+	//! acl_flight_stream_idle seconds gives way - the longest forgotten first, and no more than the line needs. A
+	//! connection in use (`exec` taken) is no forgotten one. Nothing here waits under the door's `lock`.
+	void EndForgottenReads() {
+		auto idle = store->FlightStreamIdleSeconds();
+		if (idle <= 0) {
+			return;
+		}
+		vector<std::pair<int64_t, shared_ptr<SessionConn>>> forgotten;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			for (auto &entry : session_conns) {
+				auto pulled = entry.second->stream_last_pull.load();
+				if (NowMillis() - pulled >= idle * 1000) {
+					forgotten.emplace_back(pulled, entry.second);
+				}
+			}
+		}
+		std::sort(forgotten.begin(), forgotten.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+		for (auto &entry : forgotten) {
+			if (!StreamLineShortOfPromise(db, *store)) {
+				return;
+			}
+			auto &conn = *entry.second;
+			std::unique_lock<std::mutex> execution(conn.exec, std::try_to_lock);
+			if (!execution.owns_lock()) {
+				continue;
+			}
+			std::lock_guard<std::mutex> stream(conn.stream_lock);
+			if (conn.stream && conn.stream->place && NowMillis() - conn.stream_last_pull.load() >= idle * 1000) {
+				conn.stream->gave_way = true;
+				conn.EndStreamLocked();
+			}
 		}
 	}
 
@@ -1003,12 +1053,14 @@ public:
 		string error;
 		bool gone = false;
 		bool superseded = false;
+		bool gave_way = false;
 		{
 			std::lock_guard<std::mutex> exec(conn.exec);
 			std::lock_guard<std::mutex> stream(conn.stream_lock);
 			if (!slot->Open()) {
 				gone = true;
 				superseded = slot->superseded;
+				gave_way = slot->gave_way;
 			} else {
 				PullWatch::Scope watched(*pull, context, *conn.con->context); // spec 226
 				try {
@@ -1026,6 +1078,12 @@ public:
 		}
 		if (gone) {
 			// ended from another thread: the session's next statement (idle), or the session's end
+			if (gave_way) {
+				string message = "acl: the result was not read for acl_flight_stream_idle seconds, and another "
+				                 "statement needed its memory - run the statement again";
+				End("superseded", message);
+				return arrow::Status::Cancelled(message);
+			}
 			End(superseded ? "superseded" : "cancelled");
 			return superseded
 			           ? arrow::Status::Cancelled("acl: the stream was superseded by the session's next statement")
@@ -3624,6 +3682,29 @@ public:
 		return arrow::Status::OK();
 	}
 
+	//! spec 246: a read waits here for the memory its session's operator_memory_limit promises it, in the line the
+	//! quack statements wait in. The caller holds the connection's `exec`: a session's statements run one by one
+	arrow::Result<unique_ptr<FlightStreamPlace>> PlaceFor(const flight::ServerCallContext &context,
+	                                                      FlightDoorState::SessionConn &conn, const string &handle) {
+		unique_ptr<FlightStreamPlace> place;
+		string refusal;
+		// a client that waits is at work: its session does not end of idleness meanwhile
+		auto gone = [&]() {
+			return context.is_cancelled() || !state->store->SessionTouch(handle);
+		};
+		switch (FlightStreamPlace::Take(state->db, state->store, StreamPromiseOf(*conn.con->context),
+		                                state->store->QueuePriorityFor(handle), gone, place, refusal)) {
+		case FlightStreamPlace::Outcome::TAKEN:
+			return place;
+		case FlightStreamPlace::Outcome::INTERRUPTED:
+			return arrow::Status::Cancelled("acl: the call or its session ended while its statement waited for room");
+		case FlightStreamPlace::Outcome::REFUSED:
+			break;
+		}
+		state->store->AuditDoor("flight", "stream_refused", false, "at_capacity", refusal, handle);
+		return flight::MakeFlightError(flight::FlightStatusCode::Unavailable, refusal);
+	}
+
 	arrow::Result<std::unique_ptr<flight::FlightDataStream>>
 	StreamStatement(const flight::ServerCallContext &context, shared_ptr<FlightDoorState::Reservation> reservation,
 	                vector<Value> &values, const string &handle) {
@@ -3632,15 +3713,20 @@ public:
 		// a statement the door does not stream (a count, a write - StreamsAtDoor) runs to completion
 		// here; a read is submitted, and the reader drains it chunk by chunk
 		unique_ptr<QueryResult> result;
+		unique_ptr<FlightStreamPlace> place;
 		bool retained = false;
 		if (reservation->executed) {
 			result = std::move(reservation->executed); // spec 111: it ran at GetFlightInfo
 			retained = true;
 		} else {
 			auto &stmt = *reservation->stmt;
+			bool streams = StreamsAtDoor(stmt.GetStatementType(), stmt);
+			if (streams) {
+				ARROW_ASSIGN_OR_RAISE(place, PlaceFor(context, *reservation->conn, handle));
+			}
 			auto acting = ActingRun(handle, *reservation->conn);
 			ArmProfile(handle, *reservation->conn, reservation.get(), string());
-			result = StreamsAtDoor(stmt.GetStatementType(), stmt) ? stmt.Submit(values) : stmt.Execute(values);
+			result = streams ? stmt.Submit(values) : stmt.Execute(values);
 		}
 		if (result->HasError()) {
 			return StatusFromDuck("acl", result->GetError());
@@ -3656,6 +3742,7 @@ public:
 		ARROW_ASSIGN_OR_RAISE(schema, Described(schema, *reservation));
 		auto slot = make_shared_ptr<FlightDoorState::ResultStream>();
 		slot->Take(std::move(result), written, retained);
+		slot->place = std::move(place);
 		slot->owner = handle; // spec 223: a record's own, on its pool's connection
 		{
 			auto &conn = *reservation->conn;

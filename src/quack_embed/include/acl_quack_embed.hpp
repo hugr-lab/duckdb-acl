@@ -99,6 +99,8 @@ public:
 private:
 	shared_ptr<PolicyStore> store;
 	bool admitted = false;
+	//! spec 246: the session's operator_memory_limit, what the statement was promised (0 = the session has none)
+	idx_t promise = 0;
 };
 
 //! spec 085: the resource limits of the session a door connection's statement runs under - put on the
@@ -134,7 +136,10 @@ idx_t AclQuackStreamAdmitBytes(DatabaseInstance &db, const ResourceLimits *limit
 idx_t AclNodeStreamBudget(DatabaseInstance &db);
 //! spec 187: whether one more stream fits beside `producing` ones - each promised `bytes` (what it holds at least)
 //! within the budget, and the pool gives them now (evicting what it can; given straight back). Never throws.
-bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing);
+//! spec 246: and whether its `promise` fits the pool beside what the producing ones were `promised` - a read holds its
+//! scan's buffers while it waits for its client, which its batches do not show. One without a promise is not judged by
+//! it
+bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing, idx_t promise = 0, idx_t promised = 0);
 class AclQuackPoolGrowth;
 //! spec 187: batch `dense_index` of `stream`, sealed into `payload`, takes its bytes (its capacity) from duckdb's
 //! pool before the fetch emitter publishes it (a sync.py patch). True = admitted: `payload` (an

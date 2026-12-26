@@ -510,8 +510,11 @@ vector<PlatformView> BuildViews() {
 	      {"queued", I},
 	      {"refused", I},
 	      {"parked", I},
-	      {"forced", I}},
-	     "the quack doors' streams in the buffer pool (spec 080, 187)"},
+	      {"forced", I},
+	      {"promised_bytes", I},
+	      {"reading", I},
+	      {"demand_bytes", I}},
+	     "the doors' streams in the buffer pool (spec 080, 187, 246)"},
 	    {"drain", PV::NODE, {{"draining", B}, {"sessions", I}}, "whether the node drains (spec 066)"},
 	    {"lineage_status",
 	     PV::NODE,
@@ -3835,7 +3838,9 @@ vector<vector<Value>> NodeRows(ClientContext &context, PolicyStore &store, const
 		rows.push_back({JsonBigint(Field(streams, "budget_bytes")), JsonBigint(Field(streams, "admit_bytes")),
 		                JsonBigint(Field(streams, "held_bytes")), JsonBigint(Field(streams, "producing")),
 		                JsonBigint(Field(streams, "queued")), JsonBigint(Field(streams, "refused")),
-		                JsonBigint(Field(streams, "parked")), JsonBigint(Field(streams, "forced"))});
+		                JsonBigint(Field(streams, "parked")), JsonBigint(Field(streams, "forced")),
+		                JsonBigint(Field(streams, "promised_bytes")), JsonBigint(Field(streams, "reading")),
+		                JsonBigint(Field(streams, "demand_bytes"))});
 	}
 	return rows;
 }
