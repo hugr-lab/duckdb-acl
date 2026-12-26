@@ -54,10 +54,30 @@ what a heavy read takes. A limit too small for the table lets too many start.
 
 The batch's buffer, 4 clients and then 8, without a limit: 34 reads ended against 18, one run each.
 
+### The Flight door
+
+Built for Linux with the door, the same node, two runs each: 8 clients that read 12 million rows once, then 4 that load
+3 million rows each.
+
+| | with the one allocator | without it |
+| --- | --- | --- |
+| most memory, 8 reads | 2,085 and 2,098 MiB | 1,988 and 2,217 MiB |
+| outside the pool after the reads | 552 and 786 MiB | 787 and 987 MiB |
+| most memory, 4 loads | 1,806 and 1,641 MiB | 1,806 and 1,906 MiB |
+| most outside the pool, 4 loads | 584 and 786 MiB | 770 and 962 MiB |
+| reads that failed for memory | 2 and 1 of 8 | 2 and 1 of 8 |
+
+Its own buffers stay where they are:
+
+- **A read** holds one chunk a stream. All of glibc's memory in use at the peak of 8 reads was 28 MiB (release v0.6.18).
+  The chunk is written by duckdb's `ArrowBuffer`, which calls `malloc` itself, and gRPC sends it without a copy.
+- **A load**'s message is gRPC's memory. Its bytes are counted in the pool since spec 188 (44 MiB for 4 loads). In the
+  database's allocator it would be one copy more of every message, or a patch of Arrow's gRPC transport.
+
 ## What stays
 
 - Without a limit in the role's script a small node still starts more reads than it can hold.
-- The Flight door does not wait in this line.
+- The Flight door does not wait in this line, so its reads fail on a small node for the same reason: 3 of 16 above.
 - The same 8 scans that return one row each, with no limit, failed 4 of 24 times in one run: that part is duckdb's.
 
 ## Enforcement & security
