@@ -25,6 +25,31 @@ SET allow_parser_override_extension='fallback';
 statement ok
 SELECT acl_use_db('pg', 'acl', true);
 
+# spec 249: every table with a primary key has its columns indexed in "C" too, the collation the scanner's filters name
+query I
+SELECT count(*) > 30 AND count(*) = count(*) FILTER (WHERE made) FROM postgres_query('pg', $$SELECT to_regclass(format('acl.%I', c.relname || '_c')) IS NOT NULL AS made FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid WHERE i.indisprimary AND c.relnamespace = 'acl'::regnamespace$$);
+----
+true
+
+query I
+SELECT indexdef FROM postgres_query('pg', $$SELECT indexdef FROM pg_indexes WHERE schemaname = 'acl' AND indexname = 'relation_columns_c'$$);
+----
+CREATE INDEX relation_columns_c ON acl.relation_columns USING btree (vcat COLLATE "C", vname COLLATE "C", pos)
+
+# a catalog of this version from before them gets them from the migration, and they serve the filter as it is written
+statement ok
+CALL postgres_execute('pg', 'DROP INDEX acl.relations_c');
+
+query I
+SELECT acl_migrate_catalog('pg', 'acl') LIKE '%is already schema version __';
+----
+true
+
+query I
+SELECT count(*) FROM postgres_query('pg', $$SELECT 1 FROM pg_indexes WHERE schemaname = 'acl' AND indexname = 'relations_c'$$);
+----
+1
+
 # spec 009: with a policy source enabled, the bare `ACL ADMIN` hatch is opt-in
 statement ok
 SET GLOBAL acl_allow_anonymous_admin=true;

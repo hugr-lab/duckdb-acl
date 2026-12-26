@@ -1756,7 +1756,8 @@ statement; a value that names or proves something (a session, a claim, an audien
 ### Written meanwhile
 
 If another write changes the policy while a load is judged, the load is judged again; after five times it gives up and
-writes nothing.
+writes nothing. A load of grants on tables, views and functions alone is not judged again for a write that touched none of
+its objects, their catalogs' schemas or its roles.
 
 ## Keeping a policy in files
 

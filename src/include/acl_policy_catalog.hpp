@@ -1474,6 +1474,12 @@ struct CatalogBackend {
 	//! 255 characters is then a real limit on a name, a role or a schema path there (spec 033).
 	string KeyColumnType();
 
+	//! spec 249: in PostgreSQL, every primary key's columns indexed in the collation "C" too. The scanner writes a
+	//! filter as `x = '…' COLLATE "C"`, which an index of another collation does not serve: without these a read of one
+	//! name reads its table whole. A part of creating and migrating the schema, the one place acl speaks a source's own
+	//! SQL; nothing for any other database. Answers why not ('' - done): the policy is served either way
+	string IndexForScanner();
+
 	//! Every table carries a primary key: sources without rowids need one for DELETE/UPDATE
 	void InitSchema();
 };

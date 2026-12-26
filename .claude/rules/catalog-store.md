@@ -277,6 +277,10 @@ acl_platform_rights.cpp): the asked databases any of the roles reaches, `acl_exp
 roles hold, `GrantDecisions` asked in growing steps to the first yes; hugr-node's caller. Tests
 `acl_policy_changes_targeted.test`, `acl_reached_sources.test`.
 
+**Spec 249 — PostgreSQL's indexes**: `CatalogBackend::IndexForScanner` (creating the schema, `Migrate` at any version)
+makes `<table>_c`, each primary key in the collation "C" that postgres_scanner's filters name, by `postgres_execute` -
+there alone: a read never differs by the kind of database. Test `integration/acl_catalog_postgres.test`.
+
 **Spec 234 — a policy load**: `LOAD POLICY '<json>' | FROM (<query>)`, `CHECK POLICY LOAD …`
 (`acl_policy_load.cpp`; table functions `acl_load_policy` / `acl_check_policy_load`). `DocumentReader` turns an entry
 into management statement texts; `PolicyLoad::Execute` reads each by the grammar (exactly one statement), judges it with
@@ -284,7 +288,8 @@ the loader's rights in the node's policy (`PlatformRight::EACH_ENTRY`: the call 
 passthrough) and runs it on `PolicyWorkingCopy` - the policy in an attached in-memory database with a `PolicyStore` of
 its own. A context carrying `WorkingCopyState` is served the copy's store by `SharedStoreOf` and its author by
 `StatementPrincipal` / `StatementAuthor`; nobody else sees it. `Compare` + `Write` put the EXCEPT difference into the
-real store in one `WriteWithReads`, one version; a version that moved (but for `source`) judges the load again.
+real store in one `WriteWithReads`, one version; a version that moved judges the load again, unless the log
+names only `source` rows or, for a load of object grants alone, nothing of its `LoadFootprint` (spec 249).
 `LoadedTables` lists the tables a load may change and what a row of each names in the log: a table a writer of a loaded
 kind starts to write belongs there. `CatalogBackend::origin_*`: the real store is refused as a source by its own
 address. What a re-create drops and a file left out (a comment, a function's columns' comments) an entry reads from the copy

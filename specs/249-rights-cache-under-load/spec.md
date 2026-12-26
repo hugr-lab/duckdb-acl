@@ -20,6 +20,11 @@ on a statement's rights, where a warm check takes under half a millisecond. Repr
   each listing read the tables whole, some of them five times, whatever the role held. A listing that named no catalog
   also visited the physical sources of every catalog of the policy.
 
+- **PostgreSQL's indexes.** Its scanner writes a filter as `x = '…' COLLATE "C"`, whatever the database's collation, and
+  PostgreSQL serves that from an index declared in "C" alone. Every read of one name read its table whole.
+- **A load beside other writes.** `LOAD POLICY` was judged again after any other write. With one a second, to another
+  catalog, 500 grants were judged five times and refused.
+
 ## Design
 
 **The cache is acl's, with its own limit.** `PoolCacheRegistry` holds the entries: counted in the pool under
@@ -78,6 +83,17 @@ between principals only in the roles and in what is asked about, so those are gi
   catalog.
 - A role's column lists are constants of the SQL still, so roles with different lists have a listing each.
 
+**The primary keys are indexed in "C" too, in PostgreSQL.** Creating the schema and `acl_migrate_catalog` make
+`<table>_c` for each table that lacks it (`IndexForScanner`), by `postgres_execute`: the scanner's own DDL cannot say a
+collation. It is part of creating and migrating the schema alone: a read is the same SQL over every database. No schema
+version: a catalog without them is served as before, slower. SQL Server's keys are binary already (spec 033); duckdb gets
+no index.
+
+**A load of grants on objects stands beside other writes.** Such a grant reads its object, its catalog's schemas and
+functions, and its role's rows (`LoadFootprint`). When the load is written, the log says what every version since its copy
+changed. If none of it is in the footprint, nor a role of the loader's, the load is written as judged. Any other load, and
+a version the log does not name, is judged again as before.
+
 **Counters**, exported by acl-otel as every other: `acl.policy.checks{cache}`, `acl.policy.check_us{cache}`,
 `acl.policy.read_us`, `acl.policy.cache_evictions`, `acl.policy.memory_waits`, `acl.streams.queue_passed{ask,line,outcome}`,
 `acl.streams.queue_wait_us{ask,line}`.
@@ -95,6 +111,9 @@ between principals only in the roles and in what is asked about, so those are gi
   time. A producer bound without roles and without a run is refused. A run that failed or was cut short gives its
   connection to nobody.
 - A statement prepared outside a transaction and run inside one does not show the client's own uncommitted DDL.
+
+- A load skips the second judgement by the log's word. A change of a kind it does not know, one of a role the loader
+  holds, and a log with a gap all judge it again.
 
 ## Measured
 
@@ -124,6 +143,11 @@ Listings, PostgreSQL 1 ms away, 18,000 objects in the catalog, warm, ms (the fir
 | 1 | 30 | 33 / 34 | 257 | 3.8 / 4.5 |
 | 8 | 203 | 39 / 43 | 1211 | 6.3 / 7.9 |
 
+Three reads of rights by name, 8 connections straight to PostgreSQL, 18,000 objects: 50 to 68 rounds a second without the
+indexes, 4,500 with them. One client alone gains a few ms on a cold read.
+
+`LOAD POLICY` of 500 grants beside a write a second to another catalog: 14.1 s and refused before, 2.7 s and written now.
+
 The first listing of a kind on a node, and the first after a write of what it shows, still take 80 to 230 ms.
 
 ## Testing
@@ -135,6 +159,8 @@ The first listing of a kind on a node, and the first after a write of what it sh
 - `acl_listing_prepared.test`: one prepared listing and several roles, a later grant, comment and revoke, a client's
   transaction. `test_acl_listing_pool.cpp`: eight clients of four roles at once, the number kept, a run cut short, the
   database closes, what a write reads again.
+- `test_acl_policy_load.cpp`: grants loaded beside a writer that never pauses; a dropped object, a dropped catalog.
+- `integration/acl_catalog_postgres.test`: the indexes, and a catalog that lacks one migrated.
 - The whole suite with `ACL_RESOLVER_COMPARE=1`.
 
 ## Alternatives considered
@@ -152,8 +178,11 @@ The first listing of a kind on a node, and the first after a write of what it sh
 - **One prepared text with as many slots as it may need**, the spare ones naming nothing: 1 name 24 ms against 19 for
   the literals, 10 names 25 against 23, 1000 names 29 and 29.
 
+- **The columns themselves in "C"**: as fast as the indexes, but it alters every table of a catalog that stands.
+- **`ORDER BY` in the reads**, which the scanner sends whole and without the collation: it depends on a query's shape.
+
 ## Follow-ups
 
 - A role that sees more than 1000 objects reads its catalogs' rows again after any write of an object there.
 - A cold object takes 11 round trips to the store; the owner takes that as it is.
-- PostgreSQL's scanner asks by `ctid`, so a read by name is still a scan of the table on the server.
+- The scanner itself: `=` needs no collation (its `IN` has none). Fixed there, every PostgreSQL source gains.

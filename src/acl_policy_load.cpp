@@ -1247,6 +1247,36 @@ struct PolicyMoved : std::runtime_error {
 	}
 };
 
+//! What a load of grants on objects alone read of the policy and writes, its names folded: a write that touched none of
+//! it leaves the load's judgement as it is
+struct LoadFootprint {
+	//! every entry is a grant on an object; false - the load is judged again whatever the other write was
+	bool known = false;
+	std::set<string> objects;
+	std::set<string> catalogs;
+	//! the roles granted to, and those the caller loads by
+	std::set<string> roles;
+
+	bool Holds(const CatalogBackend::PolicyChange &change) const {
+		if (change.kind == "source") {
+			return false; // a source's own change: no row of the policy
+		}
+		if (!known) {
+			return true;
+		}
+		if (change.kind == "object") {
+			return objects.count(KeyFold(NamePath::JoinKeys(change.vcat, change.vname))) > 0;
+		}
+		if (change.kind == "catalog" || change.kind == "function") {
+			return catalogs.count(KeyFold(change.vcat)) > 0;
+		}
+		if (change.kind == "role") {
+			return roles.count(KeyFold(change.vname)) > 0;
+		}
+		return true;
+	}
+};
+
 //! The sets a plan is of, by name; the things their files state, by key, each with its set
 using PolicySets = std::map<string, PolicySet>;
 using NamedThings = std::map<string, string>;
@@ -1300,7 +1330,8 @@ public:
 	//! The objects whose grants differ: {catalog, name}
 	vector<std::pair<string, string>> Granted();
 	//! The difference into the real store: one transaction, one version. Throws PolicyMoved when another write got in
-	int64_t Write(const vector<CatalogBackend::PolicyChange> &changes);
+	//! and touched what the load stands on
+	int64_t Write(const vector<CatalogBackend::PolicyChange> &changes, const LoadFootprint &footprint);
 	//! hugr-node spec 074: the items of the cluster profile the load writes anew or changes
 	vector<PolicyStore::ClusterItem> ProfileItems();
 
@@ -1621,24 +1652,32 @@ vector<PolicyStore::ClusterItem> PolicyWorkingCopy::ProfileItems() {
 	return items;
 }
 
-int64_t PolicyWorkingCopy::Write(const vector<CatalogBackend::PolicyChange> &changes) {
+int64_t PolicyWorkingCopy::Write(const vector<CatalogBackend::PolicyChange> &changes, const LoadFootprint &footprint) {
 	auto &real = *store.catalog;
 	return real.WriteWithReads(
 	    [&](const std::function<unique_ptr<QueryResult>(const string &)> &read, vector<string> &statements) {
-		    // this transaction holds the version row: what it reads now is what stands when it commits. A version that
-		    // only says a source changed touches no row of the policy
-		    auto moved =
-		        read("SELECT CAST(m.\"value\" AS BIGINT) - 1 - " + std::to_string(version) +
-		             ", (SELECT count(DISTINCT c.\"version\") FROM " + real.Tbl("policy_changes") +
-		             " c WHERE c.\"version\" > " + std::to_string(version) +
-		             " AND c.\"kind\" = 'source'), (SELECT count(*) FROM " + real.Tbl("policy_changes") +
-		             " c WHERE c.\"version\" > " + std::to_string(version) + " AND c.\"kind\" <> 'source') FROM " +
-		             real.Tbl("meta") + " m WHERE m.\"key\" = 'policy_version'");
-		    ResultRows rows(*moved);
-		    auto versions = rows.GetValue(0, 0).GetValue<int64_t>();
-		    if (versions != 0 &&
-		        (rows.GetValue(1, 0).GetValue<int64_t>() != versions || rows.GetValue(2, 0).GetValue<int64_t>() != 0)) {
-			    throw PolicyMoved();
+		    // this transaction holds the version row: what it reads now is what stands when it commits. Every version
+		    // since the copy was filled says what it changed, or the load is judged again
+		    auto stands = read("SELECT CAST(\"value\" AS BIGINT) - 1 FROM " + real.Tbl("meta") +
+		                       " WHERE \"key\" = 'policy_version'");
+		    auto moved = ResultRows(*stands).GetValue(0, 0).GetValue<int64_t>() - version;
+		    if (moved != 0) {
+			    auto since = read("SELECT \"version\", \"kind\", \"vcat\", \"name\" FROM " +
+			                      real.Tbl("policy_changes") + " WHERE \"version\" > " + std::to_string(version));
+			    ResultRows rows(*since);
+			    std::set<int64_t> said;
+			    for (idx_t row = 0; row < rows.Count(); row++) {
+				    CatalogBackend::PolicyChange change {rows.GetValue(2, row).ToString(),
+				                                         rows.GetValue(3, row).ToString(),
+				                                         rows.GetValue(1, row).ToString()};
+				    if (footprint.Holds(change)) {
+					    throw PolicyMoved();
+				    }
+				    said.insert(rows.GetValue(0, row).GetValue<int64_t>());
+			    }
+			    if (NumericCast<int64_t>(said.size()) != moved) {
+				    throw PolicyMoved();
+			    }
 		    }
 		    if (ProfileDiffers()) {
 			    // the profile's own version, in this transaction: its row is held as the policy's is
@@ -2723,7 +2762,7 @@ private:
 
 	//! The difference into the policy: one version
 	int64_t WriteDifference(PolicyWorkingCopy &working, const vector<CatalogBackend::PolicyChange> &changes,
-	                        bool everything, const Dropped &dropped = {}) {
+	                        bool everything, const Dropped &dropped = {}, const LoadFootprint &footprint = {}) {
 		if (changes.size() > acl_detail::DECLARED_CHANGES_MAX) {
 			everything = true;
 		}
@@ -2731,7 +2770,7 @@ private:
 		if (!profile.empty() && store->node_traits.profile_prepare) {
 			store->node_traits.profile_prepare(profile);
 		}
-		auto version = working.Write(everything ? vector<CatalogBackend::PolicyChange>() : changes);
+		auto version = working.Write(everything ? vector<CatalogBackend::PolicyChange>() : changes, footprint);
 		for (auto &change : changes) {
 			if (change.kind == "object" && !dropped.count({change.vcat, change.vname})) {
 				store->NoteDefinitionLineage(change.vcat, change.vname, "CREATE");
@@ -2750,6 +2789,27 @@ private:
 			}
 		}
 		return version;
+	}
+
+	//! A grant on an object reads that object, its catalog's schemas and functions, and the role's own rows; its
+	//! expressions are bound against the source. Anything else may read any of the policy
+	LoadFootprint Footprint() const {
+		LoadFootprint out;
+		for (auto &role : principal.roles) {
+			out.roles.insert(KeyFold(role));
+		}
+		for (auto &item : items) {
+			if (item.step != Step::GRANT_OBJECT) {
+				return {};
+			}
+			string catalog, object;
+			NamePath::SplitHeadKey(item.thing.name, catalog, object);
+			out.catalogs.insert(KeyFold(catalog));
+			out.objects.insert(KeyFold(item.thing.name));
+			out.roles.insert(KeyFold(item.thing.role));
+		}
+		out.known = true;
+		return out;
 	}
 
 	vector<LoadRow> Attempt() {
@@ -2773,7 +2833,7 @@ private:
 			row.message += Uncommented(working);
 			return {row};
 		}
-		auto version = WriteDifference(working, changes, everything);
+		auto version = WriteDifference(working, changes, everything, {}, Footprint());
 		row.outcome = "written";
 		row.message += ", policy version " + std::to_string(version);
 		return {row};

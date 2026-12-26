@@ -23,8 +23,12 @@
 #include "acl_rewriter.hpp"
 #include "acl_schema_sql.hpp"
 #include "acl_token.hpp"
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/thread.hpp"
+#include "duckdb/logging/logger.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/lambda_expression.hpp"
@@ -3561,8 +3565,13 @@ string CatalogBackend::Migrate() {
 	} catch (std::exception &) {
 		throw BinderException("acl_migrate_catalog: schema_version \"%s\" is not a number", stored);
 	}
+	auto indexed = [&]() {
+		auto why = IndexForScanner();
+		return why.empty() ? string() : "; the indexes its reads need are not made: " + why;
+	};
 	if (from == ACL_SCHEMA_VERSION) {
-		return StringUtil::Format("\"%s\".\"%s\" is already schema version %d", db_name, schema, ACL_SCHEMA_VERSION);
+		return StringUtil::Format("\"%s\".\"%s\" is already schema version %d", db_name, schema, ACL_SCHEMA_VERSION) +
+		       indexed();
 	}
 	if (from > ACL_SCHEMA_VERSION) {
 		throw BinderException("acl_migrate_catalog: \"%s\".\"%s\" is schema version %lld, newer than this build "
@@ -3633,7 +3642,30 @@ string CatalogBackend::Migrate() {
 		throw BinderException("acl_migrate_catalog: %s", commit->GetError());
 	}
 	return StringUtil::Format("\"%s\".\"%s\" migrated from schema version %lld to %d (readable from build %d on)",
-	                          db_name, schema, from, ACL_SCHEMA_VERSION, min_reader);
+	                          db_name, schema, from, ACL_SCHEMA_VERSION, min_reader) +
+	       indexed();
+}
+
+string CatalogBackend::IndexForScanner() {
+	auto instance = Db();
+	auto attached = DatabaseManager::Get(*instance).GetDatabase(Identifier(db_name));
+	if (!attached || !StringUtil::CIEquals(attached->GetCatalog().GetCatalogType(), "postgres")) {
+		return string();
+	}
+	// one that stands is left alone: CREATE INDEX IF NOT EXISTS would lock its table to find that out
+	auto indexes = "DO $acl$ DECLARE made record; BEGIN FOR made IN SELECT n.nspname, c.relname, c.relname || '_c' AS "
+	               "index_name, (SELECT string_agg(quote_ident(a.attname) || CASE WHEN a.attcollation <> 0 THEN ' "
+	               "COLLATE \"C\"' ELSE '' END, ', ' ORDER BY k.pos) FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS "
+	               "k(attnum, pos) JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum) AS key_columns "
+	               "FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = "
+	               "c.relnamespace WHERE i.indisprimary AND n.nspname = " +
+	               Lit(schema) +
+	               " LOOP IF to_regclass(format('%I.%I', made.nspname, made.index_name)) IS NULL THEN EXECUTE "
+	               "format('CREATE INDEX %I ON %I.%I (%s)', made.index_name, made.nspname, made.relname, "
+	               "made.key_columns); END IF; END LOOP; END $acl$";
+	Connection con(*instance);
+	auto result = con.Query("CALL postgres_execute(" + Lit(db_name) + ", " + Lit(indexes) + ")");
+	return result->HasError() ? result->GetError() : string();
 }
 
 string CatalogBackend::KeyColumnType() {
@@ -3701,6 +3733,10 @@ void CatalogBackend::InitSchema() {
 		if (stamp->HasError()) {
 			throw BinderException("acl catalog: could not stamp the schema version: %s", stamp->GetError());
 		}
+	}
+	auto why = IndexForScanner();
+	if (!why.empty()) {
+		DUCKDB_LOG_WARNING(*instance, "acl catalog: the indexes its reads need are not made: " + why);
 	}
 }
 

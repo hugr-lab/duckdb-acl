@@ -1584,7 +1584,10 @@ struct ListingBind : TableFunctionData {
 
 struct ListingState : GlobalTableFunctionState {
 	~ListingState() override {
-		Close();
+		try {
+			Close();
+		} catch (...) { // NOLINT(bugprone-empty-catch): the connection is not given back, nothing else is lost
+		}
 	}
 	//! the run is over: its connection is the next one's, or - what it was left in unknown - nobody's
 	void Close() {

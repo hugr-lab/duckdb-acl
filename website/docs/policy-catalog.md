@@ -61,6 +61,12 @@ target may need changing, both from the SQL Server experience (spec 033):
   issuer.
 - `IF NOT EXISTS` on `CREATE TABLE` / `ADD COLUMN` is not universal - T-SQL guards instead.
 
+**PostgreSQL: the indexes.** Its scanner writes a filter with `COLLATE "C"`, and only an index in that collation serves it.
+`acl_use_db(…, true)` and `acl_migrate_catalog` make one per table, `<table>_c`, whatever the catalog's version. The
+migration's answer says so when it could not. For a schema applied by hand, run `acl_migrate_catalog` once as the tables'
+owner. Creating them locks the tables against writes, a few seconds for 18,000 objects. Without them the policy is served,
+but each read of one name scans its table.
+
 The stored boolean columns are always compared (`= true`), never asserted bare, so engines without a
 boolean type work.
 
