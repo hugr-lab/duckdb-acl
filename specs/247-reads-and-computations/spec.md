@@ -44,7 +44,7 @@ sorts at once over the Flight door, 4 threads, 18 s, one run a row:
 **The reads' limit moves with the free memory.** A read starts when both hold:
 
     reads + ask <= reads + 25% of free          (what it asks is at most a quarter of what is free)
-    reads + ask <= 50% of memory_limit
+    reads + ask <= 25% of memory_limit
 
 `reads` is what the running reads asked; `free` is `memory_limit` less the larger of the memory at work and what was
 promised, so reads that have just started and hold little yet are counted. The caches duckdb evicts by itself (files,
@@ -54,9 +54,12 @@ With 4 threads, 100 MB a thread, Flight reads at once (computed, not measured):
 
 | `memory_limit` | nothing else runs | computations hold half | computations hold three quarters |
 | --- | --- | --- | --- |
-| 2 GB | 2 | 1 | 1 |
-| 4 GB | 5 | 2 | 1 |
-| 8 GB | 10 | 7 | 2 |
+| 2 GB | 1 | 1 | 1 |
+| 4 GB | 2 | 2 | 1 |
+| 8 GB | 5 | 5 | 2 |
+
+A quarter, not a half (the owner): the pool is the computations' first. Five reads at once came close to the full speed
+of 8 in the runs of spec 246 (65 against 74 a minute, 4 GB, 4 threads); a node that mostly serves reads raises it.
 
 **Settings**, none of them a client's to change:
 
@@ -64,7 +67,7 @@ With 4 threads, 100 MB a thread, Flight reads at once (computed, not measured):
 | --- | --- | --- |
 | `acl_read_buffers_per_thread` | 100 MB; 0 = reads ask nothing | global, and a session's by its role's or group's script |
 | `acl_read_free_percent` | 25 | global |
-| `acl_read_max_percent` | 50 | global |
+| `acl_read_max_percent` | 25 | global |
 
 **A forgotten read** gives way at both doors as spec 246 has it for Flight, and is left out of the demand an autoscaler
 reads: only reads that are taken, and those that wait, count.
