@@ -305,6 +305,7 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 		streams = "{\"budget_bytes\":" + std::to_string(budget) + ",\"admit_bytes\":" + std::to_string(admit) +
 		          ",\"held_bytes\":" + std::to_string(pool.held) + ",\"producing\":" + std::to_string(line.producing) +
 		          ",\"promised_bytes\":" + std::to_string(line.promised) +
+		          ",\"reading\":" + std::to_string(line.reading) + ",\"demand_bytes\":" + std::to_string(line.demand) +
 		          ",\"queued\":" + std::to_string(line.queued) + ",\"refused\":" + std::to_string(line.refused) +
 		          ",\"parked\":" + std::to_string(pool.parked) + ",\"forced\":" + std::to_string(pool.forced) + "}";
 	}

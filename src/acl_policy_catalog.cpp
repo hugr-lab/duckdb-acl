@@ -3960,6 +3960,12 @@ int64_t PolicyStore::MaxResultRowsFor(const string &handle) {
 	return MaxResultRows();
 }
 
+int64_t PolicyStore::QueuePriorityFor(const string &handle) {
+	lock_guard<mutex> guard(lock);
+	auto entry = sessions.find(handle);
+	return entry == sessions.end() ? 0 : entry->second.limits.queue_priority;
+}
+
 void PolicyStore::CatalogLoadRoleClaims(Principal &principal) {
 	catalog->LoadRoleClaims(principal);
 }

@@ -51,7 +51,9 @@ while built (`AclQuackPoolGrowth`), reserved before it is published (`AclQuackPo
 **Spec 246 - a read's memory in the line, one allocator**: a session's `operator_memory_limit` (a role's or a group's
 session script) is what each of its statements is promised while it produces: `StreamBudget` adds the promises up
 (`Acquire(..., promise)` / `Release(promise)`), `AclQuackStreamRoom` admits when they fit `memory_limit`; no limit = no
-promise; `promised_bytes` in `streams`, `platform.node_streams` and the gauge. The stream buffer is at most ¼ of it
+promise (`StreamPromiseOf`, `acl_stream_place.hpp`). A Flight read takes a place for its promise alone
+(`FlightStreamPlace`, `batches` false: `reading`, not `producing`). `promised_bytes`, `reading` and `demand_bytes` (what
+is promised and asked, averaged over 30 s - the autoscaler's number) in `streams`, `platform.node_streams` and gauges. The stream buffer is at most ¼ of it
 (`AclQuackStreamBufferBytes`); a batch's buffer starts by `AclQuackBatchCapacity`. At load `OneAllocator`
 (`acl_extension.cpp`) points the extension's default allocator at duckdb's own, once per process. Tests:
 `test_acl_stream_budget.cpp`, `test_acl_quack_load.cpp`.

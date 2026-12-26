@@ -1192,8 +1192,8 @@ connection.
 A session's memory budget is set here: `SET operator_memory_limit = '2GB'` in a group's or a role's script bounds what
 each statement of its sessions may hold. The principal cannot change it - `SET`, `RESET` and `PRAGMA
 operator_memory_limit` are refused under ACL, to raise it as much as to lower it (serving.md, Client-local settings).
-At the quack door it also decides how many statements run at once: their limits together stay within the node's
-`memory_limit`, and the next one waits ([serving.md](serving.md#the-streams-in-the-buffer-pool)).
+It also decides how many of the quack door's statements and the Flight door's reads run at once: their limits together
+stay within the node's `memory_limit`, and the next one waits ([serving.md](serving.md#the-streams-in-the-buffer-pool)).
 
 - **The SQL is one literal**, stored and run exactly as written. acl does not read or check it. It may hold several
   statements (`'SET VARIABLE a = 1; SET VARIABLE b = 2'`); a quote inside is doubled.

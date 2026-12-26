@@ -78,8 +78,8 @@ x its promise ((threads + 1) x batch) fits `acl_node_stream_budget` and the pool
 (`AclQuackStreamRoom`; spec 187) and the sessions' `operator_memory_limit` together fit the pool (spec 246);
 nothing stays reserved; a full budget makes the statement WAIT in arrival order (`StreamBudget`, header-only, tickets; a lone oversized stream is admitted; an abandoned ticket is skipped) up to
 `acl_stream_queue_timeout` (25 s - under the quack client's 30 s http_timeout), then fail with the reason as the
-stream's error, which PREPARE answers; the load report's `streams` + `admit.new_stream`, gauges `acl.streams.*`. Flight
-holds one chunk per stream and does not reserve.
+stream's error, which PREPARE answers; the load report's `streams` + `admit.new_stream`, gauges `acl.streams.*`. A
+Flight read waits in the same line for its promise only (spec 246, flight-door.md).
 
 **The embed and streamed ingest** (specs 042, 056): the embed is default-on (escape hatch `ACL_NO_QUACK_EMBED`).
 Streamed ingest (`SEND_DATA`): the drain statement is composed by the **client** — `INSERT INTO t SELECT * FROM

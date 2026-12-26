@@ -204,7 +204,8 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BIGINT, Value::BIGINT(0), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("acl_flight_stream_idle",
 	                          "acl: seconds an open Flight result stream may sit unpulled before the session's "
-	                          "next statement ends it and runs (0 = never: the statement waits for the stream)",
+	                          "next statement, or one that waits for its memory, ends it and runs (0 = never: the "
+	                          "statement waits for the stream)",
 	                          LogicalType::BIGINT, Value::BIGINT(30), nullptr, SetScope::GLOBAL);
 	// spec 238: a prepared statement runs as it was decided; past this it is decided again
 	config.AddExtensionOption(
@@ -594,7 +595,9 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 				string what(which);
 				return what == "held"        ? NumericCast<int64_t>(pool.held)
 				       : what == "producing" ? NumericCast<int64_t>(line.producing)
+				       : what == "reading"   ? NumericCast<int64_t>(line.reading)
 				       : what == "promised"  ? NumericCast<int64_t>(line.promised)
+				       : what == "demand"    ? NumericCast<int64_t>(line.demand)
 				       : what == "queued"    ? NumericCast<int64_t>(line.queued)
 				       : what == "parked"    ? pool.parked
 				       : what == "forced"    ? pool.forced
@@ -608,14 +611,19 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		hooks->Gauges().Register("acl.streams.producing", {}, "{statement}", "quack statements producing",
 		                         streams("producing"));
 		hooks->Gauges().Register("acl.streams.promised_bytes", {}, "By",
-		                         "memory the producing quack statements were promised by their operator_memory_limit "
+		                         "memory the producing statements were promised by their operator_memory_limit "
 		                         "(spec 246)",
 		                         streams("promised"));
+		hooks->Gauges().Register("acl.streams.reading", {}, "{stream}",
+		                         "Flight reads that hold such a promise (spec 246)", streams("reading"));
+		hooks->Gauges().Register("acl.streams.demand_bytes", {}, "By",
+		                         "what the producing statements were promised and the waiting ones ask, averaged over "
+		                         "30 s (spec 246)",
+		                         streams("demand"));
 		hooks->Gauges().Register("acl.streams.queued", {}, "{statement}",
-		                         "quack statements waiting for room for their stream", streams("queued"));
+		                         "statements waiting for room for their stream", streams("queued"));
 		hooks->Gauges().Register("acl.streams.refused", {}, "{statement}",
-		                         "quack statements refused after waiting for room for their stream",
-		                         streams("refused"));
+		                         "statements refused after waiting for room for their stream", streams("refused"));
 		hooks->Gauges().Register("acl.streams.parked", {}, "{batch}",
 		                         "stream batches that waited for room in the pool (spec 187)", streams("parked"));
 		hooks->Gauges().Register("acl.streams.forced", {}, "{batch}",

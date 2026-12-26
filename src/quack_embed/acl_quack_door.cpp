@@ -14,6 +14,7 @@
 #include "acl_admin_functions.hpp"
 #include "acl_placement.hpp"
 #include "acl_pool_bytes.hpp"
+#include "acl_stream_place.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
@@ -519,12 +520,15 @@ bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing, idx_
 	if (!store) {
 		return true;
 	}
+	if (!StreamPromiseFits(db, promise, promised)) {
+		return false;
+	}
+	if (producing == 0) {
+		return true; // only Flight reads run: no batch of theirs is in the budget, and a statement alone always runs
+	}
 	// the streams producing will each grow to what they hold at least, whatever they hold now: each is promised it
 	auto budget = AclNodeStreamBudget(db);
 	if (budget > 0 && (producing + 1) * bytes > budget) {
-		return false;
-	}
-	if (promise > 0 && promised + promise > BufferManager::GetBufferManager(db).GetMaxMemory()) {
 		return false;
 	}
 	if (!PoolReserve(db, bytes)) {
@@ -762,11 +766,7 @@ AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection) {
 	auto limits = AclQuackLimitsOf(context);
 	auto want = AclQuackStreamAdmitBytes(db, limits.get());
 	auto timeout = std::chrono::seconds(SettingOr(db, "acl_stream_queue_timeout", 25));
-	auto &own_limit = ClientConfig::GetConfig(context).operator_memory_limit;
-	if (own_limit.IsValid()) {
-		// never more than the pool: the promises of all are added up
-		promise = MinValue(own_limit.GetIndex(), BufferManager::GetBufferManager(db).GetMaxMemory());
-	}
+	promise = StreamPromiseOf(context);
 	bool interrupted = false;
 	// spec 085: the session's group's priority orders the line (aging keeps a low one from starving)
 	auto priority = limits ? limits->queue_priority : 0;

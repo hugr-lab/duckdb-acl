@@ -63,7 +63,7 @@ Byte values are written as the node shows them, with the size in parentheses.
 | setting | type | default | scope | profile | what it does | explained in |
 | --- | --- | --- | --- | --- | --- | --- |
 | `acl_max_result_rows` | BIGINT | `0` | global | cluster | rows one statement may hand out: exactly that many go out, then the stream ends in a refusal; `0` = unlimited | [Serving: the Flight SQL door](serving.md#the-flight-sql-door) |
-| `acl_flight_stream_idle` | BIGINT | `30` | global | cluster | seconds an open result stream may sit unpulled before the session's next statement ends it and runs; `0` = never, the statement waits for the stream | [Serving: the Flight SQL door](serving.md#the-flight-sql-door) |
+| `acl_flight_stream_idle` | BIGINT | `30` | global | cluster | seconds an open result stream may sit unpulled before the session's next statement, or one that waits for its memory, ends it and runs; `0` = never, the statement waits for the stream | [Serving: the Flight SQL door](serving.md#the-flight-sql-door) |
 | `acl_flight_prepared_lifetime` | BIGINT | `0` | global | cluster | seconds a prepared statement runs as it was decided; past them its next execution prepares it again, under the policy of then; `0` = as long as its session lives | [Serving: the Flight SQL door](serving.md#the-flight-sql-door) |
 | `acl_max_ingest_rows` | BIGINT | `0` | global | cluster | rows one bulk ingest may stream; `0` = unlimited | [Serving: the Flight SQL door](serving.md#the-flight-sql-door) |
 | `acl_flight_ingest_idle` | BIGINT | `300` | global | cluster | seconds a bulk ingest may wait for its next batch before the load rolls back and the session is free; `0` = no limit | [Serving: the Flight SQL door](serving.md#the-flight-sql-door) |

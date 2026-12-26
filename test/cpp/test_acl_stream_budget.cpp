@@ -259,6 +259,53 @@ int main(int argc, char *argv[]) {
 			Check(take(6), "so the 6 fits now");
 		});
 
+		Scenario("a Flight read shares the promises and not the batches' count (spec 246)", [] {
+			StreamBudget budget;
+			bool interrupted = false;
+			idx_t told = 99;
+			auto take = [&](idx_t promise, bool batches) {
+				auto fits = [&told, promise](idx_t producing, idx_t promised) {
+					told = producing;
+					return promised + promise <= 10;
+				};
+				return budget.Acquire(fits, ms(0), nullptr, interrupted, 0, promise, batches);
+			};
+			Check(take(7, false), "a read alone runs");
+			Check(budget.Now().reading == 1 && budget.Now().producing == 0, "it is no quack statement");
+			Check(!take(7, true), "a quack statement waits for the read's memory");
+			Check(told == 0, "and is not told of it as a producer of batches");
+			Check(take(3, true), "one that fits runs beside it");
+			Check(!take(3, false), "and a read waits for both");
+			budget.Release(7, false);
+			Check(budget.Now().reading == 0 && budget.Now().producing == 1 && budget.Now().promised == 3,
+			      "the read gave its own back");
+		});
+
+		Scenario("demand: the average of what is promised and asked, a wait between two looks included (spec 246)", [] {
+			StreamBudget budget;
+			budget.demand_window = ms(200);
+			bool interrupted = false;
+			auto fits = [](idx_t, idx_t promised) {
+				return promised + 8 <= 10;
+			};
+			Check(budget.Now().demand == 0 && budget.Now().head_promise == 0, "an idle node asks nothing");
+			Check(budget.Acquire(fits, ms(0), nullptr, interrupted, 0, 8), "the first runs");
+			std::thread waiter([&] {
+				bool stopped = false;
+				budget.Acquire(fits, ms(600), nullptr, stopped, 0, 8);
+			});
+			std::this_thread::sleep_for(ms(300));
+			Check(budget.Now().head_promise == 8, "the line says what its head asks");
+			waiter.join();
+			auto now = budget.Now();
+			Check(now.queued == 0, "nobody waits at this look");
+			Check(now.demand > 10 && now.demand <= 16,
+			      "and the demand still shows more than the pool: " + std::to_string(now.demand));
+			budget.Release(8);
+			std::this_thread::sleep_for(ms(1500));
+			Check(budget.Now().demand == 0, "it fades once nothing is asked");
+		});
+
 		// --- the door ------------------------------------------------------------------------------
 		auto quack_ext = std::string("build/release/extension/quack/quack.duckdb_extension");
 		auto httpfs_ext = std::string("build/release/extension/httpfs/httpfs.duckdb_extension");
