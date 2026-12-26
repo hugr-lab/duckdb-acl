@@ -611,6 +611,8 @@ pool (specs 080, 187), so `memory_limit` bounds them with everything else.
 - **No room.** A batch with no room waits: the statement slows down, nothing fails. The batch a client waits
   for next is always admitted, so every stream makes progress, and the stream keeps one batch in flight to its
   client until there is room again.
+- **Bulk loads.** The rows a client loads wait for its `INSERT` in the same share. A batch with no room keeps its
+  request open, so the client sends more slowly; the batch the `INSERT` reads next is always admitted.
 - **Starting.** Each producing stream is promised what it holds at least: a batch being built on each worker, and
   one for the client. A new statement starts when its promise fits beside the others', or when nothing else
   produces. It waits on the node,

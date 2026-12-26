@@ -52,8 +52,13 @@ while built (`AclQuackPoolGrowth`), reserved before it is published (`AclQuackPo
 `Allocator::DefaultAllocator()` is its own copy (on Linux a second jemalloc whose freed pages duckdb never returns), so
 what a door keeps in bulk is allocated through the instance: `AclQuackPayloadWriter` writes into an
 `AclQuackBatchStream` over `BlockAllocator::Get(db)` (`acl_quack_batch.{hpp,cpp}`) - no refusal there, spec 187 decides;
-the stream holds the instance, its account goes after its memory. A bulk load's decoded chunks are still the extension's
-own. Test: `test_acl_quack_embed.cpp`.
+the stream holds the instance, its account goes after its memory. Test: `test_acl_quack_embed.cpp`.
+
+**Spec 245 - a quack load's batches**: a request's body is written into the database's allocator (`AclQuackBody`), and a
+`SEND_DATA`'s rows stay encoded in it until the scan reads them, one chunk at a time (`AclQuackReadSendData`,
+`AclQuackLoadReader`; `acl_quack_load.hpp`). `AclQuackLoadAdmit` takes the batch's bytes from the pool by spec 187's
+`StreamPool` and budget, shared with the reads; without room the request waits, the batch the INSERT reads next always gets
+in. A batch of another layout than the statement's is refused. Tests: `test_acl_quack_load.cpp`, `test_acl_quack_embed.cpp`.
 
 **Spec 188 - a Flight ingest's batches**: `acl_flight_max_message_bytes` (GLOBAL, 64 MiB, 0 = none; read at serve) is
 set on the gRPC builder by `builder_hook` (Arrow lifts it to -1 before the hook) - a bigger message is gRPC's

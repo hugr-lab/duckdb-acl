@@ -26,6 +26,7 @@
 #include "quack_server.hpp"
 #include "acl_lineage.hpp"
 #include "acl_quack_batch.hpp"
+#include "acl_quack_load.hpp"
 #include "acl_quack_fetch_window.hpp"
 #include "acl_node_label.hpp"
 #include "acl_node_load.hpp"
@@ -460,9 +461,10 @@ private:
 
 //! The pool's view of one server connection's streams, found by identity as the fetch windows are (a superseded
 //! stream's FETCH can still be in its handler); an entry goes with its stream
+template <class STREAM>
 class AclQuackStreamLedgers : public ClientContextState {
 public:
-	shared_ptr<StreamPool::Stream> For(const shared_ptr<QuackResultStream> &stream) {
+	shared_ptr<StreamPool::Stream> For(const shared_ptr<STREAM> &stream) {
 		lock_guard<mutex> guard(lock);
 		shared_ptr<StreamPool::Stream> found;
 		for (auto entry = ledgers.begin(); entry != ledgers.end();) {
@@ -478,18 +480,25 @@ public:
 		}
 		if (!found) {
 			found = make_shared_ptr<StreamPool::Stream>();
-			ledgers.emplace_back(weak_ptr<QuackResultStream>(stream), found);
+			ledgers.emplace_back(weak_ptr<STREAM>(stream), found);
 		}
 		return found;
 	}
 
 private:
 	mutex lock;
-	vector<std::pair<weak_ptr<QuackResultStream>, shared_ptr<StreamPool::Stream>>> ledgers;
+	vector<std::pair<weak_ptr<STREAM>, shared_ptr<StreamPool::Stream>>> ledgers;
 };
 
 shared_ptr<StreamPool::Stream> LedgerOf(ClientContext &context, const shared_ptr<QuackResultStream> &stream) {
-	return context.registered_state->GetOrCreate<AclQuackStreamLedgers>("acl_quack_stream_ledgers")->For(stream);
+	return context.registered_state->GetOrCreate<AclQuackStreamLedgers<QuackResultStream>>("acl_quack_stream_ledgers")
+	    ->For(stream);
+}
+
+//! spec 245: the same view of a load's stream
+shared_ptr<StreamPool::Stream> LoadLedgerOf(ClientContext &context, const shared_ptr<QuackInsertStream> &stream) {
+	return context.registered_state->GetOrCreate<AclQuackStreamLedgers<QuackInsertStream>>("acl_quack_load_ledgers")
+	    ->For(stream);
 }
 
 } // namespace
@@ -547,6 +556,38 @@ bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStrea
 	} catch (std::exception &) {
 		// never fail the producer for the account's sake
 		return true;
+	}
+}
+
+void AclQuackLoadAdmit(ClientContext &context, const shared_ptr<QuackInsertStream> &stream, AclQuackSendData &message) {
+	auto &db = *context.db;
+	auto store = PolicyStore::Of(db);
+	if (!store || message.Chunks().empty() || !message.BatchIndex().IsValid()) {
+		return;
+	}
+	auto ledger = LoadLedgerOf(context, stream);
+	auto index = message.BatchIndex().GetIndex();
+	auto bytes = message.body->GetCapacity();
+	for (bool retry = false; !stream->buffer.HasError(); retry = true) {
+		auto answer = store->stream_pool->Decide(
+		    *ledger, index, bytes, AclNodeStreamBudget(db), [&db](idx_t n) { return PoolReserve(db, n); },
+		    [&db](idx_t n) { PoolForce(db, n); }, nullptr, retry);
+		if (answer == StreamPool::Admit::RESERVED || answer == StreamPool::Admit::FORCED) {
+			message.body->SetAccount(
+			    make_uniq<AclPooledBatch>(store->stream_pool, std::move(ledger), db.shared_from_this(), index, bytes));
+			return;
+		}
+		if (answer != StreamPool::Admit::PARKED) {
+			return; // a transport retry of a batch that is here: the buffer drops it
+		}
+		// a load that fails wakes nobody here, so the wait looks for itself
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+}
+
+void AclQuackLoadPopped(ClientContext &context, const shared_ptr<QuackInsertStream> &stream, idx_t batch_index) {
+	if (auto store = PolicyStore::Of(*context.db)) {
+		store->stream_pool->Popped(*LoadLedgerOf(context, stream), batch_index);
 	}
 }
 

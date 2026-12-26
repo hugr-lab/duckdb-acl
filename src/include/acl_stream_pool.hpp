@@ -52,9 +52,11 @@ public:
 	//! gets in only as the head of its stream - no earlier batch of it still in the buffer: the client waits for it -
 	//! the stream buffer's own rule. A parked batch has an earlier one pending, whose pop wakes it, so no stream
 	//! deadlocks. What the client holds unacknowledged is bounded by the fetch window, which a stream short of room
-	//! keeps at one batch (the FETCH handler reads `short_of_room`).
+	//! keeps at one batch (the FETCH handler reads `short_of_room`). `retry`: the caller asks again for a batch that
+	//! was parked, and it is one park.
 	Admit Decide(Stream &stream, idx_t index, idx_t bytes, idx_t budget, const std::function<bool(idx_t)> &reserve,
-	             const std::function<void(idx_t)> &force, optional_ptr<const InterruptState> interrupt) {
+	             const std::function<void(idx_t)> &force, optional_ptr<const InterruptState> interrupt,
+	             bool retry = false) {
 		lock_guard<mutex> guard(lock);
 		if (stream.pending.count(index) > 0) {
 			return Admit::AGAIN;
@@ -75,7 +77,7 @@ public:
 				if (interrupt) {
 					waiters.push_back(*interrupt);
 				}
-				parked++;
+				parked += retry ? 0 : 1;
 				return Admit::PARKED;
 			}
 			force(bytes);

@@ -15,6 +15,7 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 
 #include "quack_fetch_collector.hpp"
+#include "acl_quack_load.hpp"
 #include "quack_insert_stream.hpp"
 #include "quack_session_state.hpp"
 #include "quack_settings.hpp"
@@ -64,7 +65,7 @@ struct QuackScanFromClientLocalState : public LocalTableFunctionState {
 	optional_idx claim;
 	idx_t current_batch_index = 0;
 	vector<unique_ptr<DataChunk>> batch_buffer;
-	size_t batch_pos = 0;
+	acl::AclQuackLoadReader batch_reader;
 	unique_ptr<DataChunk> current_chunk; // keeps the referenced chunk alive between scan calls
 };
 
@@ -222,17 +223,17 @@ static void QuackScanFromClient(ClientContext &context, TableFunctionInput &inpu
 	}
 
 	while (true) {
-		if (local_state.batch_pos < local_state.batch_buffer.size()) {
-			local_state.current_chunk = std::move(local_state.batch_buffer[local_state.batch_pos++]);
+		if (auto next = local_state.batch_reader.Next(bind_data.types)) {
+			local_state.current_chunk = std::move(next);
 			output.Reference(*local_state.current_chunk);
 			return;
 		}
-		local_state.batch_buffer.clear();
-		local_state.batch_pos = 0;
 		auto result = stream->ordered ? QuackScanOrderedBatch(context, input, local_state, stream->buffer)
 		                              : QuackScanAnyBatch(context, input, local_state, stream);
 		switch (result) {
 		case QuackScanBatchResult::BATCH:
+			acl::AclQuackLoadPopped(context, stream, local_state.current_batch_index);
+			local_state.batch_reader.Open(std::move(local_state.batch_buffer));
 			continue;
 		case QuackScanBatchResult::FINISHED:
 			output.SetChildCardinality(0);

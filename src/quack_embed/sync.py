@@ -63,7 +63,56 @@ RENAMES = {
 # guarded like a rename - an anchor that is gone fails the sync, so an upstream change of the
 # patched site is re-audited rather than silently dropped. Keep these few and small.
 PATCHES = {
+    # spec 245: a client's batch waits as it came, and the scan decodes one chunk of it at a time
+    "quack_scan_from_client.cpp": [
+        (
+            '#include "quack_insert_stream.hpp"\n',
+            '#include "acl_quack_load.hpp"\n#include "quack_insert_stream.hpp"\n',
+        ),
+        (
+            "\tvector<unique_ptr<DataChunk>> batch_buffer;\n\tsize_t batch_pos = 0;\n",
+            "\tvector<unique_ptr<DataChunk>> batch_buffer;\n\tacl::AclQuackLoadReader batch_reader;\n",
+        ),
+        (
+            "\t\tif (local_state.batch_pos < local_state.batch_buffer.size()) {\n"
+            "\t\t\tlocal_state.current_chunk = std::move(local_state.batch_buffer[local_state.batch_pos++]);\n"
+            "\t\t\toutput.Reference(*local_state.current_chunk);\n"
+            "\t\t\treturn;\n"
+            "\t\t}\n"
+            "\t\tlocal_state.batch_buffer.clear();\n"
+            "\t\tlocal_state.batch_pos = 0;\n",
+            "\t\tif (auto next = local_state.batch_reader.Next(bind_data.types)) {\n"
+            "\t\t\tlocal_state.current_chunk = std::move(next);\n"
+            "\t\t\toutput.Reference(*local_state.current_chunk);\n"
+            "\t\t\treturn;\n"
+            "\t\t}\n",
+        ),
+        (
+            "\t\tcase QuackScanBatchResult::BATCH:\n\t\t\tcontinue;\n",
+            "\t\tcase QuackScanBatchResult::BATCH:\n"
+            "\t\t\tacl::AclQuackLoadPopped(context, stream, local_state.current_batch_index);\n"
+            "\t\t\tlocal_state.batch_reader.Open(std::move(local_state.batch_buffer));\n"
+            "\t\t\tcontinue;\n",
+        ),
+    ],
     "quack_server.cpp": [
+        # spec 245: the rows of a bulk load stay in the request's body, counted in the pool
+        (
+            "\tauto received_message = QuackMessage::DeserializeMessage(deserializer, header);\n",
+            "\tauto received_message = header.type == MessageType::SEND_DATA_REQUEST\n"
+            "\t                            ? acl::AclQuackReadSendData(read_stream, deserializer, header)\n"
+            "\t                            : QuackMessage::DeserializeMessage(deserializer, header);\n",
+        ),
+        (
+            "\t\t\t\tbatch_bytes += chunk->GetAllocationSize();\n",
+            "\t\t\t\tbatch_bytes += acl::AclQuackLoadBytes(*chunk);\n",
+        ),
+        (
+            "\t\t\t// The claim buffer drops a duplicate index, so a retry of the same batch is safe.\n",
+            "\t\t\tacl::AclQuackLoadAdmit(*connection.duckdb_connection->context, stream,\n"
+            "\t\t\t                       static_cast<acl::AclQuackSendData &>(send_data_message));\n"
+            "\t\t\t// The claim buffer drops a duplicate index, so a retry of the same batch is safe.\n",
+        ),
         # spec 244: the driver's own answer (a statement with no result set) is written as a batch is
         (
             "\t\t\tunique_ptr<QuackChunkPayloadWriter> writer;\n",
@@ -114,6 +163,7 @@ PATCHES = {
             '#include "duckdb/main/client_config.hpp"\n'
             '#include "acl_quack_embed.hpp"\n'
             '#include "acl_quack_batch.hpp"\n'
+            '#include "acl_quack_load.hpp"\n'
             '#include "acl_quack_fetch_window.hpp"\n',
         ),
         # The driver is quack's own: MakeQuackFetchCollector, delegated through get_result_collector,
@@ -587,12 +637,30 @@ PATCHES = {
 # Text that must stay as it is in quack's PRISTINE sources, because acl repeats it: the empty batch
 # of spec 077 is a chunk blob serialized with quack's wire options (file-static in quack_message.cpp).
 PRISTINE_GUARDS = {
+    "serialize_quack_message.cpp": [
+        # spec 245: acl_quack_load.cpp reads the message's fields itself
+        "\tdeserializer.ReadPropertyWithDefault<string>(1, \"stream_id\", result->stream_id);\n"
+        "\tdeserializer.ReadPropertyWithExplicitDefault<idx_t>(2, \"chunk_count\", result->chunk_count, 0);\n"
+        "\tdeserializer.ReadPropertyWithExplicitDefault<optional_idx>(3, \"total_batches\", result->total_batches,\n"
+        "\t                                                           optional_idx());\n"
+        "\tdeserializer.ReadPropertyWithExplicitDefault<optional_idx>(4, \"batch_index\", result->batch_index, "
+        "optional_idx());\n"
+        "\treturn result;\n",
+    ],
     "quack_message.cpp": [
         "static SerializationOptions QuackWireSerializationOptions() {\n"
         "\tSerializationOptions options;\n"
         "\toptions.storage_compatibility = StorageCompatibility::FromIndex(StorageVersion::V2_0_0);\n"
         "\treturn options;\n"
         "}\n",
+        # spec 245: ... and how a message and its chunks are read
+        "\tdeserializer.Begin();\n"
+        "\tauto result = Deserialize(deserializer, header.type);\n"
+        "\tresult->SetHeader(std::move(header));\n"
+        "\tdeserializer.End();\n",
+        "\t\tdeserializer.Begin();\n"
+        "\t\tchunk->Deserialize(deserializer);\n"
+        "\t\tdeserializer.End();\n",
         # spec 244: acl_quack_batch.cpp repeats the writer over the database's allocator
         "QuackChunkPayloadWriter::QuackChunkPayloadWriter(idx_t capacity_hint) {\n"
         "\tauto capacity = NextPowerOfTwo(MaxValue<idx_t>(capacity_hint, 65536));\n"
