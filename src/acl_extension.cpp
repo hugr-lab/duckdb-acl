@@ -269,6 +269,18 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "memory_limit. A role's or a group's session script may set its own",
 	                          LogicalType::UBIGINT, Value::UBIGINT(acl::READ_MAX_PERCENT_DEFAULT), percent,
 	                          SetScope::SESSION);
+	config.AddExtensionOption(
+	    "acl_read_warmup",
+	    "acl: seconds after its start a read counts for all it asked; then the running reads count for what is at work "
+	    "in the pool, at most what they asked. A role's or a group's session script may set its own",
+	    LogicalType::UBIGINT, Value::UBIGINT(acl::READ_WARMUP_SECONDS_DEFAULT),
+	    [](ClientContext &, SetScope, Value &value) {
+		    if (value.IsNull() || value.GetValue<idx_t>() > acl::READ_WARMUP_SECONDS_MAX) {
+			    throw InvalidInputException("acl_read_warmup is a number of seconds, 0 to %llu",
+			                                acl::READ_WARMUP_SECONDS_MAX);
+		    }
+	    },
+	    SetScope::SESSION);
 	// spec 238: a prepared statement runs as it was decided; past this it is decided again
 	config.AddExtensionOption(
 	    "acl_flight_prepared_lifetime",
@@ -654,7 +666,11 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 					return 0;
 				}
 				auto line = locked->stream_budget.Now();
-				auto memory = locked->memory_line.Now();
+				auto instance = locked->instance.lock();
+				if (!instance) {
+					return 0;
+				}
+				auto memory = locked->memory_line.Now(acl::MemoryRoomNow(*instance));
 				auto pool = locked->stream_pool->Now();
 				string what(which);
 				return what == "held"        ? NumericCast<int64_t>(pool.held)
@@ -675,10 +691,10 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		hooks->Gauges().Register("acl.streams.producing", {}, "{statement}", "quack statements producing",
 		                         streams("producing"));
 		hooks->Gauges().Register("acl.streams.promised_bytes", {}, "By",
-		                         "memory the running statements were promised: the reads' buffers and the "
-		                         "computations' operator_memory_limit (spec 247)",
+		                         "memory the running statements count for: the reads' buffers and the "
+		                         "computations' operator_memory_limit (specs 247, 248)",
 		                         streams("promised"));
-		hooks->Gauges().Register("acl.streams.reading", {}, "{stream}", "reads that hold such a promise (spec 247)",
+		hooks->Gauges().Register("acl.streams.reading", {}, "{stream}", "the reads among them (spec 247)",
 		                         streams("reading"));
 		hooks->Gauges().Register(
 		    "acl.streams.demand_percent", {}, "%",

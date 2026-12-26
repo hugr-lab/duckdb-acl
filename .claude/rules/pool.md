@@ -48,20 +48,22 @@ while built (`AclQuackPoolGrowth`), reserved before it is published (`AclQuackPo
 (producing + 1) × its promise ((threads + 1) × batch) fits; `streams` reports `admit_bytes`, `held_bytes`, `parked`,
 `forced`.
 
-**Spec 247 - the line for memory**: the plan tells what a statement asks (`MemoryAskOf`, `acl_memory_ask.cpp`): a READ
-(a scan streaming to the client: from the root to it no operator that takes its whole input first; a join's probe side
-streams) asks `acl_read_buffers_per_thread` a thread it can keep busy (a row group each, less than one = nothing); a
-plan that sorts, joins or aggregates asks the session's `operator_memory_limit`, nothing without one. Both doors wait
+**Specs 247, 248 - the line for memory**: the plan tells what a statement asks (`MemoryAskOf`, `acl_memory_ask.cpp`): a
+READ (a scan streaming to the client: from the root to it no operator that takes its whole input first; a join's probe
+side streams) asks `acl_read_buffers_per_thread` a thread it can keep busy (a row group each, less than one = nothing);
+a plan that sorts, joins or aggregates asks the session's `operator_memory_limit`, nothing without one. Both doors wait
 in `PolicyStore::memory_line` (`MemoryLine`, header-only; `MemoryPlace`, `acl_stream_place.hpp`), asked in the result
 collector's hook, after planning and before a worker starts. A read: ask <= `acl_read_free_percent` of free (the limit
-less the larger of working memory and what was promised; `EvictableMemory` is free) and all reads <=
-`acl_read_max_percent` of the limit; a computation: the promises together fit the limit; the first of its kind always
-runs. Each kind has its own order, the reads one for each `acl_read_max_percent`. The three settings are
-session-scoped: the node's by SET GLOBAL, a role's or a group's by its session script, never a client's; their defaults
-are constants in `acl_memory_ask.hpp`, nowhere else. `promised_bytes`, `reading`, `demand_percent` (taken and asked, of
-the room the kind has: above 100 statements wait; averaged over 30 s - the autoscaler's number; a forgotten result is
-none) in `streams`, `platform.node_streams`, gauges. `StreamBudget` is the quack batches' line alone. Tests:
-`test_acl_memory_line.cpp`, `test_acl_stream_budget.cpp`, `test/e2e/flight/stream.sh`.
+less what is at work, `EvictableMemory` left out, and what the starting reads asked) and all reads <=
+`acl_read_max_percent` of the limit; a running read counts for its ask during `acl_read_warmup` (5 s), then the warm
+ones together for what is at work, at most their asks (`CountLocked`; so `Now` takes the room); a computation: the
+promises together fit the limit; the first of its kind always runs. Each kind has its own order, the reads one for each
+`acl_read_max_percent`. The four settings are session-scoped: the node's by SET GLOBAL, a role's or a group's by its
+session script, never a client's; their defaults are constants in `acl_memory_ask.hpp`, nowhere else. `promised_bytes`,
+`reading`, `demand_percent` (taken and asked, of the room the kind has: above 100 statements wait; averaged over 30 s -
+the autoscaler's number; a forgotten result is none) in `streams`, `platform.node_streams`, gauges. `StreamBudget` is
+the quack batches' line alone. Tests: `test_acl_memory_line.cpp`, `test_acl_stream_budget.cpp`,
+`test/e2e/flight/stream.sh`.
 
 **Spec 246 - one allocator**: at load `OneAllocator` (`acl_extension.cpp`) points the extension's default allocator at
 duckdb's own, once per process. The stream buffer is at most 1/4 of `operator_memory_limit`

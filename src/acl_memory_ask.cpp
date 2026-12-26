@@ -122,6 +122,8 @@ MemoryAsk MemoryAskOf(ClientContext &context, const PhysicalOperator &root) {
 	    SessionSetting(context, "acl_read_free_percent", Value::UBIGINT(READ_FREE_PERCENT_DEFAULT)).GetValue<idx_t>();
 	ask.max_percent =
 	    SessionSetting(context, "acl_read_max_percent", Value::UBIGINT(READ_MAX_PERCENT_DEFAULT)).GetValue<idx_t>();
+	ask.warmup = std::chrono::seconds(
+	    SessionSetting(context, "acl_read_warmup", Value::UBIGINT(READ_WARMUP_SECONDS_DEFAULT)).GetValue<idx_t>());
 	auto &limit = ClientConfig::GetConfig(context).operator_memory_limit;
 	if (limit.IsValid() && Computes(root)) {
 		ask.compute = MinValue(limit.GetIndex(), pool);
