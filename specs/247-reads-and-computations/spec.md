@@ -26,41 +26,67 @@ sorts at once over the Flight door, 4 threads, 18 s, one run a row:
 
 ## Design
 
-**Two kinds, told apart by the plan, at both doors.** A statement is a *read* when its rows come from a scan as the client
-takes them: from the plan's root down to a table's scan there is no operator that takes its whole input first. A sort, an
-aggregation, a window or a top-N there makes it a *computation*: its scans are over before the first row goes out. The
-probe side of a hash join streams, so a join over a big table is a read of it.
+**The plan tells what a statement asks**, at both doors, before it runs:
 
-**A computation never waits in the line.** A statement without a table's scan (`SELECT 1`, a listing) does not either.
+| what | who asks it | bounded by |
+| --- | --- | --- |
+| its batches | a quack statement | `acl_node_stream_budget`, as now (spec 187) |
+| its computation: the session's `operator_memory_limit` | a plan with a sort, a join or an aggregation, if the limit is set | together with the reads, `memory_limit` |
+| its read's buffers: `acl_read_buffers_per_thread` x threads | a plan whose rows come from a table's scan as the client takes them | the reads' limit below, and `memory_limit` |
 
-**A read is promised what a scan holds**: a number of bytes a thread, times the node's threads. To start with, 100 MB a
-thread at the Flight door and 200 MB at the quack door, whose batches come on top. A setting changes it, since it grows
-with the width of the tables.
+- A sort, an aggregation, a window or a top-N at the plan's top ends the scans below it before the first row goes out:
+  no read. The probe side of a hash join streams: a join over a big table is a read, and may ask both.
+- **Without `operator_memory_limit` a computation never waits**: duckdb divides the memory and spills. With it, only the
+  limits that do not fit `memory_limit` together wait. A read no longer asks the limit, which is what held the sorts
+  back.
+- `SELECT 1` or a listing asks nothing.
 
-**All clients' reads together stay within a share of the pool**, a setting; a third to start with. Computations have the
-rest, and all of it when nothing is read. A read alone always runs.
+**The reads' limit moves with the free memory.** A read starts when both hold:
 
-**`operator_memory_limit` leaves the line.** It goes back to what it was: the bound of one session's computation, set by
-an administrator where one heavy query should spill earlier. No default is needed.
+    reads + ask <= reads + 25% of free          (what it asks is at most a quarter of what is free)
+    reads + ask <= 50% of memory_limit
+
+`reads` is what the running reads asked; `free` is `memory_limit` less the larger of the memory at work and what was
+promised, so reads that have just started and hold little yet are counted. The caches duckdb evicts by itself (files,
+table blocks, objects) are free, or a warm node would admit nothing. A read always runs when no other does.
+
+With 4 threads, 100 MB a thread, Flight reads at once (computed, not measured):
+
+| `memory_limit` | nothing else runs | computations hold half | computations hold three quarters |
+| --- | --- | --- | --- |
+| 2 GB | 2 | 1 | 1 |
+| 4 GB | 5 | 2 | 1 |
+| 8 GB | 10 | 7 | 2 |
+
+**Settings**, none of them a client's to change:
+
+| setting | default | scope |
+| --- | --- | --- |
+| `acl_read_buffers_per_thread` | 100 MB; 0 = reads ask nothing | global, and a session's by its role's or group's script |
+| `acl_read_free_percent` | 25 | global |
+| `acl_read_max_percent` | 50 | global |
 
 **A forgotten read** gives way at both doors as spec 246 has it for Flight, and is left out of the demand an autoscaler
 reads: only reads that are taken, and those that wait, count.
 
-On a node with an 8 GB pool and 4 threads that is 3 quack or 6 Flight reads at once; the next ones wait.
+The Flight door sees the plan in the hook that picks a result's collector: it runs on the submitting thread, before any
+worker starts.
 
 ## Open
 
-- Where the Flight door sees the plan before it submits. The quack door has it in its fetch collector.
-- The third, and the bytes a thread for quack: to be measured, with narrow and wide tables and a heavy join that spills.
+- The defaults are to be measured: narrow and wide tables, a heavy join that spills, both doors.
 - The TDS door (duckdb-tsql) needs to ask the line without blocking.
 
 ## Enforcement & security
 
-What a statement may read is decided as before; the line decides only when it starts.
+What a statement may read is decided as before; the line decides only when it starts. A principal cannot lower what its
+reads ask: the setting is not on the list of a client's own (spec 068), as `operator_memory_limit` is not.
 
 ## Tests
 
 - The kind of a statement: a scan, a filter, a join's probe side, a sort, an aggregate, a top-N, a union, no table.
+- The limit: it shrinks as computations take memory, does not count evictable caches, never passes its share.
+- A client's `SET` of the settings is refused.
 - At both doors: a computation runs while the reads fill their share; a read waits; a forgotten one gives way.
 
 ## Documentation
@@ -71,5 +97,6 @@ What a statement may read is decided as before; the line decides only when it st
 ## Alternatives
 
 - **The role's limit as the promise** (spec 246): it holds the computations back, as measured.
+- **A fixed share for reads** (a third): too little on an idle node, too much on a busy one.
 - **One bound for everything** (85% of the pool): the reads could take what the computations need.
 - **Tell the kinds by the SQL text**: a view hides what it does; the plan does not.
