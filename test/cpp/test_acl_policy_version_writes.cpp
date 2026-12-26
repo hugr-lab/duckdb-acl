@@ -58,6 +58,28 @@ int main(int argc, char *argv[]) {
 			});
 		}
 
+		// spec 249: what a listing reads is the roles' catalogs - taken when it runs, never when it was prepared
+		Scenario("prepared, another catalog granted, executed: the listing shows it", [&]() {
+			Exec(con, "CREATE TABLE phys.main.far(a INTEGER, b INTEGER)");
+			Exec(con, "ACL ADMIN CREATE VIRTUAL CATALOG later");
+			Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE later.far AS phys.main.far");
+			Exec(con, "ACL ADMIN CREATE ROLE grows");
+			Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE grows WITH (select)");
+			Connection reader(db);
+			Exec(reader, "SELECT acl_bind_role('grows')");
+			auto listed = [](QueryResult &result) {
+				return result.HasError() ? int64_t(-1) : result.Collection().GetValue(0, 0).GetValue<int64_t>();
+			};
+			std::string far = " WHERE table_name = 'far'";
+			auto tables = reader.Prepare("SELECT count(*) FROM information_schema.tables" + far);
+			auto columns = reader.Prepare("SELECT count(*) FROM information_schema.columns" + far);
+			Check(listed(*tables->Execute()) == 0 && listed(*columns->Execute()) == 0, "a catalog not held: nothing");
+			Exec(con, "ACL ADMIN GRANT CATALOG later TO ROLE grows WITH (select)");
+			Exec(reader, "SELECT 1"); // a statement of the node reads the new version
+			Check(listed(*tables->Execute()) == 1, "the table of the catalog granted since");
+			Check(listed(*columns->Execute()) == 2, "and its columns");
+		});
+
 		// spec 213 D: the hook the platform fills - the version a write committed, never one that wrote nothing - and
 		// the check a told node runs at once
 		Scenario(

@@ -529,8 +529,10 @@ struct PhysicalBind : TableFunctionData {
 	bool columns = false;
 	bool unread = false;
 	bool schemas = false;
-	//! spec 224 B: a level statement's page - the keys are its names', resolved when the reader runs (each execution)
-	Value page;
+	//! a listing's reader (spec 224 A): its keys are `part` of `scope` for `roles`, resolved when it runs
+	bool listing = false;
+	vector<string> roles;
+	Value page; // spec 224 B: a level statement's page - the keys are its names'
 	ListingScope scope;
 	string part;
 	//! spec 243: the columns of views, or of tables, alone (a part's `/views`, `/tables`)
@@ -539,9 +541,10 @@ struct PhysicalBind : TableFunctionData {
 	vector<LogicalType> types; // spec 236: every column's, whichever the plan reads
 };
 
-//! a listing's reader's keys of `part` for `scope` (spec 224 A)
-vector<string> ListingPartKeys(PolicyStore &store, const ListingScope &scope, const string &part) {
-	auto keys = store.catalog->ListingSourceKeys(scope);
+//! a listing's reader's keys of `part` for `scope` (spec 224 A), of the catalogs `roles` hold (spec 249)
+vector<string> ListingPartKeys(PolicyStore &store, const vector<string> &roles, const ListingScope &scope,
+                               const string &part) {
+	auto keys = store.catalog->ListingSourceKeys(roles, scope);
 	if (part == "sources") {
 		return keys->sources;
 	}
@@ -569,7 +572,7 @@ unique_ptr<FunctionData> PhysicalBindFn(ClientContext &, TableFunctionBindInput 
 	bind->columns = info.kind == PhysicalKind::COLUMNS;
 	bind->unread = info.kind == PhysicalKind::UNREAD;
 	bind->schemas = info.kind == PhysicalKind::SCHEMAS;
-	if (input.inputs.size() == 4 || input.inputs.size() == 5) {
+	if (input.inputs.size() == 5 || input.inputs.size() == 6) {
 		// spec 224 A: a listing's reader names the scope and its part - the keys are the backend's, kept per version
 		// and scope, never literals of the listing's SQL
 		ListingScope scope;
@@ -598,17 +601,17 @@ unique_ptr<FunctionData> PhysicalBindFn(ClientContext &, TableFunctionBindInput 
 		if (!info.store->catalog) {
 			throw BinderException("acl: a listing's reader needs the policy catalog");
 		}
-		if (input.inputs.size() == 5) {
-			// spec 224 B: a level statement's page - the reader reads its names' sources, the page walked when it runs
-			// (a prepared statement's next execution is not bound again)
-			if (part != "sources" && part != "aliases" && part != "declared") {
-				throw BinderException("acl: a listing's reader part is sources, aliases or declared");
-			}
-			bind->page = input.inputs[4];
-			bind->scope = std::move(scope);
-			bind->part = part;
-		} else {
-			bind->keys = ListingPartKeys(*info.store, scope, part);
+		if (part != "sources" && part != "aliases" && part != "declared") {
+			throw BinderException("acl: a listing's reader part is sources, aliases or declared");
+		}
+		// spec 249: the keys are of the catalogs the roles hold, taken when the reader runs - a prepared statement's
+		// next execution is not bound again, and a catalog granted meanwhile is listed
+		list(4, bind->roles);
+		bind->listing = true;
+		bind->scope = std::move(scope);
+		bind->part = part;
+		if (input.inputs.size() == 6) {
+			bind->page = input.inputs[5]; // spec 224 B: a level statement's page, walked when the reader runs
 		}
 	} else if (!input.inputs.empty() && !input.inputs[0].IsNull()) {
 		for (auto &value : ListValue::GetChildren(input.inputs[0])) {
@@ -824,13 +827,15 @@ unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableF
 	vector<vector<Value>> rows; // the key's being read
 	// spec 224 B: a page's keys, resolved here - before this statement's read cache is held, which the page's probe
 	// takes
-	vector<string> page_keys;
-	if (!bind.page.IsNull()) {
+	vector<string> listing_keys;
+	if (bind.listing) {
 		auto scope = bind.scope;
-		ResolveListingPage(context, *bind.store, bind.page, scope);
-		page_keys = ListingPartKeys(*bind.store, scope, bind.part);
+		if (!bind.page.IsNull()) {
+			ResolveListingPage(context, *bind.store, bind.page, scope);
+		}
+		listing_keys = ListingPartKeys(*bind.store, bind.roles, scope, bind.part);
 	}
-	auto &keys = bind.page.IsNull() ? bind.keys : page_keys;
+	auto &keys = bind.listing ? listing_keys : bind.keys;
 	auto &manager = DatabaseManager::Get(context);
 	auto cache = context.registered_state->GetOrCreate<PhysicalReadCache>(PhysicalReadCache::KEY);
 	std::lock_guard<std::mutex> guard(cache->lock);
@@ -1241,6 +1246,229 @@ unique_ptr<GlobalTableFunctionState> PrincipalAliasesInit(ClientContext &, Table
 	return std::move(state);
 }
 
+//! acl_listing_facts(part, roles, catalogs, schemas, tables, version[, page]) (spec 249): what a listing's SQL reads of
+//! the policy's own tables for the objects it shows - the objects' names said in the store's query, so the store sends
+//! their rows alone. A join against them is no filter a scanner sends: every listing read the tables whole, whatever
+//! the role held. The names are taken when the listing runs (a prepared one follows a later grant), and the parts are
+//! read together, once a statement, however many times its SQL names them.
+struct ListingFactsPart {
+	const char *name;
+	const char *table;
+	const char *where; // beside the objects' names
+	vector<std::pair<const char *, LogicalType>> columns;
+};
+
+const vector<vector<ListingFactsPart>> &ListingFactsParts() {
+	// what every surface reads, then what the columns surfaces add: each group one read of the store
+	static const auto text = LogicalType(LogicalType::VARCHAR), flag = LogicalType(LogicalType::BOOLEAN),
+	                  number = LogicalType(LogicalType::INTEGER);
+	static const vector<vector<ListingFactsPart>> parts = {
+	    {{"relations",
+	      "relations",
+	      "",
+	      {{"vcat", text},
+	       {"vname", text},
+	       {"form", text},
+	       {"phys", text},
+	       {"comment", text},
+	       {"alias_types", text},
+	       {"enum_types", text}}},
+	     {"relation_types", "relation_types", "", {{"vcat", text}, {"vname", text}}},
+	     {"relation_columns",
+	      "relation_columns",
+	      "",
+	      {{"vcat", text}, {"vname", text}, {"pos", number}, {"name", text}, {"expr", text}, {"nullable", flag}}}},
+	    {{"object_columns",
+	      "object_columns",
+	      " AND \"kind\" = 'relation'",
+	      {{"vcat", text},
+	       {"vname", text},
+	       {"kind", text},
+	       {"pos", number},
+	       {"name", text},
+	       {"type", text},
+	       {"comment", text},
+	       {"nullable", flag}}},
+	     {"column_comments",
+	      "column_comments",
+	      "",
+	      {{"vcat", text}, {"vname", text}, {"column_name", text}, {"comment", text}}},
+	     {"relation_write_values",
+	      "relation_write_values",
+	      " AND \"verb\" = 'insert'",
+	      {{"vcat", text}, {"vname", text}, {"verb", text}, {"column", text}, {"expr", text}}},
+	     {"keys",
+	      "keys",
+	      " AND \"kind\" = 'relation'",
+	      {{"vcat", text}, {"vname", text}, {"kind", text}, {"column", text}}}},
+	    // an alias leg asks whether a relation holds a name under the alias - any relation, seen or not: by catalog
+	    {{"under_aliases", "relations", "", {{"vcat", text}, {"vname", text}}}}};
+	return parts;
+}
+
+struct ListingFactsBind : TableFunctionData {
+	shared_ptr<PolicyStore> store;
+	vector<string> roles;
+	ListingScope scope;
+	int64_t version = -1;
+	Value page;
+	idx_t group = 0, part = 0;
+	string key; // the listing's: its roles, scope and page
+};
+
+//! One statement's facts, a group of parts at a time. Cleared at each query's start and end, as ListingPageCache
+struct ListingFactsCache : ClientContextState {
+	static constexpr const char *KEY = "acl_listing_facts_cache";
+	std::mutex lock;
+	std::map<std::pair<string, idx_t>, vector<shared_ptr<QueryResult>>> groups; // a null each: nothing is listed
+	void Clear() {
+		std::lock_guard<std::mutex> guard(lock);
+		groups.clear();
+	}
+	void QueryBegin(ClientContext &) override {
+		Clear();
+	}
+	void QueryEnd(ClientContext &) override {
+		Clear();
+	}
+};
+
+struct ListingFactsState : GlobalTableFunctionState {
+	shared_ptr<QueryResult> rows;         // none: nothing is listed
+	vector<std::pair<idx_t, idx_t>> read; // (output column, the chunk's)
+	ColumnDataScanState scan;
+	DataChunk chunk;
+};
+
+unique_ptr<FunctionData> ListingFactsBindFn(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                            vector<Identifier> &names) {
+	auto bind = make_uniq<ListingFactsBind>();
+	bind->store = input.info->Cast<PrincipalRelationsInfo>().store;
+	auto name = input.inputs[0].ToString();
+	const ListingFactsPart *found = nullptr;
+	auto &parts = ListingFactsParts();
+	for (idx_t g = 0; g < parts.size(); g++) {
+		for (idx_t p = 0; p < parts[g].size(); p++) {
+			if (name == parts[g][p].name) {
+				found = &parts[g][p];
+				bind->group = g;
+				bind->part = p;
+			}
+		}
+	}
+	if (!found) {
+		throw BinderException("acl: a listing reads no facts named \"%s\"", name);
+	}
+	auto strings = [&](idx_t at) {
+		vector<string> out;
+		if (!input.inputs[at].IsNull()) {
+			for (auto &value : ListValue::GetChildren(input.inputs[at])) {
+				if (!value.IsNull()) {
+					out.push_back(value.ToString());
+				}
+			}
+		}
+		return out;
+	};
+	bind->roles = strings(1);
+	bind->scope.catalogs = strings(2);
+	bind->scope.schemas = strings(3);
+	bind->scope.tables = strings(4);
+	bind->version = input.inputs[5].IsNull() ? -1 : input.inputs[5].GetValue<int64_t>();
+	if (input.inputs.size() > 6) {
+		bind->page = input.inputs[6];
+	}
+	for (idx_t i = 1; i < input.inputs.size(); i++) {
+		bind->key += input.inputs[i].ToSQLString() + "\x1f";
+	}
+	for (auto &column : found->columns) {
+		names.push_back(Identifier(column.first));
+		types.push_back(column.second);
+	}
+	return std::move(bind);
+}
+
+unique_ptr<GlobalTableFunctionState> ListingFactsInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<ListingFactsBind>();
+	auto &parts = ListingFactsParts()[bind.group];
+	auto state = make_uniq<ListingFactsState>();
+	{
+		auto scope = bind.scope;
+		if (!bind.page.IsNull()) {
+			ResolveListingPage(context, *bind.store, bind.page, scope); // before this statement's facts are held
+		}
+		auto cache = context.registered_state->GetOrCreate<ListingFactsCache>(ListingFactsCache::KEY);
+		// held across the read: the sources of one plan initialize in parallel, and take one read's rows
+		std::lock_guard<std::mutex> guard(cache->lock);
+		auto &group = cache->groups[{bind.key, bind.group}];
+		if (group.empty()) {
+			std::set<std::pair<string, string>> objects;
+			std::set<string> catalogs;
+			if (string(parts[0].name) == "under_aliases") {
+				for (auto &row : bind.store->ListingAliases(bind.roles, scope, bind.version)) {
+					catalogs.insert(row[1].ToString());
+				}
+			} else {
+				for (auto &row : *bind.store->ListingObjects(bind.roles, scope, bind.version, false)) {
+					objects.emplace(row[0].ToString(), row[1].ToString());
+				}
+			}
+			if (objects.empty() && catalogs.empty()) {
+				group.resize(parts.size()); // the store is not asked
+				return std::move(state);
+			}
+			vector<std::pair<string, string>> reads; // each part's table and what to read of it
+			for (auto &part : parts) {
+				vector<string> columns;
+				for (auto &column : part.columns) {
+					columns.push_back("\"" + string(column.first) + "\"");
+				}
+				reads.emplace_back("SELECT " + StringUtil::Join(columns, ", ") + " FROM ", part.table);
+			}
+			vector<string> beside;
+			for (auto &part : parts) {
+				beside.push_back(part.where);
+			}
+			group = bind.store->catalog->ListingFacts(reads, beside, objects, catalogs);
+		}
+		state->rows = group[bind.part];
+	}
+	if (!state->rows) {
+		return std::move(state);
+	}
+	auto &types = state->rows->Collection().Types();
+	vector<column_t> ids;
+	vector<LogicalType> read;
+	for (idx_t i = 0; i < input.column_ids.size(); i++) {
+		auto id = input.column_ids[i];
+		if (id < types.size()) { // else a row id nobody reads (a count)
+			state->read.emplace_back(i, ids.size());
+			ids.push_back(id);
+			read.push_back(types[id]);
+		}
+	}
+	if (ids.empty()) {
+		ids.push_back(0);
+		read.push_back(types[0]);
+	}
+	state->chunk.Initialize(context, read);
+	state->rows->Collection().InitializeScan(state->scan, std::move(ids));
+	return std::move(state);
+}
+
+void ListingFactsScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<ListingFactsState>();
+	if (!state.rows) {
+		return;
+	}
+	state.chunk.Reset();
+	state.rows->Collection().Scan(state.scan, state.chunk);
+	for (auto &column : state.read) {
+		output.data[column.first].Reference(state.chunk.data[column.second]);
+	}
+	output.SetChildCardinality(state.chunk.size());
+}
+
 //! acl_source_cache_resets() (spec 215): one row per (database, level) - every source this node has attached (not the
 //! policy store, a secrets service or a hidden database: `SourceDatabases`) and every database with a binding of its
 //! own - with the script a reset runs there: the binding (`origin` 'set', '' for a level set to nothing), else the
@@ -1352,19 +1580,16 @@ void RegisterAclPlatformSources(ExtensionLoader &loader, const shared_ptr<Policy
 		physical.projection_pushdown = true;
 		physical.function_info = make_shared_ptr<PhysicalInfo>(store, kind);
 		set.AddFunction(physical);
-		if (kind != PhysicalKind::SCHEMAS) {
-			// spec 224 A: (catalogs, schemas, tables, part) - a listing's scope, its keys the backend's
-			TableFunction scoped(Identifier(name), {list, list, list, LogicalType::VARCHAR}, PhysicalScan,
-			                     PhysicalBindFn, PhysicalInit);
+		// spec 224 A: (catalogs, schemas, tables, part, roles[, page]) - a listing's scope, its keys the backend's
+		for (auto with_page : {false, true}) {
+			vector<LogicalType> arguments {list, list, list, LogicalType::VARCHAR, list};
+			if (with_page) {
+				arguments.push_back(list);
+			}
+			TableFunction scoped(Identifier(name), arguments, PhysicalScan, PhysicalBindFn, PhysicalInit);
 			scoped.projection_pushdown = true;
 			scoped.function_info = make_shared_ptr<PhysicalInfo>(store, kind);
 			set.AddFunction(scoped);
-			// spec 224 B: (…, part, page) - a level statement's page, walked when the reader binds
-			TableFunction paged(Identifier(name), {list, list, list, LogicalType::VARCHAR, list}, PhysicalScan,
-			                    PhysicalBindFn, PhysicalInit);
-			paged.projection_pushdown = true;
-			paged.function_info = make_shared_ptr<PhysicalInfo>(store, kind);
-			set.AddFunction(paged);
 		}
 		loader.RegisterFunction(set);
 	}
@@ -1387,6 +1612,19 @@ void RegisterAclPlatformSources(ExtensionLoader &loader, const shared_ptr<Policy
 		                      PrincipalAliasesBindFn, PrincipalAliasesInit);
 		aliases.function_info = make_shared_ptr<PrincipalRelationsInfo>(store);
 		loader.RegisterFunction(aliases);
+		TableFunctionSet facts_set((Identifier("acl_listing_facts")));
+		for (auto with_page : {false, true}) {
+			vector<LogicalType> arguments {LogicalType::VARCHAR, list, list, list, list, LogicalType::BIGINT};
+			if (with_page) {
+				arguments.push_back(list);
+			}
+			TableFunction facts(Identifier("acl_listing_facts"), arguments, ListingFactsScan, ListingFactsBindFn,
+			                    ListingFactsInit);
+			facts.projection_pushdown = true;
+			facts.function_info = make_shared_ptr<PrincipalRelationsInfo>(store);
+			facts_set.AddFunction(facts);
+		}
+		loader.RegisterFunction(facts_set);
 	}
 	{
 		TableFunction resets(Identifier("acl_source_cache_resets"), {}, SourcesScan, SourceResetsBindFn,

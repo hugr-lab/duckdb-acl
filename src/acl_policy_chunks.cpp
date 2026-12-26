@@ -2404,6 +2404,32 @@ vector<vector<Value>> CatalogBackend::ListingAliasRows(const vector<string> &pri
 	    [&](ChunkScope &snapshot) { return ListingAliasRowsAt(roles, listing, snapshot); });
 }
 
+vector<shared_ptr<QueryResult>> CatalogBackend::ListingFacts(const vector<std::pair<string, string>> &reads,
+                                                             const vector<string> &beside,
+                                                             const std::set<std::pair<string, string>> &objects,
+                                                             std::set<string> catalogs) {
+	std::set<string> names;
+	for (auto &object : objects) {
+		catalogs.insert(object.first);
+		names.insert(object.second);
+	}
+	auto where = "\"vcat\" IN (" + LitList(vector<string>(catalogs.begin(), catalogs.end())) + ")";
+	// past about a thousand names the list costs more than the rest of the catalog (measured on 18,000 relations:
+	// 1,000 names 16 ms against 15 for all of them, 18,000 names 92; their columns 32 against 75, and 200)
+	static constexpr idx_t BY_NAME_MAX = 1000;
+	if (!names.empty() && names.size() <= BY_NAME_MAX) {
+		where += " AND \"vname\" IN (" + LitList(vector<string>(names.begin(), names.end())) + ")";
+	}
+	vector<shared_ptr<QueryResult>> out;
+	InSnapshot([&](int64_t) {
+		out.clear(); // a read that starts over
+		for (idx_t i = 0; i < reads.size(); i++) {
+			out.push_back(Query(reads[i].first + Tbl(reads[i].second.c_str()) + " WHERE " + where + beside[i]));
+		}
+	});
+	return out;
+}
+
 vector<vector<Value>> CatalogBackend::ListingAliasRowsAt(const vector<string> &roles, const ListingScope &listing,
                                                          ChunkScope &scope) {
 	// spec 205 step 4: what a listing shows of the live schema aliases and the tables under them - per (alias, role

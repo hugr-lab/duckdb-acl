@@ -201,7 +201,7 @@ ends with `UPDATE meta SET value = value + 1 WHERE key = 'policy_version'`. Each
 caches (resolved objects and functions, gate verdicts, role claims, issuers, admin rights) keyed by
 that version and the principal's sorted role set, and re-reads the version at most once per
 `acl_version_check_interval` milliseconds (GLOBAL, default `1000`; `0` = check on every batch). A
-changed version clears every cache at once; the node that wrote forces a re-read on its own next
+changed version clears what it changed (below); the node that wrote forces a re-read on its own next
 resolve. So a policy change is visible on the writing node immediately and on every other node within
 the interval - nothing needs restarting.
 
@@ -223,14 +223,24 @@ not clear everything:
 - **A platform can tell its nodes instead of polling.** acl gives the platform a hook (`NodeTraits::policy_written`, the
   version only) and a call (`PolicyStore::PolicyNotice`). With `acl_policy_notices` (GLOBAL, default `false`) a node
   never polls. It reads the store only when told of a newer version, after its own write, or when a read found the
-  store ahead. It reads at most once per `acl_version_check_interval`, so the writes many clients make at once apply
-  together, up to 1000 versions targeted. Without notices a node checks every interval, as before.
+  store ahead. It waits until the writes pause for `acl_policy_settle` (500 ms), but never longer than
+  `acl_version_check_interval` after the first, so a series applies together, up to 1000 versions targeted. Without notices a node checks every interval, as before.
 
-Every cache acl keeps - resolved objects and functions, a role set's rights, callable functions and session scripts,
-whether a role is known, a role's default claims, an object's description, the parsed templates - is an entry of
-duckdb's object cache (specs 189, 203). Each weighs its estimated bytes into the buffer pool (`duckdb_memory()`'s
-`OBJECT_CACHE` row), and the pool evicts the least recently used when it needs room, so `memory_limit` bounds them: an
-evicted entry is computed again on its next use. A changed version leaves the old entries unread; they go first.
+### The cache of the policy
+
+What a node read of the policy - roles' grants, objects, names, listings - stays in memory, so a statement's rights are
+checked without asking the store (spec 249).
+
+- **It has a limit of its own**: `acl_policy_cache_limit`, a size or a percentage of `memory_limit`, `256MB` by default.
+  Over it the least recently used entries go. The memory is counted in `duckdb_memory()`'s `OBJECT_CACHE` row.
+- **A change drops only what it changed**, and loads nothing. A statement that needs a dropped entry reads it again.
+- **What it takes**: over 18,000 objects, 1.5 MB for the catalog's names, shared by all roles, about 11 KB a role and 2 KB
+  a table a role reads. Wide tables and masks take more. `acl.policy.cache_evictions` that keeps growing says the limit
+  is too small.
+- **When memory is short**, a read of the policy waits for it up to `acl_policy_memory_wait` instead of refusing the
+  statement.
+
+The parsed templates are entries of duckdb's object cache, which the pool evicts when it needs room.
 
 The resolver reads the policy the same way (spec 203): a role's grants, the names of the relations and functions with
 the live schema aliases, and each object it resolves are read once per version, the first time a statement needs them,

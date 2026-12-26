@@ -1112,6 +1112,13 @@ struct CatalogBackend {
 	//! object row per object grant on a name directly under an alias that no relation names. At the version adopted now
 	//! (spec 213 B, as ListingObjectRows)
 	vector<vector<Value>> ListingAliasRows(const vector<string> &roles, const ListingScope &scope, int64_t version);
+	//! spec 249: a listing's facts of the policy's tables, read together in one snapshot: each of `reads` (the select,
+	//! the table) with `beside` (what else its WHERE says) - of the `objects` (vcat, vname) named, or of `catalogs`
+	//! whole. The names are said to each table by themselves: a filter the store's scanner sends
+	vector<shared_ptr<QueryResult>> ListingFacts(const vector<std::pair<string, string>> &reads,
+	                                             const vector<string> &beside,
+	                                             const std::set<std::pair<string, string>> &objects,
+	                                             std::set<string> catalogs);
 	//! ListingAliasRows' build over `scope`'s chunks (its `consistent` says whether they were one version's)
 	vector<vector<Value>> ListingAliasRowsAt(const vector<string> &roles, const ListingScope &listing,
 	                                         ChunkScope &scope);
@@ -1184,12 +1191,13 @@ struct CatalogBackend {
 	//! spec 224 A: the physical keys a listing of `scope` reads (spec 119 §2) - the sources (a relation's object when
 	//! the scope narrows, else its schema; a live alias's schema, or the tables the scope names), the alias schemas,
 	//! the relations that declare a column list. Kept per version and scope in the object cache: the listing's SQL
-	//! names the scope and the readers (`acl_physical_*`) ask here, so no key is ever a literal of the SQL text
+	//! names the scope and the readers (`acl_physical_*`) ask here, so no key is ever a literal of the SQL text.
+	//! Spec 249: of the catalogs `roles` hold a grant on alone
 	struct ListingKeys {
 		vector<string> sources, aliases, declared;
 		idx_t Bytes() const;
 	};
-	shared_ptr<const ListingKeys> ListingSourceKeys(const ListingScope &scope);
+	shared_ptr<const ListingKeys> ListingSourceKeys(const vector<string> &roles, const ListingScope &asked);
 	//! spec 224 C: the relations a scope names by schema and name (and catalog, when it names one), looked up in
 	//! `names` - never a walk of it. False when the scope leaves the schema or the name open. A schema's descendants
 	//! are not looked up: a listing shows a relation under its own schema, and only the surfaces that do narrow by name

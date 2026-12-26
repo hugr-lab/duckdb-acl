@@ -178,7 +178,7 @@ current] (`ReadChanges`, after the version: visible whatever the isolation); eve
 ≤ 1000 → `name_generations[NameLeaf(vname)]++` (folded leaf, across catalogs) + `objects_generation++`, the version
 adopted without a new epoch (`reloaded`, reason `objects`); else the full flush (new epoch, generations cleared). Keys:
 `acl_objects` (a "not found" too), `acl_object_chunk`, `acl_description` carry the name's generation; `acl_name_index`,
-`acl_listing_objects` the objects'; role chunks, rights, claims, known roles, session scripts, the function model stay.
+`acl_listing_objects` their catalog's (spec 249, pool.md: a changed name patched, entries dropped by tags); role chunks, rights, claims, known roles, session scripts, the function model stay.
 **D** `NodeTraits::policy_written(version)` after a commit (`on_written`; `Write` reads its version back), and
 `PolicyStore::PolicyNotice(version)` (notes `notified`; -1 = something changed). The log's size:
 `acl_policy_changes_kept` (GLOBAL, 1024; 0 = the writer never prunes) and `acl_prune_policy_changes([keep])` →
