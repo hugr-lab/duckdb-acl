@@ -15,6 +15,7 @@
 #include "acl_principal.hpp"
 #include "acl_session_hooks.hpp"
 #include "acl_user_call.hpp"
+#include "acl_memory_line.hpp"
 #include "acl_stream_budget.hpp"
 #include "acl_trace.hpp"
 #include "acl_stream_pool.hpp"
@@ -691,6 +692,8 @@ struct PolicyStore {
 	shared_ptr<AuditHooks> hooks;
 	//! spec 080: the line producing quack statements wait in (spec 187: for room in the pool)
 	StreamBudget stream_budget;
+	//! spec 247: the line the statements of both doors wait in for memory
+	MemoryLine memory_line;
 	//! spec 187: the bytes the node's quack streams hold in duckdb's pool; shared with every batch that
 	//! holds some, so a batch freed after the store still gives its bytes back to the pool's account
 	shared_ptr<StreamPool> stream_pool = make_shared_ptr<StreamPool>();

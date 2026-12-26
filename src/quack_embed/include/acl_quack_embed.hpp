@@ -34,6 +34,8 @@ struct QuackConnection;
 
 namespace acl {
 
+class MemoryPlace;
+
 //! spec 079: the workers a quack client reserves by default - its default read-ahead (64 on 16 cores)
 static constexpr idx_t ACL_QUACK_CLIENT_DEPTH_DEFAULT = 64;
 //! spec 217: seconds a running statement keeps its connection while the client stays silent (an hour)
@@ -96,11 +98,17 @@ public:
 	AclQuackStreamSlot(const AclQuackStreamSlot &) = delete;
 	AclQuackStreamSlot &operator=(const AclQuackStreamSlot &) = delete;
 
+	//! spec 247: a statement of the text is planned and has not started (a sync.py patch in the driver's collector
+	//! hook): waits here for the memory its plan asks. Throws as the constructor does
+	void Planned(ClientContext &context, const PhysicalOperator &root);
+
 private:
 	shared_ptr<PolicyStore> store;
 	bool admitted = false;
-	//! spec 246: the session's operator_memory_limit, what the statement was promised (0 = the session has none)
-	idx_t promise = 0;
+	int64_t priority = 0;
+	//! One wait for both lines: the client's own HTTP timeout must not pass first
+	std::chrono::steady_clock::time_point deadline;
+	shared_ptr<MemoryPlace> place;
 };
 
 //! spec 085: the resource limits of the session a door connection's statement runs under - put on the
@@ -136,10 +144,7 @@ idx_t AclQuackStreamAdmitBytes(DatabaseInstance &db, const ResourceLimits *limit
 idx_t AclNodeStreamBudget(DatabaseInstance &db);
 //! spec 187: whether one more stream fits beside `producing` ones - each promised `bytes` (what it holds at least)
 //! within the budget, and the pool gives them now (evicting what it can; given straight back). Never throws.
-//! spec 246: and whether its `promise` fits the pool beside what the producing ones were `promised` - a read holds its
-//! scan's buffers while it waits for its client, which its batches do not show. One without a promise is not judged by
-//! it
-bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing, idx_t promise = 0, idx_t promised = 0);
+bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing);
 class AclQuackPoolGrowth;
 //! spec 187: batch `dense_index` of `stream`, sealed into `payload`, takes its bytes (its capacity) from duckdb's
 //! pool before the fetch emitter publishes it (a sync.py patch). True = admitted: `payload` (an
@@ -163,6 +168,9 @@ bool AclQuackAbortStream(QuackConnection &connection, QuackResultStream &stream,
 //! spec 230: abort the connection's stream when batches of it wait for a client that has sent nothing - no message, no
 //! heartbeat - for `acl_quack_unread_silence_max` seconds. Never throws.
 void AclQuackReleaseUnread(DatabaseInstance &db, QuackConnection &connection);
+//! spec 247: the same sweep, for a client that is there and takes no rows: past `acl_flight_stream_idle` its statement
+//! is no demand, and gives way when another waits for memory. Never throws.
+void AclQuackEndForgotten(DatabaseInstance &db, QuackConnection &connection);
 //! How long the door waits before it looks again: a quarter of the bound, 5 s at most
 idx_t AclQuackUnreadSweepMs(const weak_ptr<DatabaseInstance> &db);
 //! spec 187: the last batch of `stream` found no room in the pool - the FETCH handler keeps its window at one

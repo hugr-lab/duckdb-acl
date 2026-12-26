@@ -29,6 +29,7 @@ set(EXTENSION_SOURCES
     ${ACL_ROOT}/src/acl_trace.cpp
     ${ACL_ROOT}/src/acl_session_state.cpp
     ${ACL_ROOT}/src/acl_node_load.cpp
+    ${ACL_ROOT}/src/acl_memory_ask.cpp
     ${ACL_ROOT}/src/acl_stream_place.cpp
     ${ACL_ROOT}/src/acl_wait_term.cpp
     ${ACL_ROOT}/src/acl_user_call.cpp

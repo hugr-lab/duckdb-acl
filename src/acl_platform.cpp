@@ -513,7 +513,7 @@ vector<PlatformView> BuildViews() {
 	      {"forced", I},
 	      {"promised_bytes", I},
 	      {"reading", I},
-	      {"demand_bytes", I}},
+	      {"demand_percent", I}},
 	     "the doors' streams in the buffer pool (spec 080, 187, 246)"},
 	    {"drain", PV::NODE, {{"draining", B}, {"sessions", I}}, "whether the node drains (spec 066)"},
 	    {"lineage_status",
@@ -3840,7 +3840,7 @@ vector<vector<Value>> NodeRows(ClientContext &context, PolicyStore &store, const
 		                JsonBigint(Field(streams, "queued")), JsonBigint(Field(streams, "refused")),
 		                JsonBigint(Field(streams, "parked")), JsonBigint(Field(streams, "forced")),
 		                JsonBigint(Field(streams, "promised_bytes")), JsonBigint(Field(streams, "reading")),
-		                JsonBigint(Field(streams, "demand_bytes"))});
+		                JsonBigint(Field(streams, "demand_percent"))});
 	}
 	return rows;
 }

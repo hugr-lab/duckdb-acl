@@ -69,6 +69,36 @@ ACL ROLE "r" PRAGMA operator_memory_limit = '1GB';
 ----
 <REGEX>:.*not permitted under ACL.*
 
+# spec 247: nor what its reads ask in the line for memory - the node's, a role's or a group's script to say
+foreach setting acl_read_buffers_per_thread acl_read_free_percent acl_read_max_percent
+
+statement error
+ACL ROLE "r" SET {setting} = '1';
+----
+<REGEX>:.*is not permitted under ACL.*
+
+statement error
+ACL ROLE "r" RESET {setting};
+----
+<REGEX>:.*is not permitted under ACL.*
+
+endloop
+
+query TII
+SELECT current_setting('acl_read_buffers_per_thread'), current_setting('acl_read_free_percent'), current_setting('acl_read_max_percent');
+----
+100MB	25	25
+
+statement error
+SET acl_read_buffers_per_thread = 'much';
+----
+<REGEX>:.*
+
+statement error
+SET GLOBAL acl_read_max_percent = 101;
+----
+<REGEX>:.*a percentage, 0 to 100.*
+
 statement error
 ACL ROLE "r" SET VARIABLE x = 1;
 ----

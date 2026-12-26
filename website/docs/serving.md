@@ -486,7 +486,7 @@ The embedded server's settings (registered with the door; UBIGINT unless noted):
 | `acl_node_memory_reserve` | 0.15 | GLOBAL | the share of the container's memory limit kept free: past the rest the load report admits no new session or stream, outside 0..0.9 refused (spec 236) |
 | `acl_node_admit_memory` | 0.95 | GLOBAL | the share of `memory_limit` (working memory) or of `max_temp_directory_size` past which the load report admits no new session or stream; `0` = never, outside 0..1 refused (spec 175) |
 | `acl_node_stream_budget` | 0 | GLOBAL | bytes the node's quack streams may hold together in the buffer pool (0 = half the memory limit) |
-| `acl_stream_queue_timeout` | 25 | GLOBAL | seconds a statement waits for room for its stream, then is refused (0 = at once) |
+| `acl_stream_queue_timeout` | 25 | GLOBAL | seconds a statement waits for room for its stream and for memory, then is refused (0 = at once) |
 | `acl_quack_client_depth` | 64 | GLOBAL | workers one quack client reserves (its read-ahead); the door seats `acl_quack_server_max_connections` / this many clients and refuses the next at connect (0 = no seat accounting) |
 | `acl_quack_enable_reconnects` (BOOLEAN) | false | any | keep the last result until acknowledged |
 | `acl_quack_debug_emit_delay_ms` | 0 | any | debug: random delay before a batch is published |
@@ -618,38 +618,71 @@ pool (specs 080, 187), so `memory_limit` bounds them with everything else.
   produces. It waits on the node,
   by priority then arrival, for up to `acl_stream_queue_timeout`. It then fails with the reason: `acl: node at
   capacity - no room for another stream ...`.
-- **What a read's scan holds.** A read keeps its scan's buffers while it waits for its client, and the batches do not
-  show that. State it as `operator_memory_limit` in the role's or the resource group's
-  [session script](management-sql.md#session-scripts): each statement of the session is then promised that much, and it
-  starts only when the promises of all producing statements fit `memory_limit`. A statement alone on the node always
-  runs. Without the limit a session promises nothing, and a small node can start more reads than its pool holds: they
-  fail with `Out of Memory`.
-  - Set it to what a heavy read takes, not lower. duckdb does not hold a parquet scan to this limit, so a limit that is
-    too small lets too many reads start. A read of a wide parquet table took 0.6-0.9 GB with 4 threads; with 768 MB
-    stated, 8 clients on a 2 GB node ran without a failure.
-  - Every statement of the session is promised as much, a small one too. Give the role of small, frequent queries a
-    smaller limit than the role of heavy reads.
-  - Flight reads wait in the same line, for up to the same `acl_stream_queue_timeout`: the promises of both doors are
-    added up. A read holds its promise until its stream ends. One that nobody has pulled for `acl_flight_stream_idle`
-    seconds is ended when a waiting statement needs its memory, and its client is told so; with nobody waiting it stays.
-    A read refused after the wait is `UNAVAILABLE`, `acl: node at capacity ...`. A client that opens a second read
-    before it finishes the first needs room for both. A session without the limit does not wait. Writes and bulk loads
-    of the Flight door take no place in the line.
+- **Memory.** Before a statement of either door starts, it may wait for memory too: see
+  [How the pool is divided](#how-the-pool-is-divided).
 - **Visibility.** The load report's `streams` section and `admit.new_stream` show this, and so do the
   `acl.streams.*` gauges:
   - `held_bytes`: what the streams hold;
-  - `promised_bytes`: what the producing statements were promised by their `operator_memory_limit`;
-  - `reading`: the Flight reads among them (`producing` counts quack's statements);
+  - `promised_bytes`: what the running statements asked: the reads' buffers and the computations' limits;
+  - `reading`: the reads among them (`producing` counts quack's statements);
   - `queued`: the statements that wait, of both doors;
-  - `demand_bytes`: what the producing statements were promised plus what the waiting ones ask, averaged over about
-    30 seconds. Divide it by `memory_limit` to scale by it: near 1 the node's memory is spoken for, above 1 statements
-    wait. Unlike `queued`, it also shows waits that came and went between two looks. It is 0 while no session has the
-    limit;
+  - `demand_percent`: how much of the room for statements is asked for: what the running ones hold, if their clients
+    take the rows, plus what the waiting ones ask, averaged over about 30 seconds. A read counts against its session's
+    `acl_read_max_percent`, a computation's limit against `memory_limit`. Above 100 statements wait, so scale by it.
+    Unlike `queued`, it also shows waits that came and went between two looks;
   - `parked`: batches that waited for room;
   - `forced`: batches admitted over the room as their stream's next one;
   - `released`: results released because their client went silent.
 - **Reconnects.** With `acl_quack_enable_reconnects`, a result whose stream ran out of room is not kept for a
   reconnect.
+
+### How the pool is divided
+
+Computing - sorts, joins, aggregations - is a node's main work, and duckdb divides the memory among computations and
+spills what does not fit. A read, a statement that hands a table's rows to its client as the client takes them, is
+different: duckdb cannot spill the buffers of its scan, and a slow client holds them long. So reads wait for each other,
+and computations do not wait for reads. The statement's plan says which it is:
+
+| the statement | what it asks before it starts |
+| --- | --- |
+| its rows come from a table's scan as they are taken: `SELECT * FROM t WHERE ...`, the big side of a join | `acl_read_buffers_per_thread` for each thread its scan can keep busy |
+| it sorts, joins or aggregates | the session's `operator_memory_limit`, if it has one; else nothing |
+| both, such as a join over a big table | both |
+| anything else: `SELECT 1`, a listing, a table of less than one row group (122,880 rows) | nothing |
+
+A read starts when it asks at most `acl_read_free_percent` of the memory that is free, and the running reads, it
+included, ask at most `acl_read_max_percent` of `memory_limit`. The caches duckdb evicts by itself count as free. A read
+always runs when no other does. Otherwise it waits, by the group's `queue_priority` and then arrival among the reads
+with the same `acl_read_max_percent`, for up to
+`acl_stream_queue_timeout`; then it fails with `acl: node at capacity ...` (`UNAVAILABLE` at the Flight door). In an open
+transaction that failure ends the transaction, as any error does.
+
+These are defaults, not limits of the product. Set your own for the node with `SET GLOBAL`, or for the sessions of a
+role or a resource group in its [session script](management-sql.md#session-scripts):
+
+| setting | default | raise it | lower it |
+| --- | --- | --- | --- |
+| `acl_read_buffers_per_thread` | `100MB` | tables with many or wide columns; reads fail with `Out of Memory` | narrow tables; reads wait while memory is free |
+| `acl_read_free_percent` | `25` | the node mostly serves reads | reads start while computations need the memory |
+| `acl_read_max_percent` | `25` | the node mostly serves reads | the node mostly computes |
+
+```sql
+ACL ADMIN ALTER RESOURCE GROUP dashboards SET SESSION SCRIPT
+  'SET acl_read_buffers_per_thread = ''50MB''; SET acl_read_max_percent = 50';
+```
+
+**How many reads run at once.** Divide the reads' share of the pool by what one read asks. With the defaults and 4
+threads a read of a big table asks 400 MB, so a node with an 8 GB pool runs 5 of them, and one with 4 GB runs 2. To size
+a node by its readers, turn it around: `memory_limit` = reads at once x threads x buffers per thread x 100 /
+`acl_read_max_percent`. More threads make each read ask more.
+
+**When to set `operator_memory_limit`.** It bounds one session's sorts, joins and aggregations, and they spill earlier.
+No default is needed. Set it for a role whose single statement crowds out the others. Computations that have it wait for
+each other when their limits together do not fit `memory_limit`, so a limit that is too large makes them run one by one.
+
+**A result nobody takes.** A client that has taken no row for `acl_flight_stream_idle` seconds keeps its result while
+nobody needs the memory. When another statement waits for it, the result is ended, at both doors, and its client is told
+so. Writes and bulk loads of the Flight door do not wait here.
 
 ## Resource groups
 
@@ -715,7 +748,7 @@ report success and change nothing); the session, token and key settings are
 | `acl_metadata_max_rows` | 1000000 | rows a metadata surface (information_schema, duckdb_*, SHOW, the Flight catalog RPCs, quack's catalog load) answers a principal; above it the statement is refused, never cut; `0` = unlimited; a session may lower it for itself, never raise it (spec 119) |
 | `acl_max_result_rows` | 0 | rows one Flight statement may hand out: exactly that many go out, then the stream ends in a refusal; `0` = unlimited (spec 070) |
 | `acl_door_certificate_refresh` | 60 | seconds between a door's re-reads of its certificate and key when they were given as local files; a renewed pair that checks serves the new connections; `0` = read once, at serve. GLOBAL (spec 140) |
-| `acl_flight_stream_idle` | 30 | seconds a Flight result stream may sit unpulled (since its last pull returned) before the session's next statement ends it and runs, or another session's statement that waits for its memory (spec 246); a stream being pulled is never ended - the statement waits; `0` = never - the statement waits for the stream's own end (spec 070) |
+| `acl_flight_stream_idle` | 30 | seconds a Flight result stream may sit unpulled (since its last pull returned) before the session's next statement ends it and runs, or another session's statement that waits for its memory (both doors, spec 247); a stream being pulled is never ended - the statement waits; `0` = never - the statement waits for the stream's own end (spec 070) |
 | `acl_flight_prepared_lifetime` | 0 | seconds a Flight prepared statement runs as it was decided at its Prepare, whatever the policy became; past them its next execution prepares it again, under the policy of then, and is refused if the right is gone; `0` = as long as its session lives. To cut it off at once end the session (`acl_session_kill`): the client's next execution is decided anew. GLOBAL (spec 238) |
 | `acl_allow_anonymous_admin` | false | a bare `ACL ADMIN` with no principal; must be off to serve |
 
@@ -853,7 +886,8 @@ failed:
 
 A setting that bounds what a statement may cost is never on the list: `operator_memory_limit` - the session's memory
 budget - is the node's, set by a session script (management-sql.md, Session scripts) or the operator, and a principal
-may neither raise it, lower it, nor `RESET` what a script set.
+may neither raise it, lower it, nor `RESET` what a script set. The same goes for what its reads ask
+(`acl_read_buffers_per_thread`, `acl_read_free_percent`, `acl_read_max_percent`).
 
 The gateway path may never set one: a gateway shares connections between principals, and a
 per-statement `SET` is exactly how one principal's time zone becomes the next principal's wrong
