@@ -1410,7 +1410,8 @@ struct CatalogBackend {
 	//! by itself, when it is asked for - never by the write
 	shared_ptr<const CatalogNames> Names(const std::set<string> &vcats, const AskedNames &asked, ChunkScope &scope);
 	//! the asked names of `part`'s catalog written since its index was read, into its `patched`
-	void PatchNames(const string &vcat, const AskedNames &asked, CatalogNames::Part &part, ChunkScope &scope);
+	void PatchNames(const string &vcat, uint64_t generation, const AskedNames &asked, CatalogNames::Part &part,
+	                ChunkScope &scope);
 	//! the catalogs of the policy as stored, `asked` (folded) alone when it names any - a listing's, which knows no
 	//! role
 	std::set<string> StoredCatalogs(const std::set<string> &asked, ChunkScope &scope);

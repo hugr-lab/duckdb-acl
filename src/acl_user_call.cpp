@@ -9,6 +9,7 @@
 // caller's threads take them in parallel.
 //===----------------------------------------------------------------------===//
 
+#include "acl_interrupt.hpp"
 #include "acl_user_call.hpp"
 
 #include "acl_binding.hpp"
@@ -183,41 +184,6 @@ void CarrySessionState(ClientContext &caller, ClientContext &call, bool acting) 
 	}
 	call.config.user_variables = caller.config.user_variables;
 }
-
-class InterruptCarrier {
-public:
-	InterruptCarrier(ClientContext &caller, shared_ptr<ClientContext> call) {
-		watcher = std::thread([this, &caller, call] {
-			std::unique_lock<std::mutex> guard(lock);
-			while (!disarmed) {
-				if (caller.IsInterrupted()) {
-					call->Interrupt();
-					return;
-				}
-				wake.wait_for(guard, std::chrono::milliseconds(20));
-			}
-		});
-	}
-	void Disarm() {
-		{
-			std::lock_guard<std::mutex> guard(lock);
-			disarmed = true;
-		}
-		wake.notify_all();
-		if (watcher.joinable() && watcher.get_id() != std::this_thread::get_id()) {
-			watcher.join();
-		}
-	}
-	~InterruptCarrier() {
-		Disarm();
-	}
-
-private:
-	std::mutex lock;
-	std::condition_variable wake;
-	bool disarmed = false;
-	std::thread watcher;
-};
 
 //! acl's connection for one call, bound to the reader's session: opened when this is made, interrupted, taken off the
 //! registry and destroyed when it goes - whatever ended the call. It never throws on the way out

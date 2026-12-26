@@ -137,6 +137,10 @@ CatalogBackend::ReadTimer::~ReadTimer() {
 }
 
 void CatalogBackend::WaitForMemory(const std::function<void()> &read) {
+	if (snapshot_owner == this) {
+		read(); // the transaction is the outer read's, which starts over
+		return;
+	}
 	auto limit = std::chrono::milliseconds(SettingInt64("acl_policy_memory_wait", acl_detail::POLICY_MEMORY_WAIT_MS));
 	ReadTimer timer;
 	auto start = std::chrono::steady_clock::now();
@@ -171,14 +175,7 @@ int64_t CatalogBackend::StoredVersion() {
 }
 
 void CatalogBackend::InSnapshot(const std::function<void(int64_t version)> &body) {
-	auto read = [&]() {
-		ReadTogether([&]() { body(StoredVersion()); });
-	};
-	if (snapshot_owner == this) {
-		read(); // the transaction is the outer one's, which starts over
-		return;
-	}
-	WaitForMemory(read);
+	WaitForMemory([&]() { ReadTogether([&]() { body(StoredVersion()); }); });
 }
 
 void CatalogBackend::ReadTogether(const std::function<void()> &body) {
@@ -459,7 +456,7 @@ void CatalogBackend::Refresh(bool at_once, const std::function<void()> &landed) 
 					return;
 				}
 				// spec 249: a series of writes is waited out - adopted once, not once a write - but never longer
-				// than the interval after its first: a revoke comes no later than it did
+				// than the interval after its first, the bound a revoke has always had
 				if (now - notified_last < settle && now - notified_first < interval) {
 					return;
 				}

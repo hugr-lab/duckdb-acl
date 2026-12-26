@@ -7,7 +7,7 @@
 // connection each (a prepared statement lives in one), taken for one run at a time.
 //
 // A connection holds its database, so the pool is never the policy store's: it lives in the client connections that
-// listed something and in the doors that serve, and goes with the last of them - the store keeps a weak reference.
+// listed something and in a door's sessions, and goes with the last of them - the store keeps a weak reference.
 //===----------------------------------------------------------------------===//
 
 #pragma once

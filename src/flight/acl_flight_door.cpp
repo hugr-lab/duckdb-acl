@@ -295,7 +295,7 @@ static unique_ptr<QueryResult> DoorQuery(Connection &con, const string &sql) {
 //! resolves sessions, and the statements whose tickets are outstanding.
 struct FlightDoorState {
 	explicit FlightDoorState(DatabaseInstance &db_p, shared_ptr<PolicyStore> store_p)
-	    : db(db_p), store(std::move(store_p)), listings(store->Listings()), watch(*store) {
+	    : db(db_p), store(std::move(store_p)), watch(*store) {
 	}
 	~FlightDoorState() {
 		StopKeeper();
@@ -303,8 +303,6 @@ struct FlightDoorState {
 
 	DatabaseInstance &db;
 	shared_ptr<PolicyStore> store;
-	shared_ptr<ListingPool>
-	    listings; // spec 249: kept while the door serves - its metadata calls' connections are short
 	PullWatch watch;
 
 	std::mutex lock;
@@ -368,6 +366,9 @@ struct FlightDoorState {
 		}
 	};
 	struct SessionConn {
+		//! spec 249: the prepared listings last as long as a session does - its metadata calls' connections are short.
+		//! Never the door's own: they hold the database, and one served without acl_flight_stop would not close
+		shared_ptr<ListingPool> listings;
 		unique_ptr<Connection> con;
 		//! One execution at a time per connection: neither a Connection nor a PreparedStatement is
 		//! a concurrent object, and every reservation of a session now shares this one. A result
@@ -700,6 +701,7 @@ struct FlightDoorState {
 			if (!slot) {
 				slot = make_shared_ptr<SessionConn>();
 				slot->con = make_uniq<Connection>(db);
+				slot->listings = store->Listings();
 				slot->per_call = transient_scopes.count(handle) > 0;
 				if (!keeper.joinable() && !keeper_stopping) {
 					keeper = std::thread([this]() { Keep(); });

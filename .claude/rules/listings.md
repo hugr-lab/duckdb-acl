@@ -185,6 +185,6 @@ scope `NULL`, version -1) prepared on a connection of `ListingPool` (`acl_listin
 scope from that connection's `ListingRun` (`OfRun`) and share the asking statement's `PhysicalReadCache`
 (`ReadCacheOf`). A new producer must take both forms, and nothing else that differs per principal may be a constant of
 the SQL (it is only slower: the text is the key). The pool is never held by the store (a connection holds the database):
-by `ListingUser` on client connections and by the Flight door. `PolicyStore::ListingShared` says what stays planned by
+by `ListingUser` on client connections and by the Flight door's sessions. `PolicyStore::ListingShared` says what stays planned by
 the statement: a page, the functions, a share of the platform catalog. Setting `acl_listing_connections`. Tests
 `acl_listing_prepared.test`, `test_acl_listing_pool.cpp`.

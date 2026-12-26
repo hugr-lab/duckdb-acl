@@ -46,7 +46,7 @@ source it was made of. Adopting a version drops the entries whose tags it names.
 statement needs it.
 
 - The names index is one per catalog. A relation written marks its name alone; the name is read when asked. Past 1024
-  marked names the catalog's index is dropped.
+  marked names the catalog's index is dropped. An index is used with the marks of its own generation or asked for again.
 - `acl_policy_settle` (500 ms, with `acl_policy_notices`): a series of writes is adopted together, once it pauses, and
   never later than `acl_version_check_interval` after its first write.
 - A node never adopts a version older than the one it has.
@@ -61,7 +61,7 @@ then refused as before.
   whole, which costs less than the list. The tables are read together, once a statement.
 - The physical readers take the roles, and read the sources of the catalogs they hold.
 - Both are decided when the listing runs, so a prepared one shows a catalog granted since.
-- A principal's functions are read the same way.
+- A principal's functions are read the same way, under the functions' generation: a function written moves no name's.
 - The rows are kept in the rights cache an object at a time (`acl_object_facts`, under the object's generation). The
   store is asked for the objects nothing keeps, in one query; a write of an object reads that one again. Rows of whole
   catalogs are one entry (`acl_listing_facts`), dropped by any write of an object there.
@@ -77,7 +77,9 @@ between principals only in the roles and in what is asked about, so those are gi
   `acl_policy_cache_ttl`, over the number, or left before its end is closed. `0`: planned by the statement, as before.
 - The columns a statement reads are part of the prepared text, so what nobody reads is not computed.
 - A connection holds its database. The pool is held by the client connections that listed something and by the Flight
-  door, the store has a weak reference, so the last of them closes it and the database can close.
+  door's sessions, never by the door, the store has a weak reference: the last of them closes it and the database can
+  close.
+- A client's interrupt reaches the connection its listing runs on (`InterruptCarrier`, `acl_interrupt.hpp`).
 - Planned by the statement as before: a listing in a client's transaction (it shows what the client wrote there), a page
   of a level (spec 224), the functions, `acl_keys()` / `acl_references()`, a principal with a share of the platform
   catalog.
@@ -161,6 +163,7 @@ The first listing of a kind on a node, and the first after a write of what it sh
   database closes, what a write reads again.
 - `test_acl_policy_load.cpp`: grants loaded beside a writer that never pauses; a dropped object, a dropped catalog.
 - `integration/acl_catalog_postgres.test`: the indexes, and a catalog that lacks one migrated.
+- `acl_comments_listed.test`: a comment written on anything that has one is what every listing shows next.
 - The whole suite with `ACL_RESOLVER_COMPARE=1`.
 
 ## Alternatives considered
@@ -183,6 +186,7 @@ The first listing of a kind on a node, and the first after a write of what it sh
 
 ## Follow-ups
 
+- A read of rights that waits for memory does not see its statement cancelled: up to `acl_policy_memory_wait`.
 - A role that sees more than 1000 objects reads its catalogs' rows again after any write of an object there.
 - A cold object takes 11 round trips to the store; the owner takes that as it is.
 - The scanner itself: `=` needs no collation (its `IN` has none). Fixed there, every PostgreSQL source gains.

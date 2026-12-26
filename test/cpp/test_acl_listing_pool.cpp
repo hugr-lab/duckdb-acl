@@ -144,5 +144,105 @@ int main() {
 			auto one = FactReads(con) - read;
 			Check(one > 0 && one <= 2, "the one written is read again, the others not (" + std::to_string(one) + ")");
 		});
+
+		Scenario("a function written is listed as written", [&]() {
+			DuckDB db(nullptr);
+			Connection con(db);
+			Policy(con);
+			Exec(con, "ACL ADMIN CREATE ROLE rf");
+			Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE rf WITH (select) MAIN");
+			Exec(con, "ACL ADMIN CREATE VIRTUAL SCALAR c.f(k INTEGER) RETURNS INTEGER AS acl_arg(1) * 2");
+			const string listing =
+			    "ACL ROLE \"rf\" SELECT function_type || ' ' || parameters::VARCHAR || ' ' || "
+			    "coalesce(\"comment\", '-') FROM duckdb_functions() WHERE database_name = 'c' ORDER BY 1";
+			auto listed = [&](const string &expected, const string &what) {
+				auto found = Column(con, listing);
+				Check(found == expected, what + " (" + found + ")");
+			};
+			listed("scalar [k] -", "created");
+			Exec(con, "ACL ADMIN COMMENT ON VIRTUAL SCALAR c.f IS 'doubles'");
+			listed("scalar [k] doubles", "its comment");
+			Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.f(k INTEGER) RETURNS TABLE (id INTEGER) AS "
+			          "(SELECT id FROM phys.main.t0 WHERE id = acl_arg(1))");
+			listed("scalar [k] doubles,table [k] -", "a table function of the same name");
+			Exec(con, "ACL ADMIN DROP VIRTUAL SCALAR c.f");
+			listed("table [k] -", "dropped");
+		});
+
+		Scenario("a client's text that begins a transaction: its listing shows what it wrote there", [&]() {
+			DuckDB db(nullptr);
+			Connection con(db);
+			Policy(con);
+			Connection bound(db);
+			Exec(bound, "SELECT acl_bind_role('rt0')");
+			Exec(con, "CREATE SCHEMA phys.live");
+			Exec(con, "ACL ADMIN CREATE VIRTUAL SCHEMA c.lv AS phys.live");
+			Exec(con, "ACL ADMIN GRANT SCHEMA c.lv TO ROLE rt0 WITH (select, create, drop)");
+			const string made = "SELECT column_name FROM information_schema.columns WHERE table_name = 'made'";
+			auto seen = Column(bound, "BEGIN; CREATE TABLE lv.made(id INTEGER); " + made);
+			Check(seen == "id", "inside (" + seen + ")");
+			Exec(bound, "ROLLBACK");
+			Check(Column(bound, made).empty(), "after a rollback");
+		});
+
+		Scenario("an interrupted client's listing is interrupted", [&]() {
+			DuckDB db(nullptr);
+			Connection con(db);
+			Policy(con);
+			string columns;
+			for (int i = 0; i < 2000; i++) {
+				columns += (i ? ", c" : "c") + std::to_string(i) + " INTEGER";
+			}
+			Exec(con, "ACL ADMIN CREATE ROLE wide");
+			for (int i = 0; i < 150; i++) {
+				auto name = "w" + std::to_string(i);
+				Exec(con, "CREATE TABLE phys.main." + name + " (" + columns + ")");
+				Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE c." + name + " AS phys.main." + name);
+			}
+			Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE wide WITH (select) MAIN");
+			Connection client(db);
+			const string listing = "ACL ROLE \"wide\" SELECT count(*) FROM information_schema.columns";
+			Check(Column(client, listing) == std::to_string(150 * 2000 + 4), "whole");
+			auto start = std::chrono::steady_clock::now();
+			Column(client, listing);
+			auto takes = std::chrono::steady_clock::now() - start;
+			bool reached = false;
+			// the moment is looked for: too early and the run has not begun, too late and it is over
+			for (int part = 1; part < 10 && !reached; part++) {
+				Column(client, listing);
+				shared_ptr<ClientContext> run; // of the connection kept: the next run is there
+				for (auto &context : ConnectionManager::Get(*db.instance).GetConnectionList()) {
+					if (context->registered_state->Get<ClientContextState>("acl_listing_run")) {
+						run = context;
+					}
+				}
+				string answer;
+				std::thread listed([&]() { answer = Column(client, listing); });
+				std::this_thread::sleep_for(takes * part / 10);
+				client.Interrupt();
+				listed.join();
+				reached = answer.rfind("ERROR", 0) == 0 && run && run->IsInterrupted();
+			}
+			Check(reached, "the run a client waited for is interrupted with it");
+			Check(Column(client, "ACL ROLE \"rt0\"" + tables) == "t0", "the next listing is right");
+		});
+
+		Scenario("a Flight door nobody stopped does not keep the database by its listings", [&]() {
+			weak_ptr<DatabaseInstance> instance;
+			{
+				DuckDB db(nullptr);
+				Connection con(db);
+				Policy(con);
+				if (Column(con, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'acl_flight_serve'") ==
+				    "0") {
+					return; // a build without the door
+				}
+				instance = db.instance;
+				Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+				Exec(con, "SELECT acl_flight_serve('grpc://localhost:31619')");
+				Check(Column(con, "ACL ROLE \"rt0\"" + tables) == "t0", "a listing while the door serves");
+			}
+			Check(instance.expired(), "the database is closed");
+		});
 	});
 }

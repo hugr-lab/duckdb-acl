@@ -12,6 +12,7 @@
 
 #include "acl_platform.hpp"
 #include "acl_door_common.hpp"
+#include "acl_interrupt.hpp"
 #include "acl_listing_run.hpp"
 #include "acl_name_path.hpp"
 #include "acl_policy_catalog.hpp"
@@ -1592,6 +1593,7 @@ struct ListingState : GlobalTableFunctionState {
 	//! the run is over: its connection is the next one's, or - what it was left in unknown - nobody's
 	void Close() {
 		bool ended = finished;
+		interrupts.reset();
 		stream.reset();
 		if (listing && ended) {
 			listing->run->reads.reset();
@@ -1603,6 +1605,7 @@ struct ListingState : GlobalTableFunctionState {
 	idx_t most = 0;
 	int64_t idle_ms = 0;
 	unique_ptr<ReadyListing> listing;
+	unique_ptr<InterruptCarrier> interrupts;
 	unique_ptr<QueryResultStream<>> stream; // of the listing's connection: closed before it
 	unique_ptr<DataChunk> chunk;
 	bool finished = false;
@@ -1683,6 +1686,7 @@ unique_ptr<GlobalTableFunctionState> ListingInit(ClientContext &context, TableFu
 	run.roles = bind.principal.roles;
 	run.scope = bind.scope;
 	run.reads = ReadCacheOf(context);
+	state->interrupts = make_uniq<InterruptCarrier>(context, state->listing->con->context);
 	auto result = state->listing->statement->Submit();
 	if (result->HasError()) {
 		result->GetErrorObject().Throw();

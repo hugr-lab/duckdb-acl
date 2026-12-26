@@ -684,10 +684,11 @@ shared_ptr<const CatalogNames> CatalogBackend::Names(const std::set<string> &vca
 	// spec 249: a catalog's names carry a generation of that catalog's own, which a relation's write does not move: the
 	// index stays and the name is read by itself (PatchNames). A key is taken once, before the read
 	std::unordered_map<string, string> keys;
+	std::unordered_map<string, uint64_t> generations; // the ones the keys were made of
 	auto key_of = [&](const string &vcat) -> const string & {
 		auto found = keys.find(vcat);
 		if (found == keys.end()) {
-			uint64_t generation = 0;
+			auto &generation = generations[vcat];
 			{
 				lock_guard<mutex> guard(lock);
 				auto own = names_generations.find(KeyFold(vcat));
@@ -788,15 +789,15 @@ shared_ptr<const CatalogNames> CatalogBackend::Names(const std::set<string> &vca
 		CatalogNames::Part part;
 		part.index = entry.second;
 		if (scope.cached) {
-			PatchNames(entry.first, asked, part, scope);
+			PatchNames(entry.first, generations[entry.first], asked, part, scope);
 		}
 		out->parts.push_back(std::move(part));
 	}
 	return out;
 }
 
-void CatalogBackend::PatchNames(const string &vcat, const AskedNames &asked, CatalogNames::Part &part,
-                                ChunkScope &scope) {
+void CatalogBackend::PatchNames(const string &vcat, uint64_t generation, const AskedNames &asked,
+                                CatalogNames::Part &part, ChunkScope &scope) {
 	auto &index = *part.index;
 	// an asked name the index read past this scope's version: another version's answer - the caller adopts it
 	auto ahead = [&](const string &fold) {
@@ -812,6 +813,13 @@ void CatalogBackend::PatchNames(const string &vcat, const AskedNames &asked, Cat
 	std::map<string, ChangedName> changed;
 	{
 		lock_guard<mutex> guard(lock);
+		// the marks are of the generation the index was asked by: one adopted since dropped them, and an index without
+		// its marks would answer that a name written meanwhile does not exist
+		auto own = names_generations.find(KeyFold(vcat));
+		if (cache_epoch != scope.epoch || (own == names_generations.end() ? 0 : own->second) != generation) {
+			scope.consistent = false;
+			return;
+		}
 		auto written = changed_names.find(KeyFold(vcat));
 		if (written == changed_names.end()) {
 			return;
@@ -2448,6 +2456,9 @@ CatalogBackend::ListingFacts(const string &kind, const vector<ListingFactRead> &
 	auto in_catalogs = [](const std::set<string> &names) {
 		return "\"vcat\" IN (" + LitList(vector<string>(names.begin(), names.end())) + ")";
 	};
+	// a function's write moves the functions' generation, not its name's
+	bool functions = kind == "functions";
+	auto of_kind = kind + (functions ? "@" + std::to_string(FunctionsGeneration()) : string()) + "\x1f";
 	if (objects.empty() || objects.size() > BY_NAME_MAX) {
 		// the catalogs whole, kept under their generations - taken before the read, so rows read across a change are
 		// never found after it
@@ -2459,8 +2470,11 @@ CatalogBackend::ListingFacts(const string &kind, const vector<ListingFactRead> &
 		for (auto &fold : folds) {
 			tags.Catalog(fold).Objects(fold);
 		}
+		if (functions) {
+			tags.Functions();
+		}
 		uint64_t epoch;
-		auto cache_key = CacheKey(kind + "\x1f" + CatalogsSig(folds), epoch);
+		auto cache_key = CacheKey(of_kind + CatalogsSig(folds), epoch);
 		return KeptOnce<ListingFactRows>("acl_listing_facts", cache_key, -1, [&]() {
 			CountLoad("listing_facts");
 			shared_ptr<ListingFactRows> built;
@@ -2503,8 +2517,8 @@ CatalogBackend::ListingFacts(const string &kind, const vector<ListingFactRead> &
 	vector<Object> missing;
 	for (auto &object : objects) {
 		auto &key = keys[object];
-		key.key = CacheKey(kind + "\x1f" + std::to_string(object.first.size()) + ":" + object.first + object.second +
-		                       "@" + std::to_string(NameGeneration(object.first, object.second)),
+		key.key = CacheKey(of_kind + std::to_string(object.first.size()) + ":" + object.first + object.second + "@" +
+		                       std::to_string(NameGeneration(object.first, object.second)),
 		                   key.epoch);
 		if (!kept(object)) {
 			missing.push_back(object);
@@ -2548,6 +2562,9 @@ CatalogBackend::ListingFacts(const string &kind, const vector<ListingFactRead> &
 			    shared_ptr<const ObjectFacts> facts = entry.second;
 			    CacheTags tags;
 			    tags.Catalog(KeyFold(entry.first.first)).NameIn(KeyFold(entry.first.first), entry.first.second);
+			    if (functions) {
+				    tags.Functions();
+			    }
 			    auto &key = keys[entry.first];
 			    Keep<ObjectFacts>(TYPE, key.key, key.epoch, facts, facts->Bytes(), std::move(tags));
 			    held[entry.first] = std::move(facts);

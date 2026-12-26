@@ -7,6 +7,8 @@
 // keys forgets what the pool evicted.
 
 #include "acl_policy.hpp"
+#include "acl_policy_catalog.hpp"
+#include "acl_policy_chunks.hpp"
 #include "acl_pool_cache.hpp"
 #include "acl_test_util.hpp"
 #include "duckdb/main/database.hpp"
@@ -266,6 +268,37 @@ int main() {
 				      string("refused as a limit: '") + bad + "'");
 			}
 			Exec(con, "SET GLOBAL acl_policy_cache_limit = '0'");
+		});
+
+		Scenario("a names index whose marks a later version dropped is not answered from (spec 249)", [&]() {
+			auto &backend = *acl::PolicyStore::Of(*db.instance)->catalog;
+			// an index read before `late` was written, by the generation it was asked by
+			acl::ChunkScope scope;
+			scope.epoch = backend.cache_epoch;
+			scope.version = backend.version;
+			auto index = make_shared_ptr<acl::NameIndex>();
+			index->read_at = backend.version;
+			auto generation = backend.names_generations["c"];
+			Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE c.late AS phys.main.orders");
+			Rows(con, read);
+			scope.version = backend.version;
+			acl::AskedNames asked;
+			asked.folds = {"late"};
+			acl::CatalogNames::Part part;
+			part.index = index;
+			backend.PatchNames("c", generation, asked, part, scope);
+			Check(scope.consistent && part.patched.count("late") && !part.patched["late"].empty(),
+			      "the name written since is read by itself");
+			// another version of the catalog's functions drops the marks between the two
+			Exec(con, "ACL ADMIN CREATE VIRTUAL SCALAR c.f(k INTEGER) RETURNS INTEGER AS acl_arg(1) * 2");
+			Rows(con, read);
+			scope.version = backend.version;
+			acl::CatalogNames::Part stale;
+			stale.index = index;
+			backend.PatchNames("c", generation, asked, stale, scope);
+			Check(!scope.consistent, "without its marks the index is asked for again");
+			Exec(con, "ACL ADMIN DROP VIRTUAL SCALAR c.f");
+			Exec(con, "ACL ADMIN DROP VIRTUAL TABLE c.late");
 		});
 
 		Scenario("a policy change is not answered from the old version's entries", [&]() {
