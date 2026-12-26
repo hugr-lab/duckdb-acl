@@ -323,8 +323,8 @@ int main(int argc, char *argv[]) {
 			auto before = blocks.GetEstimatedUnflushedMemory();
 			auto rows = con.Query("SELECT g, h FROM batches.main.wide_rows");
 			if (CheckOk(*rows, "the read answers")) {
-				Check(rows->RowCount() == 12000000,
-				      "...with every row"); // the rows themselves: an aggregate runs on the node
+				// the rows themselves are read: an aggregate would run on the node
+				Check(rows->RowCount() == 12000000, "...with every row");
 			}
 			Exec(con, "DETACH batches");
 			// 192 MB of rows left in batches: duckdb must know that much was freed, to return it to the system in time
@@ -359,6 +359,68 @@ int main(int argc, char *argv[]) {
 			Exec(con, "RESET GLOBAL acl_quack_fetch_producer_buffer_bytes");
 			Exec(con, "RESET GLOBAL acl_quack_fetch_window_max");
 			Exec(con, "RESET GLOBAL acl_quack_target_batch_bytes");
+		});
+
+		Scenario("a bulk load's batches wait in the pool (spec 245)", [&] {
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
+			Exec(con, "CREATE OR REPLACE TABLE load_rows (i BIGINT, s VARCHAR, l BIGINT[])");
+			Exec(con, "ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE c.load_rows AS memory.main.load_rows");
+			Exec(con, "ACL ADMIN GRANT TABLE c.load_rows TO ROLE analyst CAPS '{\"select\": true, \"insert\": true, "
+			          "\"ingest\": true}'");
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+			// a table of the client's own: an INSERT from generated rows would run whole on the node
+			Exec(con, "CREATE OR REPLACE TABLE sent_rows AS SELECT i, 'a string that is no inlined one ' || i AS s, "
+			          "CASE WHEN i % 3 = 0 THEN NULL ELSE [i, i + 1] END AS l FROM range(2000000) t(i)");
+			Exec(con, "ATTACH 'quack:localhost:31975' AS loading (TYPE quack, TOKEN '" + std::string(TOKEN) + "')");
+			Connection watcher(db);
+			auto counted = [&]() {
+				auto rows =
+				    watcher.Query("SELECT memory_usage_bytes::BIGINT FROM duckdb_memory() WHERE tag = 'EXTENSION'");
+				return rows->HasError() ? int64_t(-1) : rows->Collection().GetValue(0, 0).GetValue<int64_t>();
+			};
+			auto before = counted();
+			std::atomic<bool> loaded {false};
+			std::atomic<int64_t> most {0};
+			std::thread watching([&] {
+				while (!loaded) {
+					most = MaxValue<int64_t>(most, counted());
+				}
+			});
+			auto wrote = con.Query("INSERT INTO loading.main.load_rows FROM sent_rows");
+			loaded = true;
+			watching.join();
+			if (CheckOk(*wrote, "the load goes through")) {
+				Check(most > before + 1024 * 1024, "the pool counts what waits: " + std::to_string(most) + " bytes");
+				Check(counted() < before + 1024 * 1024, "...and gets it back: " + std::to_string(counted()) +
+				                                            " bytes, " + std::to_string(before) + " before");
+			}
+			auto wrong =
+			    con.Query("SELECT count(*)::BIGINT FROM (FROM memory.main.load_rows EXCEPT ALL FROM sent_rows)");
+			auto all = con.Query("SELECT count(*)::BIGINT FROM memory.main.load_rows");
+			if (CheckOk(*wrong, "the rows compare") && CheckOk(*all, "the rows count")) {
+				Check(wrong->Collection().GetValue(0, 0).GetValue<int64_t>() == 0 &&
+				          all->Collection().GetValue(0, 0).GetValue<int64_t>() == 2000000,
+				      "every row landed as it was sent");
+			}
+			// no room at all: the batches wait and go in one by one, the one the INSERT reads next first
+			auto parked = [&]() {
+				auto rows = con.Query("SELECT json_extract(acl_node_load(), '$.streams.parked')::BIGINT");
+				return rows->HasError() ? int64_t(-1) : rows->Collection().GetValue(0, 0).GetValue<int64_t>();
+			};
+			auto parked_before = parked();
+			Exec(con, "TRUNCATE memory.main.load_rows");
+			Exec(con, "SET GLOBAL acl_node_stream_budget = 1");
+			auto squeezed = con.Query("INSERT INTO loading.main.load_rows FROM sent_rows");
+			Exec(con, "RESET GLOBAL acl_node_stream_budget");
+			auto squeezed_rows = con.Query("SELECT count(*)::BIGINT, sum(i)::BIGINT FROM memory.main.load_rows");
+			if (CheckOk(*squeezed, "a load without room goes through") && CheckOk(*squeezed_rows, "its rows count")) {
+				Check(squeezed_rows->Collection().GetValue(0, 0).GetValue<int64_t>() == 2000000 &&
+				          squeezed_rows->Collection().GetValue(1, 0).GetValue<int64_t>() == 1999999000000,
+				      "...with every row");
+				Check(parked_before >= 0 && parked() > parked_before,
+				      "...and its batches waited: " + std::to_string(parked() - parked_before));
+			}
+			Exec(con, "DETACH loading");
 		});
 
 		Scenario("a batch through the door answers as native quack: its first statement with rows (spec 150)", [&] {

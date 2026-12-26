@@ -134,6 +134,12 @@ $(TEST_CPP_DIR)/test_acl_quack_embed: $(OIDC_CORE) src/oidc/acl_quack_auth.cpp s
 $(TEST_CPP_DIR)/test_acl_quack_embed: TEST_CPP_EXTRA := duckdb-ext-common/oidc/src/oidc_core.cpp src/oidc/acl_quack_auth.cpp \
 	duckdb/third_party/yyjson/yyjson.cpp
 
+# spec 245: a load's batch is read by code the library keeps to itself, so the test compiles it with quack's message code
+QUACK_LOAD := src/quack_embed/acl_quack_load.cpp src/quack_embed/acl_quack_batch.cpp \
+	third_party/quack/src/quack_message.cpp third_party/quack/src/serialize_quack_message.cpp
+$(TEST_CPP_DIR)/test_acl_quack_load: $(QUACK_LOAD) src/quack_embed/include/acl_quack_load.hpp
+$(TEST_CPP_DIR)/test_acl_quack_load: TEST_CPP_EXTRA := -I third_party/quack/src/include $(QUACK_LOAD)
+
 # spec 225: the cluster-issuer test serves https itself, with the OpenSSL the build took from vcpkg. A tree without it
 # (no Flight door) still compiles the test, which then checks the refusal alone
 TEST_CPP_OPENSSL := $(patsubst %/lib/libssl.a,%,$(firstword $(wildcard build/release/vcpkg_installed/*/lib/libssl.a)))

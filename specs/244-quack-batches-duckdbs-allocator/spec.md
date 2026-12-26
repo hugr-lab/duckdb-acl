@@ -62,9 +62,10 @@ What is held after the clients leave is within the limit: duckdb returns it when
 
 ## What stays
 
-- **The peak is still over the limit**, by 350 MiB at 8 clients: memory duckdb and the door take outside the pool
-  (vectors, connections, threads).
-- **A client's bulk load** is decoded into the extension's own allocator, uncounted, as before.
+- **The peak is still over the limit**, by 350 MiB at 8 clients: 170 to 290 MiB of it were glibc's
+  arenas, of which at most 69 MiB were in use at once. The door ran about 320 threads then, and packing a vector takes
+  a 64 KiB buffer from `malloc` for a moment.
+- **A client's bulk load** is decoded into the extension's own allocator, uncounted, as before: spec 245.
 - **Reads fail with `Out of Memory` when the pool is small for them**, before and after. With 2 GB, four reads held about
   1.2 GB of Parquet blocks they were using and the streams 0.7 GB. The streams' share is half the pool by default, and a
   batch being built is never refused. That is a question of the shares, for a spec of its own.

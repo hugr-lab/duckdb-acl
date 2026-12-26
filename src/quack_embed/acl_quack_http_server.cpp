@@ -30,6 +30,7 @@
 
 #include "acl_quack_server.hpp"
 #include "acl_quack_embed.hpp"
+#include "acl_quack_load.hpp"
 #include "acl_placement.hpp"
 
 #include "httplib.hpp"
@@ -506,11 +507,22 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 			                "text/plain");
 			return;
 		}
-		MemoryStream stream;
+		// spec 245: the body is written into the database's memory - a bulk load's batch waits for its INSERT in it
+		shared_ptr<acl::AclQuackBody> body;
+		if (auto owner = db_ptr.lock()) {
+			body = make_shared_ptr<acl::AclQuackBody>(std::move(owner), req.get_header_value_u64("Content-Length"));
+		}
+		MemoryStream refused; // the instance is gone: HandleMessage answers that without reading
+		MemoryStream &stream = body ? *body : refused;
 		content_reader([&](const char *data, size_t data_length) {
-			stream.WriteData((data_ptr_t)data, data_length);
+			if (body) {
+				stream.WriteData((data_ptr_t)data, data_length);
+			}
 			return true;
 		});
+		if (body) {
+			body->Sealed();
+		}
 		// spec 107: the request's lineage context, noted by its connection for the authorization callback
 		auto parent = req.get_header_value("x-openlineage-parent");
 		auto root_parent = req.get_header_value("x-openlineage-root-parent");
@@ -552,8 +564,10 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 				                         return true;
 			                         });
 		} else {
-			response->ToMemoryStream(stream);
-			res.set_content((const char *)stream.GetData(), stream.GetPosition(), "application/vnd.duckdb");
+			// not into the request's stream: a load's batch is read from it still
+			MemoryStream answer;
+			response->ToMemoryStream(answer);
+			res.set_content((const char *)answer.GetData(), answer.GetPosition(), "application/vnd.duckdb");
 		}
 	});
 

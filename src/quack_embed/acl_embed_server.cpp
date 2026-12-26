@@ -14,6 +14,7 @@
 #include "duckdb/main/client_config.hpp"
 #include "acl_quack_embed.hpp"
 #include "acl_quack_batch.hpp"
+#include "acl_quack_load.hpp"
 #include "acl_quack_fetch_window.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 
@@ -654,7 +655,9 @@ unique_ptr<QuackMessage> QuackServer::DispatchMessage(DatabaseInstance &db, Memo
 	SweepExpiredCaches(db);
 
 	// now deserialize the actual message, and any raw chunk blob that follows it
-	auto received_message = QuackMessage::DeserializeMessage(deserializer, header);
+	auto received_message = header.type == MessageType::SEND_DATA_REQUEST
+	                            ? acl::AclQuackReadSendData(read_stream, deserializer, header)
+	                            : QuackMessage::DeserializeMessage(deserializer, header);
 	if (record) {
 		record->query = ExtractQuery(*received_message);
 	}
@@ -1081,8 +1084,10 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 			}
 			idx_t batch_bytes = 0;
 			for (auto &chunk : incoming_chunks) {
-				batch_bytes += chunk->GetAllocationSize();
+				batch_bytes += acl::AclQuackLoadBytes(*chunk);
 			}
+			acl::AclQuackLoadAdmit(*connection.duckdb_connection->context, stream,
+			                       static_cast<acl::AclQuackSendData &>(send_data_message));
 			// The claim buffer drops a duplicate index, so a retry of the same batch is safe.
 			stream->buffer.PushBatch(send_data_message.BatchIndex().GetIndex(), std::move(incoming_chunks),
 			                         batch_bytes);
