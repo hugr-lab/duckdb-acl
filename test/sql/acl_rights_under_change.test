@@ -108,7 +108,7 @@ SELECT loads('role') - roles, loads('object') - objects FROM seen;
 ----
 0	2
 
-# --- the object it changed: answered as it stands now, and not kept ---------------------------------------------------
+# --- the object it changed: its version adopted for it, answered as it stands now (spec 249) ---------------------------------------------------
 
 statement ok
 UPDATE store.acl.relations SET "phys" = 'phys.main.one' WHERE "vname" = 'd';
@@ -121,10 +121,33 @@ ACL ROLE "reader" SELECT count(*) FROM d;
 statement ok
 UPDATE store.acl.relations SET "phys" = 'phys.main.none' WHERE "vname" = 'd';
 
+statement ok
+UPDATE store.acl.meta SET "value" = CAST("value" AS BIGINT) + 1 WHERE "key" = 'policy_version';
+
+statement ok
+INSERT INTO store.acl.policy_changes ("version", "kind", "vcat", "name") SELECT CAST("value" AS BIGINT), 'object', 'c', 'd' FROM store.acl.meta WHERE "key" = 'policy_version';
+
+# kept like any other: the next write is seen by the next check
+query I
+ACL ROLE "reader" SELECT count(*) FROM d;
+----
+1
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
 query I
 ACL ROLE "reader" SELECT count(*) FROM d;
 ----
 0
+
+statement ok
+SET GLOBAL acl_version_check_interval = 3600000;
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM warm;
+----
+2
 
 # --- a role whose grant went, read for the first time after it went: refused, whatever is kept ------------------------
 
@@ -142,7 +165,7 @@ ACL ROLE "late" SELECT count(*) FROM warm;
 ----
 no access to object
 
-# --- a version the log says nothing of: nothing read past it is kept --------------------------------------------------
+# --- a version the log says nothing of: adopted whole, nothing kept before it is read --------------------------------------------------
 
 statement ok
 UPDATE store.acl.meta SET "value" = CAST("value" AS BIGINT) + 1 WHERE "key" = 'policy_version';
@@ -156,7 +179,13 @@ ACL ROLE "reader" SELECT count(*) FROM e;
 1
 
 statement ok
+UPDATE store.acl.meta SET "value" = CAST("value" AS BIGINT) + 1 WHERE "key" = 'policy_version';
+
+statement ok
 UPDATE store.acl.relations SET "phys" = 'phys.main.none' WHERE "vname" = 'e';
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
 
 query I
 ACL ROLE "reader" SELECT count(*) FROM e;

@@ -147,7 +147,12 @@ shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(
 	}
 	// spec 213 C / 220: a targeted object or catalog write keeps the epoch and moves the objects' generation - the
 	// keys are the relations' and aliases' (a role's write never changes them), so that generation is in the key
-	sig += "\x1f" + std::to_string(ObjectsGeneration());
+	// - spec 249: of the asked catalogs when the query names them, so a write in another leaves the keys
+	std::set<string> asked_catalogs;
+	for (auto &catalog : scope.catalogs) {
+		asked_catalogs.insert(KeyFold(NamePath::QuotePart(catalog)));
+	}
+	sig += "\x1f" + (asked_catalogs.empty() ? std::to_string(ObjectsGeneration()) : CatalogsSig(asked_catalogs));
 	uint64_t epoch;
 	auto cache_key = CacheKey(sig, epoch);
 	if (auto kept = Kept<ListingKeys>("acl_listing_keys", cache_key)) {
@@ -280,7 +285,14 @@ shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(
 	}
 	keys->declared = std::move(declared_values);
 	shared_ptr<const ListingKeys> answer = keys;
-	Keep<ListingKeys>("acl_listing_keys", cache_key, epoch, answer, keys->Bytes());
+	CacheTags tags;
+	if (asked_catalogs.empty()) {
+		tags.AnyObject();
+	}
+	for (auto &catalog_fold : asked_catalogs) {
+		tags.Catalog(catalog_fold).Objects(catalog_fold);
+	}
+	Keep<ListingKeys>("acl_listing_keys", cache_key, epoch, answer, keys->Bytes(), std::move(tags));
 	return answer;
 }
 
@@ -636,7 +648,15 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		int64_t lists_at;
 		RoleSetChunks(principal, list_chunks, lists_at);
 		auto name_scope = AdoptedScope();
-		auto names = Names(name_scope);
+		AskedNames object_names;
+		std::set<string> object_catalogs; // the catalogs an object grant names a column list in
+		for (auto &chunk : list_chunks) {
+			for (auto &object : chunk->objects) {
+				object_catalogs.insert(object.vcat);
+				object_names.folds.insert(KeyFold(object.vname));
+			}
+		}
+		auto names = Names(object_catalogs, object_names, name_scope);
 		auto stated = [](const Value &value) {
 			return !value.IsNull() && !StringValue::Get(value).empty();
 		};
@@ -649,14 +669,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 				    !stated(StructValue::GetChildren(object.ocols)[0])) {
 					continue;
 				}
-				bool relation = false;
-				auto named = names->relations.find(KeyFold(object.vname));
-				if (named != names->relations.end()) {
-					for (auto &candidate : named->second) {
-						relation = relation || candidate.first == object.vcat;
-					}
-				}
-				alias_object_lists = !relation;
+				alias_object_lists = !names->HasRelation(object.vcat, KeyFold(object.vname));
 			}
 		}
 	}
@@ -1556,7 +1569,8 @@ shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeListed(con
 	catalog->Keep(
 	    "acl_description", key, read_at,
 	    make_shared_ptr<const CachedDescription>(CachedDescription {std::chrono::steady_clock::now(), description}),
-	    DescriptionBytes(key, description.get()));
+	    DescriptionBytes(key, description.get()),
+	    CatalogBackend::CacheTags().Roles(principal.roles).Name({KeyFold(catalog_name)}, NamePath::QuotePart(table)));
 	return description;
 }
 
@@ -1830,7 +1844,8 @@ shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(con
 		// kept whatever it says; weighed into the pool, which evicts it when it needs room (spec 189)
 		auto entry =
 		    make_shared_ptr<const CachedDescription>(CachedDescription {std::chrono::steady_clock::now(), description});
-		catalog->Keep("acl_description", key, read_at, entry, DescriptionBytes(key, description.get()));
+		catalog->Keep("acl_description", key, read_at, entry, DescriptionBytes(key, description.get()),
+		              CatalogBackend::CacheTags().Name({KeyFold(vcat)}, NamePath::QuotePart(table)));
 		return shared_ptr<const CachedDescription>(entry);
 	});
 	return AdmittedColumns(kept->description, lists);

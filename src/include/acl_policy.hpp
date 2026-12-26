@@ -459,6 +459,14 @@ struct UnionWidening {
 //! acl_policy_catalog.cpp)
 constexpr const char *POLICY_STORE_CLASS = "acl_store_class";
 
+//! spec 249: this thread's reads of a policy store and the time it waited for them, another statement's load of the
+//! same key included - a decision takes the difference
+struct PolicyReads {
+	int64_t reads;
+	int64_t us;
+};
+PolicyReads PolicyReadClock();
+
 //! spec 211: the text a principal is told in place of `error` when it is the policy store's ("acl catalog: …" - the
 //! store's host, its tables, the SQL acl sent, the backend's own words: the operator's, in the audit's reason) - its
 //! class alone; "" when it is not
@@ -1482,6 +1490,14 @@ struct PolicyStore {
 	//! spec 214: a source cache reset ran (acl.source.cache_resets)
 	void CountSourceReset(const string &database, const string &level, const string &outcome);
 	void CountCacheLoad(const char *kind, int64_t count);
+	//! spec 249: a counter of the policy cache's without attributes (`acl.policy.cache_evictions`, `.memory_waits`)
+	void CountCacheEvent(const char *counter, int64_t count);
+	//! spec 249: a statement left a line (`memory`: the line for memory, `stream`: for a quack stream's room), what it
+	//! asked for (read / compute / stream), how (admitted / refused / interrupted) and how long it waited
+	void CountQueue(const char *line, const char *ask, const char *outcome, std::chrono::steady_clock::duration waited);
+	//! spec 249: a statement's decision - its time, and what of it went to reading the policy store (PolicyReadClock's
+	//! difference; no read: the caches answered it all)
+	void CountCheck(int64_t check_us, int64_t reads, int64_t read_us);
 	//! spec 219: a policy-store write tried its version row again after another writer's commit
 	void CountWriteRetry(const char *version_key);
 	//! spec 219: a policy-store write the store refused - `acl.policy.write_failures{stage, class, conflict}` and a

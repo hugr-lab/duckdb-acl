@@ -168,6 +168,40 @@ int main(int argc, char *argv[]) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(450));
 			statement();
 			Check(store->PolicyVersion() == at + 2, "a notice with nothing new changes nothing");
+			bump(); // not told: the notice before was answered, it is no poll from then on
+			std::this_thread::sleep_for(std::chrono::milliseconds(450));
+			statement();
+			Check(store->PolicyVersion() == at + 2, "... and is answered once");
+			Exec(con, "SET GLOBAL acl_policy_settle = 0");
+			store->PolicyNotice(at + 3);
+			statement();
+			Check(store->PolicyVersion() == at + 3, "told of it, it is");
+			// spec 249: a series of writes is adopted once it is quiet - never later than the interval after its first
+			Exec(con, "SET GLOBAL acl_version_check_interval = 1000");
+			Exec(con, "SET GLOBAL acl_policy_settle = 300");
+			std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+			auto quiet = store->PolicyVersion();
+			bump();
+			store->PolicyNotice(quiet + 1);
+			statement();
+			Check(store->PolicyVersion() == quiet, "just told: a series may go on");
+			std::this_thread::sleep_for(std::chrono::milliseconds(350));
+			statement();
+			Check(store->PolicyVersion() == quiet + 1, "quiet for acl_policy_settle: applied");
+			std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+			auto start = std::chrono::steady_clock::now();
+			int64_t told = quiet + 1;
+			while (store->PolicyVersion() == quiet + 1 &&
+			       std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+				bump();
+				store->PolicyNotice(++told);
+				statement();
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			}
+			auto took = std::chrono::steady_clock::now() - start;
+			Check(took >= std::chrono::milliseconds(900) && took < std::chrono::seconds(4),
+			      "a series that never pauses is applied an interval after its first write");
+			Exec(con, "RESET GLOBAL acl_policy_settle");
 			Exec(con, "SET GLOBAL acl_policy_notices = false");
 			Exec(con, "SET GLOBAL acl_version_check_interval = 1000");
 		});

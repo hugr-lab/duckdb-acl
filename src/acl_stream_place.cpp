@@ -55,7 +55,14 @@ MemoryPlace::Outcome MemoryPlace::Take(DatabaseInstance &db, const shared_ptr<Po
 	auto room = [&db]() {
 		return MemoryRoomNow(db);
 	};
-	if (!store->memory_line.Acquire(ask, room, deadline, interrupted, was_interrupted, priority)) {
+	auto entered = std::chrono::steady_clock::now();
+	auto admitted = store->memory_line.Acquire(ask, room, deadline, interrupted, was_interrupted, priority);
+	store->CountQueue("memory", ask.compute > 0 ? "compute" : "read",
+	                  admitted          ? "admitted"
+	                  : was_interrupted ? "interrupted"
+	                                    : "refused",
+	                  std::chrono::steady_clock::now() - entered);
+	if (!admitted) {
 		if (was_interrupted) {
 			return Outcome::INTERRUPTED;
 		}

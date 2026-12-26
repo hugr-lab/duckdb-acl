@@ -24,6 +24,7 @@
 #include "acl_types.hpp"
 #include "acl_parser_override.hpp"
 #include "acl_policy.hpp"
+#include "acl_policy_catalog.hpp"
 #include "acl_stream_place.hpp"
 #include "acl_policy_load.hpp"
 #include "acl_profile.hpp"
@@ -136,6 +137,32 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "acl: the platform tells this node of policy writes - read the policy catalog only "
 	                          "when told, at most once per acl_version_check_interval (spec 213)",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), nullptr, SetScope::GLOBAL);
+	// spec 249: a series of writes (dbt's tables, a tool's statements) is adopted once, not once a write
+	config.AddExtensionOption("acl_policy_settle",
+	                          "acl: with acl_policy_notices, milliseconds without another policy write before the node "
+	                          "applies what it was told - never later than acl_version_check_interval after the first "
+	                          "(0 = at once) (spec 249)",
+	                          LogicalType::BIGINT, Value::BIGINT(acl::acl_detail::POLICY_SETTLE_MS), nullptr,
+	                          SetScope::GLOBAL);
+	// spec 249: the policy's cache holds its entries itself - the pool, short of blocks, would empty it
+	config.AddExtensionOption(
+	    "acl_policy_cache_limit",
+	    "acl: the most the policy cache (rights, names, listings) holds - a size like '256MB', or a percentage of "
+	    "memory_limit; over it the least recently read entries go (0 = held by duckdb's object cache, which a pool "
+	    "short of memory empties) (spec 249)",
+	    LogicalType::VARCHAR, Value(acl::POLICY_CACHE_LIMIT_DEFAULT),
+	    [](ClientContext &context, SetScope, Value &value) {
+		    if (value.IsNull()) {
+			    throw InvalidInputException("acl_policy_cache_limit is a size like '256MB' or a percentage like '2%%'");
+		    }
+		    acl::SetPolicyCacheLimit(*context.db, value.ToString());
+	    },
+	    SetScope::GLOBAL);
+	config.AddExtensionOption("acl_policy_memory_wait",
+	                          "acl: milliseconds a read of the policy that found no memory is tried again before the "
+	                          "statement is refused (0 = refused at once) (spec 249)",
+	                          LogicalType::BIGINT, Value::BIGINT(acl::acl_detail::POLICY_MEMORY_WAIT_MS), nullptr,
+	                          SetScope::GLOBAL);
 	config.AddExtensionOption("acl_allow_anonymous_admin",
 	                          "acl: allow a bare `ACL ADMIN` (no principal) once a policy source is "
 	                          "enabled - the gateway's own escape hatch (spec 009)",
@@ -527,6 +554,7 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	store->write_guards.pool.Attach(db);
 	// spec 203: the keys acl puts into the object cache, for the idle sweep - counted in the pool too
 	db.GetObjectCache().GetOrCreate<acl::PoolCacheRegistry>(acl::PoolCacheRegistry::ObjectType())->Attach(db);
+	acl::SetPolicyCacheLimit(db, acl::POLICY_CACHE_LIMIT_DEFAULT);
 	acl::RegisterQuackOidcProvider(loader);   // spec 061: CREATE SECRET (TYPE quack, PROVIDER oidc, ...)
 	acl::RegisterIdentitySecretTypes(loader); // spec 095: the oidc_issuer / oidc_client secret types
 	acl::RegisterAclParser(loader, store);

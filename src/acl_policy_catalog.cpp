@@ -84,10 +84,18 @@ std::chrono::milliseconds WritePause(idx_t attempt) {
 	return std::chrono::milliseconds(spread(seed));
 }
 
+//! spec 249: the longest pause before a read that found no memory is made again
+constexpr std::chrono::milliseconds MEMORY_PAUSE_MAX(50);
+
 //! spec 203: the backend whose reads this thread makes in one snapshot (InSnapshot), and that snapshot's connection -
 //! pointers, as a thread_local must be (spec 088)
 thread_local const CatalogBackend *snapshot_owner = nullptr;
 thread_local Connection *snapshot_connection = nullptr;
+
+//! spec 249: PolicyReadClock's - how deep in a read this thread is (a read inside one is not counted again)
+thread_local int64_t read_count = 0;
+thread_local int64_t read_us = 0;
+thread_local int64_t read_depth = 0;
 
 } // namespace
 
@@ -99,13 +107,54 @@ unique_ptr<QueryResult> CatalogBackend::Query(const string &sql) {
 		}
 		return result;
 	}
-	auto instance = Db();
-	Connection con(*instance);
-	auto result = con.Query(sql);
-	if (result->HasError()) {
-		StoreFailed("query failed: ", result->GetErrorObject());
+	unique_ptr<QueryResult> out;
+	WaitForMemory([&]() {
+		auto instance = Db();
+		Connection con(*instance);
+		auto result = con.Query(sql);
+		if (result->HasError()) {
+			StoreFailed("query failed: ", result->GetErrorObject());
+		}
+		out = std::move(result);
+	});
+	return out;
+}
+
+CatalogBackend::ReadTimer::ReadTimer() : start(std::chrono::steady_clock::now()) {
+	read_depth++;
+}
+
+CatalogBackend::ReadTimer::~ReadTimer() {
+	if (--read_depth == 0) {
+		read_count++;
+		read_us +=
+		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
 	}
-	return result;
+}
+
+void CatalogBackend::WaitForMemory(const std::function<void()> &read) {
+	auto limit = std::chrono::milliseconds(SettingInt64("acl_policy_memory_wait", acl_detail::POLICY_MEMORY_WAIT_MS));
+	ReadTimer timer;
+	auto start = std::chrono::steady_clock::now();
+	for (auto pause = std::chrono::milliseconds(1);; pause = std::min(pause * 2, MEMORY_PAUSE_MAX)) {
+		try {
+			read();
+			return;
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			auto store_class = error.ExtraInfo().find(POLICY_STORE_CLASS);
+			bool memory = error.Type() == ExceptionType::OUT_OF_MEMORY ||
+			              (store_class != error.ExtraInfo().end() &&
+			               store_class->second == Exception::ExceptionTypeToString(ExceptionType::OUT_OF_MEMORY));
+			if (!memory || std::chrono::steady_clock::now() - start + pause > limit) {
+				throw;
+			}
+		}
+		if (on_cache_event) {
+			on_cache_event("acl.policy.memory_waits", 1);
+		}
+		std::this_thread::sleep_for(pause);
+	}
 }
 
 int64_t CatalogBackend::StoredVersion() {
@@ -118,7 +167,14 @@ int64_t CatalogBackend::StoredVersion() {
 }
 
 void CatalogBackend::InSnapshot(const std::function<void(int64_t version)> &body) {
-	ReadTogether([&]() { body(StoredVersion()); });
+	auto read = [&]() {
+		ReadTogether([&]() { body(StoredVersion()); });
+	};
+	if (snapshot_owner == this) {
+		read(); // the transaction is the outer one's, which starts over
+		return;
+	}
+	WaitForMemory(read);
 }
 
 void CatalogBackend::ReadTogether(const std::function<void()> &body) {
@@ -379,18 +435,28 @@ void CatalogBackend::SweepCaches() {
 }
 
 void CatalogBackend::EnsureFresh() {
+	Refresh(false, nullptr);
+}
+
+void CatalogBackend::Refresh(bool at_once, const std::function<void()> &landed) {
 	SweepCaches(); // spec 203: at most once a minute - a resolution is what every node does
 	auto notices = SettingBool("acl_policy_notices", false);
+	auto settle = std::chrono::milliseconds(notices ? SettingInt64("acl_policy_settle", POLICY_SETTLE_MS) : 0);
 	{
 		lock_guard<mutex> guard(lock);
 		auto now = std::chrono::steady_clock::now();
 		auto interval = std::chrono::milliseconds(CheckIntervalMs());
-		if (checked_once) {
+		if (checked_once && !at_once) {
 			if (notices) {
 				// spec 213 D: told, not polled - the store is read only for a notice past the adopted version, and at
 				// most once per interval: the versions told meanwhile apply together (this node's own write reads at
 				// once)
-				if (notified <= version || now - last_check < interval) {
+				if (!Behind() || now - last_check < interval) {
+					return;
+				}
+				// spec 249: a series of writes is waited out - adopted once, not once a write - but never longer
+				// than the interval after its first: a revoke comes no later than it did
+				if (now - notified_last < settle && now - notified_first < interval) {
 					return;
 				}
 			} else if (now - last_check < interval) {
@@ -399,6 +465,7 @@ void CatalogBackend::EnsureFresh() {
 		}
 		last_check = now;
 		checked_once = true;
+		suspected = false; // this check answers it; one told while it reads is asked again
 	}
 	int64_t adopted;
 	{
@@ -433,6 +500,17 @@ void CatalogBackend::EnsureFresh() {
 				// rare); its reset still runs
 				targeted = targeted && !WholeSource(change);
 			}
+		} catch (std::exception &ex) {
+			// spec 249: no memory is no unreadable log - the check starts over (WaitForMemory) instead of a full flush
+			auto info = ErrorData(ex).ExtraInfo();
+			auto store_class = info.find(POLICY_STORE_CLASS);
+			if (store_class != info.end() &&
+			    store_class->second == Exception::ExceptionTypeToString(ExceptionType::OUT_OF_MEMORY)) {
+				throw;
+			}
+			lost = true;
+			targeted = false;
+			read = false;
 		} catch (...) {
 			lost = true;
 			targeted = false;
@@ -466,12 +544,17 @@ void CatalogBackend::EnsureFresh() {
 					(key == "schema_version" ? stamped : min_reader) = value;
 				}
 				JudgeSchema(stamped, min_reader, "at a freshness check");
+				changes.clear(); // a check that starts over reads them again
 				read_changes();
 			});
 		}
 	} catch (std::exception &ex) {
 		// the source did not answer: the statement that asked is refused (fail closed), the refusal
 		// names the source rather than the principal, and the node's counters see it (spec 069)
+		{
+			lock_guard<mutex> guard(lock);
+			suspected = true; // not answered
+		}
 		NoteDenyReason(Reason::SOURCE_ERROR);
 		if (on_policy) {
 			on_policy("source_error", ErrorData(ex).RawMessage());
@@ -480,11 +563,15 @@ void CatalogBackend::EnsureFresh() {
 	}
 	vector<PolicyChange> resets; // spec 214: the sources' rows this node runs a script for
 	bool reset_every = false;
+	CacheTags dropped;    // spec 249: what the adopted versions replaced
 	bool precise = false; // spec 232: `changes` are all the adopted versions changed
 	{
 		lock_guard<mutex> guard(lock);
 		if (current == version) {
 			return;
+		}
+		if (version != adopted && current < version) {
+			return; // spec 249: another check adopted a newer version while this one read - never back to an older
 		}
 		if (read) {
 			for (auto &change : changes) {
@@ -503,12 +590,17 @@ void CatalogBackend::EnsureFresh() {
 				if (change.kind == "role") {
 					// spec 220: a role's grants - every key they shape carries the role's generation
 					role_generations[change.vname]++;
+					dropped.Role(change.vname);
 					continue;
 				}
 				if (change.kind == "catalog") {
 					// spec 220: anything in the catalog (its row, a schema, a refresh of all its objects): every name
 					// of it, the names index and the listings
 					catalog_generations[KeyFold(change.vcat)]++;
+					names_generations[KeyFold(change.vcat)]++;
+					changed_names.erase(KeyFold(change.vcat));
+					catalogs_generation++;
+					dropped.Catalog(KeyFold(change.vcat)).Names(KeyFold(change.vcat)).Catalogs();
 					objects = true;
 					continue;
 				}
@@ -516,6 +608,9 @@ void CatalogBackend::EnsureFresh() {
 					// spec 220: a virtual function (`vname` '' - any of the catalog's): every function resolution and
 					// callable set, the names index and the listings
 					functions_generation++;
+					names_generations[KeyFold(change.vcat)]++;
+					changed_names.erase(KeyFold(change.vcat));
+					dropped.Functions().Names(KeyFold(change.vcat));
 					objects = true;
 					continue;
 				}
@@ -525,8 +620,10 @@ void CatalogBackend::EnsureFresh() {
 					function_model.reset();
 					if (change.vname.empty()) {
 						functions_generation++;
+						dropped.Functions();
 					} else {
 						role_generations[change.vname]++;
+						dropped.Role(change.vname);
 					}
 					continue;
 				}
@@ -537,31 +634,47 @@ void CatalogBackend::EnsureFresh() {
 					// spec 231: a resource group's own row - only its scripts are kept (placement and the limits are
 					// read at every open)
 					group_generations[change.vname]++;
+					dropped.Group(change.vname);
 					continue;
 				}
 				if (change.kind == "object") {
 					// spec 220: an object's name in its catalog - acl's own entries for the name there go ("not found"
 					// too); a role set reading no such catalog keeps what it read
 					catalog_name_generations[KeyFold(change.vcat) + "\x1f" + NameLeaf(change.vname)]++;
+					// spec 249: the catalog's names index stays - this name alone leaves it
+					auto &written = changed_names[KeyFold(change.vcat)];
+					auto &changed = written[KeyFold(change.vname)];
+					changed.version = MaxValue(changed.version, change.version);
+					changed.names.insert(change.vname);
+					dropped.NameIn(KeyFold(change.vcat), change.vname).Objects(KeyFold(change.vcat));
+					if (written.size() > CHANGED_NAMES_MAX) {
+						dropped.Names(KeyFold(change.vcat));
+						names_generations[KeyFold(change.vcat)]++;
+						changed_names.erase(KeyFold(change.vcat));
+					}
 					// spec 224 B: the order of the name's schema in its catalog, and the catalog's schemas
 					string parent, leaf;
 					if (NamePath::SplitLeaf(change.vname, parent, leaf)) {
 						schema_generations[KeyFold(change.vcat) + "\x1f" +
 						                   (parent.empty() ? string("main") : KeyFold(parent))]++;
 						catalog_object_generations[KeyFold(change.vcat)]++;
+						dropped.Schema(KeyFold(change.vcat), parent.empty() ? string("main") : KeyFold(parent));
 					} else {
 						catalog_generations[KeyFold(change.vcat)]++; // no key: which schema is unknown - all of them
+						dropped.Catalog(KeyFold(change.vcat));
 					}
 					objects = true;
 				} else {
 					// a source's table (spec 214): every catalog over it - the leaf's own generation
 					name_generations[NameLeaf(change.vname)]++;
+					dropped.SourceName(change.vname);
 				}
 			}
 			if (objects) {
 				// the names index and the listings hold a virtual catalog's objects; a source's table under a live
 				// alias is in neither (its catalog lists it) - a source-only version leaves them
 				objects_generation++;
+				dropped.AnyObject();
 			}
 			version = current;
 			if (on_policy) {
@@ -572,6 +685,7 @@ void CatalogBackend::EnsureFresh() {
 				on_policy("reloaded", string()); // a version this node had already adopted was replaced
 			}
 			version = current;
+			dropped.Epoch(cache_epoch);
 			cache_epoch = NewCacheEpoch(); // spec 189: the old version's entries are never read again
 			name_generations.clear();      // spec 213: the new epoch's keys start over
 			role_generations.clear();      // spec 220: the same
@@ -579,6 +693,8 @@ void CatalogBackend::EnsureFresh() {
 			catalog_name_generations.clear();
 			catalog_generations.clear();
 			schema_generations.clear(); // spec 224 B: the same
+			names_generations.clear();  // spec 249: the same
+			changed_names.clear();
 			catalog_object_generations.clear();
 			functions_generation = 0;
 			held_catalogs.clear();
@@ -587,6 +703,10 @@ void CatalogBackend::EnsureFresh() {
 			fn_grants.clear();
 			fn_grants_loaded.clear();
 		}
+	}
+	DropCached(dropped); // spec 249: only dropped - a statement that asks reads it
+	if (landed) {
+		landed();
 	}
 	if (on_adopted) {
 		on_adopted(precise ? changes : vector<PolicyChange>(), !precise);
@@ -698,16 +818,67 @@ bool CatalogBackend::ReadingCatalogs(const Principal &principal, const string &s
 
 void CatalogBackend::Notice(int64_t version_told) {
 	lock_guard<mutex> guard(lock);
+	Told(version_told); // below 0 - "something changed": past the adopted version, whatever it is
+}
+
+void CatalogBackend::Told(int64_t version_told) {
+	if (version_told >= 0 && version_told <= notified) {
+		return;
+	}
+	auto now = std::chrono::steady_clock::now();
+	if (!Behind()) {
+		notified_first = now;
+	}
+	notified_last = now;
 	if (version_told < 0) {
-		notified = std::max(notified, version + 1); // "something changed": past the adopted version, whatever it is
-	} else if (version_told > notified) {
+		suspected = true;
+	} else {
 		notified = version_told;
 	}
+}
+
+string CatalogBackend::CatalogsSig(const std::set<string> &catalog_folds) {
+	string out;
+	for (auto &catalog_fold : catalog_folds) {
+		out += std::to_string(catalog_fold.size()) + ":" + catalog_fold + "@" +
+		       std::to_string(CatalogObjectsGeneration(catalog_fold)) + ";";
+	}
+	return out;
 }
 
 uint64_t CatalogBackend::ObjectsGeneration() {
 	lock_guard<mutex> guard(lock);
 	return objects_generation;
+}
+
+uint64_t CatalogBackend::CatalogsGeneration() {
+	lock_guard<mutex> guard(lock);
+	return catalogs_generation;
+}
+
+CatalogBackend::CacheTags &CatalogBackend::CacheTags::NameIn(const string &catalog_fold, const string &vname) {
+	return Add("name", catalog_fold + "\x1f" + NameLeaf(vname));
+}
+
+CatalogBackend::CacheTags &CatalogBackend::CacheTags::SourceName(const string &vname) {
+	return Add("source", NameLeaf(vname));
+}
+
+CatalogBackend::CacheTags &CatalogBackend::CacheTags::Name(const vector<string> &catalog_folds, const string &vname) {
+	for (auto &catalog_fold : catalog_folds) {
+		NameIn(catalog_fold, vname).Catalog(catalog_fold);
+	}
+	return SourceName(vname);
+}
+
+void CatalogBackend::DropCached(const CacheTags &tags) {
+	auto instance = db.lock();
+	if (!instance || tags.tags.empty()) {
+		return;
+	}
+	if (auto registry = instance->GetObjectCache().Get<PoolCacheRegistry>(PoolCacheRegistry::ObjectType())) {
+		registry->DropTagged(tags.tags);
+	}
 }
 
 uint64_t CatalogBackend::SchemaGeneration(const string &catalog_fold, const string &schema_fold) {
@@ -1497,7 +1668,7 @@ bool CatalogBackend::ResolveTable(const Principal &principal, const string &vnam
 	// reading catalogs were read past it)
 	if (!rows.from_snapshot && keepable) {
 		Keep("acl_objects", cache_key, read_at, make_shared_ptr<const CachedPolicy>(found, policy),
-		     TextBytes(cache_key) + policy.EstimatedBytes());
+		     TextBytes(cache_key) + policy.EstimatedBytes(), CacheTags().Roles(principal.roles).Name(catalogs, vname));
 	}
 	if (found) {
 		out = policy;
@@ -2520,7 +2691,7 @@ bool CatalogBackend::ResolveFunction(const Principal &principal, const string &v
 	}
 	if (!result_rows.from_snapshot) { // spec 205: a snapshot's answer - answered, not kept
 		Keep("acl_functions", cache_key, read_at, make_shared_ptr<const CachedPolicy>(found, policy),
-		     TextBytes(cache_key) + policy.EstimatedBytes());
+		     TextBytes(cache_key) + policy.EstimatedBytes(), CacheTags().Roles(principal.roles).Functions());
 	}
 	if (found) {
 		out = policy;
@@ -2855,14 +3026,23 @@ shared_ptr<const FunctionCategoryModel> CatalogBackend::FunctionModel() {
 		return Query("SELECT " + columns + " FROM " + Tbl(name));
 	};
 	auto model = make_shared_ptr<FunctionCategoryModel>();
-	auto categories = rows("function_categories", "\"category\", \"comment\", \"builtin\"");
+	// spec 249: one transaction for the three - over a network each of its own is several round trips
+	unique_ptr<QueryResult> categories, members, grants;
+	WaitForMemory([&]() {
+		ReadTogether([&]() {
+			categories = rows("function_categories", "\"category\", \"comment\", \"builtin\"");
+			members = rows("function_category_members", "\"category\", \"database\", \"schema\", \"name\", \"kind\"");
+			grants =
+			    rows("function_grants",
+			         "\"role\", \"category\", \"database\", \"schema\", \"name\", \"kind\", \"allowed\", \"context\"");
+		});
+	});
 	ResultRows categories_rows(*categories);
 	for (idx_t row = 0; row < categories->RowCount(); row++) {
 		auto builtin = categories_rows.GetValue(2, row);
 		model->AddCategory(categories_rows.GetValue(0, row).ToString(), categories_rows.GetValue(1, row).ToString(),
 		                   !builtin.IsNull() && builtin.GetValue<bool>());
 	}
-	auto members = rows("function_category_members", "\"category\", \"database\", \"schema\", \"name\", \"kind\"");
 	ResultRows members_rows(*members);
 	for (idx_t row = 0; row < members->RowCount(); row++) {
 		FunctionKey key;
@@ -2874,9 +3054,6 @@ shared_ptr<const FunctionCategoryModel> CatalogBackend::FunctionModel() {
 		}
 		model->AddMember(members_rows.GetValue(0, row).ToString(), key);
 	}
-	auto grants =
-	    rows("function_grants",
-	         "\"role\", \"category\", \"database\", \"schema\", \"name\", \"kind\", \"allowed\", \"context\"");
 	ResultRows grants_rows(*grants);
 	for (idx_t row = 0; row < grants->RowCount(); row++) {
 		auto allowed_value = grants_rows.GetValue(6, row);
@@ -2968,7 +3145,7 @@ void CatalogBackend::LoadRoleClaims(Principal &principal) {
 			CacheKey(string(), read_at);
 			auto key = keys.find(entry.first);
 			if (read_at == epoch && key != keys.end()) {
-				Keep("acl_role_claims", key->second, read_at, value, bytes);
+				Keep("acl_role_claims", key->second, read_at, value, bytes, CacheTags().Role(entry.first));
 			}
 			kept[entry.first] = std::move(value);
 		}
@@ -3152,7 +3329,7 @@ void CatalogBackend::LoadRights(const Principal &principal, RightsRows &out) {
 	for (auto &grant : out.platform) {
 		bytes += TextBytes(grant.first) + 8;
 	}
-	Keep("acl_rights", key, read_at, make_shared_ptr<const RightsRows>(out), bytes);
+	Keep("acl_rights", key, read_at, make_shared_ptr<const RightsRows>(out), bytes, CacheTags().Roles(principal.roles));
 }
 
 void CatalogBackend::PlatformGrants(const Principal &principal, vector<std::pair<string, bool>> &out) {
@@ -3270,7 +3447,8 @@ void CatalogBackend::KnownRoles(const vector<string> &values, case_insensitive_s
 		CacheKey(string(), epoch);
 		auto &key = keys[value];
 		if (epoch == read_at) {
-			Keep("acl_known_role", key, epoch, make_shared_ptr<const bool>(known), TextBytes(key) + 64);
+			Keep("acl_known_role", key, epoch, make_shared_ptr<const bool>(known), TextBytes(key) + 64,
+			     CacheTags().Role(value));
 		}
 		if (known) {
 			known_roles.insert(value);
@@ -3583,6 +3761,9 @@ void PolicyStore::EnableCatalog(DatabaseInstance &db, const string &db_name, con
 	backend->on_cache_load = [this](const char *kind, int64_t count) {
 		CountCacheLoad(kind, count);
 	};
+	backend->on_cache_event = [this](const char *counter, int64_t count) {
+		CountCacheEvent(counter, count);
+	};
 	backend->on_write_retry = [this](const char *version_key) {
 		CountWriteRetry(version_key);
 	};
@@ -3611,6 +3792,9 @@ void PolicyStore::EnableFunctions(DatabaseInstance &db, const string &slots_json
 	};
 	backend->on_cache_load = [this](const char *kind, int64_t count) {
 		CountCacheLoad(kind, count);
+	};
+	backend->on_cache_event = [this](const char *counter, int64_t count) {
+		CountCacheEvent(counter, count);
 	};
 	// explicit slot map, fail closed at enable (design decision): the core slots are required and
 	// every named function must actually be registered
@@ -3854,7 +4038,8 @@ vector<SessionScript> CatalogBackend::SessionScripts(const vector<string> &roles
 	for (auto &script : out) {
 		bytes += sizeof(SessionScript) + TextBytes(script.sql) + TextBytes(script.role) + TextBytes(script.group);
 	}
-	Keep("acl_session_scripts", cache_key, read_at, make_shared_ptr<const vector<SessionScript>>(out), bytes);
+	Keep("acl_session_scripts", cache_key, read_at, make_shared_ptr<const vector<SessionScript>>(out), bytes,
+	     CacheTags().Roles(sorted).Group(group));
 	return out;
 }
 
@@ -3881,7 +4066,8 @@ vector<string> CatalogBackend::ActForTargets(const vector<string> &roles) {
 		out.push_back(rows.GetValue(0, row).ToString());
 		bytes += TextBytes(out.back());
 	}
-	Keep("acl_act_for", cache_key, read_at, make_shared_ptr<const vector<string>>(out), bytes);
+	Keep("acl_act_for", cache_key, read_at, make_shared_ptr<const vector<string>>(out), bytes,
+	     CacheTags().Roles(sorted));
 	return out;
 }
 
@@ -4247,6 +4433,32 @@ bool PolicyStore::RoleDefined(const string &role) {
 	                           " UNION ALL SELECT 1 FROM " + catalog->Tbl("role_catalogs") +
 	                           " WHERE \"role\" = " + acl_detail::Lit(role) + " LIMIT 1");
 	return rows->RowCount() > 0;
+}
+
+PolicyReads PolicyReadClock() {
+	return PolicyReads {acl_detail::read_count, acl_detail::read_us};
+}
+
+void SetPolicyCacheLimit(DatabaseInstance &db, const string &text) {
+	auto limit = text;
+	StringUtil::Trim(limit);
+	idx_t bytes = 0;
+	double percent = 0;
+	if (!limit.empty() && limit.back() == '%') {
+		auto number = Value(limit.substr(0, limit.size() - 1));
+		if (!number.DefaultTryCastAs(LogicalType::DOUBLE) || !(number.GetValue<double>() >= 0) ||
+		    number.GetValue<double>() > 100) {
+			throw InvalidInputException("acl_policy_cache_limit: a percentage is 0 to 100");
+		}
+		percent = number.GetValue<double>();
+	} else if (limit != "0") {
+		auto parsed = limit.empty() ? optional_idx() : DBConfig::ParseMemoryLimit(limit);
+		if (!parsed.IsValid()) {
+			throw InvalidInputException("acl_policy_cache_limit is a size like '256MB' or a percentage like '2%%'");
+		}
+		bytes = parsed.GetIndex();
+	}
+	db.GetObjectCache().GetOrCreate<PoolCacheRegistry>(PoolCacheRegistry::ObjectType())->SetHeldLimit(bytes, percent);
 }
 
 } // namespace acl

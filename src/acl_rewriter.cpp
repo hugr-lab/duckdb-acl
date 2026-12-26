@@ -6546,12 +6546,16 @@ void RewriteStatements(vector<unique_ptr<SQLStatement>> &statements, const Princ
 			as_written = stmt->Copy();
 		}
 		auto started = std::chrono::steady_clock::now();
+		auto reads = PolicyReadClock();
 		auto record_cost = [&]() {
+			auto elapsed =
+			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started)
+			        .count();
 			if (trail) {
-				auto elapsed = std::chrono::steady_clock::now() - started;
-				trail->statements.back().rewrite_us =
-				    std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+				trail->statements.back().rewrite_us = elapsed;
 			}
+			auto now = PolicyReadClock();
+			store.CountCheck(elapsed, now.reads - reads.reads, now.us - reads.us);
 		};
 		try {
 			rewriter.RewriteStatement(*stmt);

@@ -111,6 +111,8 @@ int main() {
 		Connection con(db);
 		auto &object_cache = db.instance->GetObjectCache();
 		Exec(con, "LOAD acl");
+		// spec 249: acl holds its entries itself; this test is of the ones the pool evicts
+		Exec(con, "SET GLOBAL acl_policy_cache_limit = '0'");
 		Exec(con, "ATTACH ':memory:' AS phys");
 		Exec(con, "ATTACH ':memory:' AS store");
 		Exec(con, "SELECT acl_use_db('store','acl',true)");
