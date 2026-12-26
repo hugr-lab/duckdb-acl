@@ -213,9 +213,10 @@ int main(int argc, char *argv[]) {
 		Exec(con, "ACL ADMIN CREATE ROLE analyst");
 		Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN");
 		Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
-		// small batches, and room in the budget for a few of them: the streams outrun it and park
+		// small batches, and room in the budget for none: each waits (parked) or, the one its client waits for, goes in
+		// over it (forced). With room for a few, clients that keep up on a slow runner never ran out of it
 		Exec(con, "SET GLOBAL acl_quack_target_batch_bytes = 262144");
-		Exec(con, "SET GLOBAL acl_node_stream_budget = 1048576");
+		Exec(con, "SET GLOBAL acl_node_stream_budget = 1");
 		Exec(con, "SELECT acl_quack_serve('quack:localhost:31599', 'pool-server-token')");
 
 		Scenario("the door: clients reading past the budget all finish, and every byte goes back", [&] {
@@ -255,16 +256,12 @@ int main(int argc, char *argv[]) {
 				auto json = load->Collection().GetValue(0, 0).ToString();
 				Check(json.find("\"held_bytes\":0,") != std::string::npos,
 				      "no stream holds anything once they ended: " + json);
-				// the budget had no room at some point: a batch either waited for room (parked) or, being the one
-				// its client waits for, went in over it (forced). Which of the two is the runners' timing - a
-				// 4-core runner whose clients keep up parks nothing and forces a few heads (parked 0, forced 3);
-				// parking itself is judged without timing by the scenarios above
+				// parked or forced is the runner's timing; parking itself is judged without it by the scenarios above
 				auto number = [&](const std::string &key) -> int64_t {
 					auto at = json.find("\"" + key + "\":");
 					return at == std::string::npos ? -1 : std::stoll(json.substr(at + key.size() + 3));
 				};
-				Check(number("parked") > 0 || number("forced") > 0,
-				      "and the budget had no room on the way (it was a fraction of a result): " + json);
+				Check(number("parked") > 0 || number("forced") > 0, "and the budget had no room on the way: " + json);
 			}
 			// spec 190: the tag also counts what the registries and the audit keep - the streams' share is the rest
 			Exec(con, "SELECT acl_audit_flush()");
