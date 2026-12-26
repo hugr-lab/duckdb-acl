@@ -255,6 +255,12 @@ int main() {
 			Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE c.other AS phys.main.orders");
 			Rows(con, read);
 			Check(loads() == before, "a write of another object's: nothing is read (" + before + " / " + loads() + ")");
+			for (auto good : {"64MB", "2%", "0.5%"}) { // a size, or a part of memory_limit
+				Exec(con, string("SET GLOBAL acl_policy_cache_limit = '") + good + "'");
+				before = loads();
+				Rows(con, read);
+				Check(loads() == before, string("the rights stay held under ") + good);
+			}
 			for (auto bad : {"x", "101%", "-1%", ""}) {
 				Check(Rows(con, string("SET GLOBAL acl_policy_cache_limit = '") + bad + "'").rfind("ERROR", 0) == 0,
 				      string("refused as a limit: '") + bad + "'");

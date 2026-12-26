@@ -299,7 +299,7 @@ private:
 };
 
 //! acl_policy_cache_limit's default: a principal's rights over a catalog of 18,000 objects take about 3 MB
-constexpr const char *POLICY_CACHE_LIMIT_DEFAULT = "2%";
+constexpr const char *POLICY_CACHE_LIMIT_DEFAULT = "256MB";
 
 //! Spec 249: a size ('256MB') or a percentage of memory_limit ('2%') for the instance's held entries; throws on
 //! anything else
