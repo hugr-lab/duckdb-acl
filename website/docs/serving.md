@@ -623,12 +623,13 @@ pool (specs 080, 187), so `memory_limit` bounds them with everything else.
 - **Visibility.** The load report's `streams` section and `admit.new_stream` show this, and so do the
   `acl.streams.*` gauges:
   - `held_bytes`: what the streams hold;
-  - `promised_bytes`: what the running statements asked: the reads' buffers and the computations' limits;
+  - `promised_bytes`: what the running statements count for: the reads' buffers and the computations' limits;
   - `reading`: the reads among them (`producing` counts quack's statements);
   - `queued`: the statements that wait, of both doors;
   - `demand_percent`: how much of the room for statements is asked for: what the running ones hold, if their clients
     take the rows, plus what the waiting ones ask, averaged over about 30 seconds. A read counts against its session's
-    `acl_read_max_percent`, a computation's limit against `memory_limit`. Above 100 statements wait, so scale by it.
+    `acl_read_max_percent`, once it has warmed up only for what it holds; a computation's limit counts against
+    `memory_limit`. Above 100 statements wait, so scale by it.
     Unlike `queued`, it also shows waits that came and went between two looks;
   - `parked`: batches that waited for room;
   - `forced`: batches admitted over the room as their stream's next one;
@@ -652,7 +653,9 @@ within a part of the pool, and a computation waits only if its session has an `o
 | anything else: `SELECT 1`, a listing, a table of less than one row group (122,880 rows) | nothing |
 
 A read starts when it asks at most `acl_read_free_percent` of the memory that is free, and the running reads, it
-included, ask at most `acl_read_max_percent` of `memory_limit`. The caches duckdb evicts by itself count as free. A
+included, count for at most `acl_read_max_percent` of `memory_limit`. A read counts for all it asked in its first
+`acl_read_warmup` seconds, while its buffers fill. After that the running reads count together for the memory in use,
+at most for what they asked. The caches duckdb evicts by itself count as free. A
 read always runs when no other does. Otherwise it waits, by the group's `queue_priority` and then arrival among the
 reads with the same `acl_read_max_percent`, for up to `acl_stream_queue_timeout`; then it fails with `acl: node at
 capacity ...` (`UNAVAILABLE` at the Flight door). In an open transaction that failure ends the transaction, as any
@@ -666,15 +669,18 @@ role or a resource group in its [session script](management-sql.md#session-scrip
 | `acl_read_buffers_per_thread` | `100MB` | tables with many or wide columns; reads fail with `Out of Memory` | narrow tables; reads wait while memory is free |
 | `acl_read_free_percent` | `25` | the node mostly serves reads | reads start while computations need the memory |
 | `acl_read_max_percent` | `25` | the node mostly serves reads | the node mostly computes |
+| `acl_read_warmup` | `5` (seconds) | a slow source fills a read's buffers later than that | many short waits before reads of narrow tables |
 
 ```sql
 ACL ADMIN ALTER RESOURCE GROUP dashboards SET SESSION SCRIPT
   'SET acl_read_buffers_per_thread = ''50MB''; SET acl_read_max_percent = 50';
 ```
 
-**How many reads run at once.** Divide the reads' share of the pool by what one read asks. With the defaults and 4
-threads a read of a big table asks 400 MB, so a node with an 8 GB pool runs 5 of them, and one with 4 GB runs 2. To size
-a node by its readers, turn it around: `memory_limit` = reads at once x threads x buffers per thread x 100 /
+**How many reads run at once.** That depends on what they hold. The fewest is the reads' share of the pool divided by
+what one read asks: with the defaults and 4 threads a read of a big table asks 400 MB, so a node with an 8 GB pool runs
+5 of them at least, and one with 4 GB runs 2. That is the case of wide tables, whose reads hold all they ask, and of a
+node whose computations fill the pool. Reads of narrower tables hold less, and more of them run. To size a node for the
+worst case, turn it around: `memory_limit` = reads at once x threads x buffers per thread x 100 /
 `acl_read_max_percent`. More threads make each read ask more.
 
 **When to set `operator_memory_limit`.** It bounds one session's sorts, joins and aggregations, and they spill earlier.
@@ -888,7 +894,7 @@ failed:
 A setting that bounds what a statement may cost is never on the list: `operator_memory_limit` - the session's memory
 budget - is the node's, set by a session script (management-sql.md, Session scripts) or the operator, and a principal
 may neither raise it, lower it, nor `RESET` what a script set. The same goes for what its reads ask
-(`acl_read_buffers_per_thread`, `acl_read_free_percent`, `acl_read_max_percent`).
+(`acl_read_buffers_per_thread`, `acl_read_free_percent`, `acl_read_max_percent`, `acl_read_warmup`).
 
 The gateway path may never set one: a gateway shares connections between principals, and a
 per-statement `SET` is exactly how one principal's time zone becomes the next principal's wrong

@@ -60,13 +60,13 @@ MemoryPlace::Outcome MemoryPlace::Take(DatabaseInstance &db, const shared_ptr<Po
 			return Outcome::INTERRUPTED;
 		}
 		auto now = MemoryRoomNow(db);
-		auto line = store->memory_line.Now();
+		auto line = store->memory_line.Now(now);
 		auto size = [](idx_t bytes) {
 			return StringUtil::BytesToHumanReadableString(bytes);
 		};
 		refusal = StringUtil::Format(
 		    "acl: node at capacity - no room for another stream (this one asks %s to read and %s to compute; %llu "
-		    "reads were promised %s, computations %s, %s of the pool's %s are at work); try again or another node",
+		    "reads count for %s, computations for %s, %s of the pool's %s are at work); try again or another node",
 		    size(ask.read), size(ask.compute), line.reading, size(line.read_bytes), size(line.compute_bytes),
 		    size(now.working), size(now.limit));
 		return Outcome::REFUSED;
@@ -80,7 +80,7 @@ MemoryPlace::MemoryPlace(shared_ptr<PolicyStore> store_p, const MemoryAsk &ask_p
 }
 
 MemoryPlace::~MemoryPlace() {
-	store->memory_line.Release(ask, forgotten);
+	store->memory_line.Release(ask);
 }
 
 void MemoryPlace::SetForgotten(bool now) {
