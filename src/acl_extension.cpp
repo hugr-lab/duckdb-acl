@@ -34,6 +34,7 @@
 #include "duckdb/common/helper.hpp"
 
 #include <chrono>
+#include <mutex>
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
@@ -72,9 +73,26 @@
 namespace duckdb {
 namespace {
 
+//! spec 246: one allocator in the process. A loadable extension carries its own copy of duckdb's default allocator - on
+//! Linux a second jemalloc, whose freed pages duckdb neither counts nor returns. duckdb hands out its own for this
+//! (`default_allocator`, the process's, not an instance's), and whatever the extension's code takes by default -
+//! vectors, chunks, the doors' answers - comes from it from here on
+void OneAllocator(DBConfig &config) {
+	static std::once_flag once;
+	std::call_once(once, [&config] {
+		auto &own = Allocator::DefaultAllocatorReference();
+		if (!config.default_allocator || config.default_allocator.get() == own.get()) {
+			return; // linked into duckdb: it is the same one
+		}
+		static shared_ptr<Allocator> before = own; // what was allocated until now is freed through it
+		own = config.default_allocator;
+	});
+}
+
 shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	auto &db = loader.GetDatabaseInstance();
 	auto &config = DBConfig::GetConfig(db);
+	OneAllocator(config);
 
 	// bounded staleness of the catalog-backed policy (spec 006): the policy_version is re-read at
 	// most once per this many milliseconds; 0 = check on every batch
@@ -576,6 +594,7 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 				string what(which);
 				return what == "held"        ? NumericCast<int64_t>(pool.held)
 				       : what == "producing" ? NumericCast<int64_t>(line.producing)
+				       : what == "promised"  ? NumericCast<int64_t>(line.promised)
 				       : what == "queued"    ? NumericCast<int64_t>(line.queued)
 				       : what == "parked"    ? pool.parked
 				       : what == "forced"    ? pool.forced
@@ -588,6 +607,10 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		                         streams("held"));
 		hooks->Gauges().Register("acl.streams.producing", {}, "{statement}", "quack statements producing",
 		                         streams("producing"));
+		hooks->Gauges().Register("acl.streams.promised_bytes", {}, "By",
+		                         "memory the producing quack statements were promised by their operator_memory_limit "
+		                         "(spec 246)",
+		                         streams("promised"));
 		hooks->Gauges().Register("acl.streams.queued", {}, "{statement}",
 		                         "quack statements waiting for room for their stream", streams("queued"));
 		hooks->Gauges().Register("acl.streams.refused", {}, "{statement}",

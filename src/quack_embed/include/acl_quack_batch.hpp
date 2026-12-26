@@ -63,6 +63,16 @@ public:
 	}
 };
 
+//! The buffer a batch starts with. A batch is cut once it is past `target`, and the buffer doubles when it is full:
+//! from a power of two, as quack starts, the last chunk of every batch doubles it for nothing. So it starts where
+//! doubling ends an eighth above the target; `previous`, the size of the batch before (0 = none), is taken with an
+//! eighth more
+idx_t AclQuackBatchCapacity(idx_t target, idx_t previous);
+
+//! QuackServerStreamBufferBytes - the door's setting, at most a quarter of the node's memory limit - and at most a
+//! quarter of the session's `operator_memory_limit` (spec 246); 0 = no limit
+idx_t AclQuackStreamBufferBytes(ClientContext &context);
+
 //! quack's QuackChunkPayloadWriter, writing into an AclQuackBatchStream. sync.py fails if quack's changes.
 class AclQuackPayloadWriter {
 public:

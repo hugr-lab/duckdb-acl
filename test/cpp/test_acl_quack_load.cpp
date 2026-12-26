@@ -60,5 +60,18 @@ int main() {
 			auto cut = read(LogicalType::BIGINT, LogicalType::BIGINT, 2);
 			Check(cut != "3", "a batch with fewer chunks than it announces is an error: " + cut);
 		});
+		Scenario("a batch's buffer is not doubled for its last chunk (spec 246)", [&] {
+			// cut once past the target, by a chunk at most: what doubling ends at is an eighth above, not twice
+			for (idx_t target : {idx_t(1) << 20, idx_t(8) << 20, idx_t(32) << 20}) {
+				auto capacity = AclQuackBatchCapacity(target, 0);
+				Check(capacity >= 65536 && capacity < 2 * 65536 + 1, "it starts small: " + std::to_string(capacity));
+				while (capacity < target + target / 16) {
+					capacity *= 2;
+				}
+				Check(capacity <= target + target / 8 + 256, "and ends near the target: " + std::to_string(capacity));
+			}
+			Check(AclQuackBatchCapacity(0, 0) == 65536, "no target: quack's own start");
+			Check(AclQuackBatchCapacity(8 << 20, 8000000) == 9000000, "the batch before says the size, and an eighth");
+		});
 	});
 }

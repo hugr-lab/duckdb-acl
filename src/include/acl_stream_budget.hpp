@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-// acl_stream_budget.hpp — the line producing quack statements wait in (spec 080, spec 187)
+// acl_stream_budget.hpp — the line producing quack statements wait in (spec 080, spec 187, spec 246)
 //
 // A quack statement's stream holds what it produces until the client fetches it. Since spec 187 those
 // batches live in duckdb's buffer pool (acl_stream_pool.hpp) and the share the streams may hold together
@@ -31,13 +31,17 @@ public:
 	//! lock (polled while waiting: the memory it reads frees elsewhere); `interrupted` is polled too (the
 	//! client went away). True when admitted (one more producing); false on the timeout (counted as
 	//! refused). Throws nothing of its own.
-	bool Acquire(const std::function<bool(idx_t producing)> &room, std::chrono::milliseconds timeout,
-	             const std::function<bool()> &interrupted, bool &was_interrupted, int64_t priority = 0);
+	//! `promise` (spec 246): the memory the statement may take while it produces, 0 = none stated; `room` is told what
+	//! the producing ones were promised together, and Release gives the same number back.
+	bool Acquire(const std::function<bool(idx_t producing, idx_t promised)> &room, std::chrono::milliseconds timeout,
+	             const std::function<bool()> &interrupted, bool &was_interrupted, int64_t priority = 0,
+	             idx_t promise = 0);
 	//! A producing statement ended
-	void Release();
+	void Release(idx_t promise = 0);
 
 	struct Snapshot {
 		idx_t producing = 0;
+		idx_t promised = 0;
 		idx_t queued = 0;
 		int64_t refused = 0;
 	};
@@ -54,6 +58,7 @@ private:
 	};
 	mutable mutex lock;
 	std::condition_variable cv;
+	idx_t promised = 0;
 	idx_t producing = 0;
 	int64_t refused = 0;
 	uint64_t next_ticket = 0;
@@ -90,8 +95,9 @@ inline void StreamBudget::LeaveLocked(uint64_t ticket) {
 	}
 }
 
-inline bool StreamBudget::Acquire(const std::function<bool(idx_t producing)> &room, std::chrono::milliseconds timeout,
-                                  const std::function<bool()> &interrupted, bool &was_interrupted, int64_t priority) {
+inline bool StreamBudget::Acquire(const std::function<bool(idx_t producing, idx_t promised)> &room,
+                                  std::chrono::milliseconds timeout, const std::function<bool()> &interrupted,
+                                  bool &was_interrupted, int64_t priority, idx_t promise) {
 	was_interrupted = false;
 	std::unique_lock<std::mutex> guard(lock);
 	auto ticket = next_ticket++;
@@ -99,7 +105,8 @@ inline bool StreamBudget::Acquire(const std::function<bool(idx_t producing)> &ro
 	waiting.push_back(Waiter {ticket, priority, arrived});
 	auto deadline = arrived + timeout;
 	auto fits = [&]() {
-		return HeadLocked(std::chrono::steady_clock::now()) == ticket && (producing == 0 || !room || room(producing));
+		return HeadLocked(std::chrono::steady_clock::now()) == ticket &&
+		       (producing == 0 || !room || room(producing, promised));
 	};
 	// judged once per look: the room is what the producing statements hold, and one admitted just before may count
 	// its bytes after this look - a second look refused a statement that had fitted, its wait not over
@@ -129,16 +136,18 @@ inline bool StreamBudget::Acquire(const std::function<bool(idx_t producing)> &ro
 	}
 	LeaveLocked(ticket);
 	producing++;
+	promised += promise;
 	cv.notify_all();
 	return true;
 }
 
-inline void StreamBudget::Release() {
+inline void StreamBudget::Release(idx_t promise) {
 	{
 		lock_guard<mutex> guard(lock);
 		if (producing > 0) {
 			producing--;
 		}
+		promised = promised >= promise ? promised - promise : 0;
 	}
 	cv.notify_all();
 }
@@ -147,6 +156,7 @@ inline StreamBudget::Snapshot StreamBudget::Now() const {
 	lock_guard<mutex> guard(lock);
 	Snapshot now;
 	now.producing = producing;
+	now.promised = promised;
 	now.queued = waiting.size();
 	now.refused = refused;
 	return now;

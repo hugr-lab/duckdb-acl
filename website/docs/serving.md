@@ -618,9 +618,21 @@ pool (specs 080, 187), so `memory_limit` bounds them with everything else.
   produces. It waits on the node,
   by priority then arrival, for up to `acl_stream_queue_timeout`. It then fails with the reason: `acl: node at
   capacity - no room for another stream ...`.
+- **What a read's scan holds.** A read keeps its scan's buffers while it waits for its client, and the batches do not
+  show that. State it as `operator_memory_limit` in the role's or the resource group's
+  [session script](management-sql.md#session-scripts): each statement of the session is then promised that much, and it
+  starts only when the promises of all producing statements fit `memory_limit`. A statement alone on the node always
+  runs. Without the limit a session promises nothing, and a small node can start more reads than its pool holds: they
+  fail with `Out of Memory`.
+  - Set it to what a heavy read takes, not lower. duckdb does not hold a parquet scan to this limit, so a limit that is
+    too small lets too many reads start. A read of a wide parquet table took 0.6-0.9 GB with 4 threads; with 768 MB
+    stated, 8 clients on a 2 GB node ran without a failure.
+  - Every statement of the session is promised as much, a small one too. Give the role of small, frequent queries a
+    smaller limit than the role of heavy reads.
 - **Visibility.** The load report's `streams` section and `admit.new_stream` show this, and so do the
   `acl.streams.*` gauges:
   - `held_bytes`: what the streams hold;
+  - `promised_bytes`: what the producing statements were promised by their `operator_memory_limit`;
   - `parked`: batches that waited for room;
   - `forced`: batches admitted over the room as their stream's next one;
   - `released`: results released because their client went silent.

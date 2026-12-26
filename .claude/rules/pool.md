@@ -48,6 +48,14 @@ while built (`AclQuackPoolGrowth`), reserved before it is published (`AclQuackPo
 (producing + 1) × its promise ((threads + 1) × batch) fits; `streams` reports `admit_bytes`, `held_bytes`, `parked`,
 `forced`.
 
+**Spec 246 - a read's memory in the line, one allocator**: a session's `operator_memory_limit` (a role's or a group's
+session script) is what each of its statements is promised while it produces: `StreamBudget` adds the promises up
+(`Acquire(..., promise)` / `Release(promise)`), `AclQuackStreamRoom` admits when they fit `memory_limit`; no limit = no
+promise; `promised_bytes` in `streams`, `platform.node_streams` and the gauge. The stream buffer is at most ¼ of it
+(`AclQuackStreamBufferBytes`); a batch's buffer starts by `AclQuackBatchCapacity`. At load `OneAllocator`
+(`acl_extension.cpp`) points the extension's default allocator at duckdb's own, once per process. Tests:
+`test_acl_stream_budget.cpp`, `test_acl_quack_load.cpp`.
+
 **Spec 244 - a quack batch's memory is the database's allocator's**: `ReserveMemory` only counts. A loadable extension's
 `Allocator::DefaultAllocator()` is its own copy (on Linux a second jemalloc whose freed pages duckdb never returns), so
 what a door keeps in bulk is allocated through the instance: `AclQuackPayloadWriter` writes into an
