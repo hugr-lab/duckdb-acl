@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "acl_quack_fetch_window.hpp"
+#include "acl_quack_batch.hpp"
 #include "acl_quack_embed.hpp"
 
 #include "duckdb/common/serializer/binary_serializer.hpp"
@@ -58,14 +59,6 @@ private:
 	vector<std::pair<weak_ptr<QuackResultStream>, shared_ptr<AclQuackFetchWindow>>> windows;
 };
 
-//! quack's wire options (QuackWireSerializationOptions in quack_message.cpp, file-static there): the
-//! empty batch is a chunk blob like any other. sync.py fails if quack's definition changes.
-SerializationOptions WireOptions() {
-	SerializationOptions options;
-	options.storage_compatibility = StorageCompatibility::FromIndex(StorageVersion::V2_0_0);
-	return options;
-}
-
 } // namespace
 
 shared_ptr<AclQuackFetchWindow>
@@ -110,7 +103,7 @@ shared_ptr<MemoryStream> AclQuackEmptyBatch(AclQuackFetchWindow &window, const Q
 		DataChunk chunk;
 		chunk.Initialize(Allocator::DefaultAllocator(), stream.types, 1);
 		MemoryStream blob;
-		BinarySerializer serializer(blob, WireOptions());
+		BinarySerializer serializer(blob, AclQuackWireOptions());
 		serializer.Begin();
 		chunk.Serialize(serializer);
 		serializer.End();

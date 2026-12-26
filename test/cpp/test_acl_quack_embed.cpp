@@ -10,6 +10,7 @@
 // gracefully otherwise. httpfs is loaded so the server has a writable crypto module for its RNG.
 
 #include "acl_test_util.hpp"
+#include "duckdb/storage/block_allocator.hpp"
 
 #include "oidc_core.hpp"
 
@@ -308,6 +309,56 @@ int main(int argc, char *argv[]) {
 			      "an idle connection whose heartbeats go unserved closes: " +
 			          (idle->HasError() ? idle->GetError() : std::string("answered")));
 			con.Query("DETACH silence_idle");
+		});
+
+		Scenario("a batch's memory is the database's allocator's (spec 244)", [&] {
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
+			// generated rows: nothing else frees much through the database's allocator while they are read
+			Exec(con,
+			     "CREATE OR REPLACE VIEW wide_rows AS SELECT hash(i) AS g, hash(i + 1) AS h FROM range(12000000) t(i)");
+			Exec(con, "ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE c.wide_rows AS memory.main.wide_rows");
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+			Exec(con, "ATTACH 'quack:localhost:31975' AS batches (TYPE quack, TOKEN '" + std::string(TOKEN) + "')");
+			auto &blocks = BlockAllocator::Get(*db.instance);
+			auto before = blocks.GetEstimatedUnflushedMemory();
+			auto rows = con.Query("SELECT g, h FROM batches.main.wide_rows");
+			if (CheckOk(*rows, "the read answers")) {
+				Check(rows->RowCount() == 12000000,
+				      "...with every row"); // the rows themselves: an aggregate runs on the node
+			}
+			Exec(con, "DETACH batches");
+			// 192 MB of rows left in batches: duckdb must know that much was freed, to return it to the system in time
+			auto freed = blocks.GetEstimatedUnflushedMemory() - before;
+			Check(freed > 150ULL * 1024 * 1024, "duckdb counts the freed batches: " + std::to_string(freed) + " bytes");
+		});
+
+		Scenario("a read whose statement fails half way ends with its error (spec 244)", [&] {
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
+			// a streaming window numbers the rows on one thread: the failure comes after the batches before it
+			Exec(con, "CREATE OR REPLACE VIEW failing_rows AS SELECT i, CASE WHEN n = 3500000 THEN error('half way') "
+			          "ELSE hash(i) END AS h FROM (SELECT i, row_number() OVER () AS n FROM range(4000000) t(i))");
+			Exec(con, "ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE c.failing_rows AS memory.main.failing_rows");
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+			// small batches: many FETCHes above the window are held behind the one the failure leaves without a batch
+			Exec(con, "SET GLOBAL acl_quack_target_batch_bytes = 262144");
+			Exec(con, "SET GLOBAL acl_quack_fetch_window_max = 2");
+			// and a small stream buffer: the statement goes on at the client's pace, so it fails while the client reads
+			Exec(con, "SET GLOBAL acl_quack_fetch_producer_buffer_bytes = 1048576");
+			for (int run = 0; run < 3; run++) {
+				auto alias = "failing_" + std::to_string(run);
+				Exec(con, "ATTACH 'quack:localhost:31975' AS " + alias + " (TYPE quack, TOKEN '" + std::string(TOKEN) +
+				              "')");
+				auto started = std::chrono::steady_clock::now();
+				auto rows = con.Query("SELECT i, h FROM " + alias + ".main.failing_rows");
+				auto took = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+				Check(rows->HasError() && rows->GetError().find("half way") != std::string::npos,
+				      "the client is told why: " + (rows->HasError() ? rows->GetError() : std::string("answered")));
+				Check(took < 10, "...at once, not at its timeout: " + std::to_string(took) + " s");
+				con.Query("DETACH " + alias);
+			}
+			Exec(con, "RESET GLOBAL acl_quack_fetch_producer_buffer_bytes");
+			Exec(con, "RESET GLOBAL acl_quack_fetch_window_max");
+			Exec(con, "RESET GLOBAL acl_quack_target_batch_bytes");
 		});
 
 		Scenario("a batch through the door answers as native quack: its first statement with rows (spec 150)", [&] {

@@ -25,6 +25,7 @@
 #include "quack_settings.hpp"
 #include "quack_server.hpp"
 #include "acl_lineage.hpp"
+#include "acl_quack_batch.hpp"
 #include "acl_quack_fetch_window.hpp"
 #include "acl_node_label.hpp"
 #include "acl_node_load.hpp"
@@ -434,16 +435,15 @@ idx_t AclNodeStreamBudget(DatabaseInstance &db) {
 
 namespace {
 
-//! A sealed batch's bytes, moved out of the producer's stream: the same buffer, and its bytes back to the pool
-//! when it is freed - from the stream buffer, the served map, a reconnect cache or a response, whichever is last
-class AclPooledPayload : public MemoryStream {
+//! An admitted batch's bytes in the pool, given back once its memory is freed - from the stream buffer, the served
+//! map, a reconnect cache or a response, whichever is last
+class AclPooledBatch : public AclQuackBatchAccount {
 public:
-	AclPooledPayload(MemoryStream &&from, shared_ptr<StreamPool> pool_p, shared_ptr<StreamPool::Stream> stream_p,
-	                 weak_ptr<DatabaseInstance> db_p, idx_t index_p, idx_t bytes_p)
-	    : MemoryStream(std::move(from)), pool(std::move(pool_p)), stream(std::move(stream_p)), db(std::move(db_p)),
-	      index(index_p), bytes(bytes_p) {
+	AclPooledBatch(shared_ptr<StreamPool> pool_p, shared_ptr<StreamPool::Stream> stream_p,
+	               weak_ptr<DatabaseInstance> db_p, idx_t index_p, idx_t bytes_p)
+	    : pool(std::move(pool_p)), stream(std::move(stream_p)), db(std::move(db_p)), index(index_p), bytes(bytes_p) {
 	}
-	~AclPooledPayload() override {
+	~AclPooledBatch() override {
 		if (auto instance = db.lock()) {
 			PoolFree(*instance, bytes);
 		}
@@ -540,8 +540,9 @@ bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStrea
 		if (takes_nothing) {
 			return true;
 		}
-		payload = make_uniq<AclPooledPayload>(std::move(*payload), store->stream_pool, std::move(ledger),
-		                                      db.shared_from_this(), dense_index, bytes);
+		// every payload is acl's writer's (sync.py)
+		static_cast<AclQuackBatchStream &>(*payload).SetAccount(make_uniq<AclPooledBatch>(
+		    store->stream_pool, std::move(ledger), db.shared_from_this(), dense_index, bytes));
 		return true;
 	} catch (std::exception &) {
 		// never fail the producer for the account's sake

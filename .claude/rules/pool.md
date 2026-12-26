@@ -14,6 +14,8 @@ paths:
   - "test/cpp/test_acl_instance_*.cpp"
   - "test/sql/**/acl_node_load_memory.test"
   - "src/quack_embed/acl_quack_door.cpp"
+  - "src/quack_embed/acl_quack_batch.cpp"
+  - "src/quack_embed/include/acl_quack_batch.hpp"
   - "src/quack_embed/acl_embed_fetch_collector.cpp"
   - "src/flight/acl_flight_door.cpp"
   - "src/acl_audit.cpp"
@@ -41,10 +43,17 @@ less duckdb's cache. Tests: `acl_listing_memory.test`,
 **Spec 187 - the streams in duckdb's pool**: a quack batch's bytes are the buffer pool's (tag `EXTENSION`) - accounted
 while built (`AclQuackPoolGrowth`), reserved before it is published (`AclQuackPoolAdmit`, `StreamPool` in
 `acl_stream_pool.hpp`: `ReserveMemory`, or forced for its stream's head), given back when its memory goes
-(`AclPooledPayload`); no room parks the producing task and squeezes the stream's fetch window to one batch;
+(`AclPooledBatch`); no room parks the producing task and squeezes the stream's fetch window to one batch;
 `acl_node_stream_budget` is the streams' share (½, held to ¾ of the limit); spec 080's line admits a statement when
 (producing + 1) × its promise ((threads + 1) × batch) fits; `streams` reports `admit_bytes`, `held_bytes`, `parked`,
 `forced`.
+
+**Spec 244 - a quack batch's memory is the database's allocator's**: `ReserveMemory` only counts. A loadable extension's
+`Allocator::DefaultAllocator()` is its own copy (on Linux a second jemalloc whose freed pages duckdb never returns), so
+what a door keeps in bulk is allocated through the instance: `AclQuackPayloadWriter` writes into an
+`AclQuackBatchStream` over `BlockAllocator::Get(db)` (`acl_quack_batch.{hpp,cpp}`) - no refusal there, spec 187 decides;
+the stream holds the instance, its account goes after its memory. A bulk load's decoded chunks are still the extension's
+own. Test: `test_acl_quack_embed.cpp`.
 
 **Spec 188 - a Flight ingest's batches**: `acl_flight_max_message_bytes` (GLOBAL, 64 MiB, 0 = none; read at serve) is
 set on the gRPC builder by `builder_hook` (Arrow lifts it to -1 before the hook) - a bigger message is gRPC's

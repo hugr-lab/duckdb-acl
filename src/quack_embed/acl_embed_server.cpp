@@ -13,6 +13,7 @@
 
 #include "duckdb/main/client_config.hpp"
 #include "acl_quack_embed.hpp"
+#include "acl_quack_batch.hpp"
 #include "acl_quack_fetch_window.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 
@@ -194,14 +195,14 @@ static void DriveQuery(QuackConnection &connection, shared_ptr<QuackResultStream
 				result_names.push_back(col_name.GetIdentifierName());
 			}
 			stream->SignalBound(result->GetTypes(), std::move(result_names));
-			unique_ptr<QuackChunkPayloadWriter> writer;
+			unique_ptr<acl::AclQuackPayloadWriter> writer;
 			idx_t rows = 0;
 			while (auto chunk = result->Fetch()) {
 				if (chunk->size() == 0) {
 					continue;
 				}
 				if (!writer) {
-					writer = make_uniq<QuackChunkPayloadWriter>(0);
+					writer = make_uniq<acl::AclQuackPayloadWriter>(*connection.duckdb_connection->context, 0);
 				}
 				writer->AppendChunk(*chunk);
 				rows += chunk->size();
@@ -974,8 +975,14 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 					    answer.kind == acl::AclFetchWindowPlan::Kind::TOO_FAR) {
 						refused = answer.kind;
 					} else if (answer.kind == acl::AclFetchWindowPlan::Kind::EMPTY) {
-						hold = acl::AclQuackEmptyHold(*window, *stream, dense_index);
-						if (hold == acl::AclFetchWindowPlan::Hold::NONE) {
+						// acl (spec 244): a failed stream answers its error - the batches below may never be produced
+						bool failed = stream->buffer.HasError();
+						if (!failed) {
+							hold = acl::AclQuackEmptyHold(*window, *stream, dense_index);
+						}
+						if (failed) {
+							status = QuackClaimPopStatus::ERRORED;
+						} else if (hold == acl::AclFetchWindowPlan::Hold::NONE) {
 							served_batch = acl::AclQuackEmptyBatch(*window, *stream, fetch_request_message.BatchIndex(),
 							                                       served_start);
 							stream->served.emplace(dense_index,
