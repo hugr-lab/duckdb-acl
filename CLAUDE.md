@@ -108,6 +108,7 @@ the `PolicyStore` types); TU-local code stays in anonymous namespaces.
 git submodule update --init --recursive
 GEN=ninja make                      # release build of duckdb + the extension
 build/release/test/unittest 'test/sql/*'         # the WHOLE suite (what CI runs; ~165 files with integration/)
+ACL_FLIGHT_TESTS=1 build/release/test/unittest 'test/sql/*'   # ... with the files a door's build needs, else skipped
 build/release/test/unittest test/sql/acl.test    # one file (acl.test is the memory-mode baseline only)
 GEN=ninja make test-cpp             # standalone C++ invariant tests (specs/002)
 make tidy                           # clang-tidy (the repo config) over our sources; needs LLVM's clang-tidy

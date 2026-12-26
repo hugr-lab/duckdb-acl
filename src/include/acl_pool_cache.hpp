@@ -219,6 +219,14 @@ public:
 		order.splice(order.begin(), order, found->second.at);
 		return found->second.entry;
 	}
+	//! The entry under `key`, if it is held: gone (PoolCacheDrop)
+	void Drop(const string &key) {
+		std::lock_guard<std::mutex> guard(lock);
+		auto found = held.find(key);
+		if (found != held.end()) {
+			DropHeld(&*found);
+		}
+	}
 	//! Spec 249: what depends on one of `tags` is of a version replaced: gone at once, read again when it is asked for
 	void DropTagged(const vector<string> &tags) {
 		std::lock_guard<std::mutex> guard(lock);
@@ -344,6 +352,15 @@ idx_t PoolCachePut(ObjectCache &cache, const string &type, const string &key, sh
 	}
 	cache.Put(std::move(full), std::move(entry));
 	return 0;
+}
+
+//! Forget what is kept under `type` and `key`, wherever it is kept: ObjectCache::Delete alone leaves a held entry
+inline void PoolCacheDrop(ObjectCache &cache, const string &type, const string &key) {
+	auto full = type + "\x1d" + key;
+	if (auto registry = cache.Get<PoolCacheRegistry>(PoolCacheRegistry::ObjectType())) {
+		registry->Drop(full);
+	}
+	cache.Delete(full);
 }
 
 //! A fresh epoch: unique in the process, so two backends (or one re-enabled) never share a key

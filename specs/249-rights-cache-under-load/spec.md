@@ -102,6 +102,8 @@ a version the log does not name, is judged again as before.
 
 ## Enforcement & security
 
+- A native user's new password, and `DROP USER`, forget the user the node had read (`PoolCacheDrop`). The object cache's
+  own `Delete` leaves an entry acl holds, and an old ticket would open sessions for up to a minute more.
 - Tags only drop. An entry's key still carries the epoch and the generations it was read at, so one whose drop was
   missed is not found under the new key.
 - The settle delays a revoke by at most `acl_version_check_interval`, the bound that held before. The node that wrote
@@ -156,6 +158,7 @@ The first listing of a kind on a node, and the first after a write of what it sh
 
 - `test_acl_pool_cache.cpp`: the limit, the order of eviction, the tags, a short pool; `test_acl_policy_version_writes.cpp`:
   the settle, a prepared listing and a later grant.
+- `acl_native_users.test` (with `ACL_FLIGHT_TESTS=1`): an old ticket after a new password.
 - `acl_names_by_catalog.test`, `acl_rights_under_change.test`: what a write reads again.
 - `acl_listing_own_catalogs.test`: a failing source of a catalog the role does not hold is never tried.
 - `acl_listing_prepared.test`: one prepared listing and several roles, a later grant, comment and revoke, a client's

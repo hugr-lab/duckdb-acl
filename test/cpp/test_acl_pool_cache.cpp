@@ -224,6 +224,13 @@ int main() {
 			         Check(!kept("x") && kept("y") && kept("z"), "what depends on a changed thing goes, nothing else");
 			         registry->DropTagged({"role 1", "name 2"});
 			         Check(registry->HeldBytes() == 0, "and gives its bytes back");
+			         // a user's new password forgets the user read before: held, or the pool's to keep
+			         put("w", {"role 1"});
+			         acl::PoolCachePut<int>(own, "acl_test_held", "wide", make_shared_ptr<const int>(1), 2 << 20);
+			         Check(kept("w") && kept("wide"), "one held, one too large to be");
+			         acl::PoolCacheDrop(own, "acl_test_held", "w");
+			         acl::PoolCacheDrop(own, "acl_test_held", "wide");
+			         Check(!kept("w") && !kept("wide") && registry->HeldBytes() == 0, "both are forgotten");
 			         registry->SetHeldLimit(0);
 		         });
 

@@ -669,7 +669,7 @@ bool PolicyStore::CachedNativeUser(const string &login, NativeUser &out) {
 void PolicyStore::ForgetNativeUser(const string &login) {
 	auto db = instance.lock();
 	if (db) {
-		db->GetObjectCache().Delete(string(USER_CACHE_TYPE) + "\x1d" + Lowered(login));
+		PoolCacheDrop(db->GetObjectCache(), USER_CACHE_TYPE, Lowered(login));
 	}
 }
 
