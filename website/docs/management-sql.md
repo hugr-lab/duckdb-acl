@@ -1194,7 +1194,7 @@ each statement of its sessions may hold. The principal cannot change it - `SET`,
 operator_memory_limit` are refused under ACL, to raise it as much as to lower it (serving.md, Client-local settings).
 Computations that have a limit wait for each other when their limits together do not fit the node's `memory_limit`.
 What the group's reads ask for, and how much of the pool reads may have, is set here too: `acl_read_buffers_per_thread`,
-`acl_read_free_percent`, `acl_read_max_percent` ([serving.md](serving.md#how-the-pool-is-divided)).
+`acl_read_free_percent`, `acl_read_max_percent`, `acl_read_warmup` ([serving.md](serving.md#how-the-pool-is-divided)).
 
 - **The SQL is one literal**, stored and run exactly as written. acl does not read or check it. It may hold several
   statements (`'SET VARIABLE a = 1; SET VARIABLE b = 2'`); a quote inside is doubled.

@@ -295,7 +295,7 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 		auto budget = AclNodeStreamBudget(db);
 		auto admit = AclQuackStreamAdmitBytes(db);
 		auto line = store.stream_budget.Now();
-		auto memory = store.memory_line.Now(); // spec 247: what the statements of both doors were promised
+		auto memory = store.memory_line.Now(MemoryRoomNow(db)); // specs 247, 248: what both doors' statements count for
 		auto pool = store.stream_pool->Now();
 		stream_room = stream_room && line.queued == 0 && memory.queued == 0 &&
 		              (line.producing == 0 || (line.producing + 1) * admit <= budget);

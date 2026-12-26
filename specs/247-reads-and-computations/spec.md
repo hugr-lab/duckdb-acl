@@ -3,6 +3,7 @@
 - **Status**: implemented
 - **Date**: 2026-12-26
 - **Author**: the owner's request, the agent
+- **Amended by**: spec 248 (a read that has warmed up counts for what it holds)
 - **Amends**: spec 246 (what a statement is promised), spec 080 (who waits in the line)
 
 ## Problem

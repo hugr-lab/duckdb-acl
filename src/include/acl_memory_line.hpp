@@ -1,12 +1,13 @@
 //===----------------------------------------------------------------------===//
-// acl_memory_line.hpp — the line statements wait in for memory (spec 247)
+// acl_memory_line.hpp — the line statements wait in for memory (specs 247, 248)
 //
 // What a statement asks is told by its plan (acl_stream_place.hpp): a READ - rows that come from a scan as the client
 // takes them - asks its scan's buffers, which duckdb cannot spill; a COMPUTATION - a sort, a join, an aggregation -
 // asks its session's operator_memory_limit, and nothing without one. Computing is a node's main work: it waits
 // only when all that was promised does not fit the pool, the reads for each other within a limit that moves with the
-// free memory. Each kind has its
-// own order (priority, then arrival; spec 085), so a read that waits holds no computation back.
+// free memory. A read is counted as it asked while it starts; after its `warmup` the reads that run are counted by what
+// is at work in the pool, at most what they asked. Each kind has its own order (priority, then arrival; spec 085), so a
+// read that waits holds no computation back.
 // Header-only: tested on its own (test/cpp/test_acl_memory_line.cpp).
 //===----------------------------------------------------------------------===//
 
@@ -35,6 +36,10 @@ struct MemoryAsk {
 	idx_t free_percent = 100;
 	//! ... and all reads together, it included, at most this part of the pool
 	idx_t max_percent = 100;
+	//! How long after its start a read is counted as it asked: by then its scan holds what it will hold
+	std::chrono::milliseconds warmup {0};
+	//! Its place among the running ones (the line fills it in)
+	uint64_t ticket = 0;
 	//! What it takes of the room its kind has, in percent (the line fills it in): 100 = the next one waits
 	double percent = 0;
 
@@ -56,20 +61,24 @@ struct MemoryRoom {
 
 class MemoryLine {
 public:
+	using Clock = std::chrono::steady_clock;
+	using RoomNow = std::function<MemoryRoom()>;
+
 	//! Wait until `ask` fits the room (`room` is asked at each look: memory frees elsewhere) or `deadline`. False when
 	//! it did not fit in time (counted as refused) or `interrupted` said so (`was_interrupted`)
-	bool Acquire(MemoryAsk &ask, const std::function<MemoryRoom()> &room,
-	             std::chrono::steady_clock::time_point deadline, const std::function<bool()> &interrupted,
-	             bool &was_interrupted, int64_t priority = 0) {
+	bool Acquire(MemoryAsk &ask, const RoomNow &room, Clock::time_point deadline,
+	             const std::function<bool()> &interrupted, bool &was_interrupted, int64_t priority = 0) {
 		was_interrupted = false;
 		std::unique_lock<std::mutex> guard(lock);
-		ask.percent = PercentOf(ask, room().limit);
-		auto ticket = next_ticket++;
+		auto now = room();
+		working = now.working;
+		ask.percent = PercentOf(ask, now.limit);
+		ask.ticket = next_ticket++;
 		SettleDemandLocked();
-		waiting.push_back(Waiter {ticket, priority, std::chrono::steady_clock::now(), ask});
+		waiting.push_back(Waiter {priority, Clock::now(), ask});
 		bool admitted = false;
 		while (true) {
-			if (HeadLocked(ask) == ticket && FitsLocked(ask, room())) {
+			if (HeadLocked(ask) == ask.ticket && FitsLocked(ask, now)) {
 				admitted = true;
 				break;
 			}
@@ -77,37 +86,38 @@ public:
 				was_interrupted = true;
 				break;
 			}
-			if (std::chrono::steady_clock::now() >= deadline) {
+			if (Clock::now() >= deadline) {
 				refused++;
 				break;
 			}
 			cv.wait_for(guard, std::chrono::milliseconds(LOOK_MS));
+			now = room();
+			working = now.working;
 		}
 		SettleDemandLocked();
 		for (auto it = waiting.begin(); it != waiting.end(); ++it) {
-			if (it->ticket == ticket) {
+			if (it->ask.ticket == ask.ticket) {
 				waiting.erase(it);
 				break;
 			}
 		}
 		if (admitted) {
-			Count(ask, 1);
+			running.push_back(Running {ask, Clock::now(), false});
 		}
 		cv.notify_all();
 		return admitted;
 	}
 
-	//! A statement ended; `forgotten` as SetForgotten left it
-	void Release(const MemoryAsk &ask, bool forgotten) {
+	//! A statement ended
+	void Release(const MemoryAsk &ask) {
 		{
 			lock_guard<mutex> guard(lock);
 			SettleDemandLocked();
-			Count(ask, -1);
-			if (forgotten) {
-				unwanted -= ask.percent;
-			}
-			if (reads + computing == 0) {
-				taken_percent = unwanted = 0; // no rounding is carried on
+			for (auto it = running.begin(); it != running.end(); ++it) {
+				if (it->ask.ticket == ask.ticket) {
+					running.erase(it);
+					break;
+				}
 			}
 		}
 		cv.notify_all();
@@ -117,18 +127,22 @@ public:
 	void SetForgotten(const MemoryAsk &ask, bool forgotten) {
 		lock_guard<mutex> guard(lock);
 		SettleDemandLocked();
-		unwanted += forgotten ? ask.percent : -ask.percent;
+		for (auto &statement : running) {
+			if (statement.ask.ticket == ask.ticket) {
+				statement.forgotten = forgotten;
+			}
+		}
 	}
 
 	//! Whether a statement whose turn it is waits because it does not fit
-	bool Stuck(const std::function<MemoryRoom()> &room) const {
+	bool Stuck(const RoomNow &room) const {
 		lock_guard<mutex> guard(lock);
 		if (waiting.empty()) {
 			return false;
 		}
 		auto now = room();
 		for (auto &waiter : waiting) {
-			if (waiter.ticket == HeadLocked(waiter.ask) && !FitsLocked(waiter.ask, now)) {
+			if (waiter.ask.ticket == HeadLocked(waiter.ask) && !FitsLocked(waiter.ask, now)) {
 				return true;
 			}
 		}
@@ -138,7 +152,7 @@ public:
 	struct Snapshot {
 		//! the reads among those that hold memory
 		idx_t reading = 0;
-		//! what they were promised: the reads' buffers, the computations' limits
+		//! what they count for: the reads' buffers, as asked or as held; the computations' limits
 		idx_t read_bytes = 0;
 		idx_t compute_bytes = 0;
 		idx_t queued = 0;
@@ -148,14 +162,17 @@ public:
 		idx_t demand_percent = 0;
 		int64_t refused = 0;
 	};
-	Snapshot Now() const {
+	Snapshot Now(const MemoryRoom &room) {
 		lock_guard<mutex> guard(lock);
+		working = room.working;
+		SettleDemandLocked();
+		auto counted = CountLocked(Clock::now(), working);
 		Snapshot now;
-		now.reading = reads;
-		now.read_bytes = held.read;
-		now.compute_bytes = held.compute;
+		now.reading = counted.reads;
+		now.read_bytes = counted.ReadBytes();
+		now.compute_bytes = counted.compute;
 		now.queued = waiting.size();
-		now.demand_percent = idx_t(DemandLocked(std::chrono::steady_clock::now()) + 0.5);
+		now.demand_percent = idx_t(demand + 0.5);
 		now.refused = refused;
 		return now;
 	}
@@ -170,29 +187,67 @@ private:
 	static constexpr int64_t LOOK_MS = 100;
 
 	struct Waiter {
-		uint64_t ticket;
 		int64_t priority;
-		std::chrono::steady_clock::time_point arrived;
+		Clock::time_point arrived;
 		MemoryAsk ask;
 	};
+	struct Running {
+		MemoryAsk ask;
+		Clock::time_point started;
+		bool forgotten;
+
+		bool Starting(Clock::time_point now) const {
+			return now - started < ask.warmup;
+		}
+	};
+
+	//! What the running statements count for
+	struct Counted {
+		idx_t reads = 0;
+		idx_t computing = 0;
+		//! the computations' limits
+		idx_t compute = 0;
+		//! what the reads asked that started a moment ago
+		idx_t starting = 0;
+		//! what the others asked, and what they hold of it at most: all of them no more than is at work in the pool
+		idx_t settled_asked = 0;
+		idx_t settled = 0;
+
+		idx_t ReadBytes() const {
+			return starting + settled;
+		}
+	};
+	Counted CountLocked(Clock::time_point now, idx_t at_work) const {
+		Counted counted;
+		for (auto &statement : running) {
+			auto &ask = statement.ask;
+			counted.compute += ask.compute;
+			counted.computing += ask.compute > 0 ? 1 : 0;
+			counted.reads += ask.read > 0 ? 1 : 0;
+			(statement.Starting(now) ? counted.starting : counted.settled_asked) += ask.read;
+		}
+		counted.settled = MinValue(counted.settled_asked, at_work);
+		return counted;
+	}
 
 	bool FitsLocked(const MemoryAsk &ask, const MemoryRoom &room) const {
 		if (room.limit == 0) {
 			return true;
 		}
-		auto promised = held.Total();
+		auto counted = CountLocked(Clock::now(), room.working);
+		auto promised = counted.compute + counted.ReadBytes();
 		// the first of its kind always runs: a statement must run eventually
-		if (ask.compute > 0 && computing > 0 && promised + ask.compute > room.limit) {
+		if (ask.compute > 0 && counted.computing > 0 && promised + ask.compute > room.limit) {
 			return false;
 		}
-		if (ask.read > 0 && reads > 0) {
+		if (ask.read > 0 && counted.reads > 0) {
 			if (promised + ask.Total() > room.limit) {
 				return false;
 			}
-			// a read that has just started holds little yet: what was promised counts where it is more
-			auto taken = MinValue(MaxValue(room.working, promised), room.limit);
+			// what has just started holds little yet, and a computation may still grow to its limit
+			auto taken = MinValue(MaxValue(room.working, counted.compute) + counted.starting, room.limit);
 			if (double(ask.read) > double(room.limit - taken) * double(ask.free_percent) / 100 ||
-			    double(held.read + ask.read) > double(room.limit) * double(ask.max_percent) / 100) {
+			    double(counted.ReadBytes() + ask.read) > double(room.limit) * double(ask.max_percent) / 100) {
 				return false;
 			}
 		}
@@ -220,7 +275,7 @@ private:
 	//! The ticket served next in the order of `ask`: the highest priority after aging, the earliest arrival among
 	//! equals
 	uint64_t HeadLocked(const MemoryAsk &ask) const {
-		auto now = std::chrono::steady_clock::now();
+		auto now = Clock::now();
 		auto step = MaxValue<int64_t>(age_step.count(), 1);
 		uint64_t head = NumericLimits<uint64_t>::Maximum();
 		int64_t best = 0;
@@ -231,31 +286,28 @@ private:
 			auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - waiter.arrived).count();
 			auto effective = waiter.priority + waited / step;
 			if (head == NumericLimits<uint64_t>::Maximum() || effective > best ||
-			    (effective == best && waiter.ticket < head)) {
-				head = waiter.ticket;
+			    (effective == best && waiter.ask.ticket < head)) {
+				head = waiter.ask.ticket;
 				best = effective;
 			}
 		}
 		return head;
 	}
 
-	void Count(const MemoryAsk &ask, int64_t sign) {
-		if (sign > 0) {
-			held.read += ask.read;
-			held.compute += ask.compute;
-			taken_percent += ask.percent;
-		} else {
-			held.read -= ask.read;
-			held.compute -= ask.compute;
-			taken_percent -= ask.percent;
+	//! The average up to `now`. What is asked changes at the calls that settle it, and as a read's warm-up ends: that
+	//! shows at the next look, and Now is one
+	double DemandLocked(Clock::time_point now) const {
+		double asked = 0;
+		auto counted = CountLocked(now, working);
+		auto holds = counted.settled_asked > 0 ? double(counted.settled) / double(counted.settled_asked) : 0;
+		for (auto &statement : running) {
+			if (statement.forgotten) {
+				continue;
+			}
+			// a statement that computes as well asks its limit all along
+			bool settled = statement.ask.compute == 0 && !statement.Starting(now);
+			asked += settled ? statement.ask.percent * holds : statement.ask.percent;
 		}
-		reads += ask.read > 0 ? sign : 0;
-		computing += ask.compute > 0 ? sign : 0;
-	}
-
-	//! The average up to `now`: what is asked has not changed since `demand_at`
-	double DemandLocked(std::chrono::steady_clock::time_point now) const {
-		auto asked = taken_percent - unwanted;
 		for (auto &waiter : waiting) {
 			asked += waiter.ask.percent;
 		}
@@ -265,24 +317,21 @@ private:
 	}
 	//! Before anything asked changes
 	void SettleDemandLocked() {
-		auto now = std::chrono::steady_clock::now();
+		auto now = Clock::now();
 		demand = DemandLocked(now);
 		demand_at = now;
 	}
 
 	mutable mutex lock;
 	std::condition_variable cv;
-	MemoryAsk held;
-	//! what the running statements take in percent, and the part of it nobody wants (a forgotten result)
-	double taken_percent = 0;
-	double unwanted = 0;
-	int64_t reads = 0;
-	int64_t computing = 0;
+	//! what was at work in the pool at the last look (the demand's: an average needs no newer)
+	idx_t working = 0;
 	int64_t refused = 0;
 	double demand = 0;
-	std::chrono::steady_clock::time_point demand_at = std::chrono::steady_clock::now();
+	Clock::time_point demand_at = Clock::now();
 	uint64_t next_ticket = 0;
 	vector<Waiter> waiting;
+	vector<Running> running;
 };
 
 } // namespace acl

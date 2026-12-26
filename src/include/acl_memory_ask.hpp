@@ -19,6 +19,9 @@ namespace acl {
 static constexpr const char *READ_BUFFERS_PER_THREAD_DEFAULT = "100MB";
 static constexpr idx_t READ_FREE_PERCENT_DEFAULT = 25;
 static constexpr idx_t READ_MAX_PERCENT_DEFAULT = 25;
+static constexpr idx_t READ_WARMUP_SECONDS_DEFAULT = 5;
+//! A day: past it a read counts for all it asked as long as it runs
+static constexpr idx_t READ_WARMUP_SECONDS_MAX = 86400;
 
 //! What a planned statement asks: a scan whose rows go out as the client takes them asks
 //! acl_read_buffers_per_thread for each thread it can keep busy (a row group each; less than one asks nothing), a sort,

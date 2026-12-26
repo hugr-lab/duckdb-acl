@@ -1,5 +1,5 @@
-// spec 247: the line statements wait in for memory - reads for each other, within a limit that moves with the free
-// memory, computations for the operator_memory_limit of other computations only
+// specs 247 and 248: the line statements wait in for memory - reads for each other, within a limit that moves with the
+// free memory, computations for the operator_memory_limit of other computations only
 #include "acl_test_util.hpp"
 
 #include "acl_memory_ask.hpp"
@@ -10,7 +10,9 @@
 #include "duckdb/main/prepared_statement_data.hpp"
 
 #include <atomic>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 using namespace duckdb;
 using namespace duckdb::acl;
@@ -29,18 +31,15 @@ MemoryAsk Compute(idx_t bytes) {
 	return Read(0, bytes);
 }
 
-//! A read of 250 in a pool of 1000, as the line filled it in
-MemoryAsk Forgotten() {
-	auto ask = Read(250);
-	ask.percent = 100;
-	return ask;
-}
-
 struct Node {
 	MemoryLine line;
 	MemoryRoom room;
 	idx_t free_percent;
 	idx_t max_percent;
+	//! an hour: a scenario's reads count as they asked, unless it says otherwise
+	ms warmup {3600 * 1000};
+	std::mutex lock;
+	std::vector<MemoryAsk> running;
 
 	explicit Node(idx_t limit, idx_t free_percent = 25, idx_t max_percent = 25)
 	    : free_percent(free_percent), max_percent(max_percent) {
@@ -50,8 +49,34 @@ struct Node {
 		bool interrupted = false;
 		ask.free_percent = free_percent;
 		ask.max_percent = max_percent;
-		return line.Acquire(
-		    ask, [this] { return room; }, std::chrono::steady_clock::now() + wait, nullptr, interrupted, priority);
+		ask.warmup = warmup;
+		if (!line.Acquire(
+		        ask, [this] { return room; }, std::chrono::steady_clock::now() + wait, nullptr, interrupted,
+		        priority)) {
+			return false;
+		}
+		std::lock_guard<std::mutex> guard(lock);
+		running.push_back(ask);
+		return true;
+	}
+	//! The first that asked this ends
+	void End(const MemoryAsk &like) {
+		MemoryAsk ended;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			for (auto it = running.begin(); it != running.end(); ++it) {
+				if (it->read == like.read && it->compute == like.compute) {
+					ended = *it;
+					running.erase(it);
+					break;
+				}
+			}
+		}
+		Check(ended.Any(), "such a statement runs");
+		line.Release(ended);
+	}
+	MemoryLine::Snapshot Now() {
+		return line.Now(room);
 	}
 	bool Stuck() {
 		return line.Stuck([this] { return room; });
@@ -69,8 +94,8 @@ int main() {
 				taken++;
 			}
 			Check(taken == 5, "a quarter of 8000 is five reads of 400: " + std::to_string(taken));
-			Check(node.line.Now().read_bytes == 2000 && node.line.Now().refused == 1, "one was refused");
-			node.line.Release(Read(400), false);
+			Check(node.Now().read_bytes == 2000 && node.Now().refused == 1, "one was refused");
+			node.End(Read(400));
 			Check(node.Take(Read(400)), "one that ends makes room for the next");
 		});
 
@@ -93,6 +118,38 @@ int main() {
 			Check(taken == 7, "though nothing is at work yet: " + std::to_string(taken));
 		});
 
+		Scenario("a read that has warmed up counts for what is at work, at most what it asked", [] {
+			// the measured case: a pool of 4600, reads that ask 381 and hold a fifth of it
+			Node node(4600);
+			node.warmup = ms(100);
+			Check(node.Take(Read(381)) && node.Take(Read(381)) && node.Take(Read(381)), "three start at once");
+			node.room.working = 270;
+			Check(!node.Take(Read(381)), "a fourth would pass the share as they asked");
+			Check(node.Take(Read(381), ms(2000)), "and starts once they count for what they hold");
+			std::this_thread::sleep_for(ms(150));
+			Check(node.Now().read_bytes == 270 && node.Now().reading == 4, "270, all four together");
+			node.room.working = 4000;
+			Check(node.Now().read_bytes == 4 * 381, "never more than they asked, whoever holds the rest");
+			Check(!node.Take(Read(381)), "and that is the share");
+		});
+
+		Scenario("reads that hold all they asked leave no more room than before", [] {
+			Node node(1000);
+			node.warmup = ms(0);
+			Check(node.Take(Read(200)), "a read");
+			node.room.working = 200;
+			Check(!node.Take(Read(200)), "a second would pass a quarter of the pool");
+			node.room.working = 0;
+			Check(node.Take(Read(200)), "nothing at work: it starts");
+		});
+
+		Scenario("a computation's limit counts all along", [] {
+			Node node(1000);
+			node.warmup = ms(0);
+			Check(node.Take(Compute(700)) && !node.Take(Compute(400)), "it may still grow to it");
+			Check(node.Now().compute_bytes == 700 && !node.Take(Read(100, 400)), "whatever is at work");
+		});
+
 		Scenario("the percentages are the session's: one group's reads may have more of the pool", [] {
 			Node node(4000, 25, 10);
 			Check(node.Take(Read(400)) && !node.Take(Read(400)), "a tenth of the pool is one read");
@@ -106,7 +163,7 @@ int main() {
 			Check(node.Take(Read(1000)), "the first");
 			node.line.demand_window = ms(1);
 			std::this_thread::sleep_for(ms(50));
-			Check(node.line.Now().demand_percent == 100, "and is a demand of 100, four times its room as it asks");
+			Check(node.Now().demand_percent == 100, "and is a demand of 100, four times its room as it asks");
 			Check(!node.Take(Read(10)), "not a second");
 		});
 
@@ -116,8 +173,8 @@ int main() {
 			node.room.working = 4000;
 			Check(node.Take(Compute(3000)), "a computation runs in a full pool: duckdb spills");
 			Check(!node.Take(Compute(1200)), "a second whose limit does not fit beside them waits");
-			node.line.Release(Compute(3000), false);
-			Check(node.Take(Compute(3000)) && node.line.Now().compute_bytes == 3000, "its place is given on");
+			node.End(Compute(3000));
+			Check(node.Take(Compute(3000)) && node.Now().compute_bytes == 3000, "its place is given on");
 			Node beside(4000, 100, 100);
 			Check(beside.Take(Compute(3000)) && beside.Take(Read(500)), "a read beside a computation's limit");
 			Check(!beside.Take(Read(600)), "all of them within the pool");
@@ -131,7 +188,7 @@ int main() {
 			std::this_thread::sleep_for(ms(200));
 			Check(node.Stuck(), "a read waits");
 			Check(node.Take(Compute(300)), "a computation passes it at once");
-			node.line.Release(Read(250), false);
+			node.End(Read(250));
 			reader.join();
 			Check(ran && !node.Stuck(), "and the read runs when its room is there");
 		});
@@ -157,7 +214,7 @@ int main() {
 			std::thread first([&] {
 				if (node.Take(Read(250), ms(3000))) {
 					low = ++order;
-					node.line.Release(Read(250), false);
+					node.End(Read(250));
 				}
 			});
 			std::this_thread::sleep_for(ms(150));
@@ -165,11 +222,11 @@ int main() {
 				if (node.Take(Read(250), ms(3000), 5)) {
 					high = ++order;
 					std::this_thread::sleep_for(ms(50));
-					node.line.Release(Read(250), false);
+					node.End(Read(250));
 				}
 			});
 			std::this_thread::sleep_for(ms(150));
-			node.line.Release(Read(250), false);
+			node.End(Read(250));
 			first.join();
 			second.join();
 			Check(high == 1 && low == 2, "the later one of a higher priority went first");
@@ -178,21 +235,34 @@ int main() {
 		Scenario("demand: what is taken and asked, not what is forgotten", [] {
 			Node node(1000);
 			node.line.demand_window = ms(1);
-			Check(node.line.Now().demand_percent == 0, "an idle node asks nothing");
+			Check(node.Now().demand_percent == 0, "an idle node asks nothing");
 			Check(node.Take(Read(250)), "a read");
 			std::this_thread::sleep_for(ms(50));
-			Check(node.line.Now().demand_percent == 100, "its client takes the rows: the whole share");
-			node.line.SetForgotten(Forgotten(), true);
+			Check(node.Now().demand_percent == 100, "its client takes the rows: the whole share");
+			node.line.SetForgotten(node.running[0], true);
 			std::this_thread::sleep_for(ms(50));
-			Check(node.line.Now().demand_percent == 0 && node.line.Now().read_bytes == 250,
-			      "forgotten: held, and no demand");
+			Check(node.Now().demand_percent == 0 && node.Now().read_bytes == 250, "forgotten: held, and no demand");
 			std::thread waiter([&] { node.Take(Read(200), ms(400)); });
 			std::this_thread::sleep_for(ms(150));
-			Check(node.line.Now().demand_percent == 80, "one that waits is");
+			Check(node.Now().demand_percent == 80, "one that waits is");
 			waiter.join();
-			node.line.Release(Forgotten(), true);
+			node.End(Read(250));
 			std::this_thread::sleep_for(ms(50));
-			Check(node.line.Now().demand_percent == 0 && node.line.Now().reading == 0, "all given back");
+			Check(node.Now().demand_percent == 0 && node.Now().reading == 0, "all given back");
+		});
+
+		Scenario("demand: a read that has warmed up is asked for as much as it holds", [] {
+			Node node(1000);
+			node.line.demand_window = ms(1);
+			node.warmup = ms(200);
+			Check(node.Take(Read(250)), "a read");
+			node.room.working = 50;
+			std::this_thread::sleep_for(ms(50));
+			Check(node.Now().demand_percent == 100, "it starts: the share");
+			std::this_thread::sleep_for(ms(250));
+			node.Now();
+			std::this_thread::sleep_for(ms(50));
+			Check(node.Now().demand_percent == 20, "a fifth of it: " + std::to_string(node.Now().demand_percent));
 		});
 
 		Scenario("no memory_limit: nothing waits", [] {
@@ -273,10 +343,14 @@ int main() {
 			run("SET acl_read_free_percent = 5");
 			Check(asks("SELECT * FROM big").max_percent == 60 && asks("SELECT * FROM big").free_percent == 5,
 			      "and a session's own");
+			Check(asks("SELECT * FROM big").warmup == ms(5000), "the default");
+			run("SET acl_read_warmup = 2");
+			Check(asks("SELECT * FROM big").warmup == ms(2000), "a session's own warm-up");
 			run("SET acl_read_buffers_per_thread = '0'");
 			expect("SELECT * FROM big", 0, 0);
 			for (auto &bad : {"SET acl_read_buffers_per_thread = 'much'", "SET acl_read_buffers_per_thread = NULL",
-			                  "SET GLOBAL acl_read_free_percent = 101", "SET GLOBAL acl_read_max_percent = 101"}) {
+			                  "SET GLOBAL acl_read_free_percent = 101", "SET GLOBAL acl_read_max_percent = 101",
+			                  "SET GLOBAL acl_read_warmup = NULL", "SET GLOBAL acl_read_warmup = 86401"}) {
 				Check(con.Query(bad)->HasError(), std::string(bad) + " is refused");
 			}
 		});
