@@ -45,6 +45,7 @@ trap cleanup EXIT INT TERM
 	# something - a full materialization would take seconds and gigabytes, a stream answers at once
 	echo "SET GLOBAL acl_allow_anonymous_admin=true;"
 	echo "ACL ADMIN CREATE VIRTUAL VIEW c.big AS SELECT i, i::VARCHAR AS s FROM range(200000000) t(i);"
+	echo "ACL ADMIN CREATE VIRTUAL VIEW c.mid AS SELECT i FROM range(2000000) t(i);"
 	echo "SET GLOBAL acl_allow_anonymous_admin=false;"
 	# spec 123: a write's RETURNING the client stops reading (the stage schema is the analyst's home)
 	echo "CREATE TABLE memory.staging.returned(i BIGINT);"
@@ -397,7 +398,7 @@ pooled="$(server_says "SELECT ((SELECT memory_usage_bytes FROM duckdb_memory() W
 [ "$pooled" = "0" ] || fail "duckdb_memory() still counts $pooled EXTENSION bytes of the loads after every load"
 echo "  pass a batch past acl_flight_max_message_bytes is refused; a load's batches are the pool's until freed"
 
-# --- spec 246: reads wait for the memory their role's operator_memory_limit promises them ----------------
+# --- spec 247: reads wait for each other's memory, computations for no read ------------------------------
 script_of() { # <the role's session script, '' for none>
 	echo "SET GLOBAL acl_allow_anonymous_admin=true;" >&3
 	if [ -n "$1" ]; then
@@ -422,47 +423,53 @@ hold() { # <pause s> <file>: a client that reads one batch and stops
 echo "SET memory_limit = '4GB';" >&3
 echo "SET GLOBAL acl_flight_stream_idle = 0;" >&3
 echo "SET GLOBAL acl_stream_queue_timeout = 1;" >&3
-script_of "SET operator_memory_limit = ''3GB''"
+echo "SET threads = 4;" >&3
+script_of "SET acl_read_max_percent = 10"
 hold 30 "$TMP/room1.out"
-got="$(line_says "(s->>'reading')::INT, (s->>'promised_bytes')::BIGINT, (s->>'producing')::INT, (s->>'demand_bytes')::BIGINT > 0")"
-[ "$got" = "1,3000000000,0,true" ] || fail "the open read's promise is not in the report: $got"
-got="$(client consume "SELECT 1 AS ok")"
-echo "$got" | grep -q "node at capacity - no room for another stream" || fail "3 GB beside 3 GB of 4 ran: $got"
+sleep 1 # the demand is an average: it grows with the time the read is open
+got="$(line_says "(s->>'reading')::INT, (s->>'promised_bytes')::BIGINT, (s->>'producing')::INT, (s->>'demand_percent')::BIGINT > 0")"
+[ "$got" = "1,400000000,0,true" ] || fail "the open read's promise is not in the report: $got"
+got="$(client consume "SELECT * FROM mid")"
+echo "$got" | grep -q "node at capacity - no room for another stream" || fail "a second read ran past the reads' share: $got"
 got="$(server_says "SELECT verdict, reason_code FROM acl_audit_events() WHERE kind = 'door' AND detail = 'stream_refused'")"
 [ "$got" = "denied,at_capacity" ] || fail "the refusal is not in the audit once: $got"
-echo "  pass a read waits for the memory promised to another, and is told why"
+got="$(client consume "SELECT 1 AS ok")"
+echo "$got" | grep -q "'rows': 1}" || fail "a statement that reads no table waited: $got"
+got="$(client consume "SELECT i % 7 AS k, count(*) AS n FROM (SELECT i FROM big LIMIT 1000000) GROUP BY ALL")"
+echo "$got" | grep -q "'rows': 7}" || fail "a computation waited for a read: $got"
+echo "  pass a read waits for the memory promised to another and is told why; a computation runs beside it"
 
 # ... a read nobody pulls gives way to one that waits, and its client is told
 echo "SET GLOBAL acl_stream_queue_timeout = 25;" >&3
 echo "SET GLOBAL acl_flight_stream_idle = 2;" >&3
-got="$(client consume "SELECT 1 AS ok")"
-echo "$got" | grep -q "'rows': 1}" || fail "the read did not run once the forgotten one gave way: $got"
+got="$(client consume "SELECT * FROM mid")"
+echo "$got" | grep -q "'rows': 2000000}" || fail "the read did not run once the forgotten one gave way: $got"
 kill "$HOLD_PID" 2>/dev/null || true
 wait "$HOLD_PID" 2>/dev/null || true
 hold 5 "$TMP/room2.out"
-got="$(client consume "SELECT 1 AS ok")"
-echo "$got" | grep -q "'rows': 1}" || fail "the read did not run once the forgotten one gave way: $got"
+got="$(client consume "SELECT * FROM mid")"
+echo "$got" | grep -q "'rows': 2000000}" || fail "the read did not run once the forgotten one gave way: $got"
 wait "$HOLD_PID" 2>/dev/null || true
 grep -q "another statement needed its memory" "$TMP/room2.out" ||
 	{ tail -1 "$TMP/room2.out" >&2; fail "the read that gave way does not say why"; }
 echo "  pass a read nobody pulls gives way to one that waits, and says so"
 
-# ... one that nobody waits for is left alone, and without a limit there is no line at all
+# ... one that nobody waits for is left alone, and reads that ask nothing have no line
 hold 5 "$TMP/room3.out"
 sleep 3
 got="$(line_says "(s->>'reading')::INT")"
 [ "$got" = "1" ] || fail "an open read was ended with nobody waiting: $got"
 kill "$HOLD_PID" 2>/dev/null || true
 wait "$HOLD_PID" 2>/dev/null || true
-script_of ""
+script_of "SET acl_read_buffers_per_thread = ''0''"
 hold 30 "$TMP/room4.out"
 got="$(line_says "(s->>'reading')::INT, (s->>'promised_bytes')::BIGINT")"
-[ "$got" = "0,0" ] || fail "a read without a limit took a place: $got"
-got="$(client consume "SELECT 1 AS ok")"
-echo "$got" | grep -q "'rows': 1}" || fail "a read without a limit waited: $got"
+[ "$got" = "0,0" ] || fail "a read that asks nothing took a place: $got"
+got="$(client consume "SELECT * FROM mid")"
+echo "$got" | grep -q "'rows': 2000000}" || fail "a read that asks nothing waited: $got"
 kill "$HOLD_PID" 2>/dev/null || true
 wait "$HOLD_PID" 2>/dev/null || true
-echo "  pass nobody waiting ends nothing, and no limit means no line"
+echo "  pass nobody waiting ends nothing, and reads that ask nothing have no line"
 
 # --- spec 084's addendum: the serving process exits with the door serving and a stream open ------------
 # The CLI reads its statements from our fifo, so closing it ends the CLI's input: it exits without

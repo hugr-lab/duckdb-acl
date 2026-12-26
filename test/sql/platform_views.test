@@ -258,7 +258,7 @@ ACL ROLE "obs" SELECT subject, roles, door, typeof(expires_at) FROM platform.ses
 NULL	[reader]	session	TIMESTAMP
 
 query I
-ACL ROLE "obs" SELECT count(*) FROM platform.node_streams WHERE budget_bytes > 0 AND promised_bytes = 0 AND reading = 0 AND demand_bytes = 0;
+ACL ROLE "obs" SELECT count(*) FROM platform.node_streams WHERE budget_bytes > 0 AND promised_bytes = 0 AND reading = 0 AND demand_percent = 0;
 ----
 1
 

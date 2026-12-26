@@ -122,6 +122,10 @@ $(TEST_CPP_DIR)/test_acl_session_renewed: TEST_CPP_EXTRA := src/acl_session_hook
 $(TEST_CPP_DIR)/test_acl_list_items: src/acl_list_items.cpp src/include/acl_list_items.hpp
 $(TEST_CPP_DIR)/test_acl_list_items: TEST_CPP_EXTRA := src/acl_list_items.cpp
 
+# spec 247: what a plan asks of the memory, read off plans made from SQL
+$(TEST_CPP_DIR)/test_acl_memory_line: src/acl_memory_ask.cpp src/include/acl_memory_ask.hpp src/include/acl_memory_line.hpp
+$(TEST_CPP_DIR)/test_acl_memory_line: TEST_CPP_EXTRA := src/acl_memory_ask.cpp
+
 # spec 107: the lineage walker is its own translation unit, run over plans bound from SQL
 $(TEST_CPP_DIR)/test_acl_lineage_walker: src/acl_lineage_walker.cpp src/include/acl_lineage_walker.hpp
 $(TEST_CPP_DIR)/test_acl_lineage_walker: TEST_CPP_EXTRA := src/acl_lineage_walker.cpp

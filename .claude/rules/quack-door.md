@@ -75,11 +75,13 @@ an `observe` bearer.
 **Spec 080 - the stream budget**: a producing quack statement takes a slot (`AclQuackStreamSlot` in the driver patch,
 inside the `try` around `Query()`, released when it returns), admitted when nothing is producing or when (producing + 1)
 x its promise ((threads + 1) x batch) fits `acl_node_stream_budget` and the pool can take one promise
-(`AclQuackStreamRoom`; spec 187) and the sessions' `operator_memory_limit` together fit the pool (spec 246);
+(`AclQuackStreamRoom`; spec 187);
 nothing stays reserved; a full budget makes the statement WAIT in arrival order (`StreamBudget`, header-only, tickets; a lone oversized stream is admitted; an abandoned ticket is skipped) up to
 `acl_stream_queue_timeout` (25 s - under the quack client's 30 s http_timeout), then fail with the reason as the
-stream's error, which PREPARE answers; the load report's `streams` + `admit.new_stream`, gauges `acl.streams.*`. A
-Flight read waits in the same line for its promise only (spec 246, flight-door.md).
+stream's error, which PREPARE answers; the load report's `streams` + `admit.new_stream`, gauges `acl.streams.*`. Once
+a statement is planned, `AclQuackStreamSlot::Planned` (the collector hook, a sync.py patch) waits for its memory in the
+line both doors share, within the same deadline (spec 247, pool.md); the sweep of silent clients (`AclQuackEndForgotten`,
+`StreamPool::Unread(stream, idle)`) ends a result nobody takes for `acl_flight_stream_idle` s when that line is stuck.
 
 **The embed and streamed ingest** (specs 042, 056): the embed is default-on (escape hatch `ACL_NO_QUACK_EMBED`).
 Streamed ingest (`SEND_DATA`): the drain statement is composed by the **client** — `INSERT INTO t SELECT * FROM

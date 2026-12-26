@@ -1,6 +1,6 @@
 # Spec 246: one allocator in the node, and a read's memory in the line
 
-- **Status**: implemented
+- **Status**: implemented; what a statement is promised is superseded by spec 247
 - **Date**: 2026-12-26
 - **Author**: the owner's request, the agent
 - **Amends**: spec 070 (an unread stream), spec 080 (the line), spec 187 (what a stream is promised), spec 244 (its batches)

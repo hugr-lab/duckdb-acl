@@ -403,8 +403,10 @@ int main(int argc, char *argv[]) {
 				      "every row landed as it was sent");
 			}
 			// no room at all: the batches wait and go in one by one, the one the INSERT reads next first
+			// (a batch that arrives as the next one goes in over the room at once, "forced": how many meet is timing)
 			auto parked = [&]() {
-				auto rows = con.Query("SELECT json_extract(acl_node_load(), '$.streams.parked')::BIGINT");
+				auto rows = con.Query("SELECT json_extract(l, '$.streams.parked')::BIGINT + "
+				                      "json_extract(l, '$.streams.forced')::BIGINT FROM (SELECT acl_node_load() AS l)");
 				return rows->HasError() ? int64_t(-1) : rows->Collection().GetValue(0, 0).GetValue<int64_t>();
 			};
 			auto parked_before = parked();
@@ -418,7 +420,7 @@ int main(int argc, char *argv[]) {
 				          squeezed_rows->Collection().GetValue(1, 0).GetValue<int64_t>() == 1999999000000,
 				      "...with every row");
 				Check(parked_before >= 0 && parked() > parked_before,
-				      "...and its batches waited: " + std::to_string(parked() - parked_before));
+				      "...and its batches found none: " + std::to_string(parked() - parked_before));
 			}
 			Exec(con, "DETACH loading");
 		});
@@ -564,9 +566,11 @@ int main(int argc, char *argv[]) {
 			// the same document acl_node_load() answers, never an identity
 			auto sql = con.Query("SELECT acl_node_load()");
 			if (CheckOk(*sql, "acl_node_load() answers")) {
-				// spec 175: the memory numbers move between two reads (the buffer pool is live) - compared apart
+				// spec 175: the memory numbers move between two reads (the buffer pool is live), and so does the
+				// demand's average (spec 247) - compared apart
 				auto steady = [](const std::string &json) {
-					return std::regex_replace(json, std::regex("\"memory\":\\{[^}]*\\}"), "\"memory\":{}");
+					auto rest = std::regex_replace(json, std::regex("\"memory\":\\{[^}]*\\}"), "\"memory\":{}");
+					return std::regex_replace(rest, std::regex("\"demand_percent\":[0-9]+"), "\"demand_percent\":0");
 				};
 				Check(steady(sql->Collection().GetValue(0, 0).ToString()) == steady(on.body),
 				      "the route and the function are one document");

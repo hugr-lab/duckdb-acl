@@ -13,6 +13,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/config.hpp"
 
+#include "acl_stream_place.hpp"
 #include "acl_quack_embed.hpp"
 #include "acl_quack_fetch_window.hpp"
 
@@ -118,10 +119,11 @@ void RegisterAclQuackEmbed(ExtensionLoader &loader) {
 	                          "acl: bytes the node's quack streams may hold together in the buffer pool (0 = half of "
 	                          "memory_limit)",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0), nullptr, SetScope::GLOBAL);
-	config.AddExtensionOption("acl_stream_queue_timeout",
-	                          "acl: seconds a quack statement waits for room for its stream before it is refused "
-	                          "(0 = refused at once)",
-	                          LogicalType::UBIGINT, Value::UBIGINT(25), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption(
+	    "acl_stream_queue_timeout",
+	    "acl: seconds a statement waits for room for its stream and for memory before it is refused "
+	    "(0 = refused at once)",
+	    LogicalType::UBIGINT, Value::UBIGINT(acl::STREAM_QUEUE_TIMEOUT_DEFAULT), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("acl_quack_enable_reconnects",
 	                          "acl embedded door: cache the last result until acknowledged (reconnect support)",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));

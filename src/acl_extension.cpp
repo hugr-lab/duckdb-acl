@@ -24,6 +24,7 @@
 #include "acl_types.hpp"
 #include "acl_parser_override.hpp"
 #include "acl_policy.hpp"
+#include "acl_stream_place.hpp"
 #include "acl_policy_load.hpp"
 #include "acl_profile.hpp"
 #include "acl_node_label.hpp"
@@ -203,10 +204,39 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "exactly that many go out, then the stream ends in a refusal",
 	                          LogicalType::BIGINT, Value::BIGINT(0), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("acl_flight_stream_idle",
-	                          "acl: seconds an open Flight result stream may sit unpulled before the session's "
+	                          "acl: seconds an open result may sit unread before a Flight session's "
 	                          "next statement, or one that waits for its memory, ends it and runs (0 = never: the "
 	                          "statement waits for the stream)",
 	                          LogicalType::BIGINT, Value::BIGINT(30), nullptr, SetScope::GLOBAL);
+	// spec 247: what a read asks in the line for memory, and the reads' part of the pool
+	config.AddExtensionOption(
+	    "acl_read_buffers_per_thread",
+	    "acl: memory a read asks for each thread its scan keeps busy, before it starts ('100MB'; "
+	    "0 = reads ask nothing). A role's or a group's session script may set its own",
+	    LogicalType::VARCHAR, Value(acl::READ_BUFFERS_PER_THREAD_DEFAULT),
+	    [](ClientContext &, SetScope, Value &value) {
+		    if (value.IsNull()) {
+			    throw InvalidInputException("acl_read_buffers_per_thread is a size like '100MB' "
+			                                "(0 = reads ask nothing)");
+		    }
+		    acl::ParseReadBuffers(value.ToString());
+	    },
+	    SetScope::SESSION);
+	auto percent = [](ClientContext &, SetScope, Value &value) {
+		if (value.IsNull() || value.GetValue<idx_t>() > 100) {
+			throw InvalidInputException("acl: a percentage, 0 to 100");
+		}
+	};
+	config.AddExtensionOption("acl_read_free_percent",
+	                          "acl: a read starts when it asks at most this percentage of the pool's free memory. A "
+	                          "role's or a group's session script may set its own",
+	                          LogicalType::UBIGINT, Value::UBIGINT(acl::READ_FREE_PERCENT_DEFAULT), percent,
+	                          SetScope::SESSION);
+	config.AddExtensionOption("acl_read_max_percent",
+	                          "acl: a read starts while the running reads, it included, ask at most this percentage of "
+	                          "memory_limit. A role's or a group's session script may set its own",
+	                          LogicalType::UBIGINT, Value::UBIGINT(acl::READ_MAX_PERCENT_DEFAULT), percent,
+	                          SetScope::SESSION);
 	// spec 238: a prepared statement runs as it was decided; past this it is decided again
 	config.AddExtensionOption(
 	    "acl_flight_prepared_lifetime",
@@ -591,18 +621,19 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 					return 0;
 				}
 				auto line = locked->stream_budget.Now();
+				auto memory = locked->memory_line.Now();
 				auto pool = locked->stream_pool->Now();
 				string what(which);
 				return what == "held"        ? NumericCast<int64_t>(pool.held)
 				       : what == "producing" ? NumericCast<int64_t>(line.producing)
-				       : what == "reading"   ? NumericCast<int64_t>(line.reading)
-				       : what == "promised"  ? NumericCast<int64_t>(line.promised)
-				       : what == "demand"    ? NumericCast<int64_t>(line.demand)
-				       : what == "queued"    ? NumericCast<int64_t>(line.queued)
+				       : what == "reading"   ? NumericCast<int64_t>(memory.reading)
+				       : what == "promised"  ? NumericCast<int64_t>(memory.read_bytes + memory.compute_bytes)
+				       : what == "demand"    ? NumericCast<int64_t>(memory.demand_percent)
+				       : what == "queued"    ? NumericCast<int64_t>(line.queued + memory.queued)
 				       : what == "parked"    ? pool.parked
 				       : what == "forced"    ? pool.forced
 				       : what == "released"  ? pool.released
-				                             : line.refused;
+				                             : line.refused + memory.refused;
 			};
 		};
 		hooks->Gauges().Register("acl.streams.held_bytes", {}, "By",
@@ -611,15 +642,16 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		hooks->Gauges().Register("acl.streams.producing", {}, "{statement}", "quack statements producing",
 		                         streams("producing"));
 		hooks->Gauges().Register("acl.streams.promised_bytes", {}, "By",
-		                         "memory the producing statements were promised by their operator_memory_limit "
-		                         "(spec 246)",
+		                         "memory the running statements were promised: the reads' buffers and the "
+		                         "computations' operator_memory_limit (spec 247)",
 		                         streams("promised"));
-		hooks->Gauges().Register("acl.streams.reading", {}, "{stream}",
-		                         "Flight reads that hold such a promise (spec 246)", streams("reading"));
-		hooks->Gauges().Register("acl.streams.demand_bytes", {}, "By",
-		                         "what the producing statements were promised and the waiting ones ask, averaged over "
-		                         "30 s (spec 246)",
-		                         streams("demand"));
+		hooks->Gauges().Register("acl.streams.reading", {}, "{stream}", "reads that hold such a promise (spec 247)",
+		                         streams("reading"));
+		hooks->Gauges().Register(
+		    "acl.streams.demand_percent", {}, "%",
+		    "what the statements whose clients take the rows hold and the waiting ones ask, of the "
+		    "room their kind has (above 100 they wait), averaged over 30 s (spec 247)",
+		    streams("demand"));
 		hooks->Gauges().Register("acl.streams.queued", {}, "{statement}",
 		                         "statements waiting for room for their stream", streams("queued"));
 		hooks->Gauges().Register("acl.streams.refused", {}, "{statement}",

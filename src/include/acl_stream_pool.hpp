@@ -20,6 +20,7 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/parallel/interrupt.hpp"
 
+#include <chrono>
 #include <functional>
 #include <map>
 
@@ -37,6 +38,8 @@ public:
 		bool pressed = false;
 		//! The stream was aborted (spec 230): its producers wait for nothing, their batches are dropped by its buffer
 		bool closed = false;
+		//! When the client last took a batch, or the first one was made (spec 247)
+		std::chrono::steady_clock::time_point moved = std::chrono::steady_clock::now();
 	};
 
 	enum class Admit : uint8_t {
@@ -84,6 +87,9 @@ public:
 			forced++;
 			answer = Admit::FORCED;
 		}
+		if (stream.pending.empty()) {
+			stream.moved = std::chrono::steady_clock::now(); // there was nothing to take until now
+		}
 		stream.pending.emplace(index, bytes);
 		held += bytes;
 		return answer;
@@ -95,6 +101,7 @@ public:
 		{
 			lock_guard<mutex> guard(lock);
 			stream.pending.erase(index);
+			stream.moved = std::chrono::steady_clock::now();
 			wakes = TakeWaitersLocked();
 		}
 		Wake(wakes);
@@ -156,10 +163,10 @@ public:
 		released++;
 	}
 
-	//! Whether batches of `stream` wait in its buffer for the client
-	bool Unread(const Stream &stream) const {
+	//! Whether batches of `stream` wait in its buffer for the client, which took none for `idle`
+	bool Unread(const Stream &stream, std::chrono::seconds idle = std::chrono::seconds(0)) const {
 		lock_guard<mutex> guard(lock);
-		return !stream.pending.empty();
+		return !stream.pending.empty() && std::chrono::steady_clock::now() - stream.moved >= idle;
 	}
 
 	bool ShortOfRoom(const Stream &stream) const {

@@ -3,6 +3,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "acl_node_load.hpp"
+#include "acl_stream_place.hpp"
 
 #include "acl_connection.hpp"
 #include "acl_door_common.hpp"
@@ -219,23 +220,18 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	// working memory (the owner, 2026-11-19): what the node uses less the cache duckdb drops whenever it needs room -
 	// a persistent table's blocks it read, the file cache of remote reads. A node that read a lot sits at its limit
 	// with nothing running; only the rest is pressure (an in-memory table's blocks evict to the spill, counted there)
-	idx_t cache = 0;
+	idx_t cache = EvictableMemory(db);
+	auto memory_working = memory_used > cache ? memory_used - cache : 0;
 	// spec 189: two of the tags on their own - EXTENSION (what the doors hold for their clients, specs 187 / 188) and
 	// OBJECT_CACHE (acl's caches among duckdb's own, evicted first)
 	idx_t extension = 0, object_cache = 0;
 	for (auto &tag : buffers.GetMemoryUsageInfo()) {
-		if (tag.tag == MemoryTag::BASE_TABLE || tag.tag == MemoryTag::EXTERNAL_FILE_CACHE ||
-		    tag.tag ==
-		        MemoryTag::OBJECT_CACHE) { // the object cache: parquet metadata, a lake's snapshots - evicted first
-			cache += tag.size;
-		}
 		if (tag.tag == MemoryTag::EXTENSION) {
 			extension = tag.size;
 		} else if (tag.tag == MemoryTag::OBJECT_CACHE) {
 			object_cache = tag.size;
 		}
 	}
-	auto memory_working = memory_used > cache ? memory_used - cache : 0;
 	auto memory_limit = buffers.GetMaxMemory();
 	auto temp_used = buffers.GetUsedSwap();
 	auto temp_max = buffers.GetMaxSwap();
@@ -299,14 +295,17 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 		auto budget = AclNodeStreamBudget(db);
 		auto admit = AclQuackStreamAdmitBytes(db);
 		auto line = store.stream_budget.Now();
+		auto memory = store.memory_line.Now(); // spec 247: what the statements of both doors were promised
 		auto pool = store.stream_pool->Now();
-		stream_room =
-		    stream_room && line.queued == 0 && (line.producing == 0 || (line.producing + 1) * admit <= budget);
+		stream_room = stream_room && line.queued == 0 && memory.queued == 0 &&
+		              (line.producing == 0 || (line.producing + 1) * admit <= budget);
 		streams = "{\"budget_bytes\":" + std::to_string(budget) + ",\"admit_bytes\":" + std::to_string(admit) +
 		          ",\"held_bytes\":" + std::to_string(pool.held) + ",\"producing\":" + std::to_string(line.producing) +
-		          ",\"promised_bytes\":" + std::to_string(line.promised) +
-		          ",\"reading\":" + std::to_string(line.reading) + ",\"demand_bytes\":" + std::to_string(line.demand) +
-		          ",\"queued\":" + std::to_string(line.queued) + ",\"refused\":" + std::to_string(line.refused) +
+		          ",\"promised_bytes\":" + std::to_string(memory.read_bytes + memory.compute_bytes) +
+		          ",\"reading\":" + std::to_string(memory.reading) +
+		          ",\"demand_percent\":" + std::to_string(memory.demand_percent) +
+		          ",\"queued\":" + std::to_string(line.queued + memory.queued) +
+		          ",\"refused\":" + std::to_string(line.refused + memory.refused) +
 		          ",\"parked\":" + std::to_string(pool.parked) + ",\"forced\":" + std::to_string(pool.forced) + "}";
 	}
 #endif

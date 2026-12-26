@@ -171,6 +171,7 @@ PATCHES = {
         (
             '#include "duckdb/main/client_config.hpp"\n',
             '#include "duckdb/main/client_config.hpp"\n'
+            '#include "duckdb/execution/physical_plan_generator.hpp"\n'
             '#include "acl_quack_embed.hpp"\n'
             '#include "acl_quack_batch.hpp"\n'
             '#include "acl_quack_load.hpp"\n'
@@ -205,6 +206,11 @@ PATCHES = {
             "\t\t\t// acl (spec 080): a place in the node's stream budget while the statement produces - it\n"
             "\t\t\t// waits here for room (the client's PREPARE waits with it), fails with the reason\n"
             "\t\t\tacl::AclQuackStreamSlot acl_stream_slot(*connection.duckdb_connection);\n"
+            "\t\t\t// acl (spec 247): and, once a statement is planned, for the memory its plan asks\n"
+            "\t\t\tconfig.get_result_collector = [stream, &acl_stream_slot](ClientContext &ctx, PreparedStatementData &data) {\n"
+            "\t\t\t\tacl_stream_slot.Planned(ctx, data.physical_plan->Root());\n"
+            "\t\t\t\treturn MakeQuackFetchCollector(ctx, data, stream);\n"
+            "\t\t\t};\n"
             "\t\t\tresult = connection.duckdb_connection->Query(sql);\n"
             "\t\t} catch (...) {\n"
             "\t\t\t// leave no collector hook on the connection's config\n"

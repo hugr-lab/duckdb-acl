@@ -610,6 +610,7 @@ void AclQuackServer::ReleaseUnread() {
 	}
 	for (auto &connection : connections) {
 		AclQuackReleaseUnread(*db, *connection);
+		AclQuackEndForgotten(*db, *connection);
 	}
 }
 

@@ -515,16 +515,10 @@ shared_ptr<StreamPool::Stream> LoadLedgerOf(ClientContext &context, const shared
 
 } // namespace
 
-bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing, idx_t promise, idx_t promised) {
+bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing) {
 	auto store = PolicyStore::Of(db);
 	if (!store) {
 		return true;
-	}
-	if (!StreamPromiseFits(db, promise, promised)) {
-		return false;
-	}
-	if (producing == 0) {
-		return true; // only Flight reads run: no batch of theirs is in the budget, and a statement alone always runs
 	}
 	// the streams producing will each grow to what they hold at least, whatever they hold now: each is promised it
 	auto budget = AclNodeStreamBudget(db);
@@ -756,7 +750,19 @@ bool AclQuackPoolPressed(ClientContext &context, const shared_ptr<QuackResultStr
 	}
 }
 
-AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection) {
+namespace {
+
+//! The place of the statement a server connection runs, where the sweep of silent clients finds it
+struct AclQuackMemoryPlace : public ClientContextState {
+	static constexpr const char *KEY = "acl_quack_memory_place";
+	mutex lock;
+	weak_ptr<MemoryPlace> place;
+};
+
+} // namespace
+
+AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection)
+    : deadline(StreamQueueDeadline(*connection.context->db)) {
 	auto &db = *connection.context->db;
 	store = PolicyStore::Of(db);
 	if (!store) {
@@ -765,37 +771,92 @@ AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection) {
 	auto &context = *connection.context;
 	auto limits = AclQuackLimitsOf(context);
 	auto want = AclQuackStreamAdmitBytes(db, limits.get());
-	auto timeout = std::chrono::seconds(SettingOr(db, "acl_stream_queue_timeout", 25));
-	promise = StreamPromiseOf(context);
+	auto timeout = std::chrono::seconds(SettingOr(db, "acl_stream_queue_timeout", STREAM_QUEUE_TIMEOUT_DEFAULT));
 	bool interrupted = false;
 	// spec 085: the session's group's priority orders the line (aging keeps a low one from starving)
-	auto priority = limits ? limits->queue_priority : 0;
-	auto room = [&db, want, this](idx_t producing, idx_t promised) {
-		return AclQuackStreamRoom(db, want, producing, promise, promised);
-	};
-	if (!store->stream_budget.Acquire(
-	        room, timeout, [&context]() { return context.IsInterrupted(); }, interrupted, priority, promise)) {
+	priority = limits ? limits->queue_priority : 0;
+	if (!store->stream_budget.Acquire([&db, want](idx_t producing) { return AclQuackStreamRoom(db, want, producing); },
+	                                  timeout, [&context]() { return context.IsInterrupted(); }, interrupted,
+	                                  priority)) {
 		if (interrupted) {
 			throw InterruptException();
 		}
 		auto budget = AclNodeStreamBudget(db);
 		auto &buffers = BufferManager::GetBufferManager(db);
-		auto line = store->stream_budget.Now();
 		throw InvalidInputException(
 		    "acl: node at capacity - no room for another stream for %llu s (streams hold %s of their %s, the pool %s "
-		    "of %s, %llu producing statements, promised %s by their operator_memory_limit); try again or another node",
+		    "of %s, %llu producing statements); try again or another node",
 		    NumericCast<idx_t>(timeout.count()), StringUtil::BytesToHumanReadableString(store->stream_pool->Now().held),
 		    StringUtil::BytesToHumanReadableString(budget),
 		    StringUtil::BytesToHumanReadableString(buffers.GetUsedMemory()),
-		    StringUtil::BytesToHumanReadableString(buffers.GetMaxMemory()), line.producing,
-		    StringUtil::BytesToHumanReadableString(line.promised));
+		    StringUtil::BytesToHumanReadableString(buffers.GetMaxMemory()), store->stream_budget.Now().producing);
 	}
 	admitted = true;
 }
 
+void AclQuackStreamSlot::Planned(ClientContext &context, const PhysicalOperator &root) {
+	if (!store) {
+		return;
+	}
+	place.reset(); // the text's statement before this one is over
+	string refusal;
+	switch (MemoryPlace::Take(
+	    *context.db, store, MemoryAskOf(context, root), priority, deadline,
+	    [&context]() { return context.IsInterrupted(); }, place, refusal)) {
+	case MemoryPlace::Outcome::TAKEN:
+		break;
+	case MemoryPlace::Outcome::INTERRUPTED:
+		throw InterruptException();
+	case MemoryPlace::Outcome::REFUSED:
+		throw InvalidInputException(refusal);
+	}
+	auto known = context.registered_state->GetOrCreate<AclQuackMemoryPlace>(AclQuackMemoryPlace::KEY);
+	lock_guard<mutex> guard(known->lock);
+	known->place = place;
+}
+
 AclQuackStreamSlot::~AclQuackStreamSlot() {
+	place.reset();
 	if (store && admitted) {
-		store->stream_budget.Release(promise);
+		store->stream_budget.Release();
+	}
+}
+
+void AclQuackEndForgotten(DatabaseInstance &db, QuackConnection &connection) {
+	try {
+		auto store = PolicyStore::Of(db);
+		auto idle = store ? store->FlightStreamIdleSeconds() : 0;
+		if (idle <= 0 || !connection.duckdb_connection) {
+			return;
+		}
+		auto &context = *connection.duckdb_connection->context;
+		auto known = context.registered_state->Get<AclQuackMemoryPlace>(AclQuackMemoryPlace::KEY);
+		if (!known) {
+			return;
+		}
+		shared_ptr<QuackResultStream> stream;
+		{
+			annotated_lock_guard<annotated_mutex> guard(connection.statement.lock);
+			stream = connection.statement.stream;
+		}
+		shared_ptr<MemoryPlace> place;
+		{
+			lock_guard<mutex> guard(known->lock);
+			place = known->place.lock();
+		}
+		if (!stream || !place) {
+			return;
+		}
+		auto forgotten = store->stream_pool->Unread(*LedgerOf(context, stream), std::chrono::seconds(idle));
+		place->SetForgotten(forgotten);
+		place.reset(); // the abort waits for the statement, which gives the place back
+		if (forgotten && MemoryLineStuck(db, *store) &&
+		    AclQuackAbortStream(connection, *stream,
+		                        "acl: nobody read this result for " + to_string(idle) +
+		                            " s and another statement needed its memory")) {
+			store->stream_pool->Released();
+		}
+	} catch (...) { // the next sweep judges it again
 	}
 }
 
