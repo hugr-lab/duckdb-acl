@@ -137,8 +137,8 @@ idx_t AclNodeStreamBudget(DatabaseInstance &db);
 bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing);
 class AclQuackPoolGrowth;
 //! spec 187: batch `dense_index` of `stream`, sealed into `payload`, takes its bytes (its capacity) from duckdb's
-//! pool before the fetch emitter publishes it (a sync.py patch). True = admitted: `payload` is replaced by a
-//! stream of the same bytes that gives them back when it is freed. False = parked: no room, and an earlier batch
+//! pool before the fetch emitter publishes it (a sync.py patch). True = admitted: `payload` (an
+//! AclQuackBatchStream) gives them back when it is freed. False = parked: no room, and an earlier batch
 //! of the stream is still in its buffer - `interrupt` fires at the next pop or free. The head batch is always
 //! admitted. `growth`, the batch's account while it was built, steps aside for the decision and comes back while the
 //! batch waits. Without acl state everything is admitted untouched. Never throws.

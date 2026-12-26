@@ -5,6 +5,7 @@
 // co-loaded without a registration clash. Regenerate after a submodule bump.
 //===----------------------------------------------------------------------===//
 #include "quack_fetch_collector.hpp"
+#include "acl_quack_batch.hpp"
 #include "acl_quack_embed.hpp"
 
 #include "duckdb/common/random_engine.hpp"
@@ -34,7 +35,8 @@ struct QuackPreparedFetchBatch : public QuackPreparedBatch {
 //! The accumulation buffer IS the wire body: the FETCH handler writes the header and replies.
 class QuackFetchFragmentBuilder : public QuackFragmentBuilder {
 public:
-	explicit QuackFetchFragmentBuilder(idx_t size_hint) : writer(make_uniq<QuackChunkPayloadWriter>(size_hint)) {
+	QuackFetchFragmentBuilder(ClientContext &context, idx_t size_hint)
+	    : writer(make_uniq<acl::AclQuackPayloadWriter>(context, size_hint)) {
 	}
 
 	void Append(ClientContext &context, DataChunk &chunk) override {
@@ -73,7 +75,7 @@ public:
 	}
 
 private:
-	unique_ptr<QuackChunkPayloadWriter> writer;
+	unique_ptr<acl::AclQuackPayloadWriter> writer;
 	QuackChunkStager stager;
 	idx_t rows = 0;
 	unique_ptr<acl::AclQuackPoolGrowth> acl_growth;
@@ -88,7 +90,7 @@ public:
 	}
 
 	unique_ptr<QuackFragmentBuilder> OpenFragment(ClientContext &context, idx_t size_hint) override {
-		return make_uniq<QuackFetchFragmentBuilder>(size_hint);
+		return make_uniq<QuackFetchFragmentBuilder>(context, size_hint);
 	}
 
 	//! NO_CAPACITY leaves the batch with the caller. A retry pushes the same batch again, which is

@@ -54,7 +54,8 @@ above the ack is refused. An empty answer is HELD while a batch with rows below 
 produced (a pop wakes it; only when that batch's own FETCH has arrived - one shed at the connection cap is waited for on
 the timer), then until the ack moves or 20 ms (doubling to 500 ms while the ack stays stuck): the client's scan threads
 each claim their own index, and without the hold they spin empty FETCHes for as long as a batch takes (a sort: seconds,
-then MAX_AHEAD fails the query). The window starts at `acl_quack_fetch_window` (8; 0 = quack's behaviour) and doubles
+then MAX_AHEAD fails the query). A failed stream answers its error to a held
+FETCH too (spec 244). The window starts at `acl_quack_fetch_window` (8; 0 = quack's behaviour) and doubles
 per window acknowledged up to `acl_quack_fetch_window_max` (0 = no cap; equal = fixed): LIMIT 1 over 1B rows 0.126 s /
 +55 MiB, the full read unchanged, where a fixed 8 halves it (the client decodes a batch per thread). Four hunks of the
 FETCH handler in `sync.py`, the window per stream on the session's connection. GLOBAL; a resource group's `window_start`

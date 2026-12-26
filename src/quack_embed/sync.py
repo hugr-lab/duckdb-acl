@@ -64,6 +64,15 @@ RENAMES = {
 # patched site is re-audited rather than silently dropped. Keep these few and small.
 PATCHES = {
     "quack_server.cpp": [
+        # spec 244: the driver's own answer (a statement with no result set) is written as a batch is
+        (
+            "\t\t\tunique_ptr<QuackChunkPayloadWriter> writer;\n",
+            "\t\t\tunique_ptr<acl::AclQuackPayloadWriter> writer;\n",
+        ),
+        (
+            "\t\t\t\t\twriter = make_uniq<QuackChunkPayloadWriter>(0);\n",
+            "\t\t\t\t\twriter = make_uniq<acl::AclQuackPayloadWriter>(*connection.duckdb_connection->context, 0);\n",
+        ),
         # spec 230: the door's sweep aborts one stream by name - not the one a new statement put in its place - with the
         # abort every other path takes
         (
@@ -104,6 +113,7 @@ PATCHES = {
             '#include "duckdb/main/client_config.hpp"\n',
             '#include "duckdb/main/client_config.hpp"\n'
             '#include "acl_quack_embed.hpp"\n'
+            '#include "acl_quack_batch.hpp"\n'
             '#include "acl_quack_fetch_window.hpp"\n',
         ),
         # The driver is quack's own: MakeQuackFetchCollector, delegated through get_result_collector,
@@ -183,8 +193,14 @@ PATCHES = {
             "\t\t\t\t\t    answer.kind == acl::AclFetchWindowPlan::Kind::TOO_FAR) {\n"
             "\t\t\t\t\t\trefused = answer.kind;\n"
             "\t\t\t\t\t} else if (answer.kind == acl::AclFetchWindowPlan::Kind::EMPTY) {\n"
-            "\t\t\t\t\t\thold = acl::AclQuackEmptyHold(*window, *stream, dense_index);\n"
-            "\t\t\t\t\t\tif (hold == acl::AclFetchWindowPlan::Hold::NONE) {\n"
+            "\t\t\t\t\t\t// acl (spec 244): a failed stream answers its error - the batches below may never be produced\n"
+            "\t\t\t\t\t\tbool failed = stream->buffer.HasError();\n"
+            "\t\t\t\t\t\tif (!failed) {\n"
+            "\t\t\t\t\t\t\thold = acl::AclQuackEmptyHold(*window, *stream, dense_index);\n"
+            "\t\t\t\t\t\t}\n"
+            "\t\t\t\t\t\tif (failed) {\n"
+            "\t\t\t\t\t\t\tstatus = QuackClaimPopStatus::ERRORED;\n"
+            "\t\t\t\t\t\t} else if (hold == acl::AclFetchWindowPlan::Hold::NONE) {\n"
             "\t\t\t\t\t\t\tserved_batch = acl::AclQuackEmptyBatch(*window, *stream, fetch_request_message.BatchIndex(),\n"
             "\t\t\t\t\t\t\t                                      served_start);\n"
             "\t\t\t\t\t\t\tstream->served.emplace(dense_index,\n"
@@ -479,7 +495,22 @@ PATCHES = {
         (
             '#include "quack_fetch_collector.hpp"\n',
             '#include "quack_fetch_collector.hpp"\n'
+            '#include "acl_quack_batch.hpp"\n'
             '#include "acl_quack_embed.hpp"\n',
+        ),
+        # spec 244: a batch is written into memory of the database's allocator (acl_quack_batch.hpp)
+        (
+            "\texplicit QuackFetchFragmentBuilder(idx_t size_hint) : writer(make_uniq<QuackChunkPayloadWriter>(size_hint)) {\n",
+            "\tQuackFetchFragmentBuilder(ClientContext &context, idx_t size_hint)\n"
+            "\t    : writer(make_uniq<acl::AclQuackPayloadWriter>(context, size_hint)) {\n",
+        ),
+        (
+            "\t\treturn make_uniq<QuackFetchFragmentBuilder>(size_hint);\n",
+            "\t\treturn make_uniq<QuackFetchFragmentBuilder>(context, size_hint);\n",
+        ),
+        (
+            "\tunique_ptr<QuackChunkPayloadWriter> writer;\n",
+            "\tunique_ptr<acl::AclQuackPayloadWriter> writer;\n",
         ),
         (
             "\tif (data.properties.return_type != StatementReturnType::QUERY_RESULT || stream->Bound()) {\n",
@@ -562,6 +593,23 @@ PRISTINE_GUARDS = {
         "\toptions.storage_compatibility = StorageCompatibility::FromIndex(StorageVersion::V2_0_0);\n"
         "\treturn options;\n"
         "}\n",
+        # spec 244: acl_quack_batch.cpp repeats the writer over the database's allocator
+        "QuackChunkPayloadWriter::QuackChunkPayloadWriter(idx_t capacity_hint) {\n"
+        "\tauto capacity = NextPowerOfTwo(MaxValue<idx_t>(capacity_hint, 65536));\n"
+        "\tstream = make_uniq<MemoryStream>(Allocator::DefaultAllocator(), capacity);\n"
+        "\t// The blob starts after the header space. The header itself is written at emit time.\n"
+        "\tstream->SetPosition(QUACK_PAYLOAD_HEADER_BYTES);\n"
+        "\tserializer = make_uniq<BinarySerializer>(*stream, QuackWireSerializationOptions());\n"
+        "}\n",
+        "\tserializer->Begin();\n"
+        "\tchunk.Serialize(*serializer);\n"
+        "\tserializer->End();\n"
+        "\tchunk_count++;\n",
+        "\tresult.payload_size = stream->GetPosition();\n"
+        "\tresult.chunk_count = chunk_count;\n"
+        "\tsealed_size = result.payload_size;\n"
+        "\tresult.payload = std::move(stream);\n"
+        "\treturn result;\n",
     ],
 }
 
