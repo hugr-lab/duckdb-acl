@@ -239,6 +239,9 @@ checked without asking the store (spec 249).
   is too small.
 - **When memory is short**, a read of the policy waits for it up to `acl_policy_memory_wait` instead of refusing the
   statement.
+- **Metadata listings are kept prepared**: `information_schema`, `duckdb_tables()` and the like run on connections of the
+  node's own, up to `acl_listing_connections` (8) kept between statements. A client inside a transaction has its listing
+  planned in its own statement, a few tens of milliseconds more, so it sees what it created there.
 
 The parsed templates are entries of duckdb's object cache, which the pool evicts when it needs room.
 

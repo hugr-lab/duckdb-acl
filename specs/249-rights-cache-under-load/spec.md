@@ -57,6 +57,26 @@ then refused as before.
 - The physical readers take the roles, and read the sources of the catalogs they hold.
 - Both are decided when the listing runs, so a prepared one shows a catalog granted since.
 - A principal's functions are read the same way.
+- The rows are kept in the rights cache an object at a time (`acl_object_facts`, under the object's generation). The
+  store is asked for the objects nothing keeps, in one query; a write of an object reads that one again. Rows of whole
+  catalogs are one entry (`acl_listing_facts`), dropped by any write of an object there.
+
+**A listing is planned once.** Its SQL is large, its answer small, and planning was most of its time. The SQL differs
+between principals only in the roles and in what is asked about, so those are given to its producers when it runs
+(`ListingRun`, a state of the connection it runs on).
+
+- The rewriter writes `acl_listing(surface, roles, catalogs, schemas, tables)`. It takes a connection with that listing
+  prepared (`ListingPool`), or prepares one, sets the run, and streams the rows. Nobody waits: a pool that has none free
+  makes one more.
+- `acl_listing_connections` (8) says how many are kept between statements, 2 to 6 MiB each. One unused for
+  `acl_policy_cache_ttl`, over the number, or left before its end is closed. `0`: planned by the statement, as before.
+- The columns a statement reads are part of the prepared text, so what nobody reads is not computed.
+- A connection holds its database. The pool is held by the client connections that listed something and by the Flight
+  door, the store has a weak reference, so the last of them closes it and the database can close.
+- Planned by the statement as before: a listing in a client's transaction (it shows what the client wrote there), a page
+  of a level (spec 224), the functions, `acl_keys()` / `acl_references()`, a principal with a share of the platform
+  catalog.
+- A role's column lists are constants of the SQL still, so roles with different lists have a listing each.
 
 **Counters**, exported by acl-otel as every other: `acl.policy.checks{cache}`, `acl.policy.check_us{cache}`,
 `acl.policy.read_us`, `acl.policy.cache_evictions`, `acl.policy.memory_waits`, `acl.streams.queue_passed{ask,line,outcome}`,
@@ -69,8 +89,12 @@ then refused as before.
 - The settle delays a revoke by at most `acl_version_check_interval`, the bound that held before. The node that wrote
   adopts at once.
 - A policy read that never gets its memory is refused: nothing is admitted without rights.
-- `acl_listing_facts` is in the never set, as every `acl_*`. It narrows what is read; what is shown is still judged by
-  the resolver's rule.
+- `acl_listing_facts` and `acl_listing` are in the never set, as every `acl_*`. They narrow what is read; what is shown is
+  still judged by the resolver's rule.
+- One prepared listing serves every role, so the run is set before each execution and a connection serves one run at a
+  time. A producer bound without roles and without a run is refused. A run that failed or was cut short gives its
+  connection to nobody.
+- A statement prepared outside a transaction and run inside one does not show the client's own uncommitted DDL.
 
 ## Measured
 
@@ -86,15 +110,21 @@ Listings, PostgreSQL 1 ms away, 18,000 objects in the catalog, warm, ms (the fir
 
 | listing | 10 tables seen, before | after | all 18,000 seen, before | after |
 | --- | --- | --- | --- | --- |
-| `information_schema.tables` | 58 | 46 | 63 | 77 |
-| `tables` of one schema | 40 | 32 | 41 | 34 |
-| `information_schema.columns` | 247 | 128 | 309 | 275 |
-| `columns` of one table | 179 | 82 | 165 | 77 |
-| `duckdb_tables()` | 239 | 134 | 320 | 236 |
-| `information_schema.schemata` | 28 | 27 | 44 | 52 |
+| `information_schema.tables` | 58 | 22 | 63 | 26 |
+| `tables` of one schema | 40 | 4 | 41 | 4 |
+| `information_schema.columns` | 247 | 33 | 309 | 64 |
+| `columns` of one table | 179 | 5 | 165 | 5 |
+| `duckdb_tables()` | 239 | 47 | 320 | 72 |
+| `information_schema.schemata` | 28 | 3 | 44 | 23 |
 
-A role that sees the whole catalog pays some 10 ms more on the two smallest: the facts are read in a transaction of
-their own. What is left of `columns` is planning (about 30 ms) and the round trips of two reads.
+`columns` of one table, five tables in turn, through the kept connections and without them:
+
+| clients | without, a second | p50 / p95 ms | kept, a second | p50 / p95 ms |
+| --- | --- | --- | --- | --- |
+| 1 | 30 | 33 / 34 | 257 | 3.8 / 4.5 |
+| 8 | 203 | 39 / 43 | 1211 | 6.3 / 7.9 |
+
+The first listing of a kind on a node, and the first after a write of what it shows, still take 80 to 230 ms.
 
 ## Testing
 
@@ -102,6 +132,9 @@ their own. What is left of `columns` is planning (about 30 ms) and the round tri
   the settle, a prepared listing and a later grant.
 - `acl_names_by_catalog.test`, `acl_rights_under_change.test`: what a write reads again.
 - `acl_listing_own_catalogs.test`: a failing source of a catalog the role does not hold is never tried.
+- `acl_listing_prepared.test`: one prepared listing and several roles, a later grant, comment and revoke, a client's
+  transaction. `test_acl_listing_pool.cpp`: eight clients of four roles at once, the number kept, a run cut short, the
+  database closes, what a write reads again.
 - The whole suite with `ACL_RESOLVER_COMPARE=1`.
 
 ## Alternatives considered
@@ -110,7 +143,17 @@ their own. What is left of `columns` is planning (about 30 ms) and the round tri
 - **The role's catalogs as constants of the listing's SQL**: a prepared listing would miss a catalog granted later.
 - **Stopping statements that read an older version**: a loaded key is shared already, and a stale one is not kept.
 
+- **Kept connections for the reads of rights**: opening one takes 0.02 ms, and duckdb plans a query over PostgreSQL's
+  tables again at every execution. A snapshot of six reads: 9.5 ms, 9.2 with a kept connection and prepared reads.
+- **The names as a parameter** (`IN (SELECT unnest(?))`, `= ANY(?)`, a materialized CTE): duckdb makes a join of it and
+  reads the whole table, 64 ms against 20 to 29 for the literals. No other scanner sends it either.
+- **The names in batches of a fixed size**, prepared: a query costs 12 ms whatever it names. 1000 names in one take
+  20 ms, by 100 135, by 10 1200.
+- **One prepared text with as many slots as it may need**, the spare ones naming nothing: 1 name 24 ms against 19 for
+  the literals, 10 names 25 against 23, 1000 names 29 and 29.
+
 ## Follow-ups
 
+- A role that sees more than 1000 objects reads its catalogs' rows again after any write of an object there.
 - A cold object takes 11 round trips to the store; the owner takes that as it is.
 - PostgreSQL's scanner asks by `ctid`, so a read by name is still a scan of the table on the server.

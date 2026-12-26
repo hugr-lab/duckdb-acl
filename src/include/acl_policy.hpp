@@ -54,6 +54,7 @@ namespace acl {
 
 class AuditPipeline;   // the audit's own side (spec 069), acl_audit_pipeline.hpp
 class LineageWorker;   // spec 107, acl_lineage.hpp
+class ListingPool;     // spec 249, acl_listing_run.hpp
 class AclGrammarCache; // spec 150 / 193, acl_grammar.hpp
 struct LineageWalk;    // spec 107, acl_lineage_walker.hpp
 class AuditHooks;      // its registry, acl_audit.hpp
@@ -388,6 +389,9 @@ struct ListingScope {
 	//! spec 224 B: a level statement's page - the producers that narrow by `tables` walk it when they run (once an
 	//! execution) and narrow by its names; the rest read `catalogs` / `schemas` alone, a superset
 	shared_ptr<const ListingPage> page;
+	//! spec 249: the SQL names neither the roles nor the scope - its producers take them from the run (ListingRun), so
+	//! one prepared statement answers whoever asks. What is here still shapes the SQL
+	bool of_run = false;
 	bool Empty() const {
 		return catalogs.empty() && schemas.empty() && tables.empty() && objects.empty();
 	}
@@ -694,6 +698,8 @@ struct PolicyStore {
 	shared_ptr<LineageWorker> lineage_worker;
 	//! The instance, set at load (spec 082): what the parse path reads the attached catalogs from
 	weak_ptr<DatabaseInstance> instance;
+	std::mutex listings_lock;
+	weak_ptr<ListingPool> listings; // spec 249: Listings()
 	//! The audit registry the pipeline drains and the doors register their gauges on (spec 069):
 	//! the instance's shared one, or a private one when the shared one was stamped with another
 	//! contract version (AuditHooks::Reach). Set at load before the doors register.
@@ -930,6 +936,12 @@ struct PolicyStore {
 	//! active source cannot enumerate (memory mode); the driver mode throws with the reason.
 	bool MetadataListing(const Principal &principal, const string &surface, string &sql,
 	                     const ListingScope &scope = ListingScope());
+	//! spec 249: whether `surface` is answered for this principal by a listing kept prepared (acl_listing) - not a
+	//! page, not the functions, not a principal with a share of the platform catalog
+	bool ListingShared(const Principal &principal, const string &surface, const ListingScope &scope);
+	//! spec 249: the prepared listings - the caller keeps the pool alive (a client's connection, a door); the store
+	//! itself only knows it, as a kept connection holds the database that holds the store
+	shared_ptr<ListingPool> Listings();
 	//! spec 205 step 4: `acl_principal_objects` - the relations (or functions) a listing built at `version` shows for
 	//! `roles` in `scope` (CatalogBackend::ListingObjectRows); refused without a policy catalog
 	shared_ptr<const vector<vector<Value>>> ListingObjects(const vector<string> &roles, const ListingScope &scope,

@@ -1,0 +1,177 @@
+# name: test/sql/acl_listing_prepared.test
+# description: spec 249 - metadata listings run on connections kept with a prepared listing: one statement answers every
+#   role with its own objects, follows the policy, and a client in a transaction still sees what it wrote there
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+SET GLOBAL acl_policy_settle = 0;
+
+statement ok
+CREATE TABLE phys.main.a(id INTEGER, note VARCHAR);
+
+statement ok
+CREATE TABLE phys.main.b(id INTEGER, secret VARCHAR);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.a AS phys.main.a;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.b AS phys.main.b;
+
+statement ok
+ACL ADMIN CREATE ROLE "ra";
+
+statement ok
+ACL ADMIN CREATE ROLE "rb";
+
+statement ok
+ACL ADMIN CREATE ROLE "none";
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE "ra" CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE "rb" CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.a TO ROLE "ra" CAPS '{"select": true}';
+
+statement ok
+ACL ADMIN GRANT TABLE c.b TO ROLE "rb" CAPS '{"select": true}';
+
+# the same surface and the same shape for each role, one after the other, twice: each its own rows
+loop i 0 2
+
+query TT
+ACL ROLE "ra" SELECT table_name, column_name FROM information_schema.columns ORDER BY ALL;
+----
+a	id
+a	note
+
+query TT
+ACL ROLE "rb" SELECT table_name, column_name FROM information_schema.columns ORDER BY ALL;
+----
+b	id
+b	secret
+
+query TT
+ACL ROLE "none" SELECT table_name, column_name FROM information_schema.columns ORDER BY ALL;
+----
+
+# what is asked about differs, the statement does not
+query T
+ACL ROLE "ra" SELECT column_name FROM information_schema.columns WHERE table_name = 'a' ORDER BY ALL;
+----
+id
+note
+
+query T
+ACL ROLE "ra" SELECT column_name FROM information_schema.columns WHERE table_name = 'b' ORDER BY ALL;
+----
+
+query I
+ACL ROLE "rb" SELECT count(*) FROM information_schema.tables;
+----
+1
+
+query I
+ACL ROLE "rb" SELECT count(*) FROM information_schema.tables t JOIN information_schema.columns c USING (table_name);
+----
+2
+
+endloop
+
+# a write is followed: a grant, a comment, a revoke
+statement ok
+ACL ADMIN GRANT TABLE c.b TO ROLE "ra" CAPS '{"select": true}';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE c.b IS 'said later';
+
+query TT
+ACL ROLE "ra" SELECT table_name, "comment" FROM duckdb_tables() ORDER BY ALL;
+----
+a	NULL
+b	said later
+
+statement ok
+ACL ADMIN REVOKE TABLE c.b FROM ROLE "ra";
+
+query T
+ACL ROLE "ra" SELECT table_name FROM duckdb_tables() ORDER BY ALL;
+----
+a
+
+# a source's change is followed too
+statement ok
+ALTER TABLE phys.main.a ADD COLUMN later DATE;
+
+query T
+ACL ROLE "ra" SELECT column_name FROM information_schema.columns ORDER BY ALL;
+----
+id
+later
+note
+
+# a client in a transaction sees its own uncommitted change; nobody else does
+statement ok con1
+BEGIN;
+
+statement ok con1
+ALTER TABLE phys.main.a ADD COLUMN mine DATE;
+
+query I con1
+ACL ROLE "ra" SELECT count(*) FROM information_schema.columns WHERE column_name = 'mine';
+----
+1
+
+query I con2
+ACL ROLE "ra" SELECT count(*) FROM information_schema.columns WHERE column_name = 'mine';
+----
+0
+
+statement ok con1
+ROLLBACK;
+
+# acl's own functions stay acl's, and a producer without a run answers nobody
+statement error
+ACL ROLE "ra" SELECT * FROM acl_listing('tables', ['rb'], [], [], []);
+----
+is not allowed
+
+statement error
+SELECT * FROM acl_principal_objects(NULL::VARCHAR[], NULL::VARCHAR[], NULL::VARCHAR[], NULL::VARCHAR[], -1, false);
+----
+names no roles
+
+# a run cut short leaves nothing behind, and with nothing kept a listing is planned by its statement
+query I
+ACL ROLE "rb" SELECT 1 FROM information_schema.columns LIMIT 1;
+----
+1
+
+statement ok
+SET GLOBAL acl_listing_connections = 0;
+
+query TT
+ACL ROLE "rb" SELECT table_name, column_name FROM information_schema.columns ORDER BY ALL;
+----
+b	id
+b	secret

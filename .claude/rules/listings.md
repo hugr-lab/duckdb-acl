@@ -177,3 +177,14 @@ needs is a line of `ListingFactsParts`, never `Tbl(…)` in the SQL (the keys / 
 catalogs and schemas still read theirs whole). The physical readers take the roles (`…, part, roles[, page]`) and resolve
 `ListingSourceKeys(roles, scope)` when they run: the sources of the catalogs held, never another's. `VisibleFunctions`
 reads by name too. Tests `acl_listing_own_catalogs.test`, `test_acl_policy_version_writes.cpp` (a later grant).
+The rows are kept an object at a time (`acl_object_facts`, key with its `NameGeneration`; the store is asked for the
+missing ones, `LoadOnce`), whole catalogs' as one entry (`acl_listing_facts`, `CatalogsSig`).
+**A listing is planned once**: where the client is in no transaction of its own, `BuildMetadataSubquery` writes
+`acl_listing(surface, roles, catalogs, schemas, tables)`, which runs `MetadataListingSql` with `scope.of_run` (roles and
+scope `NULL`, version -1) prepared on a connection of `ListingPool` (`acl_listing_run.hpp`); the producers take roles and
+scope from that connection's `ListingRun` (`OfRun`) and share the asking statement's `PhysicalReadCache`
+(`ReadCacheOf`). A new producer must take both forms, and nothing else that differs per principal may be a constant of
+the SQL (it is only slower: the text is the key). The pool is never held by the store (a connection holds the database):
+by `ListingUser` on client connections and by the Flight door. `PolicyStore::ListingShared` says what stays planned by
+the statement: a page, the functions, a share of the platform catalog. Setting `acl_listing_connections`. Tests
+`acl_listing_prepared.test`, `test_acl_listing_pool.cpp`.

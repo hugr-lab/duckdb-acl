@@ -4325,6 +4325,19 @@ private:
 		return true;
 	}
 
+	//! spec 249: `acl_listing(…)` for the principal's roles and what is asked about
+	string ListingCall(const char *surface, const ListingScope &scope) {
+		auto list = [](const vector<string> &values) {
+			vector<string> items;
+			for (auto &value : values) {
+				items.push_back(Value(value).ToSQLString());
+			}
+			return "[" + StringUtil::Join(items, ", ") + "]::VARCHAR[]";
+		};
+		return "SELECT * FROM system.main.acl_listing(" + Value(surface).ToSQLString() + ", " + list(principal.roles) +
+		       ", " + list(scope.catalogs) + ", " + list(scope.schemas) + ", " + list(scope.tables) + ")";
+	}
+
 	unique_ptr<TableRef> BuildMetadataSubquery(const char *surface, const Identifier &alias,
 	                                           vector<Identifier> column_alias = {}) {
 		string sql;
@@ -4346,7 +4359,13 @@ private:
 		if (!paged) {
 			scope = ScopeOf(surface, alias, column_alias);
 		}
-		if (!store.MetadataListing(principal, surface, sql, scope)) {
+		// spec 249: a listing kept prepared answers it, on a connection of its own - but a client in a transaction
+		// reads what it wrote there, so its listing is planned in its statement
+		bool shared = client_context && client_context->transaction.IsAutoCommit() &&
+		              store.ListingShared(principal, surface, scope);
+		if (shared) {
+			sql = ListingCall(surface, scope);
+		} else if (!store.MetadataListing(principal, surface, sql, scope)) {
 			Deny(Reason::UNAVAILABLE,
 			     string("metadata is not available: this policy source cannot enumerate ") + surface);
 		}

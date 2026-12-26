@@ -12,6 +12,7 @@
 
 #include "acl_platform.hpp"
 #include "acl_door_common.hpp"
+#include "acl_listing_run.hpp"
 #include "acl_name_path.hpp"
 #include "acl_policy_catalog.hpp"
 
@@ -27,6 +28,7 @@
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -40,6 +42,67 @@
 
 namespace duckdb {
 namespace acl {
+
+unique_ptr<ReadyListing> ListingPool::Take(DatabaseInstance &db, const string &sql) {
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		for (auto it = ready.begin(); it != ready.end(); ++it) {
+			if ((*it)->sql == sql) {
+				auto found = std::move(*it);
+				ready.erase(it);
+				return found;
+			}
+		}
+	}
+	auto made = make_uniq<ReadyListing>();
+	made->sql = sql;
+	made->con = make_uniq<Connection>(db);
+	made->run = made->con->context->registered_state->GetOrCreate<ListingRun>(ListingRun::KEY);
+	made->statement = made->con->Prepare(sql);
+	if (made->statement->HasError()) {
+		made->statement->GetErrorObject().Throw();
+	}
+	return made;
+}
+
+void ListingPool::Give(unique_ptr<ReadyListing> listing, idx_t most, int64_t idle_ms) {
+	std::list<unique_ptr<ReadyListing>> closed; // outside the lock
+	std::lock_guard<std::mutex> guard(lock);
+	auto now = SteadyMs();
+	listing->used_ms = now;
+	ready.push_front(std::move(listing));
+	while (ready.size() > most || (!ready.empty() && idle_ms > 0 && now - ready.back()->used_ms > idle_ms)) {
+		closed.splice(closed.begin(), ready, std::prev(ready.end()));
+	}
+}
+
+void ListingPool::Shape(DatabaseInstance &db, const string &surface, const std::function<string()> &sql,
+                        vector<Identifier> &names, vector<LogicalType> &types) {
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		auto found = shapes.find(surface);
+		if (found != shapes.end()) {
+			names = found->second.first;
+			types = found->second.second;
+			return;
+		}
+	}
+	auto listing = Take(db, sql());
+	names = listing->statement->GetNames();
+	types = listing->statement->GetTypes();
+	std::lock_guard<std::mutex> guard(lock);
+	shapes.emplace(surface, std::make_pair(names, types));
+}
+
+shared_ptr<ListingPool> PolicyStore::Listings() {
+	std::lock_guard<std::mutex> guard(listings_lock);
+	auto pool = listings.lock();
+	if (!pool) {
+		pool = make_shared_ptr<ListingPool>();
+		listings = pool;
+	}
+	return pool;
+}
 
 namespace {
 
@@ -134,6 +197,29 @@ struct PhysicalReadCache : ClientContextState {
 		Clear();
 	}
 };
+
+//! spec 249: a prepared listing's readers share what the asking statement's learned of the sources
+shared_ptr<PhysicalReadCache> ReadCacheOf(ClientContext &context) {
+	auto run = context.registered_state->Get<ListingRun>(ListingRun::KEY);
+	if (run && run->reads) {
+		return shared_ptr_cast<ClientContextState, PhysicalReadCache>(run->reads);
+	}
+	return context.registered_state->GetOrCreate<PhysicalReadCache>(PhysicalReadCache::KEY);
+}
+
+//! spec 249: a listing's producer bound without roles is a prepared listing's: who it runs for and what is asked about
+//! are the run's. Without a run it answers nobody
+void OfRun(ClientContext &context, bool of_run, vector<string> &roles, ListingScope &scope) {
+	if (!of_run) {
+		return;
+	}
+	auto run = context.registered_state->Get<ListingRun>(ListingRun::KEY);
+	if (!run) {
+		throw BinderException("acl: a listing's producer names no roles");
+	}
+	roles = run->roles;
+	scope = run->scope;
+}
 
 //! A source's failure as a reader keeps it: the exception's class, never its message (a source's text can name a
 //! host, a login, a path). False = not a source's failure, the caller rethrows: the statement's own end (an
@@ -255,7 +341,7 @@ unique_ptr<GlobalTableFunctionState> SourcesInit(ClientContext &context, TableFu
 	auto &bind = input.bind_data->Cast<SourcesBind>();
 	auto state = make_uniq<SourcesState>();
 	auto *only = bind.all ? nullptr : &bind.sources;
-	auto cache = context.registered_state->GetOrCreate<PhysicalReadCache>(PhysicalReadCache::KEY);
+	auto cache = ReadCacheOf(context);
 	std::lock_guard<std::mutex> guard(cache->lock);
 	// spec 136: the source stays a node of the tree, and says why it is empty - the class only
 	auto unread_node = [&](const string &alias, const string &error_class) {
@@ -374,7 +460,7 @@ vector<bool> ProbeListedRelations(ClientContext &context, PolicyStore &store,
                                   const vector<std::reference_wrapper<const vector<string>>> &batch) {
 	vector<bool> out(batch.size(), false);
 	auto &manager = DatabaseManager::Get(context);
-	auto cache = context.registered_state->GetOrCreate<PhysicalReadCache>(PhysicalReadCache::KEY);
+	auto cache = ReadCacheOf(context);
 	std::lock_guard<std::mutex> guard(cache->lock);
 	for (idx_t i = 0; i < batch.size(); i++) {
 		auto &parts = batch[i].get();
@@ -532,7 +618,8 @@ struct PhysicalBind : TableFunctionData {
 	//! a listing's reader (spec 224 A): its keys are `part` of `scope` for `roles`, resolved when it runs
 	bool listing = false;
 	vector<string> roles;
-	Value page; // spec 224 B: a level statement's page - the keys are its names'
+	bool of_run = false; // spec 249: a prepared listing's
+	Value page;          // spec 224 B: a level statement's page - the keys are its names'
 	ListingScope scope;
 	string part;
 	//! spec 243: the columns of views, or of tables, alone (a part's `/views`, `/tables`)
@@ -607,6 +694,7 @@ unique_ptr<FunctionData> PhysicalBindFn(ClientContext &, TableFunctionBindInput 
 		// spec 249: the keys are of the catalogs the roles hold, taken when the reader runs - a prepared statement's
 		// next execution is not bound again, and a catalog granted meanwhile is listed
 		list(4, bind->roles);
+		bind->of_run = input.inputs[4].IsNull();
 		bind->listing = true;
 		bind->scope = std::move(scope);
 		bind->part = part;
@@ -830,14 +918,16 @@ unique_ptr<GlobalTableFunctionState> PhysicalInit(ClientContext &context, TableF
 	vector<string> listing_keys;
 	if (bind.listing) {
 		auto scope = bind.scope;
+		auto roles = bind.roles;
+		OfRun(context, bind.of_run, roles, scope);
 		if (!bind.page.IsNull()) {
 			ResolveListingPage(context, *bind.store, bind.page, scope);
 		}
-		listing_keys = ListingPartKeys(*bind.store, bind.roles, scope, bind.part);
+		listing_keys = ListingPartKeys(*bind.store, roles, scope, bind.part);
 	}
 	auto &keys = bind.listing ? listing_keys : bind.keys;
 	auto &manager = DatabaseManager::Get(context);
-	auto cache = context.registered_state->GetOrCreate<PhysicalReadCache>(PhysicalReadCache::KEY);
+	auto cache = ReadCacheOf(context);
 	std::lock_guard<std::mutex> guard(cache->lock);
 	std::set<string> seen;
 	// review 119: an object reached by two keys (a relation's table inside an aliased schema) is one row
@@ -1138,6 +1228,7 @@ bool SourceGranted(const vector<string> &sources, const vector<string> &parts, b
 struct PrincipalRelationsBind : TableFunctionData {
 	shared_ptr<PolicyStore> store;
 	vector<string> roles;
+	bool of_run = false; // spec 249: a prepared listing's
 	ListingScope scope;
 	int64_t version = -1;
 	bool functions = false;
@@ -1166,6 +1257,7 @@ unique_ptr<FunctionData> PrincipalRelationsBindFn(ClientContext &, TableFunction
 		return out;
 	};
 	bind->roles = strings(0);
+	bind->of_run = input.inputs[0].IsNull();
 	bind->scope.catalogs = strings(1);
 	bind->scope.schemas = strings(2);
 	bind->scope.tables = strings(3);
@@ -1191,12 +1283,14 @@ unique_ptr<FunctionData> PrincipalRelationsBindFn(ClientContext &, TableFunction
 unique_ptr<GlobalTableFunctionState> PrincipalRelationsInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<PrincipalRelationsBind>();
 	auto state = make_uniq<SourcesState>();
+	auto scope = bind.scope;
 	if (bind.page.IsNull()) {
-		state->kept = bind.store->ListingObjects(bind.roles, bind.scope, bind.version, bind.functions);
+		auto roles = bind.roles;
+		OfRun(context, bind.of_run, roles, scope);
+		state->kept = bind.store->ListingObjects(roles, scope, bind.version, bind.functions);
 		return std::move(state);
 	}
 	// spec 224 B: the page walked at each execution, in its transaction - a prepared statement is not bound again
-	auto scope = bind.scope;
 	ResolveListingPage(context, *bind.store, bind.page, scope);
 	state->kept = bind.store->ListingObjects(bind.roles, scope, bind.version, bind.functions);
 	return std::move(state);
@@ -1219,6 +1313,7 @@ unique_ptr<FunctionData> PrincipalAliasesBindFn(ClientContext &, TableFunctionBi
 		return out;
 	};
 	bind->roles = strings(0);
+	bind->of_run = input.inputs[0].IsNull();
 	bind->scope.catalogs = strings(1);
 	bind->scope.schemas = strings(2);
 	bind->version = input.inputs.size() > 3 && !input.inputs[3].IsNull() ? input.inputs[3].GetValue<int64_t>() : -1;
@@ -1239,10 +1334,13 @@ unique_ptr<FunctionData> PrincipalAliasesBindFn(ClientContext &, TableFunctionBi
 	return std::move(bind);
 }
 
-unique_ptr<GlobalTableFunctionState> PrincipalAliasesInit(ClientContext &, TableFunctionInitInput &input) {
+unique_ptr<GlobalTableFunctionState> PrincipalAliasesInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<PrincipalRelationsBind>();
 	auto state = make_uniq<SourcesState>();
-	state->rows = bind.store->ListingAliases(bind.roles, bind.scope, bind.version);
+	auto roles = bind.roles;
+	auto scope = bind.scope;
+	OfRun(context, bind.of_run, roles, scope);
+	state->rows = bind.store->ListingAliases(roles, scope, bind.version);
 	return std::move(state);
 }
 
@@ -1311,6 +1409,7 @@ struct ListingFactsBind : TableFunctionData {
 	vector<string> roles;
 	ListingScope scope;
 	int64_t version = -1;
+	bool of_run = false; // spec 249: a prepared listing's
 	Value page;
 	idx_t group = 0, part = 0;
 	string key; // the listing's: its roles, scope and page
@@ -1320,7 +1419,7 @@ struct ListingFactsBind : TableFunctionData {
 struct ListingFactsCache : ClientContextState {
 	static constexpr const char *KEY = "acl_listing_facts_cache";
 	std::mutex lock;
-	std::map<std::pair<string, idx_t>, vector<shared_ptr<QueryResult>>> groups; // a null each: nothing is listed
+	std::map<std::pair<string, idx_t>, shared_ptr<const acl_detail::CatalogBackend::ListingFactRows>> groups;
 	void Clear() {
 		std::lock_guard<std::mutex> guard(lock);
 		groups.clear();
@@ -1334,7 +1433,8 @@ struct ListingFactsCache : ClientContextState {
 };
 
 struct ListingFactsState : GlobalTableFunctionState {
-	shared_ptr<QueryResult> rows;         // none: nothing is listed
+	shared_ptr<const acl_detail::CatalogBackend::ListingFactRows> kept; // none: nothing is listed
+	optional_ptr<const ColumnDataCollection> rows;
 	vector<std::pair<idx_t, idx_t>> read; // (output column, the chunk's)
 	ColumnDataScanState scan;
 	DataChunk chunk;
@@ -1371,6 +1471,7 @@ unique_ptr<FunctionData> ListingFactsBindFn(ClientContext &, TableFunctionBindIn
 		return out;
 	};
 	bind->roles = strings(1);
+	bind->of_run = input.inputs[1].IsNull();
 	bind->scope.catalogs = strings(2);
 	bind->scope.schemas = strings(3);
 	bind->scope.tables = strings(4);
@@ -1394,49 +1495,51 @@ unique_ptr<GlobalTableFunctionState> ListingFactsInit(ClientContext &context, Ta
 	auto state = make_uniq<ListingFactsState>();
 	{
 		auto scope = bind.scope;
+		auto roles = bind.roles;
+		OfRun(context, bind.of_run, roles, scope);
 		if (!bind.page.IsNull()) {
 			ResolveListingPage(context, *bind.store, bind.page, scope); // before this statement's facts are held
 		}
 		auto cache = context.registered_state->GetOrCreate<ListingFactsCache>(ListingFactsCache::KEY);
 		// held across the read: the sources of one plan initialize in parallel, and take one read's rows
 		std::lock_guard<std::mutex> guard(cache->lock);
-		auto &group = cache->groups[{bind.key, bind.group}];
-		if (group.empty()) {
+		auto found = cache->groups.find({bind.key, bind.group});
+		if (found == cache->groups.end()) {
 			std::set<std::pair<string, string>> objects;
 			std::set<string> catalogs;
 			if (string(parts[0].name) == "under_aliases") {
-				for (auto &row : bind.store->ListingAliases(bind.roles, scope, bind.version)) {
+				for (auto &row : bind.store->ListingAliases(roles, scope, bind.version)) {
 					catalogs.insert(row[1].ToString());
 				}
 			} else {
-				for (auto &row : *bind.store->ListingObjects(bind.roles, scope, bind.version, false)) {
+				for (auto &row : *bind.store->ListingObjects(roles, scope, bind.version, false)) {
 					objects.emplace(row[0].ToString(), row[1].ToString());
 				}
 			}
 			if (objects.empty() && catalogs.empty()) {
-				group.resize(parts.size()); // the store is not asked
+				cache->groups[{bind.key, bind.group}] = nullptr; // the store is not asked
 				return std::move(state);
 			}
-			vector<std::pair<string, string>> reads; // each part's table and what to read of it
+			vector<acl_detail::CatalogBackend::ListingFactRead> reads;
 			for (auto &part : parts) {
 				vector<string> columns;
+				vector<LogicalType> types;
 				for (auto &column : part.columns) {
 					columns.push_back("\"" + string(column.first) + "\"");
+					types.push_back(column.second);
 				}
-				reads.emplace_back("SELECT " + StringUtil::Join(columns, ", ") + " FROM ", part.table);
+				reads.push_back({part.table, StringUtil::Join(columns, ", "), std::move(types), part.where});
 			}
-			vector<string> beside;
-			for (auto &part : parts) {
-				beside.push_back(part.where);
-			}
-			group = bind.store->catalog->ListingFacts(reads, beside, objects, catalogs);
+			auto rows = bind.store->catalog->ListingFacts(parts[0].name, reads, objects, catalogs);
+			found = cache->groups.emplace(std::make_pair(bind.key, bind.group), std::move(rows)).first;
 		}
-		state->rows = group[bind.part];
+		state->kept = found->second;
 	}
-	if (!state->rows) {
+	if (!state->kept) {
 		return std::move(state);
 	}
-	auto &types = state->rows->Collection().Types();
+	state->rows = state->kept->parts[bind.part].get();
+	auto &types = state->rows->Types();
 	vector<column_t> ids;
 	vector<LogicalType> read;
 	for (idx_t i = 0; i < input.column_ids.size(); i++) {
@@ -1452,7 +1555,7 @@ unique_ptr<GlobalTableFunctionState> ListingFactsInit(ClientContext &context, Ta
 		read.push_back(types[0]);
 	}
 	state->chunk.Initialize(context, read);
-	state->rows->Collection().InitializeScan(state->scan, std::move(ids));
+	state->rows->InitializeScan(state->scan, std::move(ids));
 	return std::move(state);
 }
 
@@ -1462,11 +1565,154 @@ void ListingFactsScan(ClientContext &, TableFunctionInput &data, DataChunk &outp
 		return;
 	}
 	state.chunk.Reset();
-	state.rows->Collection().Scan(state.scan, state.chunk);
+	state.rows->Scan(state.scan, state.chunk);
 	for (auto &column : state.read) {
 		output.data[column.first].Reference(state.chunk.data[column.second]);
 	}
 	output.SetChildCardinality(state.chunk.size());
+}
+
+//! acl_listing(surface, roles, catalogs, schemas, tables) (spec 249): a metadata listing run on a connection of the
+//! pool's, prepared there - written by the rewriter where the statement is in no transaction of its own
+struct ListingBind : TableFunctionData {
+	shared_ptr<PolicyStore> store;
+	string surface;
+	Principal principal; // its roles alone
+	ListingScope scope;
+	vector<Identifier> names;
+};
+
+struct ListingState : GlobalTableFunctionState {
+	~ListingState() override {
+		Close();
+	}
+	//! the run is over: its connection is the next one's, or - what it was left in unknown - nobody's
+	void Close() {
+		bool ended = finished;
+		stream.reset();
+		if (listing && ended) {
+			listing->run->reads.reset();
+			pool->Give(std::move(listing), most, idle_ms);
+		}
+		listing.reset();
+	}
+	shared_ptr<ListingPool> pool;
+	idx_t most = 0;
+	int64_t idle_ms = 0;
+	unique_ptr<ReadyListing> listing;
+	unique_ptr<QueryResultStream<>> stream; // of the listing's connection: closed before it
+	unique_ptr<DataChunk> chunk;
+	bool finished = false;
+};
+
+//! A client's connection that listed something keeps the pool; the last of them to close ends it
+struct ListingUser : ClientContextState {
+	static constexpr const char *KEY = "acl_listing_user";
+	shared_ptr<ListingPool> pool;
+};
+
+//! The listing's SQL as the policy stands now: a prepared statement's next execution asks again
+string SharedListingSql(const ListingBind &bind, const vector<column_t> &ids) {
+	vector<string> columns;
+	for (auto id : ids) {
+		if (id < bind.names.size()) {
+			columns.push_back(SQLIdentifier::ToString(bind.names[id].GetIdentifierName()));
+		}
+	}
+	return "SELECT " + (columns.empty() ? string("true") : StringUtil::Join(columns, ", ")) + " FROM (" +
+	       bind.store->catalog->MetadataListingSql(bind.principal, bind.surface, string(), string(), bind.scope) + ")";
+}
+
+shared_ptr<ListingPool> ListingsOf(ClientContext &context, PolicyStore &store) {
+	auto user = context.registered_state->GetOrCreate<ListingUser>(ListingUser::KEY);
+	if (!user->pool) {
+		user->pool = store.Listings();
+	}
+	return user->pool;
+}
+
+unique_ptr<FunctionData> ListingBindFn(ClientContext &context, TableFunctionBindInput &input,
+                                       vector<LogicalType> &types, vector<Identifier> &names) {
+	auto bind = make_uniq<ListingBind>();
+	bind->store = input.info->Cast<PrincipalRelationsInfo>().store;
+	if (!bind->store->catalog) {
+		throw BinderException("acl: acl_listing needs a policy catalog");
+	}
+	bind->surface = input.inputs[0].ToString();
+	auto strings = [&](idx_t at) {
+		vector<string> out;
+		if (!input.inputs[at].IsNull()) {
+			for (auto &value : ListValue::GetChildren(input.inputs[at])) {
+				if (!value.IsNull()) {
+					out.push_back(value.ToString());
+				}
+			}
+		}
+		return out;
+	};
+	bind->principal.roles = strings(1);
+	bind->scope.catalogs = strings(2);
+	bind->scope.schemas = strings(3);
+	bind->scope.tables = strings(4);
+	bind->scope.of_run = true;
+	ListingsOf(context, *bind->store)
+	    ->Shape(
+	        *context.db, bind->surface,
+	        [&]() {
+		        return bind->store->catalog->MetadataListingSql(bind->principal, bind->surface, string(), string(),
+		                                                        bind->scope);
+	        },
+	        names, types);
+	bind->names = names;
+	return std::move(bind);
+}
+
+unique_ptr<GlobalTableFunctionState> ListingInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<ListingBind>();
+	auto &catalog = *bind.store->catalog;
+	auto state = make_uniq<ListingState>();
+	state->pool = ListingsOf(context, *bind.store);
+	state->most = NumericCast<idx_t>(
+	    MaxValue<int64_t>(catalog.SettingInt64("acl_listing_connections", acl_detail::LISTING_CONNECTIONS), 0));
+	state->idle_ms = catalog.CacheTtlMs();
+	state->listing = state->pool->Take(*context.db, SharedListingSql(bind, input.column_ids));
+	auto &run = *state->listing->run;
+	run.roles = bind.principal.roles;
+	run.scope = bind.scope;
+	run.reads = ReadCacheOf(context);
+	auto result = state->listing->statement->Submit();
+	if (result->HasError()) {
+		result->GetErrorObject().Throw();
+	}
+	state->stream = make_uniq<QueryResultStream<>>(std::move(result));
+	return std::move(state);
+}
+
+void ListingScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<ListingState>();
+	if (state.finished) {
+		return;
+	}
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
+	state.chunk = state.stream->Fetch();
+	if (state.stream->HasError()) {
+		state.stream->GetErrorObject().Throw();
+	}
+	if (!state.chunk || state.chunk->size() == 0) {
+		state.finished = true;
+		state.Close();
+		return;
+	}
+	if (state.chunk->ColumnCount() == output.ColumnCount()) {
+		for (idx_t i = 0; i < output.ColumnCount(); i++) {
+			if (state.chunk->data[i].GetType() == output.data[i].GetType()) { // else a row id nobody reads (a count)
+				output.data[i].Reference(state.chunk->data[i]);
+			}
+		}
+	}
+	output.SetChildCardinality(state.chunk->size());
 }
 
 //! acl_source_cache_resets() (spec 215): one row per (database, level) - every source this node has attached (not the
@@ -1625,6 +1871,11 @@ void RegisterAclPlatformSources(ExtensionLoader &loader, const shared_ptr<Policy
 			facts_set.AddFunction(facts);
 		}
 		loader.RegisterFunction(facts_set);
+		TableFunction listing(Identifier("acl_listing"), {LogicalType::VARCHAR, list, list, list, list}, ListingScan,
+		                      ListingBindFn, ListingInit);
+		listing.projection_pushdown = true;
+		listing.function_info = make_shared_ptr<PrincipalRelationsInfo>(store);
+		loader.RegisterFunction(listing);
 	}
 	{
 		TableFunction resets(Identifier("acl_source_cache_resets"), {}, SourcesScan, SourceResetsBindFn,

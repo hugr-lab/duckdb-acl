@@ -39,12 +39,16 @@ vector<CatalogBackend::VisibleFunction> CatalogBackend::VisibleFunctions(const P
 	for (auto &entry : visible) {
 		seen.emplace(std::get<0>(entry.first), std::get<1>(entry.first));
 	}
-	auto read =
-	    ListingFacts({{"SELECT \"vcat\", \"vname\", \"kind\", \"params\", \"comment\" FROM ", "functions"},
-	                  {"SELECT \"vcat\", \"vname\", \"name\", \"type\", \"nullable\", \"comment\", \"kind\" FROM ",
-	                   "object_columns"}},
-	                 {"", " AND \"kind\" IN ('scalar', 'table') ORDER BY \"vcat\", \"vname\", \"pos\""}, seen, {});
-	auto &facts = read[0], &columns = read[1];
+	const LogicalType text(LogicalType::VARCHAR);
+	auto read = ListingFacts(
+	    "functions",
+	    {{"functions", "\"vcat\", \"vname\", \"kind\", \"params\", \"comment\"", {text, text, text, text, text}, ""},
+	     {"object_columns",
+	      "\"vcat\", \"vname\", \"name\", \"type\", \"nullable\", \"comment\", \"kind\"",
+	      {text, text, text, text, LogicalType::BOOLEAN, text, text},
+	      " AND \"kind\" IN ('scalar', 'table') ORDER BY \"vcat\", \"vname\", \"pos\""}},
+	    seen, {});
+	auto &facts = read->parts[0], &columns = read->parts[1];
 	ResultRows column_rows(*columns);
 	std::map<std::pair<string, string>, Value> returns; // a scalar's one stored column: its type
 	for (idx_t row = 0; row < column_rows.Count(); row++) {
@@ -422,8 +426,12 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// chunks'; the version is still read now, so a listing starts from the newest a node knows
 	Recheck();
 	EnsureFresh();
-	auto listing_version = AdoptedScope().version;
-	auto lit_list = [](const vector<string> &values) {
+	// spec 249: a listing kept prepared names no version, roles or scope: its producers take the run's (ListingRun)
+	auto listing_version = scope.of_run ? -1 : AdoptedScope().version;
+	auto lit_list = [&](const vector<string> &values) -> string {
+		if (scope.of_run) {
+			return "NULL::VARCHAR[]";
+		}
 		vector<string> items;
 		for (auto &value : values) {
 			items.push_back(Lit(value));
@@ -1499,6 +1507,20 @@ bool PolicyStore::MetadataListing(const Principal &principal, const string &surf
 	}
 	sql = catalog->MetadataListingSql(principal, surface, platform_objects, platform_columns, scope);
 	return true;
+}
+
+bool PolicyStore::ListingShared(const Principal &principal, const string &surface, const ListingScope &scope) {
+	static const std::set<string> SHARED {"tables",        "columns",        "schemata",     "databases",
+	                                      "duckdb_tables", "duckdb_columns", "duckdb_views", "duckdb_schemas"};
+	if (!catalog || catalog->FunctionMode() || scope.page || !scope.objects.empty() || !SHARED.count(surface) ||
+	    catalog->SettingInt64("acl_listing_connections", acl_detail::LISTING_CONNECTIONS) <= 0) {
+		return false;
+	}
+	string platform_objects, platform_columns; // as MetadataListing asks: the platform catalog's rows are constants
+	if (principal.session.empty() || SessionDoorOf(principal.session) != "quack") {
+		PlatformListingCtes(AdminRightsOf(principal), platform_objects, platform_columns, scope);
+	}
+	return platform_objects.empty();
 }
 
 shared_ptr<const vector<vector<Value>>>

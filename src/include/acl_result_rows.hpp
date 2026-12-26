@@ -19,6 +19,8 @@ class ResultRows {
 public:
 	explicit ResultRows(QueryResult &result) : rows(result.Collection().GetRows()) {
 	}
+	explicit ResultRows(const ColumnDataCollection &collection) : rows(collection.GetRows()) {
+	}
 
 	Value GetValue(idx_t column, idx_t row) const {
 		return rows.GetValue(column, row);

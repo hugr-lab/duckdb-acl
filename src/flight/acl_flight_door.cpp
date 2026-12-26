@@ -295,7 +295,7 @@ static unique_ptr<QueryResult> DoorQuery(Connection &con, const string &sql) {
 //! resolves sessions, and the statements whose tickets are outstanding.
 struct FlightDoorState {
 	explicit FlightDoorState(DatabaseInstance &db_p, shared_ptr<PolicyStore> store_p)
-	    : db(db_p), store(std::move(store_p)), watch(*store) {
+	    : db(db_p), store(std::move(store_p)), listings(store->Listings()), watch(*store) {
 	}
 	~FlightDoorState() {
 		StopKeeper();
@@ -303,6 +303,8 @@ struct FlightDoorState {
 
 	DatabaseInstance &db;
 	shared_ptr<PolicyStore> store;
+	shared_ptr<ListingPool>
+	    listings; // spec 249: kept while the door serves - its metadata calls' connections are short
 	PullWatch watch;
 
 	std::mutex lock;

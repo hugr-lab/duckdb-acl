@@ -416,6 +416,9 @@ inline case_insensitive_map_t<string> ParseStringMap(const string &json) {
 constexpr idx_t DECLARED_CHANGES_MAX = 1000;
 //! spec 249: acl_policy_settle's default, milliseconds
 constexpr int64_t POLICY_SETTLE_MS = 500;
+//! spec 249: acl_listing_connections' default - each keeps one listing's plan, 2 to 6 MiB
+constexpr int64_t LISTING_CONNECTIONS = 8;
+
 //! spec 249: acl_policy_memory_wait's default
 static constexpr int64_t POLICY_MEMORY_WAIT_MS = 5000;
 
@@ -1112,13 +1115,22 @@ struct CatalogBackend {
 	//! object row per object grant on a name directly under an alias that no relation names. At the version adopted now
 	//! (spec 213 B, as ListingObjectRows)
 	vector<vector<Value>> ListingAliasRows(const vector<string> &roles, const ListingScope &scope, int64_t version);
-	//! spec 249: a listing's facts of the policy's tables, read together in one snapshot: each of `reads` (the select,
-	//! the table) with `beside` (what else its WHERE says) - of the `objects` (vcat, vname) named, or of `catalogs`
-	//! whole. The names are said to each table by themselves: a filter the store's scanner sends
-	vector<shared_ptr<QueryResult>> ListingFacts(const vector<std::pair<string, string>> &reads,
-	                                             const vector<string> &beside,
-	                                             const std::set<std::pair<string, string>> &objects,
-	                                             std::set<string> catalogs);
+	//! spec 249: what a listing's SQL reads of the policy's own tables: the first two columns are vcat and vname
+	struct ListingFactRead {
+		const char *table;
+		string columns; // as SQL
+		vector<LogicalType> types;
+		string beside; // the rest of the WHERE, or the order
+	};
+	struct ListingFactRows {
+		vector<unique_ptr<ColumnDataCollection>> parts; // of each read
+	};
+	//! The rows of `objects` (vcat, vname as stored), each object's kept by itself (`acl_object_facts`): the store is
+	//! asked for those nothing keeps, by name. Past BY_NAME_MAX objects - and of `catalogs`, asked for whole - the
+	//! catalogs' rows, kept together (`acl_listing_facts`)
+	shared_ptr<const ListingFactRows> ListingFacts(const string &kind, const vector<ListingFactRead> &reads,
+	                                               const std::set<std::pair<string, string>> &objects,
+	                                               std::set<string> catalogs);
 	//! ListingAliasRows' build over `scope`'s chunks (its `consistent` says whether they were one version's)
 	vector<vector<Value>> ListingAliasRowsAt(const vector<string> &roles, const ListingScope &listing,
 	                                         ChunkScope &scope);

@@ -163,6 +163,11 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "statement is refused (0 = refused at once) (spec 249)",
 	                          LogicalType::BIGINT, Value::BIGINT(acl::acl_detail::POLICY_MEMORY_WAIT_MS), nullptr,
 	                          SetScope::GLOBAL);
+	config.AddExtensionOption("acl_listing_connections",
+	                          "acl: how many connections with a prepared metadata listing are kept between statements, "
+	                          "2 to 6 MiB each (0 = every listing is planned by its statement) (spec 249)",
+	                          LogicalType::BIGINT, Value::BIGINT(acl::acl_detail::LISTING_CONNECTIONS), nullptr,
+	                          SetScope::GLOBAL);
 	config.AddExtensionOption("acl_allow_anonymous_admin",
 	                          "acl: allow a bare `ACL ADMIN` (no principal) once a policy source is "
 	                          "enabled - the gateway's own escape hatch (spec 009)",

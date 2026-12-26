@@ -2404,30 +2404,181 @@ vector<vector<Value>> CatalogBackend::ListingAliasRows(const vector<string> &pri
 	    [&](ChunkScope &snapshot) { return ListingAliasRowsAt(roles, listing, snapshot); });
 }
 
-vector<shared_ptr<QueryResult>> CatalogBackend::ListingFacts(const vector<std::pair<string, string>> &reads,
-                                                             const vector<string> &beside,
-                                                             const std::set<std::pair<string, string>> &objects,
-                                                             std::set<string> catalogs) {
-	std::set<string> names;
+namespace {
+
+//! spec 249: one object's rows of a listing's facts, a list of rows for each part
+struct ObjectFacts {
+	vector<vector<vector<Value>>> parts;
+	idx_t Bytes() const {
+		idx_t bytes = sizeof(ObjectFacts);
+		for (auto &part : parts) {
+			bytes += sizeof(part);
+			for (auto &row : part) {
+				bytes += sizeof(row);
+				for (auto &value : row) {
+					bytes += ValueBytes(value);
+				}
+			}
+		}
+		return bytes;
+	}
+};
+
+} // namespace
+
+shared_ptr<const CatalogBackend::ListingFactRows>
+CatalogBackend::ListingFacts(const string &kind, const vector<ListingFactRead> &reads,
+                             const std::set<std::pair<string, string>> &objects, std::set<string> catalogs) {
 	for (auto &object : objects) {
 		catalogs.insert(object.first);
-		names.insert(object.second);
 	}
-	auto where = "\"vcat\" IN (" + LitList(vector<string>(catalogs.begin(), catalogs.end())) + ")";
 	// past about a thousand names the list costs more than the rest of the catalog (measured on 18,000 relations:
 	// 1,000 names 16 ms against 15 for all of them, 18,000 names 92; their columns 32 against 75, and 200)
 	static constexpr idx_t BY_NAME_MAX = 1000;
-	if (!names.empty() && names.size() <= BY_NAME_MAX) {
-		where += " AND \"vname\" IN (" + LitList(vector<string>(names.begin(), names.end())) + ")";
-	}
-	vector<shared_ptr<QueryResult>> out;
-	InSnapshot([&](int64_t) {
-		out.clear(); // a read that starts over
-		for (idx_t i = 0; i < reads.size(); i++) {
-			out.push_back(Query(reads[i].first + Tbl(reads[i].second.c_str()) + " WHERE " + where + beside[i]));
+	auto read_rows = [&](const ListingFactRead &read, const string &where) {
+		return Query("SELECT " + read.columns + " FROM " + Tbl(read.table) + " WHERE " + where + read.beside);
+	};
+	auto empty = [&]() {
+		auto rows = make_shared_ptr<ListingFactRows>();
+		for (auto &read : reads) {
+			rows->parts.push_back(make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), read.types));
 		}
-	});
-	return out;
+		return rows;
+	};
+	auto in_catalogs = [](const std::set<string> &names) {
+		return "\"vcat\" IN (" + LitList(vector<string>(names.begin(), names.end())) + ")";
+	};
+	if (objects.empty() || objects.size() > BY_NAME_MAX) {
+		// the catalogs whole, kept under their generations - taken before the read, so rows read across a change are
+		// never found after it
+		std::set<string> folds;
+		for (auto &vcat : catalogs) {
+			folds.insert(KeyFold(vcat));
+		}
+		CacheTags tags;
+		for (auto &fold : folds) {
+			tags.Catalog(fold).Objects(fold);
+		}
+		uint64_t epoch;
+		auto cache_key = CacheKey(kind + "\x1f" + CatalogsSig(folds), epoch);
+		return KeptOnce<ListingFactRows>("acl_listing_facts", cache_key, -1, [&]() {
+			CountLoad("listing_facts");
+			shared_ptr<ListingFactRows> built;
+			InSnapshot([&](int64_t) {
+				built = empty(); // a read that starts over
+				for (idx_t i = 0; i < reads.size(); i++) {
+					// a copy: the result holds its connection, and with it the instance that holds this cache
+					auto result = read_rows(reads[i], in_catalogs(catalogs));
+					for (auto &chunk : result->Collection().Chunks()) {
+						built->parts[i]->Append(chunk);
+					}
+				}
+			});
+			idx_t bytes = sizeof(ListingFactRows);
+			for (auto &part : built->parts) {
+				bytes += part->AllocationSize();
+			}
+			shared_ptr<const ListingFactRows> answer = built;
+			Keep<ListingFactRows>("acl_listing_facts", cache_key, epoch, answer, bytes, std::move(tags));
+			return answer;
+		});
+	}
+	// an object at a time under its generation: the store is asked for the names nothing keeps, and a write of one
+	// object reads that one again
+	using Object = std::pair<string, string>;
+	static constexpr const char *TYPE = "acl_object_facts";
+	struct ObjectKey {
+		string key;
+		uint64_t epoch;
+	};
+	std::map<Object, ObjectKey> keys;
+	std::map<Object, shared_ptr<const ObjectFacts>> held;
+	auto kept = [&](const Object &object) {
+		auto found = Kept<ObjectFacts>(TYPE, keys[object].key);
+		if (found) {
+			held[object] = std::move(found);
+		}
+		return held.count(object) > 0;
+	};
+	vector<Object> missing;
+	for (auto &object : objects) {
+		auto &key = keys[object];
+		key.key = CacheKey(kind + "\x1f" + std::to_string(object.first.size()) + ":" + object.first + object.second +
+		                       "@" + std::to_string(NameGeneration(object.first, object.second)),
+		                   key.epoch);
+		if (!kept(object)) {
+			missing.push_back(object);
+		}
+	}
+	LoadOnce<Object>(
+	    missing, [&](const Object &object) { return string(TYPE) + "\x1e" + keys[object].key; }, kept,
+	    [&](const vector<Object> &asked) {
+		    CountLoad("listing_facts", NumericCast<int64_t>(asked.size()));
+		    std::set<string> vcats, names;
+		    for (auto &object : asked) {
+			    vcats.insert(object.first);
+			    names.insert(object.second);
+		    }
+		    auto where =
+		        in_catalogs(vcats) + " AND \"vname\" IN (" + LitList(vector<string>(names.begin(), names.end())) + ")";
+		    std::map<Object, shared_ptr<ObjectFacts>> read;
+		    InSnapshot([&](int64_t) {
+			    read.clear(); // a read that starts over
+			    for (auto &object : asked) {
+				    read[object] = make_shared_ptr<ObjectFacts>();
+				    read[object]->parts.resize(reads.size());
+			    }
+			    for (idx_t i = 0; i < reads.size(); i++) {
+				    auto result = read_rows(reads[i], where);
+				    ResultRows rows(*result);
+				    for (idx_t row = 0; row < rows.Count(); row++) {
+					    auto found = read.find({rows.GetValue(0, row).ToString(), rows.GetValue(1, row).ToString()});
+					    if (found == read.end()) {
+						    continue; // one catalog's name in another: not asked
+					    }
+					    vector<Value> values;
+					    for (idx_t column = 0; column < reads[i].types.size(); column++) {
+						    values.push_back(rows.GetValue(column, row).DefaultCastAs(reads[i].types[column]));
+					    }
+					    found->second->parts[i].push_back(std::move(values));
+				    }
+			    }
+		    });
+		    for (auto &entry : read) {
+			    shared_ptr<const ObjectFacts> facts = entry.second;
+			    CacheTags tags;
+			    tags.Catalog(KeyFold(entry.first.first)).NameIn(KeyFold(entry.first.first), entry.first.second);
+			    auto &key = keys[entry.first];
+			    Keep<ObjectFacts>(TYPE, key.key, key.epoch, facts, facts->Bytes(), std::move(tags));
+			    held[entry.first] = std::move(facts);
+		    }
+	    });
+	auto answer = empty();
+	for (idx_t i = 0; i < reads.size(); i++) {
+		DataChunk chunk;
+		chunk.Initialize(Allocator::DefaultAllocator(), reads[i].types);
+		idx_t filled = 0;
+		auto flush = [&]() {
+			chunk.SetChildCardinality(filled);
+			answer->parts[i]->Append(chunk);
+			chunk.Reset();
+			filled = 0;
+		};
+		for (auto &entry : held) {
+			for (auto &row : entry.second->parts[i]) {
+				for (idx_t column = 0; column < row.size(); column++) {
+					chunk.SetValue(column, filled, row[column]);
+				}
+				if (++filled == STANDARD_VECTOR_SIZE) {
+					flush();
+				}
+			}
+		}
+		if (filled) {
+			flush();
+		}
+	}
+	return std::move(answer);
 }
 
 vector<vector<Value>> CatalogBackend::ListingAliasRowsAt(const vector<string> &roles, const ListingScope &listing,
