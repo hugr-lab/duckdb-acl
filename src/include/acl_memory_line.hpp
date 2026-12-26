@@ -207,7 +207,7 @@ private:
 			auto room = double(limit) * double(ask.max_percent) / 100;
 			percent = MaxValue(percent, room > 0 ? 100.0 * double(ask.read) / room : 100.0);
 		}
-		return percent;
+		return MinValue(percent, 100.0); // a statement alone runs whatever it asks: that is no wait
 	}
 
 	//! The computations stand in one order; the reads in one for each share of the pool a session may have, so one that

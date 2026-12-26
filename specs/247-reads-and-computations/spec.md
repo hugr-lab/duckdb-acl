@@ -80,7 +80,8 @@ reads: only reads that are taken, and those that wait, count.
 
 **The autoscaler's number is a percentage** (`demand_percent`, in place of spec 246's `demand_bytes`): each statement
 counts by what it takes of the room its kind has, a read of its session's share, a computation of `memory_limit`. Above
-100 statements wait. Bytes said nothing once the reads' room is a share that differs between groups.
+100 statements wait; one counts 100 at most, since alone it runs whatever it asks. Bytes said nothing once the reads'
+room is a share that differs between groups.
 
 The Flight door sees the plan in the hook that picks a result's collector: it runs on the submitting thread, before any
 worker starts. The quack door has it in the driver's collector hook. Both waits of a quack statement - for its batches,

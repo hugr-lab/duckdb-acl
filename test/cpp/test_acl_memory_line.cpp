@@ -104,6 +104,9 @@ int main() {
 			Node node(1000);
 			node.room.working = 1000;
 			Check(node.Take(Read(1000)), "the first");
+			node.line.demand_window = ms(1);
+			std::this_thread::sleep_for(ms(50));
+			Check(node.line.Now().demand_percent == 100, "and is a demand of 100, four times its room as it asks");
 			Check(!node.Take(Read(10)), "not a second");
 		});
 
