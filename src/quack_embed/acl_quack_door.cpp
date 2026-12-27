@@ -517,20 +517,11 @@ shared_ptr<StreamPool::Stream> LoadLedgerOf(ClientContext &context, const shared
 } // namespace
 
 bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing) {
-	auto store = PolicyStore::Of(db);
-	if (!store) {
-		return true;
-	}
-	// the streams producing will each grow to what they hold at least, whatever they hold now: each is promised it
+	// the streams producing will each grow to what they hold at least, whatever they hold now: each is promised it.
+	// Not whether the pool has it now (spec 254): the computations' memory is the memory line's to wait for, and a
+	// batch that finds no room waits itself, but for the one its client takes next
 	auto budget = AclNodeStreamBudget(db);
-	if (budget > 0 && (producing + 1) * bytes > budget) {
-		return false;
-	}
-	if (!PoolReserve(db, bytes)) {
-		return false;
-	}
-	PoolFree(db, bytes);
-	return true;
+	return budget == 0 || (producing + 1) * bytes <= budget;
 }
 
 bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStream> &stream, idx_t dense_index,
@@ -797,14 +788,11 @@ AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection, QuackResultStream
 			throw InterruptException();
 		}
 		auto budget = AclNodeStreamBudget(db);
-		auto &buffers = BufferManager::GetBufferManager(db);
 		throw InvalidInputException(
-		    "acl: node at capacity - no room for another stream for %llu s (streams hold %s of their %s, the pool %s "
-		    "of %s, %llu producing statements); try again or another node",
+		    "acl: node at capacity - no room for another stream for %llu s (streams hold %s of their %s, %llu "
+		    "producing statements); try again or another node",
 		    NumericCast<idx_t>(timeout.count()), StringUtil::BytesToHumanReadableString(store->stream_pool->Now().held),
-		    StringUtil::BytesToHumanReadableString(budget),
-		    StringUtil::BytesToHumanReadableString(buffers.GetUsedMemory()),
-		    StringUtil::BytesToHumanReadableString(buffers.GetMaxMemory()), store->stream_budget.Now().producing);
+		    StringUtil::BytesToHumanReadableString(budget), store->stream_budget.Now().producing);
 	}
 	admitted = true;
 }

@@ -10,6 +10,7 @@
 #include "acl_stream_budget.hpp"
 
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 
 #include <atomic>
 #include <functional>
@@ -437,6 +438,44 @@ int main(int argc, char *argv[]) {
 			Check(held->HasError() && held->GetError().find("another statement needed its memory") != std::string::npos,
 			      "and its client is told: " + (held->HasError() ? held->GetError() : std::string("no error")));
 			held.reset();
+		});
+		Scenario("the door: a statement starts beside a stream when others fill the pool (spec 254)", [&] {
+			script("SET acl_read_buffers_per_thread = ''0''");
+			Exec(con, "SET GLOBAL acl_node_stream_budget = 200000000");
+			// connected before the pool is full: a client that comes then is another line's to refuse
+			Connection client(db);
+			Exec(client, std::string("ATTACH 'quack:localhost:31598' AS remote (TYPE quack, TOKEN '") + TOKEN + "')");
+			auto light = "SELECT * FROM remote.query('SELECT * FROM light')";
+			Check(!client.Query(light)->HasError(), "the connection works");
+			Connection reader(db);
+			auto held = make_uniq<QueryResultStream<>>(reader.Submit(through("wide")));
+			auto rows = held->Fetch();
+			Check(rows && rows->size() > 0, "a stream is open");
+			std::this_thread::sleep_for(ms(500));
+			Check(says("producing") == 1, "and produces still: its batches wait for the streams' share");
+			// what a computation holds and cannot spill
+			auto &buffers = BufferManager::GetBufferManager(*db.instance);
+			vector<idx_t> taken;
+			for (idx_t step = idx_t(1) << 30; step >= (idx_t(1) << 20);) {
+				try {
+					buffers.ReserveMemory(step);
+					taken.push_back(step);
+				} catch (std::exception &) {
+					step /= 2;
+				}
+			}
+			// no wait: the stream beside it may end by itself when the pool is full
+			Exec(con, "SET GLOBAL acl_stream_queue_timeout = 0");
+			auto served = client.Query(light);
+			auto small = served->HasError() ? served->GetError() : std::string();
+			for (auto bytes : taken) {
+				buffers.FreeReservedMemory(bytes);
+			}
+			Check(small.empty(), "it is served: " + small);
+			held.reset();
+			Exec(client, "DETACH remote");
+			Exec(con, "RESET GLOBAL acl_node_stream_budget");
+			Exec(con, "SET GLOBAL acl_stream_queue_timeout = 20");
 		});
 		Exec(con, "SELECT acl_quack_stop('quack:localhost:31598')");
 	});

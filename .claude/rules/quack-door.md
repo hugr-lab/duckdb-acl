@@ -74,8 +74,8 @@ an `observe` bearer.
 
 **Spec 080 - the stream budget**: a producing quack statement takes a slot (`AclQuackStreamSlot` in the driver patch,
 inside the `try` around `Query()`, released when it returns), admitted when nothing is producing or when (producing + 1)
-x its promise ((threads + 1) x batch) fits `acl_node_stream_budget` and the pool can take one promise
-(`AclQuackStreamRoom`; spec 187);
+x its promise ((threads + 1) x batch) fits `acl_node_stream_budget` (`AclQuackStreamRoom`, specs 187, 254: a full pool holds no statement back - memory is
+the memory line's, and a batch waits for the pool itself);
 nothing stays reserved; a full budget makes the statement WAIT in arrival order (`StreamBudget`, header-only, tickets; a lone oversized stream is admitted; an abandoned ticket is skipped) up to
 `acl_stream_queue_timeout` (25 s - under the quack client's 30 s http_timeout), then fail with the reason as the
 stream's error, which PREPARE answers; the load report's `streams` + `admit.new_stream`, gauges `acl.streams.*`. Once

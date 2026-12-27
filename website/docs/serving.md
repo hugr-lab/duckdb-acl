@@ -632,8 +632,8 @@ pool (specs 080, 187), so `memory_limit` bounds them with everything else.
 - **Bulk loads.** The rows a client loads wait for its `INSERT` in the same share. A batch with no room keeps its
   request open, so the client sends more slowly; the batch the `INSERT` reads next is always admitted.
 - **Starting.** Each producing stream is promised what it holds at least: a batch being built on each worker, and
-  one for the client. A new statement starts when its promise fits beside the others', or when nothing else
-  produces. It waits on the node,
+  one for the client. A new statement starts when its promise fits the streams' share beside the others', or when
+  nothing else produces. Memory that computations use does not hold it back. It waits on the node,
   by priority then arrival, for up to `acl_stream_queue_timeout`. It then fails with the reason: `acl: node at
   capacity - no room for another stream ...`.
 - **Memory.** Before a statement of either door starts, it may wait for memory too: see
@@ -709,8 +709,20 @@ of narrower tables hold less, and once they are warm more of them run. To size a
 `memory_limit` = reads at once x threads for each x buffers per thread x 100 / `acl_read_max_percent`.
 
 **When to set `operator_memory_limit`.** It bounds one session's sorts, joins and aggregations, and they spill earlier.
-No default is needed. Set it for a role whose single statement crowds out the others. Computations that have it wait for
-each other when their limits together do not fit `memory_limit`, so a limit that is too large makes them run one by one.
+Computations that have it wait for each other when their limits together do not fit `memory_limit`, so a limit that is too
+large makes them run one by one. Without it they all start at once. That is right for many small ones, and wrong when
+many heavy ones come together: they spill, or fail for memory.
+
+By default there is none. For a group whose roles run heavy sorts, joins and aggregations, let the node work it out:
+
+```sql
+ACL ADMIN ALTER RESOURCE GROUP reports SET SESSION SCRIPT 'SET acl_operator_memory_limit = ''auto''';
+```
+
+`auto` is `memory_limit` divided by the node's threads: 1 GB on a node with an 8 GB pool and 8 threads. So as many heavy
+statements run together as the node has threads, and the rest wait. A size (`'2GB'`) says it yourself, `SET GLOBAL` sets it
+for all sessions of the node, and an `operator_memory_limit` that a script sets outright wins. It is worked out when the
+session opens: a later change of `memory_limit` reaches new sessions only.
 
 **A result nobody takes.** A client that has taken no row for `acl_flight_stream_idle` seconds keeps its result while
 nobody needs the memory. When another statement waits for it, the result is ended, at both doors, and its client is told
@@ -919,7 +931,8 @@ failed:
 A setting that bounds what a statement may cost is never on the list: `operator_memory_limit` - the session's memory
 budget - is the node's, set by a session script (management-sql.md, Session scripts) or the operator, and a principal
 may neither raise it, lower it, nor `RESET` what a script set. The same goes for what its reads ask
-(`acl_read_buffers_per_thread`, `acl_read_free_percent`, `acl_read_max_percent`, `acl_read_warmup`).
+(`acl_read_buffers_per_thread`, `acl_read_free_percent`, `acl_read_max_percent`, `acl_read_warmup`) and for
+`acl_operator_memory_limit`.
 
 The gateway path may never set one: a gateway shares connections between principals, and a
 per-statement `SET` is exactly how one principal's time zone becomes the next principal's wrong

@@ -1,6 +1,6 @@
 # Spec 254: a read asks little first, and the line spoils nothing
 
-- **Status**: draft (parts 1 and 2 implemented; 3 and 4 to do)
+- **Status**: draft (implemented; `auto` to be measured on other nodes)
 - **Date**: 2026-12-27
 - **Author**: the owner's request, the agent
 - **Amends**: spec 247 (what a read asks), spec 248 (how it is counted), spec 080 (the streams' line)
@@ -69,13 +69,17 @@ Measured on Linux, 4 cores, the wide parquet table of spec 247, spec 248's build
 Nothing failed in any of them. The sorts give up a sixth to the reads. On 2 GB a small query still waits: 5 threads are
 all the reads have there.
 
-**3. `auto` for the operators' limit, off by default.** A setting of ours (name to decide): empty = off, a size, or `auto` - a part of
-the pool by the node's threads. It sets the session's `operator_memory_limit`, which stays duckdb's own; one set outright wins. For the
-script of a group whose roles run few heavy statements. The part: from measurements on other pools and cores (an eighth
-of 6 GB was good with 8).
+**3. `auto` for the operators' limit, off by default** (implemented). `acl_operator_memory_limit`: empty = off, a size, or `auto` =
+the pool divided by the node's threads. A door's session gets it as its `operator_memory_limit` when it opens, after its
+scripts; one a script set outright stays. The setting is the node's (`SET GLOBAL`) or a role's or a group's (its script).
+The part comes from one measurement so far: 768 MB of 6 GB with 8 threads, where 64 users with heavy statements finished in 234 s
+over our Flight door; without the limit no server finished them well. On other nodes it is still to be measured.
 
-**4. The streams' line does not refuse for the computations' memory.** To design: a statement waits for the streams' budget only, and
-its first batch for the pool when it is ready.
+**4. The streams' line does not look at the pool** (implemented). It asked the pool for the new stream's promise, so a statement was
+refused when computations held the pool and the streams nothing. Now it holds back for the streams' budget only. The rest is
+covered: what the statement's own reading and computing needs is the memory line's; a batch with no room in the pool waits, and the
+one its client takes next is counted without asking. So a full pool is passed by a batch a stream at most, for streams that
+fit their budget.
 
 ## Enforcement & security
 
@@ -86,6 +90,9 @@ The line decides only when a statement starts and with how many threads. None of
 - `test/cpp/test_acl_stream_budget.cpp`: a statement cancelled in the line and one refused leave the connection able to wait again.
 - `test/cpp/test_acl_memory_line.cpp`: a read alone gets all its threads, others fewer and one at least, within the reads'
   share; beside computations; a plan run with 1, 2 and 4 threads gives the same rows in the same order, a second time too.
+- `test/cpp/test_acl_session_scripts.cpp`, `test/e2e/flight/stream.sh`: the operators' limit - off, the node's, a group's over it, one set
+  outright; `test/sql/acl_client_settings.test`: not a client's to set.
+- `test/cpp/test_acl_stream_budget.cpp`: a statement is served beside an open stream while the pool is full (refused before).
 - To come: the first table again on a node of that size, with and without the operators' limit.
 
 ## Alternatives

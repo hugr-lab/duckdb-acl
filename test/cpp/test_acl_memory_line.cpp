@@ -449,7 +449,8 @@ int main() {
 			expect("SELECT * FROM big", 0, 0);
 			for (auto &bad : {"SET acl_read_buffers_per_thread = 'much'", "SET acl_read_buffers_per_thread = NULL",
 			                  "SET GLOBAL acl_read_free_percent = 101", "SET GLOBAL acl_read_max_percent = 101",
-			                  "SET GLOBAL acl_read_warmup = NULL", "SET GLOBAL acl_read_warmup = 86401"}) {
+			                  "SET GLOBAL acl_read_warmup = NULL", "SET GLOBAL acl_read_warmup = 86401",
+			                  "SET acl_operator_memory_limit = 'much'", "SET acl_operator_memory_limit = NULL"}) {
 				Check(con.Query(bad)->HasError(), std::string(bad) + " is refused");
 			}
 		});

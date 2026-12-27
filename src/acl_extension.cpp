@@ -261,6 +261,19 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		    acl::ParseReadBuffers(value.ToString());
 	    },
 	    SetScope::SESSION);
+	config.AddExtensionOption(
+	    "acl_operator_memory_limit",
+	    "acl: the operator_memory_limit a door's session gets as it opens, unless a session script set one: empty = "
+	    "none, 'auto' = memory_limit divided by the node's threads, or a size. A role's or a group's session script "
+	    "may set its own",
+	    LogicalType::VARCHAR, Value(""),
+	    [](ClientContext &, SetScope, Value &value) {
+		    if (value.IsNull()) {
+			    throw InvalidInputException("acl_operator_memory_limit is 'auto', a size like '1GB' or empty (none)");
+		    }
+		    acl::OperatorLimitOf(value.ToString(), 1, 1);
+	    },
+	    SetScope::SESSION);
 	auto percent = [](ClientContext &, SetScope, Value &value) {
 		if (value.IsNull() || value.GetValue<idx_t>() > 100) {
 			throw InvalidInputException("acl: a percentage, 0 to 100");

@@ -4,6 +4,7 @@
 
 #include "acl_memory_ask.hpp"
 
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -141,6 +142,31 @@ idx_t ParseReadBuffers(const string &text) {
 		throw InvalidInputException("acl_read_buffers_per_thread is a size like '100MB' (0 = reads ask nothing)");
 	}
 	return bytes.GetIndex();
+}
+
+optional_idx OperatorLimitOf(const string &text, idx_t pool, idx_t threads) {
+	if (text.empty() || text == "0") {
+		return optional_idx();
+	}
+	if (StringUtil::CIEquals(text, "auto")) {
+		return pool / MaxValue<idx_t>(threads, 1);
+	}
+	return DBConfig::ParseMemoryLimit(text);
+}
+
+bool NodeHasOperatorLimit(DatabaseInstance &db) {
+	Value value;
+	return db.TryGetCurrentSetting("acl_operator_memory_limit", value) && !value.IsNull() && !value.ToString().empty();
+}
+
+void ApplyOperatorLimit(ClientContext &context) {
+	auto &limit = ClientConfig::GetConfig(context).operator_memory_limit;
+	if (limit.IsValid()) {
+		return;
+	}
+	limit = OperatorLimitOf(SessionSetting(context, "acl_operator_memory_limit", Value("")).ToString(),
+	                        BufferManager::GetBufferManager(*context.db).GetMaxMemory(),
+	                        NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads()));
 }
 
 MemoryAsk MemoryAskOf(ClientContext &context, const PhysicalOperator &root) {
