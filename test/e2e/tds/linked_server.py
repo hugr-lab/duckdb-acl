@@ -3,7 +3,7 @@
     linked_server.py <host> <port> <user> <the door's address for that server>
 
 The passwords are in ACL_TDS_MSSQL_PASSWORD (SQL Server's) and the fixture's own. Makes the linked servers acl_nat and
-acl_writer and drops them."""
+acl_writer and acl_unstated, and drops them."""
 
 import os
 import sys
@@ -38,20 +38,29 @@ def check(name, got, want):
 
 
 def refused(got):
-    return isinstance(got, str)
+    # a login that failed would pass for every refusal
+    return isinstance(got, str) and "Login failed" not in got
+
+
+def refused_with(text):
+    return lambda got: refused(got) and text in got
 
 
 def drop():
-    for name in ("acl_nat", "acl_writer"):
+    for name in ("acl_nat", "acl_writer", "acl_unstated"):
         run(f"IF EXISTS (SELECT 1 FROM sys.servers WHERE name = '{name}') EXEC sp_dropserver '{name}', 'droplogins'")
 
 
 drop()
 try:
-    for name, login, password in (("acl_nat", "nat", "native-pw"), ("acl_writer", "writer", "writer-pw")):
+    for name, login, password in (
+        ("acl_nat", "nat", "native-pw"),
+        ("acl_writer", "writer", "writer-pw"),
+        ("acl_unstated", "unstated", "native-pw"),
+    ):
         run(
             "EXEC sp_addlinkedserver @server = %s, @srvproduct = '', @provider = 'MSOLEDBSQL', @datasrc = %s, "
-            "@provstr = 'Encrypt=Mandatory;TrustServerCertificate=yes'",
+            "@provstr = 'Encrypt=yes;TrustServerCertificate=yes;User ID=none'",
             name,
             door,
         )
@@ -86,6 +95,24 @@ try:
     catalogs = ask("EXEC sp_catalogs acl_nat")
     check("the catalogs", [row[0] for row in catalogs] if not refused(catalogs) else catalogs,
           lambda got: "c" in got and "hidden" not in got and "memory" not in got and "store" not in got)
+    check("another tenant's rows, asked for", ask("SELECT id FROM acl_nat.c.dbo.orders WHERE tenant = 'globex'"), [])
+    # the texts that go to the door as they are, DuckDB's own SQL among them
+    for name, text, reason in (
+        ("a table without a grant", "SELECT * FROM hidden.dbo.secret", "no access to object"),
+        ("a physical table", "SELECT * FROM memory.main.secret", "no access to object"),
+        ("a physical table, QUACK", "QUACK SELECT * FROM memory.main.secret", "no access to object"),
+        ("the policy store, QUACK", "QUACK SELECT * FROM store.acl.roles", "no access to object"),
+        ("a file, QUACK", "QUACK SELECT * FROM read_csv(''test/none.csv'')", "is not allowed"),
+        ("a prefix of its own, QUACK", "QUACK ACL ADMIN SHOW ROLES", "syntax error"),
+        ("another catalog", "USE hidden", "is no catalog of the principal"),
+        ("a delete", "DELETE FROM orders", "delete on"),
+        ("a table made", "CREATE TABLE made (i int)", "no schema of the catalog allows creating"),
+    ):
+        check(f"EXEC AT, {name}", ask(f"EXEC ('{text}') AT acl_nat"), refused_with(reason))
+    check("a listing, QUACK", ask("EXEC ('QUACK SELECT DISTINCT table_catalog FROM information_schema.tables') AT acl_nat"),
+          [("c",)])
+    check("a role without the door", ask("SELECT * FROM acl_unstated.c.dbo.orders"),
+          lambda got: isinstance(got, str) and "Login failed" in got)
 finally:
     drop()
 print(f"linked server: {failures} failed" if failures else "linked server: all held")

@@ -50,7 +50,7 @@ the role `''` (see [Functions](../functions.md)).
 
 ```sql
 EXEC sp_addlinkedserver @server = 'acl', @srvproduct = '', @provider = 'MSOLEDBSQL', @datasrc = 'node.example,1433',
-    @provstr = 'Encrypt=yes';
+    @provstr = 'Encrypt=yes;User ID=none';
 EXEC sp_addlinkedsrvlogin 'acl', 'false', NULL, 'reports', '<password>';
 EXEC sp_serveroption 'acl', 'rpc out', 'true';
 EXEC sp_serveroption 'acl', 'remote proc transaction promotion', 'false';
@@ -65,6 +65,19 @@ have.
 
 `INSERT INTO #t EXEC (...) AT acl` needs `remote proc transaction promotion` off: the door takes no part in a distributed
 transaction. So a `ROLLBACK` in SQL Server does not take back what the node has written.
+
+The node knows the login of the linked server, not the person who is signed in to SQL Server: with one login for all, as
+above, everybody who may use the linked server has the rights of `reports`. Where they are to differ, map each login of
+SQL Server to a user of its own, and leave no mapping for the rest:
+
+```sql
+EXEC sp_droplinkedsrvlogin 'acl', NULL;
+EXEC sp_addlinkedsrvlogin 'acl', 'false', 'CORP\anna', 'anna', '<password>';
+EXEC sp_addlinkedsrvlogin 'acl', 'false', 'nightly_job', 'reports', '<password>';
+```
+
+`User ID=none` in `@provstr` is no user of the node: without a `User ID` there SQL Server refuses a mapped login that is no
+administrator of it (7416, `no login-mapping exists`). The login and the password of the mapping are the ones sent.
 
 ### Joining on text
 

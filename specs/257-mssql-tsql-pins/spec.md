@@ -37,6 +37,13 @@ Nothing of the gate changes. mssql's `*_query` / `*_execute` functions stay in t
   no error. Not the door's: the same driver (mssql_python 1.20.0) behind a proxy that cuts a real SQL Server 2022's answer did it
   in 2 of 24, FreeTDS in none. The test asks the connection with a statement now, and the page for clients says it.
 
+- `linked_server.py`, by hand (it needs a SQL Server): what the principal may not reach is refused through a linked server too - a
+  table without a grant, a physical one, the policy store, a file, a prefix of its own, `USE`, a delete, a table made, DuckDB's
+  own SQL (`QUACK`) among them - and a role without the door does not sign in. A failed login no longer counts as a refusal.
+  All held with SQL Server 2022.
+- The mapping of logins on the page, with SQL Server 2022: without `User ID` in `@provstr` a mapped login that is no
+  administrator is refused (7416); with it the mapped one goes out and an unmapped one is refused.
+
 ## Alternatives considered
 
 - **`tsql_send_buffer_size = '1KB'`**: works without the fix, and makes every client's answers slower.
