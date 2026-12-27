@@ -38,6 +38,7 @@
 #include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/constraints/check_constraint.hpp"
+#include "duckdb/parser/constraints/foreign_key_constraint.hpp"
 #include "duckdb/parser/expression/type_expression.hpp"
 #include "yyjson.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
@@ -889,12 +890,32 @@ private:
 		return context ? TempCatalogHas(*context, name) : true;
 	}
 
-	//! The private temp catalog's qualified form of a bare temp name.
-	static QualifiedName TempName(const Identifier &name) {
+	//! The private temp catalog's qualified form of a temp name: the session's own (TEMP_HOME, spec 252), else one the
+	//! node made there (a session script's, in `main`). A name neither holds is the session's: refused by its own name
+	QualifiedName TempName(const Identifier &name) {
+		auto text = name.GetIdentifierName();
+		bool nodes = client_context && !TempSchemaHas(*client_context, TEMP_HOME, text) &&
+		             TempSchemaHas(*client_context, DEFAULT_SCHEMA, text);
+		return TempNameIn(nodes ? DEFAULT_SCHEMA : TEMP_HOME, name);
+	}
+
+	QualifiedName TempNameIn(const char *schema, const Identifier &name) {
+		if (client_context) {
+			EnsureTempHome(*client_context); // a miss there says the table is not there, never the schema
+		}
 		vector<Identifier> path;
 		path.emplace_back("temp");
-		path.emplace_back("main");
+		path.emplace_back(schema);
 		return QualifiedName(std::move(path), name);
+	}
+
+	//! A name written `temp.x` or `temp.main.x`, as TempName reads it; another schema of the temp catalog as written
+	QualifiedName TempWritten(const QualifiedName &written) {
+		auto parts = NameParts(written);
+		if (parts.size() == 2 || (parts.size() == 3 && StringUtil::CIEquals(parts[1], DEFAULT_SCHEMA))) {
+			return TempName(written.Name());
+		}
+		return written;
 	}
 
 	//! Point a DML target at the session's temp catalog when the name is the session's own temp.
@@ -908,7 +929,12 @@ private:
 		const QualifiedName &written = base_form ? target_ref->Cast<BaseTableRef>().GetQualifiedName() : target_name;
 		if (TempQualified(written)) {
 			dml_target_name = key;
-			return true; // already aimed at the private temp catalog: pass through untouched
+			auto home = TempWritten(written);
+			if (base_form) {
+				target_ref->Cast<BaseTableRef>().SetQualifiedName(home);
+			}
+			target_name = home;
+			return true;
 		}
 		// a metadata surface always wins bare-name resolution on the read path, so no verb may ever
 		// read the same name as a temp - the anti-shadow rule, kept symmetric
@@ -988,7 +1014,19 @@ private:
 			RewriteQueryNode(*table_info.query->node);
 		}
 		RewriteColumnDefinitions(table_info);
-		// the statement itself passes through: the temp catalog is the connection's own
+		for (auto &constraint : table_info.constraints) {
+			if (constraint && constraint->type == ConstraintType::FOREIGN_KEY) {
+				auto &referenced = constraint->Cast<ForeignKeyConstraint>().referenced_table;
+				if (TempQualified(referenced)) {
+					referenced = TempWritten(referenced);
+				}
+			}
+		}
+		// spec 252: made in the session's own schema of the connection's temp catalog - but over a table the node made
+		// under that name duckdb answers as it does for any table that is there (IF NOT EXISTS, already exists)
+		auto name = info.GetQualifiedName().Name();
+		bool over = info.on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT;
+		info.SetQualifiedName(over ? TempName(name) : TempNameIn(TEMP_HOME, name));
 	}
 
 	//! DROP of a session temp, symmetric with how it resolves. True = handled (native drop).
@@ -998,7 +1036,8 @@ private:
 		}
 		auto written = info.GetQualifiedName();
 		if (TempQualified(written)) {
-			return true; // already aimed at the private temp catalog
+			info.SetQualifiedName(TempWritten(written));
+			return true;
 		}
 		// a metadata surface always wins bare-name resolution on the read path, so no verb may ever
 		// read the same name as a temp - the anti-shadow rule, kept symmetric
@@ -2968,7 +3007,8 @@ private:
 				// not virtual - the session's own temp table still answers (spec 050). Virtual wins
 				// bare-name resolution, so this is reached only when no grant claims the name.
 				if (TempAllowed() && TempQualified(base.GetQualifiedName())) {
-					return; // already aimed at the private temp catalog - nothing to resolve
+					base.SetQualifiedName(TempWritten(base.GetQualifiedName()));
+					return;
 				}
 				if (TempAllowed() && BareName(base.GetQualifiedName()) &&
 				    TempResolves(base.Table().GetIdentifierName())) {
@@ -5719,6 +5759,12 @@ private:
 				auto name = column_ref.ColumnNames()[0].GetIdentifierName();
 				SubstituteSessionIdentity(expr, name);
 				return;
+			}
+			auto &names = column_ref.ColumnNamesMutable();
+			if (names.size() >= 4 && names[0] == Identifier("temp") && names[1] == Identifier(DEFAULT_SCHEMA) &&
+			    TempAllowed()) {
+				// spec 252: `temp.main.t.col`, beside the FROM that wrote its table so
+				names[1] = TempName(names[2]).Path()[1];
 			}
 		}
 		if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {

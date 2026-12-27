@@ -105,6 +105,16 @@ shared_ptr<TableFunctionInfo> TakeArrowIngestFactory();
 //! independent of attached-catalog size). Safe on the parse thread: the door holds the connection's
 //! exec lock around Prepare, so nothing else runs on the connection while this reads it.
 bool TempCatalogHas(ClientContext &context, const string &name);
+//! spec 252: where a principal's temporary tables live in the connection's temp catalog. Beside its `main`, which is on
+//! every search path of duckdb's: a name somebody else wrote never means a table of the session's. What the node makes
+//! itself (a session script, `ACL NATIVE`) stays in `main`
+constexpr const char *TEMP_HOME = "acl_session";
+//! ... whether that schema (`main` for the other) holds a table of this name: as the open transaction sees it, else
+//! the committed ones
+bool TempSchemaHas(ClientContext &context, const string &schema, const string &name);
+//! ... and the schema itself, made when the connection has none yet: duckdb's SQL makes no schema there. It needs no
+//! transaction and belongs to none
+void EnsureTempHome(ClientContext &context);
 //! Every temp table name of the connection, for the metadata surfaces (spec 050): a session lists
 //! its own temp objects and nobody else's - per-connection by construction.
 vector<string> TempCatalogNames(ClientContext &context);

@@ -10,7 +10,10 @@
 
 #include <algorithm>
 #include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
+#include "duckdb/catalog/catalog_set.hpp"
+#include "duckdb/catalog/dependency_list.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
@@ -2624,10 +2627,57 @@ bool TempCatalogHas(ClientContext &context, const string &name) {
 	return found;
 }
 
+bool TempSchemaHas(ClientContext &context, const string &schema, const string &name) {
+	auto &temp_db = ClientData::Get(context).temporary_objects;
+	if (!temp_db) {
+		return false;
+	}
+	bool found = false;
+	auto match = [&](CatalogEntry &entry) {
+		found = found || entry.name == Identifier(name);
+	};
+	temp_db->GetCatalog().Cast<DuckCatalog>().ScanSchemas([&](SchemaCatalogEntry &entry) {
+		if (entry.name != Identifier(schema)) {
+			return;
+		}
+		auto &tables = entry.Cast<DuckSchemaEntry>();
+		if (context.transaction.HasActiveTransaction()) {
+			tables.Scan(context, CatalogType::TABLE_ENTRY, match);
+		} else {
+			tables.Scan(CatalogType::TABLE_ENTRY, match);
+		}
+	});
+	return found;
+}
+
+void EnsureTempHome(ClientContext &context) {
+	auto &temp_db = ClientData::Get(context).temporary_objects;
+	if (!temp_db) {
+		return;
+	}
+	auto &catalog = temp_db->GetCatalog().Cast<DuckCatalog>();
+	bool found = false;
+	catalog.ScanSchemas([&](SchemaCatalogEntry &schema) { found = found || schema.name == Identifier(TEMP_HOME); });
+	if (found) {
+		return;
+	}
+	// as duckdb makes the catalog's `main`, by the system's transaction - but the entry is made here: the catalog takes
+	// only a temporary one, and its CreateSchema makes none
+	CreateSchemaInfo info;
+	info.SetQualifiedName(QualifiedName({Identifier(TEMP_HOME)}, Identifier()));
+	auto entry = make_uniq<DuckSchemaEntry>(catalog, info);
+	entry->temporary = true;
+	catalog.GetSchemaCatalogSet().CreateEntry(
+	    CatalogTransaction::GetSystemTransaction(DatabaseInstance::GetDatabase(context)), Identifier(TEMP_HOME),
+	    std::move(entry), LogicalDependencyList());
+}
+
 vector<string> TempCatalogNames(ClientContext &context) {
 	vector<string> names;
 	ScanTempTables(context, [&](const string &entry, idx_t) { names.push_back(entry); });
 	std::sort(names.begin(), names.end());
+	// one the session made over a script's: the name means the session's
+	names.erase(std::unique(names.begin(), names.end()), names.end());
 	return names;
 }
 
