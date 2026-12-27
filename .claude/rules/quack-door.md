@@ -81,7 +81,9 @@ nothing stays reserved; a full budget makes the statement WAIT in arrival order 
 stream's error, which PREPARE answers; the load report's `streams` + `admit.new_stream`, gauges `acl.streams.*`. Once
 a statement is planned, `AclQuackStreamSlot::Planned` (the collector hook, a sync.py patch) waits for its memory in the
 line both doors share, within the same deadline (spec 247, pool.md); the sweep of silent clients (`AclQuackEndForgotten`,
-`StreamPool::Unread(stream, idle)`) ends a result nobody takes for `acl_flight_stream_idle` s when that line is stuck.
+`StreamPool::Unread(stream, idle)`) ends a result nobody takes for `acl_flight_stream_idle` s when that line is stuck. The slot clears a
+cancel left by the statement before it and reads its own from the stream (spec 254: only a waiting statement looks at the
+flag, and duckdb clears it at the query's start, after the wait).
 
 **The embed and streamed ingest** (specs 042, 056): the embed is default-on (escape hatch `ACL_NO_QUACK_EMBED`).
 Streamed ingest (`SEND_DATA`): the drain statement is composed by the **client** — `INSERT INTO t SELECT * FROM

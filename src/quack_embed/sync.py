@@ -205,7 +205,7 @@ PATCHES = {
             "\t\ttry {\n"
             "\t\t\t// acl (spec 080): a place in the node's stream budget while the statement produces - it\n"
             "\t\t\t// waits here for room (the client's PREPARE waits with it), fails with the reason\n"
-            "\t\t\tacl::AclQuackStreamSlot acl_stream_slot(*connection.duckdb_connection);\n"
+            "\t\t\tacl::AclQuackStreamSlot acl_stream_slot(*connection.duckdb_connection, *stream);\n"
             "\t\t\t// acl (spec 247): and, once a statement is planned, for the memory its plan asks\n"
             "\t\t\tconfig.get_result_collector = [stream, &acl_stream_slot](ClientContext &ctx, PreparedStatementData &data) {\n"
             "\t\t\t\tacl_stream_slot.Planned(ctx, data.physical_plan->Root());\n"

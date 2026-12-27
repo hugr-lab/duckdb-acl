@@ -761,8 +761,14 @@ struct AclQuackMemoryPlace : public ClientContextState {
 
 } // namespace
 
-AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection)
+AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection, QuackResultStream &stream)
     : deadline(StreamQueueDeadline(*connection.context->db)) {
+	// a cancel that came when no statement ran is of one that is over, and only a query's own start clears it - after
+	// this wait. A cancel of this statement fails its stream before it interrupts: none is lost
+	connection.context->ClearInterrupt();
+	if (stream.buffer.HasError()) {
+		stream.buffer.GetError().Throw();
+	}
 	auto &db = *connection.context->db;
 	store = PolicyStore::Of(db);
 	if (!store) {

@@ -94,7 +94,7 @@ bool AclQuackAdmit(DatabaseInstance &db, idx_t seated, string &refusal);
 //! driver turns either into the stream's error, which the client's PREPARE answers.
 class AclQuackStreamSlot {
 public:
-	explicit AclQuackStreamSlot(Connection &connection);
+	AclQuackStreamSlot(Connection &connection, QuackResultStream &stream);
 	~AclQuackStreamSlot();
 	AclQuackStreamSlot(const AclQuackStreamSlot &) = delete;
 	AclQuackStreamSlot &operator=(const AclQuackStreamSlot &) = delete;

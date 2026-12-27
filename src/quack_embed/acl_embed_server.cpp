@@ -169,7 +169,7 @@ static void DriveQuery(QuackConnection &connection, shared_ptr<QuackResultStream
 		try {
 			// acl (spec 080): a place in the node's stream budget while the statement produces - it
 			// waits here for room (the client's PREPARE waits with it), fails with the reason
-			acl::AclQuackStreamSlot acl_stream_slot(*connection.duckdb_connection);
+			acl::AclQuackStreamSlot acl_stream_slot(*connection.duckdb_connection, *stream);
 			// acl (spec 247): and, once a statement is planned, for the memory its plan asks
 			config.get_result_collector = [stream, &acl_stream_slot](ClientContext &ctx, PreparedStatementData &data) {
 				acl_stream_slot.Planned(ctx, data.physical_plan->Root());

@@ -317,6 +317,52 @@ int main(int argc, char *argv[]) {
 			Check(waited >= 900000 && waited < 3000000,
 			      "... and how long the refused one waited: " + std::to_string(waited));
 		});
+		Scenario("the door: a statement cancelled in the line spoils none of its connection's next ones", [&] {
+			Exec(con, "SET GLOBAL acl_stream_queue_timeout = 20");
+			Connection client(db);
+			Exec(client, std::string("ATTACH 'quack:localhost:31598' AS remote (TYPE quack, TOKEN '") + TOKEN + "')");
+			auto light = "SELECT * FROM remote.query('SELECT * FROM light')";
+			Check(!client.Query(light)->HasError(), "the connection works");
+			auto beside_heavy = [&](const std::function<void()> &run) {
+				std::thread heavy([&] {
+					Connection holder(db);
+					holder.Query(through("heavy"));
+				});
+				std::this_thread::sleep_for(ms(300));
+				run();
+				heavy.join();
+			};
+			std::string cancelled;
+			beside_heavy([&] {
+				std::thread waits([&] {
+					auto result = client.Query(light);
+					cancelled = result->HasError() ? result->GetError() : "it ran";
+				});
+				std::this_thread::sleep_for(ms(300));
+				client.Interrupt();
+				waits.join();
+			});
+			Check(cancelled.find("nterrupt") != std::string::npos, "it waited and was cancelled: " + cancelled);
+			// it waits too: only a statement in the line looks whether it was cancelled
+			beside_heavy([&] {
+				auto after = client.Query(light);
+				Check(!after->HasError(),
+				      "the next one waits and answers: " + (after->HasError() ? after->GetError() : ""));
+			});
+			// a refused statement's client cancels it as well, when it is over
+			Exec(con, "SET GLOBAL acl_stream_queue_timeout = 0");
+			beside_heavy([&] {
+				auto refused = client.Query(light);
+				Check(refused->HasError() && refused->GetError().find("no room") != std::string::npos,
+				      "refused: " + (refused->HasError() ? refused->GetError() : "it ran"));
+				Exec(con, "SET GLOBAL acl_stream_queue_timeout = 20");
+				auto after = client.Query(light);
+				Check(!after->HasError(),
+				      "the one after a refusal too: " + (after->HasError() ? after->GetError() : ""));
+			});
+			Exec(client, "DETACH remote");
+			Exec(con, "SET GLOBAL acl_stream_queue_timeout = 1");
+		});
 		// spec 247: what a resource group's session script sets is what its statements ask
 		Exec(con, "RESET GLOBAL acl_node_stream_budget");
 		Exec(con, "SET memory_limit = '4GB'");
