@@ -219,8 +219,24 @@ if(NOT ${WASM_ENABLED} AND NOT DEFINED ENV{ACL_NO_FLIGHT})
 endif()
 set_property(SOURCE ${EXTENSION_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS ${ACL_OIDC_DEFINITIONS})
 
+# The TDS door (specs/250): duckdb-tsql - the T-SQL dialect and the server SQL Server's clients speak to - compiled into
+# acl by its own list of sources, with acl as its platform (src/tds/). It is under the BSL, not acl's MIT:
+# ACL_NO_TSQL=1 builds without it. Its headers and libraries go to its own files and to the targets.
+if(NOT ${WASM_ENABLED} AND NOT DEFINED ENV{ACL_NO_FLIGHT} AND NOT DEFINED ENV{ACL_NO_TSQL})
+    set(TSQL_EMBEDDED ON)
+    include(${ACL_ROOT}/third_party/tsql/tsql_sources.cmake)
+    list(APPEND EXTENSION_SOURCES ${TSQL_SOURCES} ${ACL_ROOT}/src/tds/acl_tds_door.cpp)
+    set(ACL_TSQL_ENABLED 1)
+endif()
+
 # acl's compile definitions and link libraries, on the targets the including build made
 function(acl_configure_targets)
+    if(DEFINED ACL_TSQL_ENABLED)
+        foreach(target ${ARGN})
+            target_compile_definitions(${target} PRIVATE ACL_TSQL_ENABLED=1)
+        endforeach()
+        tsql_configure_targets(${ARGN})
+    endif()
     if(NOT ${WASM_ENABLED} AND NOT DEFINED ENV{ACL_NO_FLIGHT})
         foreach(target ${ARGN})
             target_compile_definitions(${target} PRIVATE ACL_FLIGHT_ENABLED=1)

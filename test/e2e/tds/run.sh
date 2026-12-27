@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# The TDS door (spec 250): duckdb-tsql compiled into acl, asked by Microsoft's ODBC driver and by FreeTDS.
+#
+# A native user and a bearer of a token sign in, see their slice and are refused the rest; MARS, transactions, a
+# temporary table; a killed session's client is disconnected; the door's stop ends the sessions.
+#
+# Skips (exit 0, saying why) without a build that has the door, openssl, or the clients (requirements.txt - or
+# ACL_TDS_PYTHON, a python that has them).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+cd "$ROOT" # the fixture issuer (test/idp/) is read relative to the repository root
+HERE="$ROOT/test/e2e/tds"
+BUILD="${BUILD_DIR:-$ROOT/build/release}"
+DUCKDB="${DUCKDB_BIN:-$BUILD/duckdb}"
+ACL_EXT="${ACL_EXT:-$BUILD/extension/acl/acl.duckdb_extension}"
+PYTHON="${ACL_TDS_PYTHON:-python3}"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+[ -x "$DUCKDB" ] || { echo "SKIP: no duckdb CLI at $DUCKDB"; exit 0; }
+[ -f "$ACL_EXT" ] || { echo "SKIP: no acl extension at $ACL_EXT"; exit 0; }
+have="$(echo "LOAD '$ACL_EXT'; SELECT count(*) FROM duckdb_functions() WHERE function_name='acl_tds_serve';" \
+        | "$DUCKDB" -unsigned -noheader -list 2>/dev/null | tail -1 | tr -d ' ')"
+[ "$have" != "0" ] || { echo "SKIP: this build has no TDS door"; exit 0; }
+"$PYTHON" -c "import mssql_python, pymssql" 2>/dev/null || { echo "SKIP: the clients of $HERE/requirements.txt are not installed"; exit 0; }
+command -v openssl >/dev/null 2>&1 || { echo "SKIP: openssl is not installed"; exit 0; }
+
+TMP="$(mktemp -d)"
+SERVER_PID=""
+CLIENT_PID=""
+cleanup() {
+	local rc=$?
+	[ -n "$CLIENT_PID" ] && kill "$CLIENT_PID" 2>/dev/null || true
+	exec 3>&- 2>/dev/null || true
+	[ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null && wait "$SERVER_PID" 2>/dev/null || true
+	rm -rf "$TMP"
+	exit $rc
+}
+trap cleanup EXIT INT TERM
+
+openssl req -x509 -newkey rsa:2048 -keyout "$TMP/key.pem" -out "$TMP/cert.pem" -days 2 -nodes \
+	-subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" >/dev/null 2>&1 \
+	|| fail "openssl could not generate a cert"
+
+mkfifo "$TMP/in"
+"$DUCKDB" -unsigned -batch -noheader -list <"$TMP/in" >"$TMP/server.log" 2>&1 &
+SERVER_PID=$!
+exec 3>"$TMP/in"
+cat >&3 <<SQL
+SET secret_directory = '$TMP/secrets';
+LOAD '$ACL_EXT';
+CREATE TABLE orders AS SELECT i AS id, CASE WHEN i % 2 = 0 THEN 'acme' ELSE 'globex' END AS tenant FROM range(6) t(i);
+CREATE TABLE people AS SELECT i AS id, 'ssn-' || i AS ssn, i * 1000 AS salary FROM range(3) t(i);
+CREATE TABLE secret AS SELECT 42 AS answer;
+CREATE TABLE numbers AS SELECT i::INTEGER AS i FROM range(300000) t(i);
+ATTACH ':memory:' AS store;
+SELECT acl_use_db('store', 'acl', true);
+SET GLOBAL acl_allow_anonymous_admin = true;
+SELECT 'unsafe: ' || acl_tds_serve('tds://127.0.0.1:0', '$TMP/cert.pem', '$TMP/key.pem');
+SET GLOBAL acl_jwks_locations = 'test/idp/';
+SELECT acl_define_issuer('test/idp/s', '{"url": "test/idp/s", "client": {"audiences": ["api://acl-test"], "roles_from": ["roles"], "attributes": {"tid": "tenant"}}}');
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+ACL ADMIN CREATE VIRTUAL TABLE c.orders AS memory.main.orders;
+ACL ADMIN CREATE VIRTUAL TABLE c.people AS memory.main.people;
+ACL ADMIN CREATE VIRTUAL TABLE c.numbers AS memory.main.numbers;
+ACL ADMIN CREATE VIRTUAL CATALOG hidden;
+ACL ADMIN CREATE VIRTUAL TABLE hidden.secret AS memory.main.secret;
+ACL ADMIN CREATE ROLE analyst;
+ACL ADMIN CREATE ROLE writer;
+ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN;
+ACL ADMIN GRANT CATALOG c TO ROLE writer WITH (select, insert, temp) MAIN;
+ACL ADMIN GRANT TABLE c.orders TO ROLE analyst RLS 'tenant = acl_claim(''tenant'')';
+ACL ADMIN GRANT TABLE c.orders TO ROLE writer RLS 'tenant = acl_claim(''tenant'')';
+ACL ADMIN GRANT TABLE c.people TO ROLE analyst COLUMNS (id, ssn) MASK (ssn AS '***');
+ACL ADMIN CREATE USER nat PASSWORD 'native-pw' ROLES (analyst) CLAIMS (tenant = 'acme');
+ACL ADMIN CREATE USER writer PASSWORD 'writer-pw' ROLES (writer) CLAIMS (tenant = 'acme');
+SET GLOBAL acl_allow_anonymous_admin = false;
+SELECT 'pem: ' || acl_tds_serve('tds://127.0.0.1:0', '-----BEGIN', '-----BEGIN');
+SELECT 'open: ' || acl_tds_serve('tds://127.0.0.1:0', '$TMP/cert.pem', '$TMP/key.pem');
+SQL
+port=""
+for _ in $(seq 150); do
+	port="$(sed -n 's|.*open: tds://127.0.0.1:\([0-9]*\).*|\1|p' "$TMP/server.log")"
+	[ -z "$port" ] || break
+	kill -0 "$SERVER_PID" 2>/dev/null || break
+	sleep 0.2
+done
+[ -n "$port" ] || { cat "$TMP/server.log" >&2; fail "the door did not open"; }
+grep -q "unsafe: tds" "$TMP/server.log" && fail "a door opened while anonymous admin is on"
+grep -q "acl_allow_anonymous_admin" "$TMP/server.log" || fail "the refusal does not name the setting"
+grep -q "are paths of files" "$TMP/server.log" || fail "PEM text was not refused by its name"
+
+# the fixture token of test/cpp/test_acl_quack_embed.cpp: subject u, role analyst, tenant acme
+python3 - "$ROOT/test/cpp/test_acl_quack_embed.cpp" >"$TMP/token" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+block = re.search(r'const char \*const TOKEN =(.*?);', text, re.S).group(1)
+print("".join(re.findall(r'"([^"]*)"', block)))
+PY
+
+"$PYTHON" "$HERE/tds_client.py" "$port" "$TMP/token" "$TMP/kill" >"$TMP/client.log" 2>&1 &
+CLIENT_PID=$!
+for _ in $(seq 600); do
+	if [ -f "$TMP/kill" ] || ! kill -0 "$CLIENT_PID" 2>/dev/null; then break; fi
+	sleep 0.1
+done
+if [ -f "$TMP/kill" ]; then
+	echo "SELECT 'killed: ' || count(*) FROM (SELECT acl_session_kill(id) AS k FROM (SELECT unnest(regexp_extract_all(acl_sessions(), '\"id\":\"([^\"]+)\",\"subject\":\"u\"', 1)) AS id)) WHERE k;" >&3
+fi
+status=0
+wait "$CLIENT_PID" || status=1
+CLIENT_PID=""
+cat "$TMP/client.log"
+[ "$status" = 0 ] || { tail -20 "$TMP/server.log" >&2; fail "a check of the clients did not hold"; }
+
+# a real SQL Server, by hand: ACL_TDS_MSSQL="<host> <port> <user> <the host this door is on, as that server sees it>"
+if [ -n "${ACL_TDS_MSSQL:-}" ]; then
+	read -r ms_host ms_port ms_user ms_door <<<"$ACL_TDS_MSSQL"
+	"$PYTHON" "$HERE/linked_server.py" "$ms_host" "$ms_port" "$ms_user" "$ms_door,$port" \
+		|| { tail -20 "$TMP/server.log" >&2; fail "a check of the linked server did not hold"; }
+fi
+
+echo "SELECT 'stopped: ' || acl_tds_stop('tds://127.0.0.1:$port'); SELECT 'live: ' || acl_session_count();" >&3
+for _ in $(seq 100); do
+	grep -q "live: " "$TMP/server.log" && break
+	sleep 0.1
+done
+grep -q "stopped: tds://127.0.0.1:$port" "$TMP/server.log" || { tail -5 "$TMP/server.log" >&2; fail "the door did not stop"; }
+grep -q "live: 0" "$TMP/server.log" || { tail -5 "$TMP/server.log" >&2; fail "sessions outlive the door"; }
+echo "PASS: the TDS door"

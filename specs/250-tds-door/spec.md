@@ -45,8 +45,8 @@ set. An operator who calls `tsql_serve` directly gets the same platform, and it 
 - `NativeSignIn` takes the login's deadline instead of its own 10 s.
 - **Entra**: `TokenSource` tells a driver without a token where to get one. A `CLIENT` of the policy says it serves this
   door by a new flow, `FLOWS (tds)`: the authority is its issuer's URL without `/v2.0`, the resource its first `api://`
-  audience, else its `CLIENT ID`. Several such clients: the domain of the login picks one by the issuer, else the client
-  has to bring its token. No secret is involved. An Entra token for Azure SQL (`https://database.windows.net/`) is
+  audience, else its `CLIENT ID`. Several such clients: a driver is sent to none, it has to
+  bring its token (picking one by the login's domain is step 6). No secret is involved. An Entra token for Azure SQL (`https://database.windows.net/`) is
   refused.
 - `exp` is judged at the sign-in (`acl_session_token_binding = 'connect'`); with `every_use` the session ends at `exp`.
 
@@ -65,7 +65,14 @@ set. An operator who calls `tsql_serve` directly gets the same platform, and it 
 ### A batch of several statements: not here
 
 The door serves a linked server first, and with Entra Elastic Query; both send one statement a text. A text of several
-is refused, as acl refuses every `MultiStatement`. The next step (the owner, 2026-12-27) is plducksql: a T-SQL batch
+is refused, as acl refuses every `MultiStatement`.
+
+One shape is taken, because clients cannot do without it: **options before one statement** (`SET NOCOUNT ON; SET
+ANSI_NULLS ON; SELECT ...`). Elastic Query writes about nine before each query, and FreeTDS's clients as they connect.
+tsql keeps an option in a variable `tsql_set_<name>` of the connection, which nothing else reads
+(`RewriteAfterOptions`). Every part is decided before the first runs, so only an option with a constant value may stand
+before the statement, and a statement that needs a record or another one in its place has to be sent alone. At this door
+only. The next step (the owner, 2026-12-27) is plducksql: a T-SQL batch
 becomes an anonymous block, one new statement of DuckDB, which acl decides by its spec 235.
 
 ### Which doors a role may use
@@ -75,10 +82,11 @@ Flight and quack are what an unstated role has, `tds` has to be named. Judged wh
 
 ### Functions
 
-T-SQL is rewritten to functions of tsql (`tsql_add` for `+` of texts, `tsql_sum`, about 30). They are a category `tsql`
-in the seed. As with every seed, a catalog that exists already does not get it by itself; the docs have the statement. A
-role that uses this door is granted the category. `tsql_transpile` and `tsql_version` stay uncategorized. The list is
-read from the built extension, and a test fails when a function of tsql is in neither list.
+T-SQL is rewritten to functions of tsql (`tsql_add` for `+` of texts, `tsql_sum`, about 30). They compute and read
+nothing, so they are a category `tsql` of the seed that every role holds, as `json` or `h3` is. As with every seed, a
+catalog that exists already does not get it by itself; the docs have the statement. The operator's `tsql_serve`,
+`tsql_stop`, `tsql_doors`, `tsql_connections` and `tsql_transpile` are in the never set.
+`acl_function_categories.test` fails when a function of tsql is in neither.
 
 ### Memory
 
@@ -141,6 +149,9 @@ duckdb-acl stays MIT; tsql is under the BSL 1.1. The README and the description 
 - Negative tests as a restricted principal, by batch, `sp_executesql`, `sp_prepare`, and in MARS sessions: rows, masks,
   hidden tables, writes, functions; a text of several statements is refused whole.
 - One session on several bound connections: `USE`, `#t`, `BEGIN`, a reset, a script.
+- `make test-tds` (`test/e2e/tds/run.sh`): Microsoft's ODBC driver and FreeTDS; with `ACL_TDS_MSSQL` a real SQL Server
+  reads the door as a linked server (`linked_server.py`, by hand). Its four-part `INSERT` opens a server cursor, which
+  tsql does not have; a write goes by `EXEC (...) AT`.
 - Real clients in Docker: go-mssqldb, ODBC, JDBC, `sqlcmd`. Entra with tokens of a test issuer; the real Entra by hand,
   with the owner's word.
 - **Memory on Linux** (macOS has no second allocator), in a container of 9 GB and 4 CPU as for spec 244: the cgroup's

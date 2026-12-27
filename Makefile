@@ -283,6 +283,12 @@ test-flight:
 	test/e2e/flight/prepared.sh
 	test/e2e/flight/admin.sh
 
+# The TDS door end to end (specs/250): Microsoft's ODBC driver and FreeTDS. Skips itself without the door or the
+# clients of test/e2e/tds/requirements.txt
+.PHONY: test-tds
+test-tds:
+	test/e2e/tds/run.sh
+
 # --- libFuzzer over the OIDC core's parsers (release plan 3.6) -----------------------------------
 # The bytes an IdP or a door answers are the node's pre-authentication network input. The module
 # takes nothing from duckdb but its bundled httplib and yyjson (spec 060), so the target is one TU
@@ -297,7 +303,7 @@ FUZZ_SECONDS ?= 30
 # fine: `brew install llvm`); on macOS the SDK path must be handed over, or every <system> header is
 # "not found". Findings in duckdb's and arrow's headers are not ours and are filtered out.
 LLVM_BIN ?= $(shell ls -d /opt/homebrew/opt/llvm/bin 2>/dev/null || echo /usr/bin)
-TIDY_SOURCES := $(wildcard src/*.cpp src/flight/*.cpp src/oidc/*.cpp) src/quack_embed/acl_quack_door.cpp
+TIDY_SOURCES := $(wildcard src/*.cpp src/flight/*.cpp src/oidc/*.cpp src/tds/*.cpp) src/quack_embed/acl_quack_door.cpp
 TIDY_SYSROOT := $(shell xcrun --show-sdk-path 2>/dev/null)
 .PHONY: tidy
 tidy:

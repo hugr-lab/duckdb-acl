@@ -1677,6 +1677,7 @@ struct PolicyStore {
 	struct DoorClient {
 		string name, client_id, client_secret;
 		vector<string> flows;
+		vector<string> audiences;
 	};
 	struct DoorIssuer {
 		string name, url;
@@ -1745,6 +1746,7 @@ struct PolicyStore {
 	//! A sign-in: the ticket and its principal, or the refusal; `outcome` is the counter's. With
 	//! `unknown_falls_through` (a door whose IdP takes the password of a login the node does not know) an unknown login
 	//! answers `unknown` - nothing counted, nothing audited - and the door goes on to its IdP.
+	//! `check_wait_ms`: how long it may wait for its turn to check the password.
 	struct SignInResult {
 		string ticket;
 		int64_t expires_at = 0;
@@ -1753,7 +1755,8 @@ struct PolicyStore {
 		string refusal;
 	};
 	SignInResult NativeSignIn(const string &login, const string &password, const string &door,
-	                          bool unknown_falls_through = false);
+	                          bool unknown_falls_through = false,
+	                          int64_t check_wait_ms = SignInLimits::CHECK_WAIT_MS);
 	void AuditSignInRefused(const string &door, const string &login, const char *reason_code, const string &reason);
 	//! Ends this node's sessions of one principal (a native user whose password changed or who was dropped)
 	idx_t SessionKillPrincipal(const string &issuer, const string &subject);

@@ -1,0 +1,14 @@
+duckdb-acl
+Copyright (c) 2026 Vladimir Gribanov (hugr lab). MIT license, see LICENSE.
+
+The binaries of duckdb-acl also contain:
+
+tsql - the T-SQL dialect for DuckDB and the TDS door (third_party/tsql,
+https://github.com/hugr-lab/duckdb-tsql)
+Business Source License 1.1, see third_party/tsql/LICENSE. You need no
+permission as long as you do not use the TDS door. The door is free for your
+own internal use; in a product or a service that you offer commercially it
+needs a commercial license. A build with ACL_NO_TSQL=1 contains nothing of it.
+
+What tsql itself contains, the TDS codecs of mssql-extension among it, is
+named with its licenses in third_party/tsql/NOTICE.

@@ -72,6 +72,10 @@
 // in production they are the read-only policy loaders described by the contract (offline token verify +
 // bounded LRU policy cache).
 
+#ifdef ACL_TSQL_ENABLED
+#include "acl_tds_door.hpp"
+#endif
+
 namespace duckdb {
 namespace {
 
@@ -93,6 +97,9 @@ void OneAllocator(DBConfig &config) {
 
 shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	auto &db = loader.GetDatabaseInstance();
+#ifdef ACL_TSQL_ENABLED
+	acl::RefuseBesideTsql(db); // before anything is registered
+#endif
 	auto &config = DBConfig::GetConfig(db);
 	OneAllocator(config);
 
@@ -800,6 +807,9 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	db.GetObjectCache().GetOrCreate<acl::PolicyStoreHandle>(acl::PolicyStoreHandle::ObjectType())->store = store;
 	acl::RegisterAclAdminFunctions(loader, store);
 	acl::RegisterAclNativeUsers(loader, store); // spec 192: the acl_user secret type, CREATE USER's functions
+#ifdef ACL_TSQL_ENABLED
+	acl::RegisterAclTdsDoor(loader, store); // spec 250: tsql, with acl deciding about its door's clients
+#endif
 	return store;
 }
 

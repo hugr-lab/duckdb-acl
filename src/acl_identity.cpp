@@ -315,7 +315,8 @@ optional_ptr<const IdentityClient> IdentityModel::Client(const string &name) con
 }
 
 bool IsKnownFlow(const string &flow) {
-	return flow == "password" || flow == "authcode" || flow == "device" || flow == "client_credentials";
+	return flow == "password" || flow == "authcode" || flow == "device" || flow == "client_credentials" ||
+	       flow == "tds"; // spec 250: the client whose tokens the TDS door sends a driver to get
 }
 
 bool IsDriverFlow(const string &flow) {
@@ -498,7 +499,8 @@ void ApplyClientSpec(IdentityClient &client, const string &spec_json, case_insen
 			for (auto &flow : flows) {
 				flow = StringUtil::Lower(flow);
 				if (!IsKnownFlow(flow)) {
-					Bad("unknown flow \"" + flow + "\" - FLOWS names password, authcode, device or client_credentials");
+					Bad("unknown flow \"" + flow +
+					    "\" - FLOWS names password, authcode, device, client_credentials or tds");
 				}
 			}
 			client.flows = std::move(flows);

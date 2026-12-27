@@ -567,9 +567,9 @@ void SignInLimits::Forget(const string &key) {
 	windows.erase(key);
 }
 
-bool SignInLimits::Acquire() {
+bool SignInLimits::Acquire(int64_t wait_ms) {
 	std::unique_lock<std::mutex> guard(slots_lock);
-	if (!slot_freed.wait_for(guard, std::chrono::milliseconds(CHECK_WAIT_MS), [&] { return running < CHECKS; })) {
+	if (!slot_freed.wait_for(guard, std::chrono::milliseconds(wait_ms), [&] { return running < CHECKS; })) {
 		return false;
 	}
 	running++;
@@ -826,7 +826,7 @@ void PolicyStore::VerifyTicketPrincipal(const string &ticket, Principal &out, bo
 }
 
 PolicyStore::SignInResult PolicyStore::NativeSignIn(const string &login, const string &password, const string &door,
-                                                    bool unknown_falls_through) {
+                                                    bool unknown_falls_through, int64_t check_wait_ms) {
 	SignInResult result;
 	auto count = [&](const char *outcome) {
 		result.outcome = outcome;
@@ -860,7 +860,7 @@ PolicyStore::SignInResult PolicyStore::NativeSignIn(const string &login, const s
 	if (!sign_in_limits.Allowed(login_key, now)) {
 		return refuse("throttled", "principal", "acl: too many failed sign-ins - try again later");
 	}
-	if (!sign_in_limits.Acquire()) {
+	if (!sign_in_limits.Acquire(check_wait_ms)) {
 		return refuse("at_capacity", "at_capacity", "acl: the node is checking too many sign-ins - try again later");
 	}
 	// an unknown login costs what a known one does: the answer's time tells nothing

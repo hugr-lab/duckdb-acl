@@ -782,7 +782,8 @@ vector<PolicyStore::DoorIssuer> PolicyStore::DoorIssuers(bool with_client_secret
 			try {
 				auto connection = ResolveClient(client);
 				door.clients.push_back({client.name, connection.client_id,
-				                        with_client_secrets ? connection.client_secret : string(), client.flows});
+				                        with_client_secrets ? connection.client_secret : string(), client.flows,
+				                        connection.audiences});
 			} catch (std::exception &) {
 				TakeDenyReason(); // a note for nobody: this is a listing, not a refusal
 				continue;

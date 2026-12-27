@@ -102,8 +102,8 @@ public:
 	bool Allowed(const string &key, int64_t now);
 	void Failed(const string &key, int64_t now);
 	void Forget(const string &key);
-	//! A slot for one check; false when none came free within CHECK_WAIT_MS
-	bool Acquire();
+	//! A slot for one check; false when none came free within `wait_ms`
+	bool Acquire(int64_t wait_ms = CHECK_WAIT_MS);
 	void Release();
 
 private:

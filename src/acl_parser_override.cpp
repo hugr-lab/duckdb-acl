@@ -1269,6 +1269,12 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 		}
 		audit.Allowed();
 		binding->NoteDecided(hash);
+		if (result.statements[0]->type == StatementType::MULTI_STATEMENT) {
+			// spec 250: the TDS door runs the parts by themselves, and an option before a statement has its own text
+			for (auto &part : result.statements[0]->Cast<MultiStatement>().statements) {
+				binding->NoteDecided(StatementTextHash(part->query));
+			}
+		}
 		return std::move(result.statements[0]);
 	} catch (ParserException &ex) {
 		audit.Denied(ex);

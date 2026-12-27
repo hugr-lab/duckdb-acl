@@ -171,4 +171,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md): issues first for larger changes, and eve
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+duckdb-acl is under the MIT license, see [LICENSE](LICENSE). Its binaries also contain tsql - the T-SQL dialect and the
+TDS door - which is under the [Business Source License 1.1](https://github.com/hugr-lab/duckdb-tsql/blob/main/LICENSE).
+You need no permission as long as you do not use the TDS door. The door is free for your own internal use; in a product
+or a service that you offer commercially it needs a commercial license. This concerns the door only, not the rest of
+duckdb-acl. A build without tsql (`ACL_NO_TSQL=1`) contains nothing under the BSL. [NOTICE](NOTICE) names the parts.

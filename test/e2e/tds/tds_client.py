@@ -1,0 +1,166 @@
+"""SQL Server's clients at acl's TDS door (spec 250): tds_client.py <port> <file with a token> <file for a session id>.
+
+Each check prints one line; the exit code tells whether all of them held. What the operator does meanwhile (a kill) is
+run.sh's, which waits for the file."""
+
+import os
+import struct
+import sys
+import time
+
+import mssql_python
+import pymssql
+
+PORT = int(sys.argv[1])
+TOKEN = open(sys.argv[2], encoding="ascii").read().strip()
+KILL_FILE = sys.argv[3]
+ACCESS_TOKEN = 1256  # SQL_COPT_SS_ACCESS_TOKEN
+MARS = 1224  # SQL_COPT_SS_MARS_ENABLED
+failures = []
+
+
+def check(name, got, want):
+    held = want(got) if callable(want) else got == want
+    print(f"{'ok  ' if held else 'FAIL'} {name}: {got!r}")
+    if not held:
+        failures.append(name)
+
+
+def odbc(user="nat", password="native-pw", extra="", token=None, attributes=None):
+    if token is not None:
+        encoded = token.encode("utf-16-le")
+        return mssql_python.connect(
+            f"SERVER=127.0.0.1,{PORT};TrustServerCertificate=yes;{extra}",
+            attrs_before={ACCESS_TOKEN: struct.pack("<I", len(encoded)) + encoded},
+            autocommit=True,
+        )
+    return mssql_python.connect(
+        f"SERVER=127.0.0.1,{PORT};UID={user};PWD={password};TrustServerCertificate=yes;{extra}",
+        attrs_before=attributes,
+        autocommit=True,
+    )
+
+
+def ask(connection, query, *values):
+    """The rows, or the server's error as text"""
+    try:
+        cursor = connection.cursor()
+        cursor.execute(query, *values)
+        return [tuple(row) for row in cursor.fetchall()] if cursor.description else cursor.rowcount
+    except (mssql_python.Error, pymssql.Error) as ex:
+        return "error: " + str(ex)
+
+
+def refused(*words):
+    return lambda got: isinstance(got, str) and got.startswith("error") and all(word in got for word in words)
+
+
+def signs_in(connect):
+    try:
+        connect().close()
+        return True
+    except (mssql_python.Error, pymssql.Error):
+        return False
+
+
+# --- who signs in ---------------------------------------------------------------------------------------------------
+check("a native user", signs_in(lambda: odbc()), True)
+check("a wrong password", signs_in(lambda: odbc(password="wrong")), False)
+check("an unknown login", signs_in(lambda: odbc(user="nobody")), False)
+check("no password", signs_in(lambda: pymssql.connect(server="127.0.0.1", port=str(PORT), user="nat", password="")), False)
+check("a token as a password", signs_in(lambda: odbc(password=TOKEN[:128])), False)
+check("a token", signs_in(lambda: odbc(token=TOKEN)), True)
+check("a token that is none", signs_in(lambda: odbc(token="another")), False)
+check("a catalog the role holds", signs_in(lambda: odbc(extra="DATABASE=c;")), True)
+check("a catalog it does not", signs_in(lambda: odbc(extra="DATABASE=hidden;")), False)
+check("the node's own database", signs_in(lambda: odbc(extra="DATABASE=memory;")), False)
+
+# --- what it sees ---------------------------------------------------------------------------------------------------
+native, bearer = odbc(), odbc(token=TOKEN)
+for name, connection, subject in (("native", native, "nat"), ("token", bearer, "u")):
+    check(f"{name}: who", ask(connection, "SELECT SUSER_SNAME()"), [(subject,)])
+    check(f"{name}: the tenant's rows", ask(connection, "SELECT count(*) FROM orders"), [(3,)])
+    check(f"{name}: a mask", ask(connection, "SELECT TOP 1 ssn FROM people ORDER BY id"), [("***",)])
+    check(f"{name}: a hidden column", ask(connection, "SELECT salary FROM people"), refused("column"))
+    check(f"{name}: a table without a grant", ask(connection, "SELECT * FROM secret"), refused())
+check("three-part names", ask(native, "SELECT count(*) FROM c.dbo.orders"), [(3,)])
+check("bracketed names", ask(native, "SELECT count(*) FROM [c].[dbo].[orders]"), [(3,)])
+check("the physical name", ask(native, "SELECT count(*) FROM memory.main.orders"), refused())
+check("the physical name through dbo", ask(native, "SELECT count(*) FROM memory.dbo.orders"), refused())
+check("a parameter", ask(native, "SELECT count(*) FROM orders WHERE id >= ?", 2), [(2,)])
+check("T-SQL's functions", ask(native, "SELECT LEN(N'abc') + 1, ISNULL(NULL, N'x'), N'a' + N'b'"), [(4, "x", "ab")])
+check("an aggregate", ask(native, "SELECT SUM(id), AVG(id) FROM orders"), [(6, 2)])
+
+# --- what it may not ------------------------------------------------------------------------------------------------
+check("a write", ask(native, "INSERT INTO orders (id, tenant) VALUES (9, 'acme')"), refused())
+check("a delete", ask(native, "DELETE FROM orders"), refused())
+check("a file", ask(native, "SELECT * FROM read_text('/etc/hosts')"), refused())
+check("the doors", ask(native, "SELECT * FROM tsql_doors()"), refused())
+check("the connections", ask(native, "SELECT * FROM tsql_connections()"), refused())
+check("acl's functions", ask(native, "SELECT acl_sessions()"), refused())
+check("a prefix", ask(native, "ACL ROLE 'admin' SELECT 1"), refused())
+# tsql's way out of T-SQL into DuckDB's own: the same principal's
+check("DuckDB's SQL", ask(native, "QUACK SELECT count(*) FROM orders"), [(3,)])
+check("DuckDB's SQL: refused", ask(native, "QUACK SELECT * FROM secret"), refused("no access"))
+check("DuckDB's SQL: a file", ask(native, "QUACK FROM read_text('/etc/hosts')"), refused())
+check("DuckDB's SQL: a prefix", ask(native, "QUACK ACL ROLE 'writer' SELECT 1"), refused())
+check("DuckDB's SQL: the node", ask(native, "QUACK ACL NATIVE SELECT 1"), refused())
+check("DuckDB's SQL: administration", ask(native, "QUACK ACL ADMIN CREATE ROLE x"), refused())
+check("a setting", ask(native, "SET memory_limit = '1GB'"), refused())
+check("an option", ask(native, "SET XACT_ABORT ON"), lambda got: not isinstance(got, str))
+check("options before a statement", ask(native, "SET NOCOUNT ON; SET ANSI_NULLS ON; SELECT count(*) FROM orders"), [(3,)])
+check("options before a refused one", ask(native, "SET NOCOUNT ON; SELECT * FROM secret"), refused("no access"))
+check("an option after a statement", ask(native, "SELECT 1; SET NOCOUNT ON"), refused("several statements"))
+check("a variable", ask(native, "SET VARIABLE x = 1"), refused())
+check("several statements", ask(native, "SELECT 1; SELECT * FROM secret"), refused("several statements"))
+check("a table without the capability", ask(native, "CREATE TABLE #t (id int)"), refused())
+check("it still answers", ask(native, "SELECT count(*) FROM orders"), [(3,)])
+
+# --- the server's catalog views never show what the role does not hold ----------------------------------------------
+names = ask(native, "SELECT table_name FROM information_schema.tables ORDER BY 1")
+check("information_schema", names, lambda got: "secret" not in str(got) and "orders" in str(got))
+
+# --- transactions of the driver ---------------------------------------------------------------------------------------
+writer = odbc(user="writer", password="writer-pw")
+writer.autocommit = False
+check("a write in a transaction", ask(writer, "INSERT INTO orders (id, tenant) VALUES (100, 'acme')"), 1)
+check("seen inside", ask(writer, "SELECT count(*) FROM orders"), [(4,)])
+writer.rollback()
+check("rolled back", ask(writer, "SELECT count(*) FROM orders"), [(3,)])
+check("another tenant's row", ask(writer, "INSERT INTO orders (id, tenant) VALUES (101, 'globex')"), refused())
+writer.rollback()
+writer.autocommit = True
+check("a temporary table", ask(writer, "CREATE TABLE #t (id int)"), lambda got: not isinstance(got, str))
+check("written", ask(writer, "INSERT INTO #t VALUES (1), (2)"), 2)
+check("read", ask(writer, "SELECT count(*) FROM #t"), [(2,)])
+check("another client's", ask(native, "SELECT count(*) FROM #t"), refused())
+
+# --- MARS: a result open beside another statement, one session of acl -------------------------------------------------
+mars = odbc(user="writer", password="writer-pw", attributes={MARS: 1})
+first = mars.cursor()
+first.execute("SELECT i FROM numbers")
+check("the first answer begins", len(first.fetchmany(10)), 10)
+check("another statement beside it", ask(mars, "SELECT count(*) FROM orders"), [(3,)])
+check("a refusal beside it", ask(mars, "SELECT * FROM secret"), refused())
+check("the first one goes on", len(first.fetchall()), 299990)
+mars.close()
+
+# --- FreeTDS ----------------------------------------------------------------------------------------------------------
+free = pymssql.connect(server="127.0.0.1", port=str(PORT), user="nat", password="native-pw", database="c")
+check("FreeTDS", ask(free, "SELECT count(*) FROM orders"), [(3,)])
+check("FreeTDS: refused", ask(free, "SELECT * FROM secret"), refused())
+free.close()
+
+# --- the operator ends a session ----------------------------------------------------------------------------------------
+with open(KILL_FILE, "w", encoding="ascii") as file:
+    file.write("u\n")
+for _ in range(100):
+    gone = ask(bearer, "SELECT 1")
+    if isinstance(gone, str):
+        break
+    time.sleep(0.1)
+check("a killed session", gone, refused())
+check("the others stay", ask(native, "SELECT count(*) FROM orders"), [(3,)])
+
+print(f"{len(failures)} failed" if failures else "all held")
+sys.exit(1 if failures else 0)

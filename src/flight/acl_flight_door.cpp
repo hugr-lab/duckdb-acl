@@ -4678,7 +4678,7 @@ private:
 			if (!moving.hold.owns_lock()) {
 				running = std::unique_lock<std::mutex>(conn->exec);
 			}
-			prepared = RunSessionScripts(*state->store, *conn->con, handle, scripts, "flight");
+			prepared = RunSessionScripts(*state->store, *conn->con->context, handle, scripts, "flight");
 			if (prepared) {
 				conn->NoteScriptState(); // what they left pins no move (spec 135)
 			}

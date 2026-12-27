@@ -331,6 +331,20 @@ SELECT audiences, flows, client_id FROM acl_clients() WHERE name = 'typed';
 ----
 ["api://typed","api://typed2"]	["client_credentials"]	typed-app
 
+# spec 250: the client a SQL Server driver is sent to for a token
+statement ok
+ACL ADMIN ALTER CLIENT typed SET FLOWS (client_credentials, tds);
+
+query I
+SELECT flows FROM acl_clients() WHERE name = 'typed';
+----
+["client_credentials","tds"]
+
+statement error
+ACL ADMIN ALTER CLIENT typed SET FLOWS (tdsx);
+----
+<REGEX>:.*unknown flow "tdsx".*client_credentials or tds.*
+
 # the implicit client is the issuer's: changed through ALTER ISSUER
 statement error
 ACL ADMIN ALTER CLIENT 'test/idp/a' SET FLOWS (password);

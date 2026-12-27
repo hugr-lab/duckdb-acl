@@ -1,6 +1,14 @@
 {
     "dependencies": [
         {
+            "name": "openssl",
+            "platform": "!wasm32"
+        },
+        {
+            "name": "simdutf",
+            "platform": "!wasm32"
+        },
+        {
             "name": "arrow",
             "default-features": false,
             "features": [
