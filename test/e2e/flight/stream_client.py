@@ -6,6 +6,7 @@ client that pulls a result the way a driver does, and stops the way a client sto
                                            error that ended it, with the rows received before)
   stream_client.py <uri> supersede <sql>   read one batch, keep the stream open, run `SELECT 1` on the
                                            same session (a cookie), print how long that waited
+  stream_client.py <uri> transaction <sql> spec 253: <sql> inside a transaction, then its next statement and COMMIT
   stream_client.py <uri> killed <sql>      read one batch, pause (stream.sh kills the session), then
                                            drain to the error that ends the stream
   stream_client.py <uri> tables <seconds>  spec 241: GetTables with schemas, cancelled after that long (0: whole)
@@ -124,6 +125,15 @@ def main():
                 print({"rows": rows})
             except Exception as ex:  # noqa: BLE001 - the assertion is about the text
                 print({"rows": rows, "error": str(ex)})
+        elif mode == "transaction":
+            open_stream("SELECT 1 AS warm").read_all()
+            answer = {}
+            for step, sql in (("begin", "BEGIN"), ("read", arg), ("next", "SELECT 1 AS ok"), ("commit", "COMMIT")):
+                try:
+                    answer[step] = open_stream(sql).read_all().num_rows
+                except Exception as ex:  # noqa: BLE001 - the assertion is about the text
+                    answer[step] = str(ex)[:200]
+            print(answer)
         elif mode == "killed":
             # read one batch, then pause while stream.sh kills the session from the server side; the
             # next pull must say the session ended, not hand over another batch
