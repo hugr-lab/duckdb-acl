@@ -449,7 +449,8 @@ arrow::Result<vector<string>> SchemasFor(ClientContext &context, QueryResult &ta
 	// Two passes, and the split is deliberate. Parsing a type name resolves it against the catalog -
 	// a user-defined type is a catalog entry - so it needs a transaction, and one transaction covers
 	// every table: the schemas a client is handed then describe one consistent view rather than a
-	// per-table sample. The Arrow half runs *outside* it, where a failure can be returned as a Status.
+	// per-table sample; duckdb's own Arrow schema is made there too (a GEOMETRY's coordinate system is looked up in the
+	// catalog). The Arrow half runs *outside* it, where a failure can be returned as a Status.
 	// An earlier cut did both inside and reached for ValueOrDie(), which on failure aborts the whole
 	// process - one client's sidebar taking the instance down. Nothing here is worth that.
 	struct ParsedTableSchema {
@@ -459,9 +460,11 @@ arrow::Result<vector<string>> SchemasFor(ClientContext &context, QueryResult &ta
 		vector<string> texts;         // the listing's own type text (spec 115)
 		vector<Value> comments, tags; // per column (spec 143)
 		Value comment, object_tags;   // the object's
+		unique_ptr<ArrowSchemaWrapper> exported;
 	};
 	vector<ParsedTableSchema> parsed;
 	std::unordered_map<string, LogicalType> types;
+	auto properties = context.GetClientProperties();
 	context.RunFunctionInTransaction([&]() {
 		for (idx_t row = 0; row < tables.RowCount(); row++) {
 			auto key = key_of(table_rows, row);
@@ -496,16 +499,15 @@ arrow::Result<vector<string>> SchemasFor(ClientContext &context, QueryResult &ta
 					entry.tags.push_back(column_rows.GetValue(7, column_row));
 				}
 			}
+			entry.exported = make_uniq<ArrowSchemaWrapper>();
+			ArrowConverter::ToArrowSchema(&entry.exported->arrow_schema, entry.types, entry.names, properties);
 			parsed.push_back(std::move(entry));
 		}
 	});
 
 	vector<string> serialized;
-	auto properties = context.GetClientProperties();
 	for (auto &entry : parsed) {
-		ArrowSchema exported;
-		ArrowConverter::ToArrowSchema(&exported, entry.types, entry.names, properties);
-		ARROW_ASSIGN_OR_RAISE(auto imported, arrow::ImportSchema(&exported));
+		ARROW_ASSIGN_OR_RAISE(auto imported, arrow::ImportSchema(&entry.exported->arrow_schema));
 		ARROW_ASSIGN_OR_RAISE(auto schema, WithTypeNames(imported, entry.types, entry.texts));
 		// spec 143: a column's comment as Flight SQL's REMARKS (JDBC getColumns reads it), its tags; the object's
 		// comment and tags on the schema - Flight SQL has no key of its own for a table's

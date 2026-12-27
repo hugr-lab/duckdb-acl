@@ -48,6 +48,16 @@ A laptop (8 threads), 30 million rows of 8 columns, ADBC, no TLS; the server's C
 The size of the batch is what helps; conversion on the workers alone (the second row) changes nothing here. The first batch came
 after 6-12 ms in every case. To come: the same on a node, with TLS.
 
+## Arrow extensions
+
+The workers convert with the same extension types as before (duckdb's registry, asked once a statement), so
+`geoarrow.wkb`, `arrow.uuid`, `arrow.json`, `arrow.bool8` and `arrow.opaque` go out as they did: schemas and rows compared
+with the build before, nested columns, `arrow_lossless_conversion`, views and large buffers included. Found while
+checking: a `GEOMETRY` column with a coordinate system failed at the door (`ActiveTransaction called without active
+transaction`), as duckdb looks the system up in the catalog to write the field's metadata and the door made the schema
+outside a transaction. `SchemaFor` and `SchemasFor` make it inside one; `spatial` need not be loaded for a system duckdb
+knows itself (`OGC:CRS84`).
+
 ## Enforcement & security
 
 Nothing is decided here: the statement is already rewritten when it is submitted.
@@ -56,6 +66,8 @@ Nothing is decided here: the statement is already rewritten when it is submitted
 
 - `test/e2e/flight/stream.sh`: a read's batches hold more than one chunk, in order, and nothing is lost; rows of 10 KB go out in messages
   under 4 MiB; one value for all the rows ends a batch by what is written out; the node's `acl_flight_batch_bytes` is followed.
+- ... and a column's Arrow extension (geoarrow with its coordinate system, uuid, json, bool8, opaque) is the same in
+  GetTables, in the promised schema and in the stream; fails on the build before.
 - `test/sql/acl_client_settings.test`: the setting is not a client's.
 - A digest of `test_all_types()` read over Flight is the same as before the change (58 columns).
 

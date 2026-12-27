@@ -63,10 +63,12 @@ SELECT, so a write is never undone by a client that stops reading - runs to comp
 `RecordBatchStream` over `AclResultReader`, which pulls Arrow batches through the `QueryResultStream<DoorArrowFormat>`
 opened on the handle. **Spec 256**: `SubmitStream` submits with it, so the query's workers convert, a batch of about
 `acl_flight_batch_bytes` (2 MiB, session-scoped, never a client's) each as the appender counts them - duckdb's
-`ArrowFormat` counts rows, and a batch is outside the pool; `NextPiece` keeps a message under `FLIGHT_MESSAGE_BYTES` (3 MiB); a result that does not stream is converted by the reader. The stream lives in a
-slot (`FlightDoorState::ResultStream`) the reader and the session connection share: every pull takes
-`SessionConn::exec` + `stream_lock` and releases them, so the session's next statement (`LockForStatement`, every former `lock_guard(exec)`
-site) can end a stream that sat unpulled for `acl_flight_stream_idle` seconds (30; 0 = never, the statement waits) from
+`ArrowFormat` counts rows, and a batch is outside the pool; `NextPiece` keeps a message under `FLIGHT_MESSAGE_BYTES`
+(3 MiB); a result that does not stream is converted by the reader. The Arrow schema is made inside a transaction
+(`SchemaFor`, `SchemasFor`): duckdb looks a `GEOMETRY`'s coordinate system up in the catalog; stream.sh checks
+geoarrow and the other extensions. The stream lives in a slot (`FlightDoorState::ResultStream`) the reader and the
+session connection share: every pull takes `SessionConn::exec` + `stream_lock` and releases them, so the session's
+next statement (`LockForStatement`, every former `lock_guard(exec)` site) can end a stream that sat unpulled for `acl_flight_stream_idle` seconds (30; 0 = never, the statement waits) from
 its own thread — interrupt, `Close()` (what releases duckdb's active query; the destructor does it too since the unified
 `QueryResult`, but the slot outlives its reader, so it is done where the outcome is known), drop the result, mark the
 slot `superseded` — while one being pulled makes it wait. A pull touches the session (`SessionTouch`) and a

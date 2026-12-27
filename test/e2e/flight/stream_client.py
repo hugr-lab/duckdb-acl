@@ -6,6 +6,8 @@ client that pulls a result the way a driver does, and stops the way a client sto
                                            error that ended it, with the rows received before)
   stream_client.py <uri> supersede <sql>   read one batch, keep the stream open, run `SELECT 1` on the
                                            same session (a cookie), print how long that waited
+  stream_client.py <uri> extensions <table> spec 256: the Arrow extension of each column, as GetTables promises it, as
+                                           the statement does and as the stream carries it
   stream_client.py <uri> transaction <sql> spec 253: <sql> inside a transaction, then its next statement and COMMIT
   stream_client.py <uri> killed <sql>      read one batch, pause (stream.sh kills the session), then
                                            drain to the error that ends the stream
@@ -136,6 +138,25 @@ def main():
                 sizes.append(len(numbers))
                 bytes_.append(chunk.data.nbytes)
             print({"rows": rows, "batches": len(sizes), "ordered": ordered, "largest": max(bytes_)})
+        elif mode == "extensions":
+            def named(schema):
+                answer = {}
+                for column in schema:
+                    meta = column.metadata or {}
+                    name = meta.get(b"ARROW:extension:name", b"").decode() or getattr(column.type, "extension_name", "")
+                    answer[column.name] = name + ("+crs" if b'"crs"' in meta.get(b"ARROW:extension:metadata", b"") else "")
+                return answer
+            # optional table pattern = 3, include_schema = 5
+            tables = client.get_flight_info(flight.FlightDescriptor.for_command(
+                command("CommandGetTables", text(3, arg) + b"\x28\x01")), options)
+            listed = client.do_get(tables.endpoints[0].ticket, options).read_all().column("table_schema")[0].as_py()
+            info = client.get_flight_info(flight.FlightDescriptor.for_command(statement_query(f"SELECT * FROM {arg}")),
+                                          options)
+            table = client.do_get(info.endpoints[0].ticket, options).read_all()
+            table.validate(full=True)
+            stream = named(table.schema)
+            print({"same": named(info.schema) == stream and named(pa.ipc.read_schema(pa.py_buffer(listed))) == stream,
+                   "rows": table.num_rows, "wkb": len(table.column("g")[0].as_py()), "columns": stream})
         elif mode == "transaction":
             open_stream("SELECT 1 AS warm").read_all()
             answer = {}

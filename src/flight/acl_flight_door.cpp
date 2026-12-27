@@ -4936,7 +4936,17 @@ private:
 			plain.push_back(name.GetIdentifierName());
 		}
 		ArrowSchema schema;
-		ArrowConverter::ToArrowSchema(&schema, types, plain, properties);
+		// a GEOMETRY's coordinate system goes into the field's geoarrow metadata, and is looked up in the catalog: in
+		// the statement's transaction where one runs
+		auto &context = *properties.client_context;
+		auto convert = [&]() {
+			ArrowConverter::ToArrowSchema(&schema, types, plain, properties);
+		};
+		if (context.transaction.HasActiveTransaction()) {
+			convert();
+		} else {
+			context.RunFunctionInTransaction(convert);
+		}
 		ARROW_ASSIGN_OR_RAISE(auto imported, arrow::ImportSchema(&schema));
 		return WithTypeNames(imported, types, {}); // spec 115: the type a tool shows
 	}
