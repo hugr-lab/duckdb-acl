@@ -366,6 +366,9 @@ struct FlightDoorState {
 		}
 	};
 	struct SessionConn {
+		//! spec 249: the prepared listings last as long as a session does - its metadata calls' connections are short.
+		//! Never the door's own: they hold the database, and one served without acl_flight_stop would not close
+		shared_ptr<ListingPool> listings;
 		unique_ptr<Connection> con;
 		//! One execution at a time per connection: neither a Connection nor a PreparedStatement is
 		//! a concurrent object, and every reservation of a session now shares this one. A result
@@ -698,6 +701,7 @@ struct FlightDoorState {
 			if (!slot) {
 				slot = make_shared_ptr<SessionConn>();
 				slot->con = make_uniq<Connection>(db);
+				slot->listings = store->Listings();
 				slot->per_call = transient_scopes.count(handle) > 0;
 				if (!keeper.joinable() && !keeper_stopping) {
 					keeper = std::thread([this]() { Keep(); });

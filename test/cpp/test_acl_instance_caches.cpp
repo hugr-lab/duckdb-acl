@@ -55,6 +55,7 @@ void Policy(Connection &con) {
 	Exec(con, "ATTACH ':memory:' AS phys");
 	Exec(con, "ATTACH ':memory:' AS store");
 	Exec(con, "CREATE TABLE phys.main.orders AS SELECT range AS id FROM range(5)");
+	Exec(con, "SET GLOBAL acl_policy_cache_limit = '0'"); // spec 249: the entries in the object cache, read below
 	Exec(con, "SELECT acl_use_db('store','acl',true)");
 	Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
 	Exec(con, "ACL ADMIN CREATE VIRTUAL CATALOG c");

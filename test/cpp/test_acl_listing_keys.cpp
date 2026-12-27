@@ -55,7 +55,7 @@ int main() {
 			auto sql = store->catalog->MetadataListingSql(principal, "tables", string(), string(), scope);
 			Check(sql.find("phys.main.t1150") == string::npos && sql.find("t1150") == string::npos,
 			      "no relation's key in the SQL of a catalog scope");
-			auto keys = store->catalog->ListingSourceKeys(scope);
+			auto keys = store->catalog->ListingSourceKeys(principal.roles, scope);
 			Check(keys->sources.size() == tables,
 			      "the backend gives the readers every relation's key (" + std::to_string(keys->sources.size()) + ")");
 		});
@@ -64,7 +64,7 @@ int main() {
 			acl::ListingScope scope;
 			scope.catalogs = {"c"};
 			scope.tables = {"t1150"};
-			auto keys = store->catalog->ListingSourceKeys(scope);
+			auto keys = store->catalog->ListingSourceKeys(principal.roles, scope);
 			Check(keys->sources.size() == 1 && keys->sources[0] == "phys.main.t1150",
 			      "one key, the table's: " + (keys->sources.empty() ? string() : keys->sources[0]));
 		});
@@ -72,6 +72,11 @@ int main() {
 		Scenario("a scope naming 20,000 relations reads them by two lists, never by a pair each (spec 241)", [&]() {
 			// as a bulk load writes them: rows of the store, the version bumped
 			Exec(con, "ACL ADMIN CREATE VIRTUAL CATALOG big");
+			acl::ListingScope unheld;
+			unheld.catalogs = {"big"};
+			Check(store->catalog->ListingSourceKeys(principal.roles, unheld)->sources.empty(),
+			      "a catalog the roles hold no grant on: no source (spec 249)");
+			Exec(con, "ACL ADMIN GRANT CATALOG big TO ROLE analyst WITH (select)");
 			Exec(con, "INSERT INTO store.acl.relations (\"vcat\", \"vname\", \"form\", \"phys\") SELECT 'big', "
 			          "'s.n' || i, 'alias', 'phys.far.n' || i FROM range(20000) r(i)");
 			Exec(con, "UPDATE store.acl.meta SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR) WHERE "
@@ -85,7 +90,7 @@ int main() {
 				scope.tables.push_back("n" + std::to_string(i));
 			}
 			auto started = std::chrono::steady_clock::now();
-			auto keys = store->catalog->ListingSourceKeys(scope);
+			auto keys = store->catalog->ListingSourceKeys(principal.roles, scope);
 			auto seconds =
 			    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
 			// an OR of 20,000 pairs overflowed the thread's stack, or ran for minutes
@@ -108,7 +113,7 @@ int main() {
 			                 "table_catalog = 'c'") == std::to_string(tables + 1),
 			      "the new relation is listed");
 			// the listing adopted the write (EnsureFresh); the keys it read are the new generation's
-			auto keys = store->catalog->ListingSourceKeys(scope);
+			auto keys = store->catalog->ListingSourceKeys(principal.roles, scope);
 			bool found = false;
 			for (auto &key : keys->sources) {
 				found = found || key == "phys.main.t_new";

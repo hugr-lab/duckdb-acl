@@ -58,6 +58,28 @@ int main(int argc, char *argv[]) {
 			});
 		}
 
+		// spec 249: what a listing reads is the roles' catalogs - taken when it runs, never when it was prepared
+		Scenario("prepared, another catalog granted, executed: the listing shows it", [&]() {
+			Exec(con, "CREATE TABLE phys.main.far(a INTEGER, b INTEGER)");
+			Exec(con, "ACL ADMIN CREATE VIRTUAL CATALOG later");
+			Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE later.far AS phys.main.far");
+			Exec(con, "ACL ADMIN CREATE ROLE grows");
+			Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE grows WITH (select)");
+			Connection reader(db);
+			Exec(reader, "SELECT acl_bind_role('grows')");
+			auto listed = [](QueryResult &result) {
+				return result.HasError() ? int64_t(-1) : result.Collection().GetValue(0, 0).GetValue<int64_t>();
+			};
+			std::string far = " WHERE table_name = 'far'";
+			auto tables = reader.Prepare("SELECT count(*) FROM information_schema.tables" + far);
+			auto columns = reader.Prepare("SELECT count(*) FROM information_schema.columns" + far);
+			Check(listed(*tables->Execute()) == 0 && listed(*columns->Execute()) == 0, "a catalog not held: nothing");
+			Exec(con, "ACL ADMIN GRANT CATALOG later TO ROLE grows WITH (select)");
+			Exec(reader, "SELECT 1"); // a statement of the node reads the new version
+			Check(listed(*tables->Execute()) == 1, "the table of the catalog granted since");
+			Check(listed(*columns->Execute()) == 2, "and its columns");
+		});
+
 		// spec 213 D: the hook the platform fills - the version a write committed, never one that wrote nothing - and
 		// the check a told node runs at once
 		Scenario(
@@ -168,6 +190,40 @@ int main(int argc, char *argv[]) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(450));
 			statement();
 			Check(store->PolicyVersion() == at + 2, "a notice with nothing new changes nothing");
+			bump(); // not told: the notice before was answered, it is no poll from then on
+			std::this_thread::sleep_for(std::chrono::milliseconds(450));
+			statement();
+			Check(store->PolicyVersion() == at + 2, "... and is answered once");
+			Exec(con, "SET GLOBAL acl_policy_settle = 0");
+			store->PolicyNotice(at + 3);
+			statement();
+			Check(store->PolicyVersion() == at + 3, "told of it, it is");
+			// spec 249: a series of writes is adopted once it is quiet - never later than the interval after its first
+			Exec(con, "SET GLOBAL acl_version_check_interval = 1000");
+			Exec(con, "SET GLOBAL acl_policy_settle = 300");
+			std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+			auto quiet = store->PolicyVersion();
+			bump();
+			store->PolicyNotice(quiet + 1);
+			statement();
+			Check(store->PolicyVersion() == quiet, "just told: a series may go on");
+			std::this_thread::sleep_for(std::chrono::milliseconds(350));
+			statement();
+			Check(store->PolicyVersion() == quiet + 1, "quiet for acl_policy_settle: applied");
+			std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+			auto start = std::chrono::steady_clock::now();
+			int64_t told = quiet + 1;
+			while (store->PolicyVersion() == quiet + 1 &&
+			       std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+				bump();
+				store->PolicyNotice(++told);
+				statement();
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			}
+			auto took = std::chrono::steady_clock::now() - start;
+			Check(took >= std::chrono::milliseconds(900) && took < std::chrono::seconds(4),
+			      "a series that never pauses is applied an interval after its first write");
+			Exec(con, "RESET GLOBAL acl_policy_settle");
 			Exec(con, "SET GLOBAL acl_policy_notices = false");
 			Exec(con, "SET GLOBAL acl_version_check_interval = 1000");
 		});

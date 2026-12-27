@@ -7,6 +7,8 @@
 // keys forgets what the pool evicted.
 
 #include "acl_policy.hpp"
+#include "acl_policy_catalog.hpp"
+#include "acl_policy_chunks.hpp"
 #include "acl_pool_cache.hpp"
 #include "acl_test_util.hpp"
 #include "duckdb/main/database.hpp"
@@ -65,6 +67,8 @@ int main() {
 		auto &object_cache = db.instance->GetObjectCache();
 		Exec(con, "SET allow_parser_override_extension='STRICT'");
 		Exec(con, "LOAD acl");
+		// spec 249: acl holds its entries itself; this test is of the ones the pool evicts
+		Exec(con, "SET GLOBAL acl_policy_cache_limit = '0'");
 		Exec(con, "ATTACH ':memory:' AS phys");
 		Exec(con, "ATTACH ':memory:' AS store");
 		Exec(con, "CREATE TABLE phys.main.orders AS SELECT range AS id, range * 10 AS amount, 'n' || range AS note"
@@ -185,6 +189,123 @@ int main() {
 			own.EvictToReduceMemory(NumericLimits<idx_t>::Maximum());
 			registry->Sweep(own, 0, []() { return int64_t(0); });
 			Check(registry->Count() == 0, "evicted by the pool: forgotten by the registry");
+		});
+
+		Scenario("held entries: a limit of their own, the least recently read go, the pool takes none (spec 249)",
+		         [&]() {
+			         registry->SetHeldLimit(1000);
+			         auto put = [&](const char *key, vector<string> tags = {}) {
+				         return acl::PoolCachePut<int>(own, "acl_test_held", key, make_shared_ptr<const int>(1), 150,
+				                                       std::move(tags));
+			         };
+			         auto kept = [&](const char *key) {
+				         return acl::PoolCacheGet<int>(own, "acl_test_held", key) != nullptr;
+			         };
+			         put("a");
+			         put("b");
+			         own.EvictToReduceMemory(NumericLimits<idx_t>::Maximum());
+			         Check(kept("a") && kept("b"), "the pool's eviction leaves them");
+			         put("c");
+			         Check(kept("a"), "a is read again: b is the one read longest ago");
+			         Check(put("d") == 1 && !kept("b") && kept("a") && kept("c") && kept("d"), "over the limit b goes");
+			         Check(registry->HeldBytes() <= 1000, "within the limit: " + std::to_string(registry->HeldBytes()));
+			         acl::PoolCachePut<int>(own, "acl_test_held", "large", make_shared_ptr<const int>(1), 5000);
+			         Check(kept("large") && kept("a"),
+			               "one larger than the limit is the pool's to keep, and drops no other");
+			         own.EvictToReduceMemory(NumericLimits<idx_t>::Maximum());
+			         Check(!kept("large"), "... and to evict");
+			         registry->SetHeldLimit(0);
+			         Check(registry->HeldBytes() == 0 && !kept("a"), "a smaller limit applies at once");
+			         registry->SetHeldLimit(1 << 20);
+			         put("x", {"role 1", "name 1"});
+			         put("y", {"role 1", "name 2"});
+			         put("z", {"role 2", "name 2"});
+			         registry->DropTagged({"name 1", "none"});
+			         Check(!kept("x") && kept("y") && kept("z"), "what depends on a changed thing goes, nothing else");
+			         registry->DropTagged({"role 1", "name 2"});
+			         Check(registry->HeldBytes() == 0, "and gives its bytes back");
+			         // a user's new password forgets the user read before: held, or the pool's to keep
+			         put("w", {"role 1"});
+			         acl::PoolCachePut<int>(own, "acl_test_held", "wide", make_shared_ptr<const int>(1), 2 << 20);
+			         Check(kept("w") && kept("wide"), "one held, one too large to be");
+			         acl::PoolCacheDrop(own, "acl_test_held", "w");
+			         acl::PoolCacheDrop(own, "acl_test_held", "wide");
+			         Check(!kept("w") && !kept("wide") && registry->HeldBytes() == 0, "both are forgotten");
+			         registry->SetHeldLimit(0);
+		         });
+
+		Scenario("a pool short of memory does not empty the policy cache; a change only drops (spec 249)", [&]() {
+			Exec(con, "SET GLOBAL acl_policy_cache_limit = '16MB'");
+			auto loads = [&]() {
+				return Rows(con, "SELECT coalesce(sum(value), 0)::BIGINT FROM acl_metrics() WHERE name = "
+				                 "'acl.policy.cache_loads'");
+			};
+			Rows(con, read);
+			auto before = loads();
+			object_cache.EvictToReduceMemory(NumericLimits<idx_t>::Maximum());
+			auto checks = [&](const char *cache) {
+				return Rows(con, string("SELECT coalesce(sum(value), 0)::BIGINT FROM acl_metrics() WHERE name = "
+				                        "'acl.policy.checks' AND attributes LIKE '%\"") +
+				                     cache + "\"%'");
+			};
+			auto hits = checks("hit"), misses = checks("miss");
+			Check(Rows(con, read) == "0|0 ; 1|10 ; 2|20" && loads() == before, "the rights are not read again");
+			Check(checks("hit") != hits && checks("miss") == misses, "a decision the cache answered is a hit");
+			Exec(con, "SET GLOBAL acl_policy_cache_limit = '0'");
+			object_cache.EvictToReduceMemory(NumericLimits<idx_t>::Maximum());
+			Rows(con, read);
+			Check(checks("miss") != misses, "one that read the policy store is a miss");
+			Exec(con, "SET GLOBAL acl_policy_cache_limit = '16MB'");
+			Rows(con, read);
+			object_cache.EvictToReduceMemory(NumericLimits<idx_t>::Maximum());
+			Rows(con, read);
+			before = loads();
+			// the store says another version: nothing the write named is held, and nothing is read for it
+			Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE c.other AS phys.main.orders");
+			Rows(con, read);
+			Check(loads() == before, "a write of another object's: nothing is read (" + before + " / " + loads() + ")");
+			for (auto good : {"64MB", "2%", "0.5%"}) { // a size, or a part of memory_limit
+				Exec(con, string("SET GLOBAL acl_policy_cache_limit = '") + good + "'");
+				before = loads();
+				Rows(con, read);
+				Check(loads() == before, string("the rights stay held under ") + good);
+			}
+			for (auto bad : {"x", "101%", "-1%", ""}) {
+				Check(Rows(con, string("SET GLOBAL acl_policy_cache_limit = '") + bad + "'").rfind("ERROR", 0) == 0,
+				      string("refused as a limit: '") + bad + "'");
+			}
+			Exec(con, "SET GLOBAL acl_policy_cache_limit = '0'");
+		});
+
+		Scenario("a names index whose marks a later version dropped is not answered from (spec 249)", [&]() {
+			auto &backend = *acl::PolicyStore::Of(*db.instance)->catalog;
+			// an index read before `late` was written, by the generation it was asked by
+			acl::ChunkScope scope;
+			scope.epoch = backend.cache_epoch;
+			scope.version = backend.version;
+			auto index = make_shared_ptr<acl::NameIndex>();
+			index->read_at = backend.version;
+			auto generation = backend.names_generations["c"];
+			Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE c.late AS phys.main.orders");
+			Rows(con, read);
+			scope.version = backend.version;
+			acl::AskedNames asked;
+			asked.folds = {"late"};
+			acl::CatalogNames::Part part;
+			part.index = index;
+			backend.PatchNames("c", generation, asked, part, scope);
+			Check(scope.consistent && part.patched.count("late") && !part.patched["late"].empty(),
+			      "the name written since is read by itself");
+			// another version of the catalog's functions drops the marks between the two
+			Exec(con, "ACL ADMIN CREATE VIRTUAL SCALAR c.f(k INTEGER) RETURNS INTEGER AS acl_arg(1) * 2");
+			Rows(con, read);
+			scope.version = backend.version;
+			acl::CatalogNames::Part stale;
+			stale.index = index;
+			backend.PatchNames("c", generation, asked, stale, scope);
+			Check(!scope.consistent, "without its marks the index is asked for again");
+			Exec(con, "ACL ADMIN DROP VIRTUAL SCALAR c.f");
+			Exec(con, "ACL ADMIN DROP VIRTUAL TABLE c.late");
 		});
 
 		Scenario("a policy change is not answered from the old version's entries", [&]() {

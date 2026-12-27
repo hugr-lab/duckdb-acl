@@ -1,0 +1,246 @@
+# name: test/sql/acl_comments_listed.test
+# description: a comment written is the one every listing shows next - of a catalog, a schema, a table, a view, a
+#   column, a function and its columns - whatever the listings kept (spec 249)
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+SET GLOBAL acl_policy_settle = 0;
+
+statement ok
+CREATE SCHEMA phys.live;
+
+statement ok
+CREATE TABLE phys.main.a(id INTEGER);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.lv AS phys.live;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.a AS phys.main.a;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW c.v AS SELECT id FROM phys.main.a;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCALAR c.f(k INTEGER) RETURNS INTEGER AS acl_arg(1) * 2;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.tf(k INTEGER) RETURNS TABLE (id INTEGER) AS (SELECT id FROM phys.main.a WHERE id = acl_arg(1));
+
+statement ok
+ACL ADMIN CREATE ROLE "ra";
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE "ra" WITH (select) MAIN;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL CATALOG c SET COMMENT 'one';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL SCHEMA c.lv IS 'one';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE c.a IS 'one';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE c.a COLUMN id IS 'one';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL VIEW c.v IS 'one';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL VIEW c.v COLUMN id IS 'one';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL SCALAR c.f IS 'one';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE FUNCTION c.tf IS 'one';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE FUNCTION c.tf COLUMN id IS 'one';
+
+query TT
+ACL ROLE "ra" SELECT kind, name FROM (
+  SELECT 'catalog' AS kind, database_name AS name, comment FROM duckdb_databases()
+  UNION ALL SELECT 'schema', schema_name, comment FROM duckdb_schemas()
+  UNION ALL SELECT 'table', table_name, comment FROM duckdb_tables()
+  UNION ALL SELECT 'view', view_name, comment FROM duckdb_views()
+  UNION ALL SELECT 'column', table_name || '.' || column_name, comment FROM duckdb_columns()
+  UNION ALL SELECT 'function', function_name, comment FROM duckdb_functions() WHERE database_name = 'c'
+  UNION ALL SELECT 'function column', function_name || '.' || column_name, comment FROM acl_function_columns() WHERE column_kind = 'column')
+WHERE comment = 'one' ORDER BY ALL;
+----
+catalog	c
+column	a.id
+column	v.id
+function	f
+function	tf
+function column	tf.id
+schema	lv
+table	a
+view	v
+
+query TT
+ACL ROLE "ra" SELECT table_name, "TABLE_COMMENT" FROM information_schema.tables ORDER BY ALL;
+----
+a	one
+v	one
+
+query TT
+ACL ROLE "ra" SELECT table_name, "COLUMN_COMMENT" FROM information_schema.columns ORDER BY ALL;
+----
+a	one
+v	one
+
+# listed once: what was kept is not what is shown after a write
+statement ok
+ACL ADMIN ALTER VIRTUAL CATALOG c SET COMMENT 'two';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL SCHEMA c.lv IS 'two';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE c.a IS 'two';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE c.a COLUMN id IS 'two';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL VIEW c.v IS 'two';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL VIEW c.v COLUMN id IS 'two';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL SCALAR c.f IS 'two';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE FUNCTION c.tf IS 'two';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE FUNCTION c.tf COLUMN id IS 'two';
+
+query TT
+ACL ROLE "ra" SELECT kind, name FROM (
+  SELECT 'catalog' AS kind, database_name AS name, comment FROM duckdb_databases()
+  UNION ALL SELECT 'schema', schema_name, comment FROM duckdb_schemas()
+  UNION ALL SELECT 'table', table_name, comment FROM duckdb_tables()
+  UNION ALL SELECT 'view', view_name, comment FROM duckdb_views()
+  UNION ALL SELECT 'column', table_name || '.' || column_name, comment FROM duckdb_columns()
+  UNION ALL SELECT 'function', function_name, comment FROM duckdb_functions() WHERE database_name = 'c'
+  UNION ALL SELECT 'function column', function_name || '.' || column_name, comment FROM acl_function_columns() WHERE column_kind = 'column')
+WHERE comment = 'two' ORDER BY ALL;
+----
+catalog	c
+column	a.id
+column	v.id
+function	f
+function	tf
+function column	tf.id
+schema	lv
+table	a
+view	v
+
+query TT
+ACL ROLE "ra" SELECT table_name, "TABLE_COMMENT" FROM information_schema.tables ORDER BY ALL;
+----
+a	two
+v	two
+
+query TT
+ACL ROLE "ra" SELECT table_name, "COLUMN_COMMENT" FROM information_schema.columns ORDER BY ALL;
+----
+a	two
+v	two
+
+# a function of another kind under a name already listed
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.f(k INTEGER) RETURNS TABLE (id INTEGER) AS (SELECT id FROM phys.main.a WHERE id = acl_arg(1));
+
+query TT
+ACL ROLE "ra" SELECT function_type, comment FROM duckdb_functions() WHERE database_name = 'c' AND function_name = 'f' ORDER BY ALL;
+----
+scalar	two
+table	NULL
+
+# the listings planned by their statements
+statement ok
+SET GLOBAL acl_listing_connections = 0;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL CATALOG c SET COMMENT 'three';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL SCHEMA c.lv IS 'three';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE c.a IS 'three';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE c.a COLUMN id IS 'three';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL VIEW c.v IS 'three';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL VIEW c.v COLUMN id IS 'three';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL SCALAR c.f IS 'three';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE FUNCTION c.tf IS 'three';
+
+statement ok
+ACL ADMIN COMMENT ON VIRTUAL TABLE FUNCTION c.tf COLUMN id IS 'three';
+
+query TT
+ACL ROLE "ra" SELECT kind, name FROM (
+  SELECT 'catalog' AS kind, database_name AS name, comment FROM duckdb_databases()
+  UNION ALL SELECT 'schema', schema_name, comment FROM duckdb_schemas()
+  UNION ALL SELECT 'table', table_name, comment FROM duckdb_tables()
+  UNION ALL SELECT 'view', view_name, comment FROM duckdb_views()
+  UNION ALL SELECT 'column', table_name || '.' || column_name, comment FROM duckdb_columns()
+  UNION ALL SELECT 'function', function_name, comment FROM duckdb_functions() WHERE database_name = 'c'
+  UNION ALL SELECT 'function column', function_name || '.' || column_name, comment FROM acl_function_columns() WHERE column_kind = 'column')
+WHERE comment = 'three' ORDER BY ALL;
+----
+catalog	c
+column	a.id
+column	v.id
+function	f
+function	tf
+function column	tf.id
+schema	lv
+table	a
+view	v
+
+query TT
+ACL ROLE "ra" SELECT table_name, "TABLE_COMMENT" FROM information_schema.tables ORDER BY ALL;
+----
+a	three
+v	three
+
+query TT
+ACL ROLE "ra" SELECT table_name, "COLUMN_COMMENT" FROM information_schema.columns ORDER BY ALL;
+----
+a	three
+v	three

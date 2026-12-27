@@ -305,6 +305,16 @@ int main(int argc, char *argv[]) {
 				          json.find("\"producing\":0") != std::string::npos,
 				      "the report counts the refusal and nothing producing now: " + json);
 			}
+			auto metric = [&](const std::string &name, const std::string &attributes) {
+				auto value = con.Query("SELECT coalesce(sum(value), 0)::BIGINT FROM acl_metrics() WHERE name = '" +
+				                       name + "' AND attributes LIKE '%" + attributes + "%'");
+				return value->HasError() ? -1 : value->Collection().GetValue(0, 0).GetValue<int64_t>();
+			};
+			Check(metric("acl.streams.queue_passed", "refused") == 1, "the line's counter says one was refused");
+			Check(metric("acl.streams.queue_passed", "at_once") >= 2, "... and that the others found room");
+			auto waited = metric("acl.streams.queue_wait_us", "stream");
+			Check(waited >= 900000 && waited < 3000000,
+			      "... and how long the refused one waited: " + std::to_string(waited));
 		});
 		// spec 247: what a resource group's session script sets is what its statements ask
 		Exec(con, "RESET GLOBAL acl_node_stream_budget");

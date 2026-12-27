@@ -193,7 +193,8 @@ BuildCallable(PolicyStore &store, acl_detail::CatalogBackend &backend, const Pri
 		}
 	}
 	auto built = make_shared_ptr<const Callable>(std::move(out));
-	catalog->Keep("acl_callable", cache_key, read_at, built, bytes);
+	catalog->Keep("acl_callable", cache_key, read_at, built, bytes,
+	              acl_detail::CatalogBackend::CacheTags().Roles(principal.roles).Functions());
 	return built;
 }
 

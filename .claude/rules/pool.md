@@ -23,8 +23,8 @@ paths:
 
 # Memory: acl's bytes in duckdb's buffer pool and object cache
 
-What acl holds is the pool's: the quack batches, a Flight ingest's batches, acl's caches as `ObjectCache` entries, the
-registries and the events; no cache is the process's; the load report's memory.
+What acl holds is the pool's: the quack batches, a Flight ingest's batches, the parsed templates as `ObjectCache` entries, the rights held by
+acl's own registry (spec 249), the registries and the events; no cache is the process's; the load report's memory.
 
 **Spec 175 — the node's memory in the load report**: `acl_node_load()` adds `memory` (`used`, `working` = used less the
 BASE_TABLE / EXTERNAL_FILE_CACHE tags - the cache duckdb drops -, `limit`, `temp_used` / `temp_limit` = GetUsedSwap /
@@ -87,11 +87,26 @@ set on the gRPC builder by `builder_hook` (Arrow lifts it to -1 before the hook)
 arrived, nothing waits: the arrow scan's lock freezes the load's own batches) until duckdb releases its array (the
 release wrapped, `IngestPooledArray`); gauges `acl.ingest.held_bytes` / `.forced`; helpers `acl_pool_bytes.hpp`.
 
+**Spec 249 - the rights cache holds under load**: duckdb empties its whole object cache when blocks cannot be evicted, so
+the rights' entries (`PoolCacheRegistry::Hold` / `Held` / `DropTagged` / `FitHeld`, `acl_pool_cache.hpp`) are acl's:
+counted under `OBJECT_CACHE`, never the pool's to evict; `acl_policy_cache_limit` (GLOBAL, a size or `N%` of
+`memory_limit`, default `POLICY_CACHE_LIMIT_DEFAULT` `256MB`; `SetPolicyCacheLimit`) bounds them, the least recently used
+go; `0`, or an entry over the limit, is an `ObjectCache` entry as spec 189 has it (tests of a pool eviction set `0`).
+Every entry carries `CacheTags` (`Keep(…, tags)`: role, catalog, object, schema, names, functions, group, source, epoch):
+adopting a version is `DropCached(tags)` - it drops, and reads nothing; loading is on demand. The names index is one a
+catalog (`names_generations`; a written relation marks `changed_names`, `PatchNames` reads that name when asked,
+`acl_changed_name`; past 1024 the index goes). `acl_policy_settle` (500 ms, with notices) adopts a series together, at
+most `acl_version_check_interval` after its first write; `Refresh` never adopts an older version. `WaitForMemory` tries a
+policy read that met out-of-memory again, up to `acl_policy_memory_wait` (5000 ms). Counters `acl.policy.checks{cache}`,
+`check_us`, `read_us`, `cache_evictions`, `memory_waits`, `acl.streams.queue_passed`, `queue_wait_us`. A new cache: give
+it its tags, or no version drops it before its TTL. Tests `test_acl_pool_cache.cpp`, `test_acl_policy_version_writes.cpp`,
+`acl_names_by_catalog.test`, `acl_rights_under_change.test`.
+
 **Spec 189 - acl's caches in duckdb's object cache**: the resolved object / function policies (`acl_objects`,
 `acl_functions`), a role set's callable functions (`acl_callable`), descriptions (`acl_description`) and parsed
 templates (`acl_select_template` / `acl_expr_template`) are `ObjectCache` entries (`acl_pool_cache.hpp`:
 `PoolCacheEntry` / `PoolCacheGet` / `PoolCachePut`, weights `TablePolicy::EstimatedBytes`, `TextBytes`, `ValueBytes`) -
-weighed into the pool (`OBJECT_CACHE`), evicted by it; a key starts with the backend's `cache_epoch` (a new
+weighed into the pool (`OBJECT_CACHE`), evicted by it (the rights: spec 249); a key starts with the backend's `cache_epoch` (a new
 `NewCacheEpoch` at every version adopted - the old entries are never read again; `CacheKey` / `Kept` / `Keep`, which
 keeps nothing computed across a change); the count bounds of those caches gone, the small ones keep theirs. The load
 report's `memory` adds `extension` / `object_cache` (`platform.node_load` `memory_extension` / `memory_object_cache`).

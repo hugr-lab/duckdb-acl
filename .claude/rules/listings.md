@@ -100,7 +100,7 @@ else the alias row - `alias_rows`, for its listing, `is_insertable_into` and col
 objects in the listing's scope (`ListingScope`: catalogs folded, a schema as a prefix with its descendants, a table by
 `KeyFold(QuotePart(leaf))`; duckdb_schemas' `schema_name` is a leaf and narrows nothing) and only the principal's roles
 - the cost follows those, not the policy's roles. `ListingObjectRows` is kept per version, role set, scope and kind
-(`acl_listing_objects`, the pool's). Shown unless the caps text is `'{}'` (`SqlTrim`, a
+(`acl_listing_objects`). Shown unless the caps text is `'{}'` (`SqlTrim`, a
 `{"select": false}` grant is listed and refused on read - the owner's rule); reads / inserts / holds by `EffectiveCaps`
 (`CapsJudge`, memoized per caps text; `GrantsByCatalog` a role's catalog grants by a map). Spec 213 B: a version that
 moves under a listing refuses nothing - the producers read the chunks of the version adopted when they run (whatever
@@ -167,3 +167,24 @@ the objects' own rows `sources`, a declared list's source columns `declared`, a 
 `sources` for each; `duckdb_views()` / `duckdb_tables()` take the columns of views / of tables alone (`PhysicalBind::Only`,
 the part's `/views`, `/tables`); a reader makes only the values the plan asks for (`PhysicalRows` over `column_ids`:
 its `switch` is `PhysicalBindFn`'s column order - change them together).
+
+**Spec 249 — a listing reads the role's own**: its SQL names the policy's per-object tables only as
+`acl_listing_facts(part, roles, catalogs, schemas, tables, version[, page])` (`ListingFactsParts`,
+`acl_platform_sources.cpp`): the shown objects (`ListingObjects`, taken when it runs) are named in the store's query
+(`CatalogBackend::ListingFacts`; past `BY_NAME_MAX` 1000 names, their catalogs whole), each group of parts read once a
+statement (`ListingFactsCache`) - a join against `prel` is no filter a scanner sends. A new column or table a listing
+needs is a line of `ListingFactsParts`, never `Tbl(…)` in the SQL (the keys / references surfaces and the comments of
+catalogs and schemas still read theirs whole). The physical readers take the roles (`…, part, roles[, page]`) and resolve
+`ListingSourceKeys(roles, scope)` when they run: the sources of the catalogs held, never another's. `VisibleFunctions`
+reads by name too. Tests `acl_listing_own_catalogs.test`, `test_acl_policy_version_writes.cpp` (a later grant).
+The rows are kept an object at a time (`acl_object_facts`, key with its `NameGeneration`; the store is asked for the
+missing ones, `LoadOnce`), whole catalogs' as one entry (`acl_listing_facts`, `CatalogsSig`).
+**A listing is planned once**: where the client is in no transaction of its own, `BuildMetadataSubquery` writes
+`acl_listing(surface, roles, catalogs, schemas, tables)`, which runs `MetadataListingSql` with `scope.of_run` (roles and
+scope `NULL`, version -1) prepared on a connection of `ListingPool` (`acl_listing_run.hpp`); the producers take roles and
+scope from that connection's `ListingRun` (`OfRun`) and share the asking statement's `PhysicalReadCache`
+(`ReadCacheOf`). A new producer must take both forms, and nothing else that differs per principal may be a constant of
+the SQL (it is only slower: the text is the key). The pool is never held by the store (a connection holds the database):
+by `ListingUser` on client connections and by the Flight door's sessions. `PolicyStore::ListingShared` says what stays planned by
+the statement: a page, the functions, a share of the platform catalog. Setting `acl_listing_connections`. Tests
+`acl_listing_prepared.test`, `test_acl_listing_pool.cpp`.

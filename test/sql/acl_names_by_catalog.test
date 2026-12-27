@@ -1,0 +1,263 @@
+# name: test/sql/acl_names_by_catalog.test
+# description: spec 249 - a write in one virtual catalog leaves what a node keeps of the others: their names, the
+#   listings over them, the roles. A name read while another node writes is kept for the version it was asked at (what
+#   the writes touched excepted), and a name they did touch is answered from the store's version, adopted at once -
+#   never from a snapshot that reads every right again and keeps nothing.
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT * FROM (VALUES (1, 'acme'), (2, 'globex')) t(id, tenant);
+
+statement ok
+CREATE TABLE phys.main.one AS SELECT * FROM phys.main.orders WHERE id = 1;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+foreach c sales etl lake
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG {c};
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE {c}.warm AS phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE {c}.cold AS phys.main.orders;
+
+endloop
+
+statement ok
+ACL ADMIN CREATE ROLE reader;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE reader WITH (select) MAIN;
+
+statement ok
+ACL ADMIN CREATE ROLE runner;
+
+statement ok
+ACL ADMIN GRANT CATALOG etl TO ROLE runner WITH (select) MAIN;
+
+statement ok
+ACL ADMIN CREATE ROLE twofold;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE twofold WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG etl TO ROLE twofold WITH (select);
+
+statement ok
+ACL ADMIN CREATE ROLE laker;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE laker WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG lake TO ROLE laker WITH (select);
+
+statement ok
+CREATE MACRO loads(k) AS (SELECT coalesce(sum(value), 0)::BIGINT FROM acl_metrics() WHERE name = 'acl.policy.cache_loads' AND attributes LIKE '%"' || k || '"%');
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
+# --- this node's writes in etl -----------------------------------------------------------------------------------------
+
+foreach r reader runner twofold
+
+query I
+ACL ROLE "{r}" SELECT count(*) FROM warm;
+----
+2
+
+query I
+ACL ROLE "{r}" SELECT count(*) FROM information_schema.tables WHERE table_name = 'warm';
+----
+<REGEX>:[12]
+
+endloop
+
+statement ok
+CREATE TABLE seen AS SELECT loads('role') AS roles, loads('names') AS names, loads('listing') AS listings, loads('object') AS objects;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE etl.stage AS phys.main.orders;
+
+# sales' reader reads nothing again: not its roles, not its names, not its listing
+query I
+ACL ROLE "reader" SELECT count(*) FROM cold;
+----
+2
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM information_schema.tables WHERE table_name = 'warm';
+----
+1
+
+query III
+SELECT loads('role') - roles, loads('names') - names, loads('listing') - listings FROM seen;
+----
+0	0	0
+
+# nor did the write itself read a thing: a name written is dropped, and read when it is asked for
+query I
+SELECT loads('name') + loads('object') - objects FROM seen;
+----
+1
+
+# the one who reads etl sees the new table at once - that name alone read, not the catalog's
+query I
+ACL ROLE "twofold" SELECT count(*) FROM etl.stage;
+----
+2
+
+query III
+SELECT loads('role') - roles, loads('names') - names, loads('name') FROM seen;
+----
+0	0	1
+
+# asked again, and by another role: kept
+query I
+ACL ROLE "runner" SELECT count(*) FROM stage;
+----
+2
+
+query II
+SELECT loads('names') - names, loads('name') FROM seen;
+----
+0	1
+
+# dropped, then made again over another table
+statement ok
+ACL ADMIN DROP VIRTUAL TABLE etl.stage;
+
+statement error
+ACL ROLE "runner" SELECT count(*) FROM stage;
+----
+no access to object
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE etl.stage AS phys.main.one;
+
+query I
+ACL ROLE "runner" SELECT count(*) FROM stage;
+----
+1
+
+query I
+SELECT loads('names') - names FROM seen;
+----
+0
+
+query T
+ACL ROLE "runner" SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' ORDER BY 1;
+----
+cold
+stage
+warm
+
+# --- another node's writes, this one behind -------------------------------------------------------------------------
+
+query I
+ACL ROLE "laker" SELECT count(*) FROM warm;
+----
+2
+
+# the node adopts the version and looks no more for the test's time
+statement ok
+SET GLOBAL acl_version_check_interval = 3600000;
+
+query I
+ACL ROLE "laker" SELECT count(*) FROM warm;
+----
+2
+
+# lake, whose names this node has not read yet: a table comes, another goes
+statement ok
+UPDATE store.acl.meta SET "value" = CAST("value" AS BIGINT) + 1 WHERE "key" = 'policy_version';
+
+statement ok
+INSERT INTO store.acl.policy_changes ("version", "kind", "vcat", "name") SELECT CAST("value" AS BIGINT), 'object', 'lake', unnest(['fresh', 'cold']) FROM store.acl.meta WHERE "key" = 'policy_version';
+
+statement ok
+INSERT INTO store.acl.relations BY NAME SELECT * REPLACE ('fresh' AS "vname", 'phys.main.one' AS "phys") FROM store.acl.relations WHERE "vcat" = 'lake' AND "vname" = 'warm';
+
+statement ok
+DELETE FROM store.acl.relations WHERE "vcat" = 'lake' AND "vname" = 'cold';
+
+statement ok
+CREATE OR REPLACE TABLE seen AS SELECT loads('role') AS roles, loads('names') AS names;
+
+# a name nobody wrote: the names read once and kept, though the store is ahead; no right read again
+loop i 0 3
+
+query I
+ACL ROLE "laker" SELECT count(*) FROM lake.warm;
+----
+2
+
+endloop
+
+query II
+SELECT loads('role') - roles, loads('names') - names FROM seen;
+----
+0	1
+
+# a name that was written: the store's version, adopted for it - then kept as well
+loop i 0 3
+
+query I
+ACL ROLE "laker" SELECT count(*) FROM lake.fresh;
+----
+1
+
+statement error
+ACL ROLE "laker" SELECT count(*) FROM lake.cold;
+----
+no access to object
+
+endloop
+
+query II
+SELECT loads('role') - roles, loads('names') - names FROM seen;
+----
+0	1
+
+# the listing shows the version adopted
+query T
+ACL ROLE "laker" SELECT table_name FROM information_schema.tables WHERE table_catalog = 'lake' ORDER BY 1;
+----
+fresh
+warm
+
+# --- a revoke another node wrote, met by a read of what it touched -----------------------------------------------------
+
+statement ok
+DELETE FROM store.acl.role_catalogs WHERE "role" = 'laker' AND "vcat" = 'lake';
+
+statement ok
+UPDATE store.acl.meta SET "value" = CAST("value" AS BIGINT) + 1 WHERE "key" = 'policy_version';
+
+statement ok
+INSERT INTO store.acl.policy_changes ("version", "kind", "vcat", "name") SELECT CAST("value" AS BIGINT), 'role', 'lake', 'laker' FROM store.acl.meta WHERE "key" = 'policy_version';
+
+statement ok
+SET GLOBAL acl_version_check_interval = 0;
+
+statement error
+ACL ROLE "laker" SELECT count(*) FROM lake.warm;
+----
+no access to object

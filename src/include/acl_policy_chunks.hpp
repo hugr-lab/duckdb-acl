@@ -25,6 +25,7 @@ namespace acl {
 struct ObjectChunk;
 struct RoleChunk;
 struct NameIndex;
+struct CatalogNames;
 struct DriverReads;
 
 //! a chunk's key for (vcat, vname): the catalog length-prefixed, so no character of a name can make two keys one
@@ -35,6 +36,12 @@ inline string ChunkKey(const string &vcat, const string &vname) {
 //! spec 205: where a resolution's chunks come from - the object cache's entries of the version the node adopted
 //! (`cached`), or one snapshot of the store read past it (read, never kept); `consistent` turns false when a read was
 //! not at `version`
+//! spec 249: which names of the catalogs a reading asks for: the folded `folds`, or every one (`whole` - a listing's)
+struct AskedNames {
+	std::set<string> folds;
+	bool whole = false;
+};
+
 struct ChunkScope {
 	uint64_t epoch = 0;
 	int64_t version = -1;
@@ -78,7 +85,7 @@ struct PolicyRows {
 	bool from_snapshot = false;
 	int64_t version = -1;
 	std::unordered_map<string, shared_ptr<const RoleChunk>> roles;
-	shared_ptr<const NameIndex> names; // the names the rows were looked up in (none: no role holds a catalog)
+	shared_ptr<const CatalogNames> names; // the names the rows were looked up in (none: no role holds a catalog)
 	std::unordered_map<string, shared_ptr<const ObjectChunk>> objects; // by ChunkKey (exact)
 };
 
@@ -140,7 +147,79 @@ struct NameIndex {
 	vector<Alias> aliases;
 	//! a driver's names leave the aliases unread until a relation is not found (its callback is a call of its own)
 	bool aliases_read = true;
+	//! spec 249: the store's version it was read at, and the folded names of the relations written between the version
+	//! asked for and that one, each with the version that wrote it: a reader still at an older version asks again
+	int64_t read_at = -1;
+	std::unordered_map<string, int64_t> moved;
 	idx_t bytes = 0;
+};
+
+//! spec 249: the names of the catalogs a reading can answer in - an index a catalog, each kept by itself, so a write
+//! in one catalog leaves the others'; a relation written since its index was read is `patched`, read by its name (a
+//! driver's: one index, whatever it answered)
+struct CatalogNames {
+	struct Part {
+		shared_ptr<const NameIndex> index;
+		std::unordered_map<string, vector<std::pair<string, string>>> patched; // folded name -> what it names now
+	};
+	vector<Part> parts;
+
+	//! every relation of the folded name
+	template <class F>
+	void Relations(const string &fold, F &&visit) const {
+		for (auto &part : parts) {
+			auto patch = part.patched.find(fold);
+			auto found = part.index->relations.find(fold);
+			if (patch == part.patched.end() && found == part.index->relations.end()) {
+				continue;
+			}
+			for (auto &named : patch != part.patched.end() ? patch->second : found->second) {
+				visit(named);
+			}
+		}
+	}
+	template <class F>
+	void EachRelation(F &&visit) const {
+		for (auto &part : parts) {
+			for (auto &entry : part.index->relations) {
+				if (!part.patched.count(entry.first)) {
+					for (auto &named : entry.second) {
+						visit(named);
+					}
+				}
+			}
+			for (auto &entry : part.patched) {
+				for (auto &named : entry.second) {
+					visit(named);
+				}
+			}
+		}
+	}
+	//! every function of `fold` \x1f kind
+	template <class F>
+	void Functions(const string &fold, F &&visit) const {
+		for (auto &part : parts) {
+			auto found = part.index->functions.find(fold);
+			if (found != part.index->functions.end()) {
+				for (auto &named : found->second) {
+					visit(named);
+				}
+			}
+		}
+	}
+	bool HasRelation(const string &vcat, const string &fold) const {
+		bool found = false;
+		Relations(fold, [&](const std::pair<string, string> &named) { found = found || named.first == vcat; });
+		return found;
+	}
+	bool AliasesRead() const {
+		for (auto &part : parts) {
+			if (!part.index->aliases_read) {
+				return false;
+			}
+		}
+		return true;
+	}
 };
 
 //! spec 224 B: one schema's relations of a catalog in the order the tables listing shows them (type `acl_name_order`,

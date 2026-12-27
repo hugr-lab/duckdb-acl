@@ -1575,6 +1575,40 @@ void PolicyStore::CountCacheLoad(const char *kind, int64_t count) {
 	}
 }
 
+void PolicyStore::CountCheck(int64_t check_us, int64_t reads, int64_t read_us) {
+	if (!audit) {
+		return;
+	}
+	const char *cache = reads > 0 ? "miss" : "hit";
+	auto &counters = audit->Hooks().Counters();
+	counters.Add("acl.policy.checks", {{"cache", cache}}, 1);
+	counters.Add("acl.policy.check_us", {{"cache", cache}}, check_us);
+	if (read_us > 0) {
+		counters.Add("acl.policy.read_us", {}, read_us);
+	}
+}
+
+void PolicyStore::CountQueue(const char *line, const char *ask, const char *outcome,
+                             std::chrono::steady_clock::duration waited) {
+	if (!audit) {
+		return;
+	}
+	auto us = std::chrono::duration_cast<std::chrono::microseconds>(waited).count();
+	if (us < 1000 && string(outcome) == "admitted") {
+		outcome = "at_once"; // it found room: the look itself is no wait
+		us = 0;
+	}
+	auto &counters = audit->Hooks().Counters();
+	counters.Add("acl.streams.queue_passed", {{"ask", ask}, {"line", line}, {"outcome", outcome}}, 1);
+	counters.Add("acl.streams.queue_wait_us", {{"ask", ask}, {"line", line}}, us);
+}
+
+void PolicyStore::CountCacheEvent(const char *counter, int64_t count) {
+	if (audit) {
+		audit->Hooks().Counters().Add(counter, {}, count);
+	}
+}
+
 void PolicyStore::AuditRoleUnionWidens(const string &object, const string &capability,
                                        const vector<UnionWidening> &pairs) {
 	if (!audit || pairs.empty()) {

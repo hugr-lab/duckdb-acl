@@ -358,19 +358,43 @@ void CatalogBackend::StoreMoved() {
 	// a read found the store past the adopted version: adopt it soon - under notices as if the platform told of it
 	// (applied at the next due check), else at the next check
 	lock_guard<mutex> guard(lock);
-	notified = std::max(notified, version + 1);
+	Told(-1);
 	checked_once = false;
 }
 
-PolicyRows CatalogBackend::ChunkRows(const std::function<PolicyRows(ChunkScope &scope)> &build) {
-	auto scope = AdoptedScope();
-	auto rows = build(scope);
-	if (scope.consistent) {
-		return rows;
+bool CatalogBackend::AdoptPast(const ChunkScope &scope) {
+	auto key = "adopt\x1e" + std::to_string(scope.epoch) + "\x1f" + std::to_string(scope.version);
+	shared_ptr<SingleFlight::Flight> flight;
+	if (flights.Claim(key, flight)) {
+		SingleFlight::Claims claims {flights, {key}};
+		if (AdoptedScope().version == scope.version) {
+			// those waiting go on once the version is adopted, not once the sources' reset scripts ran
+			Refresh(true, [&]() { flights.Finish(key); });
+		}
+	} else {
+		ReadTimer timer;
+		SingleFlight::Wait(*flight);
 	}
-	// a chunk it needed was read past the adopted version: the store moved - adopt it soon, answer from one snapshot
-	StoreMoved();
+	return AdoptedScope().version != scope.version;
+}
+
+PolicyRows CatalogBackend::ChunkRows(const std::function<PolicyRows(ChunkScope &scope)> &build) {
 	static constexpr idx_t ATTEMPTS = 3;
+	PolicyRows rows;
+	for (idx_t attempt = 0; attempt < ATTEMPTS; attempt++) {
+		auto scope = AdoptedScope();
+		rows = build(scope);
+		if (scope.consistent) {
+			return rows;
+		}
+		// spec 249: what it needs was written past the adopted version - adopt it and try again: what the write did
+		// not touch is still kept, what this try reads is kept for the next statement
+		if (!AdoptPast(scope)) {
+			break;
+		}
+	}
+	// a store that is written faster than it is adopted: answer from one snapshot, nothing kept
+	StoreMoved();
 	for (idx_t attempt = 0; attempt < ATTEMPTS; attempt++) {
 		bool read = false;
 		InSnapshot([&](int64_t at) {
@@ -397,6 +421,7 @@ int64_t CatalogBackend::ReadSnapshot(const vector<string> &queries, vector<Polic
 	// write committed in between as a moved version (every writer bumps it in its own transaction)
 	int64_t read_at = -1;
 	InSnapshot([&](int64_t before) {
+		out.clear(); // spec 249: a read that found no memory starts over
 		for (auto &sql : queries) {
 			out.emplace_back(*Query(sql));
 		}
@@ -413,10 +438,12 @@ CatalogBackend::MovedSince CatalogBackend::ReadSnapshotFor(const ChunkScope &sco
 	int64_t at = -1;
 	bool known = true;
 	InSnapshot([&](int64_t before) {
+		out.clear(); // spec 249: a read that found no memory starts over
 		for (auto &sql : queries) {
 			out.emplace_back(*Query(sql));
 		}
 		if (before > scope.version && scope.version >= 0 && before - scope.version <= TARGETED_MAX) {
+			moved.changes.clear();
 			known = ReadChanges(scope.version, before, moved.changes);
 			for (auto &change : moved.changes) {
 				known = known && !WholeSource(change);
@@ -426,6 +453,7 @@ CatalogBackend::MovedSince CatalogBackend::ReadSnapshotFor(const ChunkScope &sco
 		}
 		at = before == StoredVersion() ? before : -1;
 	});
+	moved.read_at = at;
 	moved.known = known && at >= 0;
 	return moved;
 }
@@ -462,16 +490,24 @@ bool CatalogBackend::MovedSince::Object(const string &vcat, const string &vname)
 	return false;
 }
 
-bool CatalogBackend::MovedSince::Names() const {
+bool CatalogBackend::MovedSince::Names(const string &catalog_fold, std::unordered_map<string, int64_t> &moved) const {
 	if (!known) {
-		return true;
+		return false;
 	}
 	for (auto &change : changes) {
-		if (change.kind == "object" || change.kind == "catalog" || change.kind == "function") {
-			return true;
+		if (KeyFold(change.vcat) != catalog_fold) {
+			continue;
+		}
+		if (change.kind == "catalog" || change.kind == "function" ||
+		    (change.kind == "object" && change.vname.empty())) {
+			return false;
+		}
+		if (change.kind == "object") {
+			auto &version = moved.emplace(KeyFold(change.vname), change.version).first->second;
+			version = MaxValue(version, change.version);
 		}
 	}
-	return false;
+	return true;
 }
 
 bool CatalogBackend::MovedSince::Functions() const {
@@ -610,7 +646,8 @@ vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<stri
 			}
 			chunk.bytes = bytes;
 			if (scope.cached && stands) {
-				Keep<RoleChunk>("acl_role_chunk", key_of(entry->first), scope.epoch, entry->second, bytes);
+				Keep<RoleChunk>("acl_role_chunk", key_of(entry->first), scope.epoch, entry->second, bytes,
+				                CacheTags().Role(entry->first));
 			}
 		}
 	};
@@ -637,67 +674,287 @@ vector<shared_ptr<const RoleChunk>> CatalogBackend::RoleChunks(const vector<stri
 	return out;
 }
 
-shared_ptr<const NameIndex> CatalogBackend::Names(ChunkScope &scope) {
+shared_ptr<const CatalogNames> CatalogBackend::Names(const std::set<string> &vcats, const AskedNames &asked,
+                                                     ChunkScope &scope) {
+	auto out = make_shared_ptr<CatalogNames>();
 	if (scope.driver) {
-		return scope.driver->names;
+		out->parts.push_back({scope.driver->names, {}});
+		return out;
 	}
-	// spec 213 C: the names carry the objects' generation - a change the log proves is objects' rebuilds them alone
-	auto cache_key = std::to_string(scope.epoch) + "\x1f" + std::to_string(ObjectsGeneration()) + "\x1f" + "names";
-	if (scope.cached) {
-		// spec 205 step 4e: one load of a version's names at a time; a waiter takes what it kept
-		bool consistent = true;
-		auto index = KeptOnce<NameIndex>("acl_name_index", cache_key, -1, [&]() {
-			ChunkScope own = scope;
-			auto loaded = LoadNames(own, cache_key);
-			consistent = own.consistent;
-			return loaded;
-		});
-		scope.consistent = scope.consistent && consistent;
-		return index;
+	// spec 249: a catalog's names carry a generation of that catalog's own, which a relation's write does not move: the
+	// index stays and the name is read by itself (PatchNames). A key is taken once, before the read
+	std::unordered_map<string, string> keys;
+	std::unordered_map<string, uint64_t> generations; // the ones the keys were made of
+	auto key_of = [&](const string &vcat) -> const string & {
+		auto found = keys.find(vcat);
+		if (found == keys.end()) {
+			auto &generation = generations[vcat];
+			{
+				lock_guard<mutex> guard(lock);
+				auto own = names_generations.find(KeyFold(vcat));
+				generation = own == names_generations.end() ? 0 : own->second;
+			}
+			found = keys.emplace(vcat, std::to_string(scope.epoch) + "\x1f" + std::to_string(generation) + "\x1f" +
+			                               "names\x1f" + vcat)
+			            .first;
+		}
+		return found->second;
+	};
+	std::map<string, shared_ptr<const NameIndex>> held;
+	auto kept = [&](const string &vcat) {
+		auto index = Kept<NameIndex>("acl_name_index", key_of(vcat));
+		if (index) {
+			held[vcat] = index;
+		}
+		return index != nullptr;
+	};
+	vector<string> wanted;
+	for (auto &vcat : vcats) {
+		if (!scope.cached || !kept(vcat)) {
+			wanted.push_back(vcat);
+		}
 	}
-	return LoadNames(scope, cache_key);
+	auto load = [&](const vector<string> &missing) {
+		CountLoad("names", NumericCast<int64_t>(missing.size()));
+		auto in = " WHERE \"vcat\" IN (" + LitList(missing) + ")";
+		vector<PolicyRows> read;
+		auto moved = ReadSnapshotFor(scope,
+		                             {"SELECT \"vcat\", \"vname\" FROM " + Tbl("relations") + in,
+		                              "SELECT \"vcat\", \"vname\", \"kind\" FROM " + Tbl("functions") + in,
+		                              "SELECT \"vcat\", \"path\", length(\"path\"), \"phys_path\" FROM " +
+		                                  Tbl("schemas") + in + " AND \"phys_path\" IS NOT NULL"},
+		                             read);
+		std::unordered_map<string, shared_ptr<NameIndex>> loaded;
+		for (auto &vcat : missing) {
+			loaded[vcat] = make_shared_ptr<NameIndex>();
+			loaded[vcat]->read_at = moved.read_at;
+			loaded[vcat]->bytes = sizeof(NameIndex) + vcat.size();
+		}
+		// a row of a catalog not asked for as written (a store comparing names in another collation) is not its
+		auto index_of = [&](const string &vcat) -> optional_ptr<NameIndex> {
+			auto found = loaded.find(vcat);
+			return found == loaded.end() ? nullptr : found->second.get();
+		};
+		for (auto &row : read[0].rows) {
+			auto vcat = Text(row[0]);
+			if (auto index = index_of(vcat)) {
+				auto vname = Text(row[1]);
+				index->bytes += ENTRY_BYTES + vcat.size() + 2 * vname.size();
+				index->relations[KeyFold(vname)].emplace_back(std::move(vcat), std::move(vname));
+			}
+		}
+		for (auto &row : read[1].rows) {
+			auto vcat = Text(row[0]);
+			if (auto index = index_of(vcat)) {
+				auto vname = Text(row[1]);
+				auto kind = Text(row[2]);
+				index->bytes += ENTRY_BYTES + vcat.size() + 2 * vname.size() + kind.size();
+				index->functions[KeyFold(vname) + "\x1f" + kind].emplace_back(std::move(vcat), std::move(vname));
+			}
+		}
+		for (auto &row : read[2].rows) {
+			NameIndex::Alias alias;
+			alias.vcat = Text(row[0]);
+			if (auto index = index_of(alias.vcat)) {
+				alias.path = Text(row[1]);
+				alias.length = row[2].IsNull() ? 0 : row[2].GetValue<int64_t>();
+				alias.phys = row[3];
+				index->bytes += ENTRY_BYTES + alias.vcat.size() + alias.path.size() + ValueBytes(alias.phys);
+				index->aliases.push_back(std::move(alias));
+			}
+		}
+		for (auto &vcat : missing) {
+			auto &index = loaded[vcat];
+			bool named = moved.Names(KeyFold(vcat), index->moved);
+			for (auto &name : index->moved) {
+				index->bytes += ENTRY_BYTES + name.first.size();
+			}
+			if (!named) {
+				scope.consistent = false;
+			} else if (scope.cached) {
+				Keep<NameIndex>("acl_name_index", key_of(vcat), scope.epoch, index, index->bytes,
+				                CacheTags().Names(KeyFold(vcat)));
+			}
+			held[vcat] = index;
+		}
+	};
+	if (!wanted.empty() && !scope.cached) {
+		load(wanted);
+	} else if (!wanted.empty()) {
+		// spec 205 step 4e: a catalog's names another statement is loading are waited for and taken from the cache
+		LoadOnce<string>(
+		    wanted, [&](const string &vcat) { return "acl_name_index\x1e" + key_of(vcat); }, kept, load);
+	}
+	for (auto &entry : held) {
+		CatalogNames::Part part;
+		part.index = entry.second;
+		if (scope.cached) {
+			PatchNames(entry.first, generations[entry.first], asked, part, scope);
+		}
+		out->parts.push_back(std::move(part));
+	}
+	return out;
 }
 
-shared_ptr<const NameIndex> CatalogBackend::LoadNames(ChunkScope &scope, const string &cache_key) {
-	CountLoad("names");
-	vector<PolicyRows> read;
-	auto moved = ReadSnapshotFor(scope,
-	                             {"SELECT \"vcat\", \"vname\" FROM " + Tbl("relations"),
-	                              "SELECT \"vcat\", \"vname\", \"kind\" FROM " + Tbl("functions"),
-	                              "SELECT \"vcat\", \"path\", length(\"path\"), \"phys_path\" FROM " + Tbl("schemas") +
-	                                  " WHERE \"phys_path\" IS NOT NULL"},
-	                             read);
-	auto index = make_shared_ptr<NameIndex>();
-	idx_t bytes = sizeof(NameIndex);
-	for (auto &row : read[0].rows) {
-		auto vcat = Text(row[0]);
-		auto vname = Text(row[1]);
-		bytes += ENTRY_BYTES + vcat.size() + 2 * vname.size();
-		index->relations[KeyFold(vname)].emplace_back(std::move(vcat), std::move(vname));
+void CatalogBackend::PatchNames(const string &vcat, uint64_t generation, const AskedNames &asked,
+                                CatalogNames::Part &part, ChunkScope &scope) {
+	auto &index = *part.index;
+	// an asked name the index read past this scope's version: another version's answer - the caller adopts it
+	auto ahead = [&](const string &fold) {
+		auto found = index.moved.find(fold);
+		return found != index.moved.end() && found->second > scope.version;
+	};
+	for (auto &fold : asked.folds) {
+		scope.consistent = scope.consistent && !ahead(fold);
 	}
-	for (auto &row : read[1].rows) {
-		auto vcat = Text(row[0]);
-		auto vname = Text(row[1]);
-		auto kind = Text(row[2]);
-		bytes += ENTRY_BYTES + vcat.size() + 2 * vname.size() + kind.size();
-		index->functions[KeyFold(vname) + "\x1f" + kind].emplace_back(std::move(vcat), std::move(vname));
+	for (auto it = index.moved.begin(); asked.whole && it != index.moved.end(); ++it) {
+		scope.consistent = scope.consistent && it->second <= scope.version;
 	}
-	for (auto &row : read[2].rows) {
-		NameIndex::Alias alias;
-		alias.vcat = Text(row[0]);
-		alias.path = Text(row[1]);
-		alias.length = row[2].IsNull() ? 0 : row[2].GetValue<int64_t>();
-		alias.phys = row[3];
-		bytes += ENTRY_BYTES + alias.vcat.size() + alias.path.size() + ValueBytes(alias.phys);
-		index->aliases.push_back(std::move(alias));
+	std::map<string, ChangedName> changed;
+	{
+		lock_guard<mutex> guard(lock);
+		// the marks are of the generation the index was asked by: one adopted since dropped them, and an index without
+		// its marks would answer that a name written meanwhile does not exist
+		auto own = names_generations.find(KeyFold(vcat));
+		if (cache_epoch != scope.epoch || (own == names_generations.end() ? 0 : own->second) != generation) {
+			scope.consistent = false;
+			return;
+		}
+		auto written = changed_names.find(KeyFold(vcat));
+		if (written == changed_names.end()) {
+			return;
+		}
+		auto take = [&](const string &fold, const ChangedName &name) {
+			if (name.version > index.read_at) {
+				changed.emplace(fold, name);
+			}
+		};
+		if (asked.whole) {
+			for (auto &entry : written->second) {
+				take(entry.first, entry.second);
+			}
+		} else {
+			for (auto &fold : asked.folds) {
+				auto found = written->second.find(fold);
+				if (found != written->second.end()) {
+					take(fold, found->second);
+				}
+			}
+		}
 	}
-	index->bytes = bytes;
-	if (moved.Names()) {
-		scope.consistent = false;
-	} else if (scope.cached) {
-		Keep<NameIndex>("acl_name_index", cache_key, scope.epoch, index, bytes);
+	vector<string> wanted;
+	auto key_of = [&](const string &fold) {
+		return std::to_string(scope.epoch) + "\x1f" + std::to_string(changed[fold].version) + "\x1f" +
+		       ChunkKey(vcat, fold);
+	};
+	// what the name's relations are now, beside the index's of the same folded name that nobody wrote
+	auto put = [&](const string &fold, const NameIndex &read) {
+		vector<std::pair<string, string>> names;
+		auto &written = changed[fold].names;
+		auto before = index.relations.find(fold);
+		if (before != index.relations.end()) {
+			for (auto &named : before->second) {
+				if (!written.count(named.second)) {
+					names.push_back(named);
+				}
+			}
+		}
+		auto now = read.relations.find(fold);
+		if (now != read.relations.end()) {
+			names.insert(names.end(), now->second.begin(), now->second.end());
+		}
+		part.patched[fold] = std::move(names);
+	};
+	auto kept = [&](const string &fold) {
+		auto read = Kept<NameIndex>("acl_changed_name", key_of(fold));
+		if (read) {
+			put(fold, *read);
+		}
+		return read != nullptr;
+	};
+	for (auto &entry : changed) {
+		if (entry.second.version > scope.version) {
+			scope.consistent = false; // adopted since this scope was taken
+		} else if (!kept(entry.first)) {
+			wanted.push_back(entry.first);
+		}
 	}
-	return index;
+	if (wanted.empty() || !scope.consistent) {
+		return;
+	}
+	auto load = [&](const vector<string> &folds) {
+		CountLoad("name", NumericCast<int64_t>(folds.size()));
+		std::unordered_map<string, shared_ptr<NameIndex>> loaded;
+		vector<string> names;
+		for (auto &fold : folds) {
+			loaded[fold] = make_shared_ptr<NameIndex>();
+			loaded[fold]->bytes = sizeof(NameIndex) + fold.size();
+			names.insert(names.end(), changed[fold].names.begin(), changed[fold].names.end());
+		}
+		vector<PolicyRows> read;
+		auto moved = ReadSnapshotFor(scope,
+		                             {"SELECT \"vcat\", \"vname\" FROM " + Tbl("relations") +
+		                              " WHERE \"vcat\" = " + Lit(vcat) + " AND \"vname\" IN (" + LitList(names) + ")"},
+		                             read);
+		for (auto &row : read[0].rows) {
+			auto row_vcat = Text(row[0]);
+			auto vname = Text(row[1]);
+			auto fold = KeyFold(vname);
+			auto found = loaded.find(fold);
+			// a store that compares names in another collation answers others too: only the names written, exactly
+			if (row_vcat != vcat || found == loaded.end() || !changed[fold].names.count(vname)) {
+				continue;
+			}
+			found->second->bytes += ENTRY_BYTES + row_vcat.size() + 2 * vname.size();
+			found->second->relations[fold].emplace_back(std::move(row_vcat), std::move(vname));
+		}
+		for (auto &fold : folds) {
+			bool stands = true;
+			for (auto &name : changed[fold].names) {
+				stands = stands && !moved.Object(vcat, name);
+			}
+			if (!stands) {
+				scope.consistent = false;
+				continue;
+			}
+			Keep<NameIndex>("acl_changed_name", key_of(fold), scope.epoch, loaded[fold], loaded[fold]->bytes,
+			                CacheTags().Name({KeyFold(vcat)}, *changed[fold].names.begin()));
+			put(fold, *loaded[fold]);
+		}
+	};
+	LoadOnce<string>(
+	    wanted, [&](const string &fold) { return "acl_changed_name\x1e" + key_of(fold); }, kept, load);
+}
+
+std::set<string> CatalogBackend::StoredCatalogs(const std::set<string> &asked, ChunkScope &scope) {
+	auto cache_key = std::to_string(scope.epoch) + "\x1f" + std::to_string(CatalogsGeneration()) + "\x1f" + "catalogs";
+	auto stored = KeptOnce<vector<string>>("acl_stored_catalogs", cache_key, -1, [&]() {
+		vector<PolicyRows> read;
+		auto moved = ReadSnapshotFor(scope, {"SELECT \"vcat\" FROM " + Tbl("catalogs")}, read);
+		auto names = make_shared_ptr<vector<string>>();
+		idx_t bytes = sizeof(*names);
+		for (auto &row : read[0].rows) {
+			names->push_back(Text(row[0]));
+			bytes += sizeof(string) + names->back().size();
+		}
+		bool stands = moved.known;
+		for (auto &change : moved.changes) {
+			stands = stands && change.kind != "catalog";
+		}
+		if (!stands) {
+			scope.consistent = false;
+		} else {
+			Keep<vector<string>>("acl_stored_catalogs", cache_key, scope.epoch, names, bytes, CacheTags().Catalogs());
+		}
+		return shared_ptr<const vector<string>>(names);
+	});
+	std::set<string> out;
+	for (auto &vcat : *stored) {
+		if (asked.empty() || asked.count(KeyFold(vcat))) {
+			out.insert(vcat);
+		}
+	}
+	return out;
 }
 
 std::unordered_map<string, shared_ptr<const ObjectChunk>>
@@ -786,13 +1043,14 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 		    Tbl("relation_types") + " t WHERE t.\"vcat\" = r.\"vcat\" AND t.\"vname\" = r.\"vname\"" + named("t") +
 		    "),"
 		    " r.\"query\", r.\"vcat\", r.\"vname\","
-		    // ReadWriteValueRows' rows: the object's computed values, matched as names compare
+		    // ReadWriteValueRows' rows: the object's computed values, matched as names compare - among those written
+		    // under the object's own spelling, as every writer of acl's does (else the scanner reads the table whole)
 		    " (SELECT list(struct_pack(verb := w.\"verb\", wcol := w.\"column\", wexpr := w.\"expr\") ORDER BY "
 		    "w.\"verb\","
 		    " w.\"pos\") FROM " +
 		    Tbl("relation_write_values") + " w WHERE " + KeyEqSql("w.\"vcat\"", "r.\"vcat\"") + " AND " +
-		    KeyEqSql("w.\"vname\"", "r.\"vname\"") + ") FROM " + Tbl("relations") + " r WHERE (" + where + ")" +
-		    named("r");
+		    KeyEqSql("w.\"vname\"", "r.\"vname\"") + named("w") + ") FROM " + Tbl("relations") + " r WHERE (" + where +
+		    ")" + named("r");
 		vector<PolicyRows> read;
 		auto moved = ReadSnapshotFor(scope, {sql}, read);
 		for (auto &key : asked) {
@@ -814,7 +1072,8 @@ CatalogBackend::ObjectChunks(const vector<std::pair<string, string>> &keys, Chun
 			}
 			chunk->row = std::move(row);
 			if (scope.cached && !moved.Object(row_vcat, row_vname)) {
-				Keep<ObjectChunk>("acl_object_chunk", key_of(row_vcat, row_vname), scope.epoch, chunk, chunk->bytes);
+				Keep<ObjectChunk>("acl_object_chunk", key_of(row_vcat, row_vname), scope.epoch, chunk, chunk->bytes,
+				                  CacheTags().Name({KeyFold(row_vcat)}, row_vname));
 			}
 			out[object] = chunk;
 		}
@@ -923,7 +1182,8 @@ CatalogBackend::FunctionChunks(const vector<std::pair<string, string>> &keys, co
 			}
 			chunk->row = std::move(row);
 			if (scope.cached && stands) {
-				Keep<FunctionChunk>("acl_function_chunk", key_of(function), scope.epoch, chunk, chunk->bytes);
+				Keep<FunctionChunk>("acl_function_chunk", key_of(function), scope.epoch, chunk, chunk->bytes,
+				                    CacheTags().Functions());
 			}
 			out[function] = chunk;
 		}
@@ -1086,31 +1346,39 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 		out.roles[roles[r]] = chunks[r];
 	}
 	std::set<string> held; // a relation answers only in a catalog one of the roles holds (JOIN grants)
+	bool unique_main = UniqueMain(chunks);
+	auto folded_head = KeyFold(head);
 	for (auto &chunk : chunks) {
 		for (auto &grant : chunk->catalogs) {
-			held.insert(grant.vcat);
+			// spec 249: only where a reading can answer - the catalog the name's first part names, the MAIN one: no
+			// other catalog's names are read
+			if (scope.driver || (grant.is_main && unique_main) ||
+			    (!head.empty() && KeyFold(grant.vcat) == folded_head)) {
+				held.insert(grant.vcat);
+			}
 		}
 	}
 	if (held.empty()) {
 		return out;
 	}
-	auto names = Names(scope);
+	AskedNames asked;
+	asked.folds.insert(KeyFold(unqualified));
+	if (!head.empty()) {
+		asked.folds.insert(KeyFold(rest));
+	}
+	auto names = Names(held, asked, scope);
 	if (!scope.consistent) {
 		return stale;
 	}
 	out.names = names;
 	vector<std::pair<string, string>> candidates;
 	auto add = [&](const string &name) {
-		auto found = names->relations.find(KeyFold(name));
-		if (found == names->relations.end()) {
-			return;
-		}
-		for (auto &candidate : found->second) {
+		names->Relations(KeyFold(name), [&](const std::pair<string, string> &candidate) {
 			if (held.count(candidate.first) &&
 			    std::find(candidates.begin(), candidates.end(), candidate) == candidates.end()) {
 				candidates.push_back(candidate);
 			}
-		}
+		});
 	};
 	if (!head.empty()) {
 		add(rest);
@@ -1123,8 +1391,6 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 	if (!scope.consistent) {
 		return stale;
 	}
-	bool unique_main = UniqueMain(chunks);
-	auto folded_head = KeyFold(head);
 	auto folded_rest = KeyFold(rest);
 	auto folded_unqualified = KeyFold(unqualified);
 	vector<BuiltRow> built;
@@ -1192,30 +1458,33 @@ PolicyRows CatalogBackend::FunctionRowsFromChunks(const Principal &principal, co
 	out.from_chunks = true;
 	out.version = scope.version;
 	std::set<string> held;
+	bool unique_main = UniqueMain(chunks);
+	auto folded_head = KeyFold(head);
 	for (auto &chunk : chunks) {
 		for (auto &grant : chunk->catalogs) {
-			held.insert(grant.vcat);
+			// spec 249: only where a reading can answer - the catalog the name's first part names, the MAIN one: no
+			// other catalog's names are read
+			if (scope.driver || (grant.is_main && unique_main) ||
+			    (!head.empty() && KeyFold(grant.vcat) == folded_head)) {
+				held.insert(grant.vcat);
+			}
 		}
 	}
 	if (held.empty()) {
 		return out;
 	}
-	auto names = Names(scope);
+	auto names = Names(held, AskedNames(), scope);
 	if (!scope.consistent) {
 		return stale;
 	}
 	vector<std::pair<string, string>> candidates;
 	auto add = [&](const string &name) {
-		auto found = names->functions.find(KeyFold(name) + "\x1f" + kind);
-		if (found == names->functions.end()) {
-			return;
-		}
-		for (auto &candidate : found->second) {
+		names->Functions(KeyFold(name) + "\x1f" + kind, [&](const std::pair<string, string> &candidate) {
 			if (held.count(candidate.first) &&
 			    std::find(candidates.begin(), candidates.end(), candidate) == candidates.end()) {
 				candidates.push_back(candidate);
 			}
-		}
+		});
 	};
 	if (!head.empty()) {
 		add(rest);
@@ -1228,8 +1497,6 @@ PolicyRows CatalogBackend::FunctionRowsFromChunks(const Principal &principal, co
 	if (!scope.consistent) {
 		return stale;
 	}
-	bool unique_main = UniqueMain(chunks);
-	auto folded_head = KeyFold(head);
 	auto folded_rest = KeyFold(rest);
 	auto folded_vname = KeyFold(vname);
 	vector<BuiltRow> built;
@@ -1302,9 +1569,18 @@ PolicyRows CatalogBackend::AliasRowsFromChunks(const Principal &principal, const
 	};
 	vector<AliasRow> built;
 	// a driver's aliases are read now: no relation answered the name
-	auto driver_aliases = resolved.names->aliases_read ? vector<NameIndex::Alias>() : DriverAliases(principal);
-	auto &aliases = resolved.names->aliases_read ? resolved.names->aliases : driver_aliases;
-	for (auto &alias : aliases) {
+	vector<std::reference_wrapper<const NameIndex::Alias>> aliases;
+	vector<NameIndex::Alias> driver_aliases;
+	if (!resolved.names->AliasesRead()) {
+		driver_aliases = DriverAliases(principal);
+		aliases.assign(driver_aliases.begin(), driver_aliases.end());
+	} else {
+		for (auto &part : resolved.names->parts) {
+			aliases.insert(aliases.end(), part.index->aliases.begin(), part.index->aliases.end());
+		}
+	}
+	for (auto &alias_ref : aliases) {
+		auto &alias = alias_ref.get();
 		auto folded_vcat = KeyFold(alias.vcat);
 		// AliasRowsFromSql's readings: `rest` under the alias of the catalog `head` names, or the whole name under an
 		// alias of the MAIN catalog; the object and schema grants are read on `path_case`
@@ -1530,38 +1806,42 @@ T CatalogBackend::ListingInSnapshot(const std::function<T(ChunkScope &)> &build)
 	throw BinderException("acl: the policy changed while the listing was read - run it again");
 }
 
-bool CatalogBackend::NamedRelations(const ListingScope &listing, const NameIndex &names,
-                                    vector<std::pair<string, string>> &out) {
+bool CatalogBackend::ListedNames(const ListingScope &listing, std::set<string> &folds) {
 	if (listing.schemas.empty() || listing.tables.empty()) {
 		return false;
 	}
-	// the scope as the listing's SQL reads it (ListingSourceKeys' in_list): a catalog and a table one part each, a
-	// schema as shown; a relation's folded name is its schema's key and its own part - a flat name sits in main
-	std::set<string> catalogs;
-	for (auto &catalog : listing.catalogs) {
-		catalogs.insert(KeyFold(NamePath::QuotePart(catalog)));
-	}
-	std::set<string> keys;
+	// a schema as shown, a table one part; a relation's folded name is its schema's key and its own part - a flat name
+	// sits in main
 	for (auto &schema : listing.schemas) {
 		auto schema_key = KeyFold(NamePath::FromDisplay(schema));
 		for (auto &table : listing.tables) {
 			auto table_key = KeyFold(NamePath::QuotePart(table));
-			keys.insert(schema_key + "." + table_key);
+			folds.insert(schema_key + "." + table_key);
 			if (schema_key == "main") {
-				keys.insert(table_key);
+				folds.insert(table_key);
 			}
 		}
 	}
+	return true;
+}
+
+bool CatalogBackend::NamedRelations(const ListingScope &listing, const CatalogNames &names,
+                                    vector<std::pair<string, string>> &out) {
+	std::set<string> keys;
+	if (!ListedNames(listing, keys)) {
+		return false;
+	}
+	// the scope as the listing's SQL reads it (ListingSourceKeys' in_list): a catalog one part
+	std::set<string> catalogs;
+	for (auto &catalog : listing.catalogs) {
+		catalogs.insert(KeyFold(NamePath::QuotePart(catalog)));
+	}
 	for (auto &key : keys) {
-		auto found = names.relations.find(key);
-		if (found == names.relations.end()) {
-			continue;
-		}
-		for (auto &relation : found->second) {
+		names.Relations(key, [&](const std::pair<string, string> &relation) {
 			if (catalogs.empty() || catalogs.count(KeyFold(relation.first))) {
 				out.push_back(relation);
 			}
-		}
+		});
 	}
 	return true;
 }
@@ -1571,7 +1851,13 @@ bool CatalogBackend::NamedRelationKeys(const ListingScope &listing, vector<strin
 		return false; // no name to look up: the index is not even read
 	}
 	auto scope = AdoptedScope();
-	auto names = Names(scope);
+	std::set<string> asked;
+	for (auto &catalog : listing.catalogs) {
+		asked.insert(KeyFold(NamePath::QuotePart(catalog)));
+	}
+	AskedNames asked_names;
+	ListedNames(listing, asked_names.folds);
+	auto names = Names(StoredCatalogs(asked, scope), asked_names, scope);
 	vector<std::pair<string, string>> named;
 	if (!scope.consistent || !NamedRelations(listing, *names, named)) {
 		return false;
@@ -1614,22 +1900,62 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::ListingObjectRows(const 
 	// resolver's rule over the chunks: only the objects in the query's scope, only the principal's roles (never the
 	// policy's). Spec 213 B: at the version adopted now, whatever version the listing's SQL names - a version that
 	// moved since it was built refuses nothing
-	auto scope = AdoptedScope();
 	auto roles = SortedRoles(principal_roles);
-	// kept per version (the epoch and the objects' generation - spec 213 C), role set, scope and kind; each part
-	// length-prefixed, as RoleSig writes roles
-	auto key = std::to_string(scope.epoch) + "\x1f" + std::to_string(ObjectsGeneration()) + "\x1f" +
-	           (functions ? "f" : "r") + "\x1f" + RoleSetSig(roles); // spec 220: each role with its generation
+	string listing_sig;
 	for (auto list : {&listing.catalogs, &listing.schemas, &listing.tables}) {
-		key += "\x1f";
+		listing_sig += "\x1f";
 		for (auto &item : *list) {
-			key += std::to_string(item.size()) + ":" + item + ";";
+			listing_sig += std::to_string(item.size()) + ":" + item + ";";
 		}
 	}
-	// spec 205 step 4e: one build of a key at a time; a listing asked meanwhile takes what it kept
-	return KeptOnce<vector<vector<Value>>>("acl_listing_objects", key, -1, [&]() {
-		return BuildListingObjectRows(roles, listing, scope, key, functions);
-	});
+	static constexpr idx_t ATTEMPTS = 3;
+	for (idx_t attempt = 0; attempt < ATTEMPTS; attempt++) {
+		auto scope = AdoptedScope();
+		auto held = ListedCatalogs(RoleChunks(roles, scope), listing);
+		shared_ptr<const vector<vector<Value>>> rows;
+		if (scope.consistent) {
+			std::set<string> folds;
+			for (auto &vcat : held) {
+				folds.insert(KeyFold(vcat));
+			}
+			// kept per version - the epoch, each role with its generation (spec 220) and (spec 249) the generations of
+			// the catalogs it lists, no other's: a write elsewhere leaves it - role set, scope and kind; each part
+			// length-prefixed, as RoleSig writes roles
+			auto key = std::to_string(scope.epoch) + "\x1f" + CatalogsSig(folds) + "\x1f" +
+			           (functions ? "f" + std::to_string(FunctionsGeneration()) : string("r")) + "\x1f" +
+			           RoleSetSig(roles) + listing_sig;
+			// spec 205 step 4e: one build of a key at a time; a listing asked meanwhile takes what it kept
+			rows = KeptOnce<vector<vector<Value>>>("acl_listing_objects", key, -1, [&]() {
+				return BuildListingObjectRows(roles, listing, scope, key, functions);
+			});
+		}
+		if (rows) {
+			return rows;
+		}
+		// spec 249: what it lists was written past the adopted version - adopt it and build again
+		if (!AdoptPast(scope)) {
+			break;
+		}
+	}
+	// spec 213 B: a store written faster than it is adopted - one snapshot, never kept
+	return ListingInSnapshot<shared_ptr<const vector<vector<Value>>>>(
+	    [&](ChunkScope &snapshot) { return BuildListingObjectRows(roles, listing, snapshot, string(), functions); });
+}
+
+std::set<string> CatalogBackend::ListedCatalogs(const vector<shared_ptr<const RoleChunk>> &chunks,
+                                                const ListingScope &listing) {
+	std::set<string> asked, out;
+	for (auto &catalog : listing.catalogs) {
+		asked.insert(KeyFold(NamePath::QuotePart(catalog)));
+	}
+	for (auto &chunk : chunks) {
+		for (auto &grant : chunk->catalogs) {
+			if (asked.empty() || asked.count(KeyFold(grant.vcat))) {
+				out.insert(grant.vcat);
+			}
+		}
+	}
+	return out;
 }
 
 shared_ptr<const vector<vector<Value>>> CatalogBackend::BuildListingObjectRows(const vector<string> &roles,
@@ -1638,25 +1964,22 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::BuildListingObjectRows(c
                                                                                bool functions) {
 	CountLoad("listing");
 	auto chunks = RoleChunks(roles, scope);
-	std::set<string> held;
-	for (auto &chunk : chunks) {
-		for (auto &grant : chunk->catalogs) {
-			held.insert(grant.vcat);
-		}
-	}
+	auto held = ListedCatalogs(chunks, listing);
 	auto built = make_shared_ptr<vector<vector<Value>>>();
 	auto &out = *built;
+	if (!scope.consistent) {
+		return nullptr; // a role read past the scope's version: the caller builds again
+	}
 	if (held.empty()) {
 		return built;
 	}
-	auto names = Names(scope);
+	AskedNames asked; // a function's listing: no relation's name
+	asked.whole = !functions && !ListedNames(listing, asked.folds);
+	auto names = Names(held, asked, scope);
+	vector<std::pair<string, string>> named;
+	bool by_name = !functions && NamedRelations(listing, *names, named);
 	if (!scope.consistent) {
-		// spec 213 B: a chunk was read past the adopted version - read again in one snapshot, never kept
-		if (!scope.cached) {
-			return built; // inside ListingInSnapshot: it reads again
-		}
-		return ListingInSnapshot<shared_ptr<const vector<vector<Value>>>>(
-		    [&](ChunkScope &snapshot) { return BuildListingObjectRows(roles, listing, snapshot, key, functions); });
+		return nullptr;
 	}
 	// the scope as the listing's SQL reads it: a catalog and a table as one part (quoted when it must be), a schema as
 	// shown - here with its descendants too, so a schema that exists only above a nested one stays listed
@@ -1733,18 +2056,22 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::BuildListingObjectRows(c
 	};
 	// spec 224 C: a scope that names its relations' schema and name visits those - a table's columns, a page -
 	// never every name of the version
-	vector<std::pair<string, string>> named;
-	if (!functions && NamedRelations(listing, *names, named)) {
+	if (by_name) {
 		for (auto &relation : named) {
 			visit("relation", relation.first, relation.second);
 		}
 	} else {
-		auto &listed = functions ? names->functions : names->relations;
-		for (auto &entry : listed) {
-			// a function's index key is its folded name and its kind
-			auto kind = functions ? entry.first.substr(entry.first.rfind('\x1f') + 1) : string("relation");
-			for (auto &relation : entry.second) {
-				visit(kind, relation.first, relation.second);
+		if (!functions) {
+			names->EachRelation(
+			    [&](const std::pair<string, string> &relation) { visit("relation", relation.first, relation.second); });
+		}
+		for (idx_t i = 0; functions && i < names->parts.size(); i++) {
+			for (auto &entry : names->parts[i].index->functions) {
+				// a function's index key is its folded name and its kind
+				auto kind = entry.first.substr(entry.first.rfind('\x1f') + 1);
+				for (auto &function : entry.second) {
+					visit(kind, function.first, function.second);
+				}
 			}
 		}
 	}
@@ -1755,13 +2082,16 @@ shared_ptr<const vector<vector<Value>>> CatalogBackend::BuildListingObjectRows(c
 			bytes += ValueBytes(value);
 		}
 	}
-	if (!scope.consistent && scope.cached) {
-		// an object's chunk was read past the adopted version after the names were: read again in one snapshot
-		return ListingInSnapshot<shared_ptr<const vector<vector<Value>>>>(
-		    [&](ChunkScope &snapshot) { return BuildListingObjectRows(roles, listing, snapshot, key, functions); });
-	}
 	if (scope.cached) {
-		Keep<vector<vector<Value>>>("acl_listing_objects", key, scope.epoch, built, bytes);
+		CacheTags tags;
+		tags.Roles(roles);
+		for (auto &vcat : held) {
+			tags.Catalog(KeyFold(vcat)).Objects(KeyFold(vcat));
+		}
+		if (functions) {
+			tags.Functions();
+		}
+		Keep<vector<vector<Value>>>("acl_listing_objects", key, scope.epoch, built, bytes, std::move(tags));
 	}
 	return built;
 }
@@ -1845,7 +2175,8 @@ shared_ptr<const NameOrder> CatalogBackend::NameOrderOf(const string &catalog_fo
 		if (read_at < 0 || read_at != at.version) {
 			at.consistent = false; // a write since the scope's version: neither kept nor used
 		} else if (at.cached) {
-			Keep<NameOrder>("acl_name_order", cache_key, at.epoch, order, bytes);
+			Keep<NameOrder>("acl_name_order", cache_key, at.epoch, order, bytes,
+			                CacheTags().Catalog(catalog_fold).Schema(catalog_fold, schema_fold));
 		}
 		return order;
 	};
@@ -1890,7 +2221,8 @@ shared_ptr<const SchemaOrder> CatalogBackend::SchemaOrderOf(const string &catalo
 		if (read_at < 0 || read_at != at.version) {
 			at.consistent = false;
 		} else if (at.cached) {
-			Keep<SchemaOrder>("acl_schema_order", cache_key, at.epoch, order, bytes);
+			Keep<SchemaOrder>("acl_schema_order", cache_key, at.epoch, order, bytes,
+			                  CacheTags().Catalog(catalog_fold).Objects(catalog_fold));
 		}
 		return order;
 	};
@@ -2065,13 +2397,205 @@ vector<vector<Value>> CatalogBackend::ListingAliasRows(const vector<string> &pri
                                                        const ListingScope &listing, int64_t) {
 	// spec 213 B: at the version adopted now; chunks read past it are read again in one snapshot
 	auto roles = SortedRoles(principal_roles);
-	auto scope = AdoptedScope();
-	auto rows = ListingAliasRowsAt(roles, listing, scope);
-	if (scope.consistent) {
-		return rows;
+	static constexpr idx_t ATTEMPTS = 3;
+	for (idx_t attempt = 0; attempt < ATTEMPTS; attempt++) {
+		auto scope = AdoptedScope();
+		auto rows = ListingAliasRowsAt(roles, listing, scope);
+		if (scope.consistent) {
+			return rows;
+		}
+		if (!AdoptPast(scope)) { // spec 249: adopt what was written and build again from what is kept
+			break;
+		}
 	}
 	return ListingInSnapshot<vector<vector<Value>>>(
 	    [&](ChunkScope &snapshot) { return ListingAliasRowsAt(roles, listing, snapshot); });
+}
+
+namespace {
+
+//! spec 249: one object's rows of a listing's facts, a list of rows for each part
+struct ObjectFacts {
+	vector<vector<vector<Value>>> parts;
+	idx_t Bytes() const {
+		idx_t bytes = sizeof(ObjectFacts);
+		for (auto &part : parts) {
+			bytes += sizeof(part);
+			for (auto &row : part) {
+				bytes += sizeof(row);
+				for (auto &value : row) {
+					bytes += ValueBytes(value);
+				}
+			}
+		}
+		return bytes;
+	}
+};
+
+} // namespace
+
+shared_ptr<const CatalogBackend::ListingFactRows>
+CatalogBackend::ListingFacts(const string &kind, const vector<ListingFactRead> &reads,
+                             const std::set<std::pair<string, string>> &objects, std::set<string> catalogs) {
+	for (auto &object : objects) {
+		catalogs.insert(object.first);
+	}
+	// past about a thousand names the list costs more than the rest of the catalog (measured on 18,000 relations:
+	// 1,000 names 16 ms against 15 for all of them, 18,000 names 92; their columns 32 against 75, and 200)
+	static constexpr idx_t BY_NAME_MAX = 1000;
+	auto read_rows = [&](const ListingFactRead &read, const string &where) {
+		return Query("SELECT " + read.columns + " FROM " + Tbl(read.table) + " WHERE " + where + read.beside);
+	};
+	auto empty = [&]() {
+		auto rows = make_shared_ptr<ListingFactRows>();
+		for (auto &read : reads) {
+			rows->parts.push_back(make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), read.types));
+		}
+		return rows;
+	};
+	auto in_catalogs = [](const std::set<string> &names) {
+		return "\"vcat\" IN (" + LitList(vector<string>(names.begin(), names.end())) + ")";
+	};
+	// a function's write moves the functions' generation, not its name's
+	bool functions = kind == "functions";
+	auto of_kind = kind + (functions ? "@" + std::to_string(FunctionsGeneration()) : string()) + "\x1f";
+	if (objects.empty() || objects.size() > BY_NAME_MAX) {
+		// the catalogs whole, kept under their generations - taken before the read, so rows read across a change are
+		// never found after it
+		std::set<string> folds;
+		for (auto &vcat : catalogs) {
+			folds.insert(KeyFold(vcat));
+		}
+		CacheTags tags;
+		for (auto &fold : folds) {
+			tags.Catalog(fold).Objects(fold);
+		}
+		if (functions) {
+			tags.Functions();
+		}
+		uint64_t epoch;
+		auto cache_key = CacheKey(of_kind + CatalogsSig(folds), epoch);
+		return KeptOnce<ListingFactRows>("acl_listing_facts", cache_key, -1, [&]() {
+			CountLoad("listing_facts");
+			shared_ptr<ListingFactRows> built;
+			InSnapshot([&](int64_t) {
+				built = empty(); // a read that starts over
+				for (idx_t i = 0; i < reads.size(); i++) {
+					// a copy: the result holds its connection, and with it the instance that holds this cache
+					auto result = read_rows(reads[i], in_catalogs(catalogs));
+					for (auto &chunk : result->Collection().Chunks()) {
+						built->parts[i]->Append(chunk);
+					}
+				}
+			});
+			idx_t bytes = sizeof(ListingFactRows);
+			for (auto &part : built->parts) {
+				bytes += part->AllocationSize();
+			}
+			shared_ptr<const ListingFactRows> answer = built;
+			Keep<ListingFactRows>("acl_listing_facts", cache_key, epoch, answer, bytes, std::move(tags));
+			return answer;
+		});
+	}
+	// an object at a time under its generation: the store is asked for the names nothing keeps, and a write of one
+	// object reads that one again
+	using Object = std::pair<string, string>;
+	static constexpr const char *TYPE = "acl_object_facts";
+	struct ObjectKey {
+		string key;
+		uint64_t epoch;
+	};
+	std::map<Object, ObjectKey> keys;
+	std::map<Object, shared_ptr<const ObjectFacts>> held;
+	auto kept = [&](const Object &object) {
+		auto found = Kept<ObjectFacts>(TYPE, keys[object].key);
+		if (found) {
+			held[object] = std::move(found);
+		}
+		return held.count(object) > 0;
+	};
+	vector<Object> missing;
+	for (auto &object : objects) {
+		auto &key = keys[object];
+		key.key = CacheKey(of_kind + std::to_string(object.first.size()) + ":" + object.first + object.second + "@" +
+		                       std::to_string(NameGeneration(object.first, object.second)),
+		                   key.epoch);
+		if (!kept(object)) {
+			missing.push_back(object);
+		}
+	}
+	LoadOnce<Object>(
+	    missing, [&](const Object &object) { return string(TYPE) + "\x1e" + keys[object].key; }, kept,
+	    [&](const vector<Object> &asked) {
+		    CountLoad("listing_facts", NumericCast<int64_t>(asked.size()));
+		    std::set<string> vcats, names;
+		    for (auto &object : asked) {
+			    vcats.insert(object.first);
+			    names.insert(object.second);
+		    }
+		    auto where =
+		        in_catalogs(vcats) + " AND \"vname\" IN (" + LitList(vector<string>(names.begin(), names.end())) + ")";
+		    std::map<Object, shared_ptr<ObjectFacts>> read;
+		    InSnapshot([&](int64_t) {
+			    read.clear(); // a read that starts over
+			    for (auto &object : asked) {
+				    read[object] = make_shared_ptr<ObjectFacts>();
+				    read[object]->parts.resize(reads.size());
+			    }
+			    for (idx_t i = 0; i < reads.size(); i++) {
+				    auto result = read_rows(reads[i], where);
+				    ResultRows rows(*result);
+				    for (idx_t row = 0; row < rows.Count(); row++) {
+					    auto found = read.find({rows.GetValue(0, row).ToString(), rows.GetValue(1, row).ToString()});
+					    if (found == read.end()) {
+						    continue; // one catalog's name in another: not asked
+					    }
+					    vector<Value> values;
+					    for (idx_t column = 0; column < reads[i].types.size(); column++) {
+						    values.push_back(rows.GetValue(column, row).DefaultCastAs(reads[i].types[column]));
+					    }
+					    found->second->parts[i].push_back(std::move(values));
+				    }
+			    }
+		    });
+		    for (auto &entry : read) {
+			    shared_ptr<const ObjectFacts> facts = entry.second;
+			    CacheTags tags;
+			    tags.Catalog(KeyFold(entry.first.first)).NameIn(KeyFold(entry.first.first), entry.first.second);
+			    if (functions) {
+				    tags.Functions();
+			    }
+			    auto &key = keys[entry.first];
+			    Keep<ObjectFacts>(TYPE, key.key, key.epoch, facts, facts->Bytes(), std::move(tags));
+			    held[entry.first] = std::move(facts);
+		    }
+	    });
+	auto answer = empty();
+	for (idx_t i = 0; i < reads.size(); i++) {
+		DataChunk chunk;
+		chunk.Initialize(Allocator::DefaultAllocator(), reads[i].types);
+		idx_t filled = 0;
+		auto flush = [&]() {
+			chunk.SetChildCardinality(filled);
+			answer->parts[i]->Append(chunk);
+			chunk.Reset();
+			filled = 0;
+		};
+		for (auto &entry : held) {
+			for (auto &row : entry.second->parts[i]) {
+				for (idx_t column = 0; column < row.size(); column++) {
+					chunk.SetValue(column, filled, row[column]);
+				}
+				if (++filled == STANDARD_VECTOR_SIZE) {
+					flush();
+				}
+			}
+		}
+		if (filled) {
+			flush();
+		}
+	}
+	return std::move(answer);
 }
 
 vector<vector<Value>> CatalogBackend::ListingAliasRowsAt(const vector<string> &roles, const ListingScope &listing,
@@ -2082,7 +2606,13 @@ vector<vector<Value>> CatalogBackend::ListingAliasRowsAt(const vector<string> &r
 	// the chunks of `scope`; only the principal's roles
 	auto chunks = RoleChunks(roles, scope);
 	vector<vector<Value>> out;
-	auto names = Names(scope);
+	AskedNames asked; // the names object grants are on: whether a relation has one now
+	for (auto &chunk : chunks) {
+		for (auto &object : chunk->objects) {
+			asked.folds.insert(KeyFold(object.vname));
+		}
+	}
+	auto names = Names(ListedCatalogs(chunks, listing), asked, scope);
 	if (!scope.consistent) {
 		return out; // the caller reads again in one snapshot
 	}
@@ -2114,7 +2644,12 @@ vector<vector<Value>> CatalogBackend::ListingAliasRowsAt(const vector<string> &r
 	Value none(LogicalType::VARCHAR);
 	// the aliases by catalog and folded path, for the object grants under them
 	std::unordered_map<string, std::reference_wrapper<const NameIndex::Alias>> alias_at;
-	for (auto &alias : names->aliases) {
+	vector<std::reference_wrapper<const NameIndex::Alias>> aliases;
+	for (auto &part : names->parts) {
+		aliases.insert(aliases.end(), part.index->aliases.begin(), part.index->aliases.end());
+	}
+	for (auto &alias_ref : aliases) {
+		auto &alias = alias_ref.get();
 		alias_at.emplace(ChunkKey(alias.vcat, KeyFold(alias.path)), std::cref(alias));
 	}
 	auto emit = [&](const char *kind, const NameIndex::Alias &alias, const Value &fvname, const string &role,
@@ -2123,7 +2658,8 @@ vector<vector<Value>> CatalogBackend::ListingAliasRowsAt(const vector<string> &r
 		               AsText(grant.columns), AsText(obj_columns), Value::BOOLEAN(judgment.shown),
 		               Value::BOOLEAN(judgment.reads), Value::BOOLEAN(judgment.inserts)});
 	};
-	for (auto &alias : names->aliases) {
+	for (auto &alias_ref : aliases) {
+		auto &alias = alias_ref.get();
 		if (!in_scope(alias.vcat, alias.path)) {
 			continue;
 		}
@@ -2153,14 +2689,7 @@ vector<vector<Value>> CatalogBackend::ListingAliasRowsAt(const vector<string> &r
 			if (at == alias_at.end() || !in_scope(object.vcat, parent)) {
 				continue;
 			}
-			auto named = names->relations.find(KeyFold(object.vname));
-			bool relation = false;
-			if (named != names->relations.end()) {
-				for (auto &candidate : named->second) {
-					relation = relation || candidate.first == object.vcat;
-				}
-			}
-			if (relation) {
+			if (names->HasRelation(object.vcat, KeyFold(object.vname))) {
 				continue;
 			}
 			auto held = grants_of[r].find(object.vcat);

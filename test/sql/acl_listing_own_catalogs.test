@@ -1,0 +1,117 @@
+# name: test/sql/acl_listing_own_catalogs.test
+# description: spec 249 - a listing reads what the principal's roles hold: the physical sources of its catalogs alone (a
+#   source only another catalog names is not tried), the policy's rows of the objects it shows (a prepared listing
+#   follows a later grant: test/cpp/test_acl_policy_version_writes.cpp)
+# group: [sql]
+
+require acl
+
+require parquet
+
+require ducklake
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/own_catalogs.ducklake' AS other (DATA_PATH '{TEST_DIR}/own_catalogs');
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin = true;
+
+statement ok
+SET GLOBAL acl_policy_settle = 0;
+
+statement ok
+CREATE TABLE phys.main.orders(id INTEGER, note VARCHAR);
+
+statement ok
+CREATE TABLE phys.main.hidden(id INTEGER);
+
+statement ok
+CREATE TABLE other.main.far(id INTEGER, far_note VARCHAR);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG mine;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG theirs;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE mine.orders AS phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE mine.hidden AS phys.main.hidden;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE theirs.far AS other.main.far;
+
+statement ok
+ACL ADMIN CREATE ROLE "reader";
+
+statement ok
+ACL ADMIN GRANT CATALOG mine TO ROLE "reader" CAPS '{}';
+
+statement ok
+ACL ADMIN GRANT TABLE mine.orders TO ROLE "reader" CAPS '{"select": true}';
+
+query TT
+ACL ROLE "reader" SELECT table_name, column_name FROM information_schema.columns ORDER BY ALL;
+----
+orders	id
+orders	note
+
+# --- the other catalog's source fails: the reader's listings never try it ------------------------------------------
+
+statement ok
+DETACH __ducklake_metadata_other;
+
+query TT
+ACL ROLE "reader" SELECT table_name, TABLE_COMMENT FROM information_schema.tables ORDER BY ALL;
+----
+orders	NULL
+
+query I
+ACL ROLE "reader" SELECT count(*) FROM information_schema.columns;
+----
+2
+
+statement ok
+ACL ROLE "reader" SELECT * FROM duckdb_tables();
+
+statement ok
+ACL ROLE "reader" SELECT * FROM duckdb_schemas();
+
+query I
+SELECT coalesce(sum(value), 0) FROM acl_metrics() WHERE name = 'acl.listing.sources_unreadable';
+----
+0
+
+# --- a catalog granted since: listed, and its source is tried --------------------------------
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW theirs.seen AS SELECT 1 AS one;
+
+statement ok
+ACL ADMIN GRANT CATALOG theirs TO ROLE "reader";
+
+query TTT
+ACL ROLE "reader" SELECT table_catalog, table_name, column_name FROM information_schema.columns ORDER BY ALL;
+----
+mine	orders	id
+mine	orders	note
+theirs	seen	one
+
+statement ok
+ACL ROLE "reader" SELECT * FROM information_schema.tables;
+
+query I
+SELECT sum(value) > 0 FROM acl_metrics() WHERE name = 'acl.listing.sources_unreadable';
+----
+true

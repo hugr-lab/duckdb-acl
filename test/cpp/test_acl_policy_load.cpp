@@ -121,6 +121,68 @@ int main() {
 			      "none of its grants is written");
 		});
 
+		// t0..t119 stand from the first scenario
+		auto grants = [](const string &role) {
+			string document = "[";
+			for (int i = 0; i < 120; i++) {
+				document += string(i ? "," : "") + R"({"kind":"grant","catalog":"sales","name":"t)" +
+				            std::to_string(i) + "\",\"role\":\"" + role + R"(","caps":["select"],"columns":["id"]})";
+			}
+			return document + "]";
+		};
+
+		Scenario("grants are written while others write other things all the time (spec 249)", [&] {
+			Run(con, "ACL ADMIN CREATE VIRTUAL CATALOG etl");
+			Run(con, "ACL ADMIN CREATE ROLE wide");
+			Run(con, "ACL ADMIN CREATE VIRTUAL TABLE sales.beside AS phys.main.orders");
+			auto before = std::stoll(One(con, version));
+			std::atomic<bool> stop {false};
+			std::atomic<int> writes {0};
+			std::thread writer([&]() {
+				Connection own(db);
+				// a table of another catalog, a table of the same one, another role's grant on a table the load names
+				const string sqls[] = {"ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE etl.w AS phys.main.orders",
+				                       "ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE sales.beside AS phys.main.orders",
+				                       "ACL ADMIN GRANT TABLE sales.t1 TO ROLE other"};
+				while (!stop) {
+					auto result = own.Query(sqls[writes % 3]);
+					if (result->HasError()) {
+						break;
+					}
+					writes++;
+				}
+			});
+			while (writes < 3) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			int at_start = writes;
+			auto error = One(con, "ACL ADMIN LOAD POLICY '" + grants("wide") + "'");
+			int during = writes - at_start;
+			stop = true;
+			writer.join();
+			Check(error == "written", "the load is written: " + error);
+			Check(during >= 5, "others wrote meanwhile: " + std::to_string(during));
+			Check(std::stoll(One(con, version)) == before + writes + 1, "each write is one version");
+			Check(One(con, "SELECT count(*) FROM store.acl.role_object_caps WHERE role = 'wide'") == "120",
+			      "every grant of the load is there");
+			Check(One(con, "SELECT count(*) FROM store.acl.role_object_caps WHERE role = 'other'") == "1",
+			      "and so is the other one");
+		});
+
+		Scenario("a load of grants is judged again when its object, catalog or role is written", [&] {
+			for (auto &other :
+			     {std::make_pair(string("ACL ADMIN DROP VIRTUAL TABLE sales.t7"), string("sales.t7 to role")),
+			      std::make_pair(string("ACL ADMIN DROP VIRTUAL CATALOG sales CASCADE"), string("sales.t0 to role"))}) {
+				Run(con, "ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE sales.t7 AS phys.main.orders");
+				bool overlapped = false;
+				auto error = LoadWhile(db, grants("late"), other.first, overlapped);
+				Check(overlapped, "the write landed while the load was judged");
+				Check(error.find(other.second) != string::npos, "the grant is refused: " + error.substr(0, 300));
+				Check(One(con, "SELECT count(*) FROM store.acl.role_object_caps WHERE role = 'late'") == "0",
+				      "none of its grants is written");
+			}
+		});
+
 		Scenario("two loads at once: both are written", [&] {
 			vector<string> errors(2);
 			vector<std::thread> threads;

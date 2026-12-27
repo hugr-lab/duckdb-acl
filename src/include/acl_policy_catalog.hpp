@@ -414,6 +414,13 @@ inline case_insensitive_map_t<string> ParseStringMap(const string &json) {
 //! spec 220: how many names a write declares at most - past it, nothing (the full flush): a node reads them on a
 //! statement's path
 constexpr idx_t DECLARED_CHANGES_MAX = 1000;
+//! spec 249: acl_policy_settle's default, milliseconds
+constexpr int64_t POLICY_SETTLE_MS = 500;
+//! spec 249: acl_listing_connections' default - each keeps one listing's plan, 2 to 6 MiB
+constexpr int64_t LISTING_CONNECTIONS = 8;
+
+//! spec 249: acl_policy_memory_wait's default
+static constexpr int64_t POLICY_MEMORY_WAIT_MS = 5000;
 
 struct CatalogBackend {
 	CatalogBackend(DatabaseInstance &db_p, string db_name_p, string schema_p)
@@ -452,6 +459,17 @@ struct CatalogBackend {
 	//! spec 213 D: the newest version the platform told of (PolicyNotice), under `lock`; with acl_policy_notices the
 	//! store is read only while it is past the adopted version
 	int64_t notified = -1;
+	//! spec 249: when the platform told of the first version not adopted yet, and of the latest - a series of writes is
+	//! applied at once, acl_policy_settle after its last, never later than acl_version_check_interval after its first
+	std::chrono::steady_clock::time_point notified_first;
+	std::chrono::steady_clock::time_point notified_last;
+	//! spec 249: something changed, which version is not known (a notice of -1, a read that found the store ahead) -
+	//! until the next check reads the store: a guessed number would leave the node behind for ever
+	bool suspected = false;
+	void Told(int64_t version_told); // under `lock`; below 0: suspected
+	bool Behind() const {            // under `lock`
+		return suspected || notified > version;
+	}
 	//! spec 214: versions whose 'source' rows this node's own DDL wrote - its extension reset as the DDL passed, so the
 	//! apply runs no script for them (under `lock`; pruned as versions are adopted)
 	std::set<int64_t> own_source_versions;
@@ -460,6 +478,7 @@ struct CatalogBackend {
 	//! spec 213 C: see NameGeneration (under `lock`; a full flush - a new epoch - clears them)
 	std::unordered_map<string, uint64_t> name_generations;
 	uint64_t objects_generation = 0;
+	uint64_t catalogs_generation = 0; //! spec 249: a catalog's own row - which catalogs there are
 	//! spec 220: see RoleGeneration (under `lock`; a full flush clears them) - by the role's name, exactly
 	std::unordered_map<string, uint64_t> role_generations;
 	//! spec 231: see GroupGeneration (under `lock`; a full flush clears them) - by the group's name, exactly
@@ -474,6 +493,17 @@ struct CatalogBackend {
 	//! parent, `main` for a flat name) - the order of that schema's names (`acl_name_order`); and by its catalog alone
 	//! - which schemas the catalog holds (`acl_schema_order`). Under `lock`; a full flush clears them
 	std::unordered_map<string, uint64_t> schema_generations;
+	//! spec 249: a catalog's names index is read again whole only when this moves - anything in the catalog, one of
+	//! its functions, or more changed names than CHANGED_NAMES_MAX
+	std::unordered_map<string, uint64_t> names_generations;
+	//! spec 249: the relations written since, by their catalog and their name (both folded): the version that wrote
+	//! them last and the names as stored
+	struct ChangedName {
+		int64_t version = -1;
+		std::set<string> names;
+	};
+	std::unordered_map<string, std::unordered_map<string, ChangedName>> changed_names;
+	static constexpr idx_t CHANGED_NAMES_MAX = 1024;
 	std::unordered_map<string, uint64_t> catalog_object_generations;
 	//! spec 220: the virtual functions and the function model (categories, members, grants to every role) - every
 	//! function's resolution and callable set. Under `lock`; a full flush resets it
@@ -525,21 +555,93 @@ struct CatalogBackend {
 	string CacheKey(const string &key, uint64_t &epoch);
 	//! keep `value` under the key CacheKey made, unless the version changed since (computed across it: answered,
 	//! not kept)
+	//! spec 249: what an entry depends on - the rules Refresh moves the keys' generations by, one tag each
+	class CacheTags {
+	public:
+		CacheTags &Role(const string &role) {
+			return Add("role", role);
+		}
+		CacheTags &Roles(const vector<string> &roles) {
+			for (auto &role : roles) {
+				Role(role);
+			}
+			return *this;
+		}
+		//! a name in catalogs (folded), and as a source's table in any
+		CacheTags &Name(const vector<string> &catalog_folds, const string &vname);
+		CacheTags &NameIn(const string &catalog_fold, const string &vname);
+		CacheTags &SourceName(const string &vname);
+		//! anything in the catalog; one of its objects
+		CacheTags &Catalog(const string &catalog_fold) {
+			return Add("catalog", catalog_fold);
+		}
+		CacheTags &Objects(const string &catalog_fold) {
+			return Add("objects", catalog_fold);
+		}
+		CacheTags &Schema(const string &catalog_fold, const string &schema_fold) {
+			return Add("schema", catalog_fold + "\x1f" + schema_fold);
+		}
+		CacheTags &Names(const string &catalog_fold) {
+			return Add("names", catalog_fold);
+		}
+		CacheTags &Functions() {
+			return Add("functions", string());
+		}
+		//! the catalogs there are
+		CacheTags &Catalogs() {
+			return Add("catalogs", string());
+		}
+		//! any object of any catalog
+		CacheTags &AnyObject() {
+			return Add("any", string());
+		}
+		CacheTags &Group(const string &group) {
+			return Add("group", group);
+		}
+		CacheTags &Epoch(uint64_t epoch) {
+			return Add("epoch", std::to_string(epoch));
+		}
+		vector<string> tags;
+
+	private:
+		CacheTags &Add(const char *kind, const string &what) {
+			tags.push_back(string(kind) + "\x1f" + what);
+			return *this;
+		}
+	};
+	//! drop what is held under them
+	void DropCached(const CacheTags &tags);
+
 	template <class T>
-	void Keep(const char *type, const string &cache_key, uint64_t epoch, shared_ptr<const T> value, idx_t bytes) {
+	void Keep(const char *type, const string &cache_key, uint64_t epoch, shared_ptr<const T> value, idx_t bytes,
+	          CacheTags tags) {
 		{
 			lock_guard<mutex> guard(lock);
 			if (cache_epoch != epoch) {
 				return;
 			}
 		}
-		PoolCachePut<T>(Db()->GetObjectCache(), type, cache_key, std::move(value), bytes);
+		tags.Epoch(epoch);
+		auto evicted =
+		    PoolCachePut<T>(Db()->GetObjectCache(), type, cache_key, std::move(value), bytes, std::move(tags.tags));
+		if (evicted > 0 && on_cache_event) {
+			on_cache_event("acl.policy.cache_evictions", NumericCast<int64_t>(evicted));
+		}
 	}
 	//! `max_age_ms` 0 or more: an entry built longer ago is not answered (spec 203's TTL - CacheTtlMs())
 	template <class T>
 	shared_ptr<const T> Kept(const char *type, const string &cache_key, int64_t max_age_ms = -1) {
 		return PoolCacheGet<T>(Db()->GetObjectCache(), type, cache_key, max_age_ms);
 	}
+	//! spec 249: a read of the policy store on this thread, or its wait for another's (PolicyReadClock)
+	class ReadTimer {
+	public:
+		ReadTimer();
+		~ReadTimer();
+
+	private:
+		std::chrono::steady_clock::time_point start;
+	};
 	//! spec 205 step 4e: one load per key at a time - the first asker of a key nothing keeps loads it, an asker of the
 	//! same key meanwhile waits for that load and reads what it kept; an asker of another key never waits (a flight
 	//! per key, the map's lock held only to look one up). The instance's (a member), never the process's
@@ -616,7 +718,10 @@ struct CatalogBackend {
 			}
 			return load();
 		}
-		SingleFlight::Wait(*flight);
+		{
+			ReadTimer timer;
+			SingleFlight::Wait(*flight);
+		}
 		if (auto kept = Kept<T>(type, cache_key, max_age_ms)) {
 			return kept;
 		}
@@ -651,6 +756,7 @@ struct CatalogBackend {
 		}
 		vector<K> rest;
 		for (auto &entry : theirs) {
+			ReadTimer timer;
 			SingleFlight::Wait(*entry.second);
 			if (!kept(entry.first)) {
 				rest.push_back(entry.first);
@@ -663,6 +769,8 @@ struct CatalogBackend {
 	//! spec 205 step 4e: a load from the policy store (or a listing's rows built from it) - `count` keys of `kind`
 	//! (role, names, object, function, listing, callable): the counter `acl.policy.cache_loads`
 	std::function<void(const char *kind, int64_t count)> on_cache_load;
+	//! spec 249: the cache's own counters
+	std::function<void(const char *counter, int64_t count)> on_cache_event;
 	void CountLoad(const char *kind, int64_t count = 1) {
 		if (on_cache_load && count > 0) {
 			on_cache_load(kind, count);
@@ -752,10 +860,13 @@ struct CatalogBackend {
 	//! is then computed, never kept)
 	bool ReadingCatalogs(const Principal &principal, const string &sig, const string &vname, vector<string> &out);
 	uint64_t ObjectsGeneration();
+	uint64_t CatalogsGeneration();
 	//! spec 224 B: a schema's generation in a catalog (both folded keys) - the catalog's and the schema's own, summed
 	//! (each only grows within an epoch); and the catalog's objects' (its own and every object change in it)
 	uint64_t SchemaGeneration(const string &catalog_fold, const string &schema_fold);
 	uint64_t CatalogObjectsGeneration(const string &catalog_fold);
+	//! spec 249: the generations of these catalogs' names (folded, sorted) as a part of a key
+	string CatalogsSig(const std::set<string> &catalog_folds);
 	//! spec 231: a resource group's own row (limits, comment, default, scripts) - in `acl_session_scripts` keys
 	uint64_t GroupGeneration(const string &group);
 	//! spec 220: see functions_generation - in `acl_functions`, `acl_callable` and `acl_function_chunk` keys
@@ -812,6 +923,9 @@ struct CatalogBackend {
 
 	//! Re-read policy_version at most once per interval; a bump clears every cache (fail-fresh)
 	void EnsureFresh();
+	//! ... `now`: without waiting for the interval or for a series of writes to end; `landed` runs once the version is
+	//! adopted, before the sources' reset scripts
+	void Refresh(bool now, const std::function<void()> &landed);
 
 	template <class MAP>
 	void ClearIfOversized(MAP &map) {
@@ -1001,6 +1115,22 @@ struct CatalogBackend {
 	//! object row per object grant on a name directly under an alias that no relation names. At the version adopted now
 	//! (spec 213 B, as ListingObjectRows)
 	vector<vector<Value>> ListingAliasRows(const vector<string> &roles, const ListingScope &scope, int64_t version);
+	//! spec 249: what a listing's SQL reads of the policy's own tables: the first two columns are vcat and vname
+	struct ListingFactRead {
+		const char *table;
+		string columns; // as SQL
+		vector<LogicalType> types;
+		string beside; // the rest of the WHERE, or the order
+	};
+	struct ListingFactRows {
+		vector<unique_ptr<ColumnDataCollection>> parts; // of each read
+	};
+	//! The rows of `objects` (vcat, vname as stored), each object's kept by itself (`acl_object_facts`): the store is
+	//! asked for those nothing keeps, by name. Past BY_NAME_MAX objects - and of `catalogs`, asked for whole - the
+	//! catalogs' rows, kept together (`acl_listing_facts`)
+	shared_ptr<const ListingFactRows> ListingFacts(const string &kind, const vector<ListingFactRead> &reads,
+	                                               const std::set<std::pair<string, string>> &objects,
+	                                               std::set<string> catalogs);
 	//! ListingAliasRows' build over `scope`'s chunks (its `consistent` says whether they were one version's)
 	vector<vector<Value>> ListingAliasRowsAt(const vector<string> &roles, const ListingScope &listing,
 	                                         ChunkScope &scope);
@@ -1073,18 +1203,24 @@ struct CatalogBackend {
 	//! spec 224 A: the physical keys a listing of `scope` reads (spec 119 §2) - the sources (a relation's object when
 	//! the scope narrows, else its schema; a live alias's schema, or the tables the scope names), the alias schemas,
 	//! the relations that declare a column list. Kept per version and scope in the object cache: the listing's SQL
-	//! names the scope and the readers (`acl_physical_*`) ask here, so no key is ever a literal of the SQL text
+	//! names the scope and the readers (`acl_physical_*`) ask here, so no key is ever a literal of the SQL text.
+	//! Spec 249: of the catalogs `roles` hold a grant on alone
 	struct ListingKeys {
 		vector<string> sources, aliases, declared;
 		idx_t Bytes() const;
 	};
-	shared_ptr<const ListingKeys> ListingSourceKeys(const ListingScope &scope);
+	shared_ptr<const ListingKeys> ListingSourceKeys(const vector<string> &roles, const ListingScope &asked);
 	//! spec 224 C: the relations a scope names by schema and name (and catalog, when it names one), looked up in
 	//! `names` - never a walk of it. False when the scope leaves the schema or the name open. A schema's descendants
 	//! are not looked up: a listing shows a relation under its own schema, and only the surfaces that do narrow by name
-	//! (ScopeOf)
-	static bool NamedRelations(const ListingScope &listing, const NameIndex &names,
+	//! (ScopeOf).
+	static bool NamedRelations(const ListingScope &listing, const CatalogNames &names,
 	                           vector<std::pair<string, string>> &out);
+	//! ... the folded names it looks up; false: any name
+	static bool ListedNames(const ListingScope &listing, std::set<string> &folds);
+	//! the catalogs (as stored) the roles hold a grant on, of the listing's own when it names any
+	static std::set<string> ListedCatalogs(const vector<shared_ptr<const RoleChunk>> &chunks,
+	                                       const ListingScope &listing);
 	//! spec 224 C: ListingSourceKeys' physical objects (`phys`) and declared-list sources (`declared`) of a scope that
 	//! names its relations - their chunks at the version adopted now. False when the scope does not, or a chunk was
 	//! read past that version: the store's query decides
@@ -1244,10 +1380,13 @@ struct CatalogBackend {
 	struct MovedSince {
 		bool known = false; //! the log proves what they changed - else everything counts as touched
 		vector<PolicyChange> changes;
+		int64_t read_at = -1; //! the version the rows were read at (-1: the store moved meanwhile)
 		//! the rules EnsureFresh moves the keys' generations by
 		bool Role(const string &role) const;
 		bool Object(const string &vcat, const string &vname) const;
-		bool Names() const;
+		//! the names of a catalog (folded): false when what changed there is not known by name (the catalog, a
+		//! schema, a function), else the relations' folded names into `moved`, each with the last version that wrote it
+		bool Names(const string &catalog_fold, std::unordered_map<string, int64_t> &moved) const;
 		bool Functions() const;
 	};
 	//! ReadSnapshot for a scope: what moved between its version and the one the rows were read at
@@ -1255,6 +1394,9 @@ struct CatalogBackend {
 	//! `body` with every Query of this thread on ONE transaction of the store, given the policy version it reads first
 	//! (-1: none); inside one already, the same transaction
 	void InSnapshot(const std::function<void(int64_t version)> &body);
+	//! spec 249: a read of the policy that found no memory is made again - other statements' buffers come and go in
+	//! milliseconds - for up to acl_policy_memory_wait; `read` starts over each time
+	void WaitForMemory(const std::function<void()> &read);
 	//! ... without asking for the version: this thread's `Query`s inside are one connection's one transaction
 	void ReadTogether(const std::function<void()> &body);
 	//! the stored policy version (-1: none), read with Query
@@ -1263,9 +1405,19 @@ struct CatalogBackend {
 	//! that is the scope's version (else `consistent` turns false); in a snapshot scope, read and never kept.
 	//! The roles' chunks in the order given (a role holding nothing: an empty chunk)
 	vector<shared_ptr<const RoleChunk>> RoleChunks(const vector<string> &roles, ChunkScope &scope);
-	shared_ptr<const NameIndex> Names(ChunkScope &scope);
-	//! Names' read of the store (kept when it is the scope's version)
-	shared_ptr<const NameIndex> LoadNames(ChunkScope &scope, const string &cache_key);
+	//! spec 249: the names of the asked catalogs (as stored), an index each - read and kept a catalog at a time. A
+	//! write drops nothing of an index but the names it wrote (changed_names): one of them that `asked` holds is read
+	//! by itself, when it is asked for - never by the write
+	shared_ptr<const CatalogNames> Names(const std::set<string> &vcats, const AskedNames &asked, ChunkScope &scope);
+	//! the asked names of `part`'s catalog written since its index was read, into its `patched`
+	void PatchNames(const string &vcat, uint64_t generation, const AskedNames &asked, CatalogNames::Part &part,
+	                ChunkScope &scope);
+	//! the catalogs of the policy as stored, `asked` (folded) alone when it names any - a listing's, which knows no
+	//! role
+	std::set<string> StoredCatalogs(const std::set<string> &asked, ChunkScope &scope);
+	//! spec 249: a chunk of `scope` was read past the adopted version - adopt the store's version now, one thread at a
+	//! time, so the next try is answered by what the caches keep. False: nothing newer was adopted
+	bool AdoptPast(const ChunkScope &scope);
 	//! the relations by ChunkKey; one not in the policy is absent
 	std::unordered_map<string, shared_ptr<const ObjectChunk>>
 	ObjectChunks(const vector<std::pair<string, string>> &keys, ChunkScope &scope);
@@ -1322,6 +1474,12 @@ struct CatalogBackend {
 	//! NVARCHAR(MAX), which SQL Server refuses to index, so key columns take its own bounded type.
 	//! 255 characters is then a real limit on a name, a role or a schema path there (spec 033).
 	string KeyColumnType();
+
+	//! spec 249: in PostgreSQL, every primary key's columns indexed in the collation "C" too. The scanner writes a
+	//! filter as `x = '…' COLLATE "C"`, which an index of another collation does not serve: without these a read of one
+	//! name reads its table whole. A part of creating and migrating the schema, the one place acl speaks a source's own
+	//! SQL; nothing for any other database. Answers why not ('' - done): the policy is served either way
+	string IndexForScanner();
 
 	//! Every table carries a primary key: sources without rowids need one for DELETE/UPDATE
 	void InitSchema();

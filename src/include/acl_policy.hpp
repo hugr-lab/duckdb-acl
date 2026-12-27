@@ -54,6 +54,7 @@ namespace acl {
 
 class AuditPipeline;   // the audit's own side (spec 069), acl_audit_pipeline.hpp
 class LineageWorker;   // spec 107, acl_lineage.hpp
+class ListingPool;     // spec 249, acl_listing_run.hpp
 class AclGrammarCache; // spec 150 / 193, acl_grammar.hpp
 struct LineageWalk;    // spec 107, acl_lineage_walker.hpp
 class AuditHooks;      // its registry, acl_audit.hpp
@@ -388,6 +389,9 @@ struct ListingScope {
 	//! spec 224 B: a level statement's page - the producers that narrow by `tables` walk it when they run (once an
 	//! execution) and narrow by its names; the rest read `catalogs` / `schemas` alone, a superset
 	shared_ptr<const ListingPage> page;
+	//! spec 249: the SQL names neither the roles nor the scope - its producers take them from the run (ListingRun), so
+	//! one prepared statement answers whoever asks. What is here still shapes the SQL
+	bool of_run = false;
 	bool Empty() const {
 		return catalogs.empty() && schemas.empty() && tables.empty() && objects.empty();
 	}
@@ -458,6 +462,14 @@ struct UnionWidening {
 //! spec 211: the extra-info key a failure of the policy store carries its class in (StoreFailed,
 //! acl_policy_catalog.cpp)
 constexpr const char *POLICY_STORE_CLASS = "acl_store_class";
+
+//! spec 249: this thread's reads of a policy store and the time it waited for them, another statement's load of the
+//! same key included - a decision takes the difference
+struct PolicyReads {
+	int64_t reads;
+	int64_t us;
+};
+PolicyReads PolicyReadClock();
 
 //! spec 211: the text a principal is told in place of `error` when it is the policy store's ("acl catalog: …" - the
 //! store's host, its tables, the SQL acl sent, the backend's own words: the operator's, in the audit's reason) - its
@@ -686,6 +698,8 @@ struct PolicyStore {
 	shared_ptr<LineageWorker> lineage_worker;
 	//! The instance, set at load (spec 082): what the parse path reads the attached catalogs from
 	weak_ptr<DatabaseInstance> instance;
+	std::mutex listings_lock;
+	weak_ptr<ListingPool> listings; // spec 249: Listings()
 	//! The audit registry the pipeline drains and the doors register their gauges on (spec 069):
 	//! the instance's shared one, or a private one when the shared one was stamped with another
 	//! contract version (AuditHooks::Reach). Set at load before the doors register.
@@ -922,6 +936,12 @@ struct PolicyStore {
 	//! active source cannot enumerate (memory mode); the driver mode throws with the reason.
 	bool MetadataListing(const Principal &principal, const string &surface, string &sql,
 	                     const ListingScope &scope = ListingScope());
+	//! spec 249: whether `surface` is answered for this principal by a listing kept prepared (acl_listing) - not a
+	//! page, not the functions, not a principal with a share of the platform catalog
+	bool ListingShared(const Principal &principal, const string &surface, const ListingScope &scope);
+	//! spec 249: the prepared listings - the caller keeps the pool alive (a client's connection, a door); the store
+	//! itself only knows it, as a kept connection holds the database that holds the store
+	shared_ptr<ListingPool> Listings();
 	//! spec 205 step 4: `acl_principal_objects` - the relations (or functions) a listing built at `version` shows for
 	//! `roles` in `scope` (CatalogBackend::ListingObjectRows); refused without a policy catalog
 	shared_ptr<const vector<vector<Value>>> ListingObjects(const vector<string> &roles, const ListingScope &scope,
@@ -1482,6 +1502,14 @@ struct PolicyStore {
 	//! spec 214: a source cache reset ran (acl.source.cache_resets)
 	void CountSourceReset(const string &database, const string &level, const string &outcome);
 	void CountCacheLoad(const char *kind, int64_t count);
+	//! spec 249: a counter of the policy cache's without attributes (`acl.policy.cache_evictions`, `.memory_waits`)
+	void CountCacheEvent(const char *counter, int64_t count);
+	//! spec 249: a statement left a line (`memory`: the line for memory, `stream`: for a quack stream's room), what it
+	//! asked for (read / compute / stream), how (admitted / refused / interrupted) and how long it waited
+	void CountQueue(const char *line, const char *ask, const char *outcome, std::chrono::steady_clock::duration waited);
+	//! spec 249: a statement's decision - its time, and what of it went to reading the policy store (PolicyReadClock's
+	//! difference; no read: the caches answered it all)
+	void CountCheck(int64_t check_us, int64_t reads, int64_t read_us);
 	//! spec 219: a policy-store write tried its version row again after another writer's commit
 	void CountWriteRetry(const char *version_key);
 	//! spec 219: a policy-store write the store refused - `acl.policy.write_failures{stage, class, conflict}` and a

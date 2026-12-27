@@ -245,7 +245,8 @@ one thing are refused.
    name an object or a role of the same load, because the copy holds it by then.
 4. What differs between the copy before and after is what the load writes: rows to delete and rows to insert, table by
    table, in one transaction and one version of the real store. A version that moved meanwhile starts the load again
-   from step 2, five times at most, unless its log says only a source changed. A difference in a table no entry speaks
+   from step 2, five times at most, unless its log says only a source changed, or, for grants on objects, nothing they
+   read (spec 249). A difference in a table no entry speaks
    of (administration, identity, the cluster's) is a fault, and nothing is written.
 
 ### A copy, not a second set of writers

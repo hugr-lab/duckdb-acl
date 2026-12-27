@@ -775,9 +775,16 @@ AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection)
 	bool interrupted = false;
 	// spec 085: the session's group's priority orders the line (aging keeps a low one from starving)
 	priority = limits ? limits->queue_priority : 0;
-	if (!store->stream_budget.Acquire([&db, want](idx_t producing) { return AclQuackStreamRoom(db, want, producing); },
-	                                  timeout, [&context]() { return context.IsInterrupted(); }, interrupted,
-	                                  priority)) {
+	auto entered = std::chrono::steady_clock::now();
+	auto passed =
+	    store->stream_budget.Acquire([&db, want](idx_t producing) { return AclQuackStreamRoom(db, want, producing); },
+	                                 timeout, [&context]() { return context.IsInterrupted(); }, interrupted, priority);
+	store->CountQueue("stream", "stream",
+	                  passed        ? "admitted"
+	                  : interrupted ? "interrupted"
+	                                : "refused",
+	                  std::chrono::steady_clock::now() - entered);
+	if (!passed) {
 		if (interrupted) {
 			throw InterruptException();
 		}

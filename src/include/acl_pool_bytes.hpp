@@ -69,6 +69,10 @@ public:
 	void Attach(DatabaseInstance &db) {
 		pool = DBConfig::GetConfig(db).buffer_pool;
 	}
+	//! memory_limit now (0 before Attach)
+	idx_t MaxMemory() const {
+		return pool ? pool->GetMaxMemory() : 0;
+	}
 	//! Counted without a refusal: the bytes are here already
 	void Add(idx_t bytes) {
 		if (pool && bytes > 0) {
