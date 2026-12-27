@@ -24,7 +24,7 @@ const sidebars: SidebarsConfig = {
       type: 'category',
       label: 'Clients',
       collapsed: false,
-      items: ['serving', 'clients/dbeaver', 'clients/adbc', 'clients/quack', 'clients/powerbi-fabric'],
+      items: ['serving', 'clients/dbeaver', 'clients/adbc', 'clients/quack', 'clients/sql-server', 'clients/powerbi-fabric'],
     },
     {
       type: 'category',

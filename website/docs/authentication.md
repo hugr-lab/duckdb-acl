@@ -179,7 +179,7 @@ ACL ADMIN CREATE CLIENT etl ISSUER github AUDIENCES ('acl-node')
 | `SUBJECT 'path'` / `('path', …)` | the subject (default `sub`): never a grant's, but the user's identity to the audit and to a secrets service that acts for sessions (`<issuer URL>|<subject>`) - keep it a claim the IdP owns |
 | `TOKEN TYPE 'at+jwt'` | refuse a token of another `typ` (RFC 9068: no ID token as an access token) |
 | `CLIENT ID '…'` | the OAuth client a driver or the door runs a flow as |
-| `FLOWS (…)` | `password` (the door's handshake), `authcode`, `device` (drivers), `client_credentials` |
+| `FLOWS (…)` | `password` (the door's handshake), `authcode`, `device` (drivers), `client_credentials`, `tds` (the client a SQL Server driver gets its token for, see [SQL Server clients](clients/sql-server.md)) |
 | `FROM SECRET s [IN c]` | an `oidc_client` secret: `AUDIENCES`, `CLIENT_ID`, `CLIENT_SECRET` |
 
 A claim path is first looked up as one key (Entra's URL-shaped claim names), then walked as a dot

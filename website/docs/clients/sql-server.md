@@ -1,0 +1,58 @@
+# SQL Server clients (TDS)
+
+A node can answer SQL Server's protocol with T-SQL, so a linked server, ODBC, JDBC, SqlClient or `sqlcmd` reads it as a
+SQL Server. The policy is the same as at every door: a client sees its catalogs, rows and masks, and nothing else.
+
+:::note License
+The T-SQL dialect and this door are duckdb-tsql's, under the Business Source License 1.1. The door is free for your own
+internal use; in a product or a service that you offer commercially it needs a commercial license. The rest of
+duckdb-acl is MIT. See `NOTICE`.
+:::
+
+## Opening the door
+
+```sql
+SELECT acl_tds_serve('tds://0.0.0.0:1433', '/etc/acl/tds.crt', '/etc/acl/tds.key');
+SELECT acl_tds_stop('tds://0.0.0.0:1433');
+```
+
+The certificate and the key are paths of PEM files, and every connection is encrypted. As at every door the node needs a
+policy source, and `acl_allow_anonymous_admin` has to be off.
+
+T-SQL is translated to functions of the category `tsql`, which a new policy catalog grants to every role. A catalog
+that was made before has no such category, and its clients are refused at functions named `tsql_...`: make the category
+with `acl_create_function_category`, fill it with the names of `schema/function_categories/tsql.txt` and grant it to
+the role `''` (see [Functions](../functions.md)).
+
+## Signing in
+
+- **A login and a password** are those of a [native user](../authentication.md). A password is never passed on to an
+  identity provider.
+- **An access token** (`SQL_COPT_SS_ACCESS_TOKEN`, `accessToken`, `AccessToken`) of any issuer of the policy, issued
+  for the policy's own audience. A token for Azure SQL is refused.
+
+`Database` names a catalog the principal holds; without one it is the main catalog. `dbo` is the catalog's schema
+`main`, unless it has a schema `dbo`.
+
+## A linked server
+
+```sql
+EXEC sp_addlinkedserver @server = 'acl', @srvproduct = '', @provider = 'MSOLEDBSQL', @datasrc = 'node.example,1433',
+    @provstr = 'Encrypt=Mandatory';
+EXEC sp_addlinkedsrvlogin 'acl', 'false', NULL, 'reports', '<password>';
+EXEC sp_serveroption 'acl', 'rpc out', 'true';
+
+SELECT * FROM acl.sales.dbo.orders WHERE id > 100;
+SELECT * FROM OPENQUERY(acl, 'SELECT region, sum(amount) AS amount FROM orders GROUP BY region');
+EXEC ('INSERT INTO orders (id, tenant) VALUES (?, ?)', 7, 'acme') AT acl;
+```
+
+A write goes by `EXEC (...) AT`: `INSERT INTO acl.sales.dbo.orders` opens a server cursor, which the door does not
+have.
+
+## What to know
+
+- One statement a text. Only options may stand before it: `SET NOCOUNT ON; SELECT ...`.
+- `#t` needs the capability `temp` on the main catalog's grant.
+- A text that begins with `QUACK` is DuckDB's SQL instead of T-SQL, under the same policy.
+- With MARS one session has several connections of DuckDB; inside a transaction they are one.

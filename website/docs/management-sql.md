@@ -623,7 +623,7 @@ DROP CLIENT [IF EXISTS] <name>
     | ATTRIBUTES (<name> = '<path>' | <name> = ('<path>', …) | <name> = CONSTANT '<v>', …)
     | CLAIM MAP (<jwt path> => <name>, …) | CLAIM MAP '<json>'
     | SUBJECT '<path>' | SUBJECT ('<path>', …) | TOKEN TYPE '<typ>'
-    | CLIENT ID '<id>' | FLOWS (password | authcode | device | client_credentials, …)
+    | CLIENT ID '<id>' | FLOWS (password | authcode | device | client_credentials | tds, …)
 ```
 
 An issuer is the trust anchor of one IdP (spec 095); a client is which of its tokens count and what
