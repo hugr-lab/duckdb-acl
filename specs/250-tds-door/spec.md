@@ -111,9 +111,9 @@ What went wrong at the quack door (specs 187, 244-248), and what holds here:
   interrupt before `Submit` is lost) and takes the wait into `TdsUsed::queued` (`Waited`).
 - `Ended` never waits for the line: the thread that asks it also accepts clients. `TdsRuns`' lock is held over no wait.
 - While it waits: the cancel of the client, the end of the session, `SessionTouch`. The refusal comes after
-  `acl_stream_queue_timeout`, with the line's words, as an exception that leaves an open transaction alive
-  (`RESOURCE_IN_USE`: nothing has run); its number is 50000 until the contract lets a statement be refused
-  as busy (40501, which drivers try again).
+  `acl_stream_queue_timeout`, with the line's words, as error 40501, which drivers try again (`TdsTicket::Refuse`; 50000
+  when another statement of the same request has run already). The hook throws `RESOURCE_IN_USE`, which leaves an open
+  transaction alive: nothing has run.
 - **MARS**: a request beside another of its session (`BesideAnother`) must not wait for that one, whose rows wait for
   the client. It takes its place without waiting, counted (`MemoryLine::Join`), also when it comes to stand beside
   another while it waits. One inside a transaction does wait: drivers open one by default (autocommit off), so without
@@ -189,12 +189,11 @@ duckdb-acl stays MIT; tsql is under the BSL 1.1. The README and the description 
   MB; the peak, and what stays after they left. The Flight door with the same queries is the reference.
 - The whole gate with and without `ACL_NO_TSQL`; `mssql` loaded beside on Linux.
 
-## The contract, version 5
+## The contract, version 6
 
-duckdb-tsql's spec 013 (c96ddef, a commit of its branch): `BeginRun` / `EndRun` with the ticket, its `Cancelled()` and
-`Waited()`, and `DoorStarts` that may refuse, so that `tsql_serve` called directly is refused as `acl_tds_serve` is.
-Still open: a refusal of a planned statement as busy; a certificate read again while the door runs (acl's spec 140;
-today the door has to be restarted).
+duckdb-tsql's spec 013 (8d1b0e9, a commit of its branch): `BeginRun` / `EndRun` with the ticket, its `Cancelled()` and
+`Waited()`, `Refuse()` for a planned statement, and `DoorStarts` that may refuse, so that `tsql_serve` called directly is refused as `acl_tds_serve` is.
+Still open: a certificate read again while the door runs (acl's spec 140; today the door has to be restarted).
 
 ## Steps
 

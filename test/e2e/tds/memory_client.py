@@ -84,7 +84,8 @@ other = free()
 holder = hold()
 check("the open read counts", report("reading"), "1")
 check("... for what it asked", report("promised_bytes"), "400000000")
-check("a second read is refused", rows(other, MID), lambda got: "no room for another stream" in str(got))
+check("a second read is refused as busy", rows(other, MID),
+      lambda got: "no room for another stream" in str(got) and "40501" in str(got))
 check("... and that is in the audit", server("SELECT count(*) FROM acl_audit_events() WHERE door = 'tds' AND "
                                              "detail = 'stream_refused' AND reason_code = 'at_capacity'"), "1")
 check("a statement that reads no table", rows(other, "SELECT 1 AS one"), 1)

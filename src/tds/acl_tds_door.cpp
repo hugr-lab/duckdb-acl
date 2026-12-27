@@ -232,7 +232,9 @@ private:
 			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - entered));
 			if (outcome == MemoryPlace::Outcome::REFUSED) {
 				held->AuditDoor(DOOR, "stream_refused", false, "at_capacity", refusal, handle);
-				// of a type that leaves the client's transaction as it is: nothing has run, and it may try again
+				// 40501, which a driver tries again. The exception's type leaves the client's transaction as it is:
+				// nothing has run
+				ticket->Refuse(refusal);
 				throw Exception(ExceptionType::RESOURCE_IN_USE, refusal);
 			}
 		}
