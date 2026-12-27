@@ -96,7 +96,7 @@ What went wrong at the quack door (specs 187, 244-248), and what holds here:
 | --- | --- |
 | an extension's own default allocator, a second jemalloc on Linux | `OneAllocator` (246) covers tsql's code, as it is in the same binary |
 | batches kept ahead of the client, not counted | the door holds one piece (1 MB) for a client that does not read; its buffers are counted under `EXTENSION` (tsql 010). No `StreamBudget` here |
-| rows encoded through malloc | the encoder of mssql-extension writes into the door's buffer, which DuckDB's allocator gives (tsql 068798f); what Linux gives back is not measured yet |
+| rows encoded through malloc | the encoder of mssql-extension writes into the door's buffer, which DuckDB's allocator gives (tsql 407e143); measured on Linux below |
 | no line for what a plan needs | the shared `MemoryLine` (247, 248) |
 
 - **The line for memory.** `Admit` comes before there is a plan, so it cannot know what a statement asks. `Bind` sets
@@ -125,8 +125,7 @@ What went wrong at the quack door (specs 187, 244-248), and what holds here:
   to it; one that reads by then hears why its answer ends.
 - `max_result_rows` is a Flight stream's cap, not applied here, as at the quack door.
 - **The encoded rows** are the codecs' of mssql-extension, which duckdb-tsql compiles in; they go into memory of DuckDB's
-  allocator since tsql 068798f (a commit of its branch: pinned to its main before ours is merged). The measurement of
-  step 5 comes **before the merge into main**.
+  allocator (tsql 407e143, its main).
 - **Measured on Linux** (`test/bench/tds_memory.py`; glibc, 7 CPUs, `memory_limit` 1 GB, 8 clients, 2026-12-27): the
   process's anonymous memory less what the pool counts and less what it was before the first client. A round is fast
   readers, clients that do not read, clients that come and go, and two at once with a value of 60 MB.
@@ -191,7 +190,7 @@ duckdb-acl stays MIT; tsql is under the BSL 1.1. The README and the description 
 
 ## The contract, version 6
 
-duckdb-tsql's spec 013 (8d1b0e9, a commit of its branch): `BeginRun` / `EndRun` with the ticket, its `Cancelled()` and
+duckdb-tsql's spec 013 (407e143, its main): `BeginRun` / `EndRun` with the ticket, its `Cancelled()` and
 `Waited()`, `Refuse()` for a planned statement, and `DoorStarts` that may refuse, so that `tsql_serve` called directly is refused as `acl_tds_serve` is.
 Still open: a certificate read again while the door runs (acl's spec 140; today the door has to be restarted).
 
