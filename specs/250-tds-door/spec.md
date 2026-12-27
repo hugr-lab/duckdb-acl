@@ -192,7 +192,7 @@ duckdb-acl stays MIT; tsql is under the BSL 1.1. The README and the description 
 
 duckdb-tsql's spec 013 (407e143, its main): `BeginRun` / `EndRun` with the ticket, its `Cancelled()` and
 `Waited()`, `Refuse()` for a planned statement, and `DoorStarts` that may refuse, so that `tsql_serve` called directly is refused as `acl_tds_serve` is.
-Still open: a renewed certificate (below, "A renewed certificate at this door").
+A renewed certificate came with its spec 014, version 7 (below, "A renewed certificate at this door").
 
 ## Steps
 
@@ -240,7 +240,7 @@ Flight and quack. cert-manager renews both, and nobody does it by hand.
 
 ### A renewed certificate at this door
 
-duckdb-tsql's spec 014 (a draft, its contract's version 7). acl follows the files, as for its other doors:
+duckdb-tsql's spec 014 (its contract's version 7). acl follows the files, as for its other doors:
 
 - `FollowsCertificates()` is true. `DoorStarts` gets the paths, whoever called `tsql_serve`, and starts a
   `DoorCertificateWatcher` whose `apply` is `UseCertificate`; `DoorStopped` stops it. The interval, the audit's
@@ -249,7 +249,8 @@ duckdb-tsql's spec 014 (a draft, its contract's version 7). acl follows the file
   watcher's would else count as served already.
 - A certificate from a DuckDB secret (`tsql_serve(..., secret := ...)`) is allowed and followed by the door itself. The
   cluster does not use it: a node has files.
-- To be built with that version; until then a renewed certificate needs the door restarted, so no node opens it.
+- A door acl does not follow - a secret, a remote file, an interval of 0 - is in the load report by what the door says.
+- Test: `test/e2e/tds/certificate.sh`, for TDS 7.x and TDS 8.
 
 One to one comes first (the owner, 2026-12-27: not many connections are expected). The pool of duckdb-tsql's
 `docs/design.md` 6 may follow.

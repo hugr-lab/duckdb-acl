@@ -12,7 +12,7 @@ SQL Server's protocol and T-SQL are duckdb-tsql's (`third_party/tsql`, a submodu
 may do and when its session ends is acl's. A fault in the protocol, the dialect or the codecs is fixed there and
 re-pinned here.
 
-**Spec 250 — the TDS door** (built and local; pinned to duckdb-tsql's main):
+**Spec 250 — the TDS door** (built and local; pinned to duckdb-tsql's contract 7):
 `acl_sources.cmake` compiles tsql's own source list in with `TSQL_EMBEDDED` (`ACL_TSQL_ENABLED`; without it: `ACL_NO_TSQL=1`, `ACL_NO_FLIGHT`, WASM). `RefuseBesideTsql` refuses an instance that
 has tsql loaded by itself; `RegisterAclTdsDoor` loads it with `AclTdsPlatform`, the contract of
 `third_party/tsql/src/include/tds_platform.hpp`. `acl_tds_serve(uri, cert, key)` (paths, never PEM; TLS always) /
@@ -35,7 +35,12 @@ has tsql loaded by itself; `RegisterAclTdsDoor` loads it with `AclTdsPlatform`, 
   door's own: no wait) and takes a `MemoryPlace`. Beside another request of its session it does not wait but is counted
   (`MemoryPlace::Join`): that one may wait for the client. In a transaction it waits. `JudgeForgotten`, from `Ended`,
   marks reads nobody takes (`acl_flight_stream_idle`) and lets the longest one give way when the line is stuck.
+- **A renewed certificate** (spec 140's rules): `FollowsCertificates` is true, so acl follows the files of every TDS door,
+  whoever called `tsql_serve`: `DoorStarts` reads them, hands that pair over (they may have changed since the door read
+  them) and starts a `DoorCertificateWatcher` (`Follow`, `TdsRuns::certificates`) with `UseCertificate` as its `apply`;
+  `DoorStopped` stops it, outside the lock. A door acl does not follow (a secret `tsql_certificate`, which the door looks
+  at itself; a remote file; refresh 0) is in the load report's `certificates` by its own `Read()`.
 - **Reported**: `tds.doors` in the load report, rows of `platform.node_doors`, gauges `acl.tds.*`. `DoorStarts` refuses
   `tsql_serve` as `acl_tds_serve` is refused.
-- Tests: `test/e2e/tds/memory.sh`, `test_acl_memory_line.cpp`, `make test-tds` (ODBC, FreeTDS; `ACL_TDS_MSSQL` a
-  linked server), `acl_function_categories.test`, `acl_identity.test`; `test/bench/tds_memory.py` (Linux).
+- Tests: `make test-tds` (`run.sh`, `memory.sh`, `certificate.sh`: ODBC, FreeTDS; `ACL_TDS_MSSQL` a linked server),
+  `test_acl_memory_line.cpp`, `acl_function_categories.test`, `acl_identity.test`; `test/bench/tds_memory.py` (Linux).

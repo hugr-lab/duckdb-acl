@@ -25,6 +25,14 @@ struct TdsLoad {
 		uint64_t connections = 0;
 		uint64_t running = 0;
 		uint64_t bytes_held = 0;
+		//! acl looks for its renewed certificate, and reports it as the other doors' (spec 140). Else what the door
+		//! says
+		bool followed = false;
+		//! The door looks for it itself, in a secret
+		bool from_secret = false;
+		string not_after;
+		int64_t taken_at = 0;
+		string certificate_error;
 	};
 	vector<Door> doors;
 };

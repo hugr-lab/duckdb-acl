@@ -2,6 +2,7 @@
 
 #include "acl_admin_functions.hpp"
 #include "acl_binding.hpp"
+#include "acl_door_certificate.hpp"
 #include "acl_door_common.hpp"
 #include "acl_name_path.hpp"
 #include "acl_policy.hpp"
@@ -12,6 +13,9 @@
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/date.hpp"
+#include "duckdb/common/types/time.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/execution/operator/helper/physical_result_collector.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -24,6 +28,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <fstream>
+#include <sstream>
 
 namespace duckdb {
 namespace acl {
@@ -39,7 +45,9 @@ struct TdsRuns {
 
 	mutex lock;
 	unordered_map<const ClientContext *, Run> runs;
-	vector<shared_ptr<const tsql::door::TdsDoorView>> doors;
+	vector<shared_ptr<tsql::door::TdsDoorControl>> doors;
+	//! What looks for a door's renewed certificate, from its start to its stop
+	unordered_map<const tsql::door::TdsDoorControl *, unique_ptr<DoorCertificateWatcher>> certificates;
 	std::atomic<int64_t> looked {0};
 	std::atomic<int64_t> judged {0};
 
@@ -52,7 +60,7 @@ struct TdsRuns {
 namespace {
 
 using tsql::door::TdsCredentialKind;
-using tsql::door::TdsDoorView;
+using tsql::door::TdsDoorControl;
 using tsql::door::TdsPlatform;
 using tsql::door::TdsPlatformLogin;
 using tsql::door::TdsPlatformSession;
@@ -263,24 +271,62 @@ bool Passing(const string &refusal) {
 	return refusal == "at_capacity" || refusal == "source_error" || refusal == "unavailable" || refusal == "draining";
 }
 
+bool ReadFile(const string &path, string &text) {
+	std::ifstream in(path, std::ios::binary);
+	std::ostringstream all;
+	all << in.rdbuf();
+	text = all.str();
+	return in.good() && !text.empty();
+}
+
+string CertificateKey(const TdsDoorControl &door) {
+	return string(DOOR) + " " + door.Read().address;
+}
+
 class AclTdsPlatform final : public TdsPlatform {
 public:
 	explicit AclTdsPlatform(const shared_ptr<PolicyStore> &store_p) : store(store_p), runs(store_p->tds_runs) {
 	}
 
 	//! As every door before it serves (RefuseUnlessServable): this one may be opened by tsql_serve
-	bool DoorStarts(const shared_ptr<const TdsDoorView> &door, string &why) override {
+	bool DoorStarts(const shared_ptr<TdsDoorControl> &door, string &why) override {
 		auto held = store.lock();
 		if (!held || !MayServe(*held)) {
 			why = held ? NOT_SERVABLE : "the policy store is gone";
 			return false;
 		}
+		auto certificate = Follow(held, door);
 		lock_guard<mutex> guard(runs->lock);
-		auto &doors = runs->doors;
-		doors.erase(std::remove_if(doors.begin(), doors.end(),
-		                           [](const shared_ptr<const TdsDoorView> &known) { return !known->Read().open; }),
-		            doors.end());
-		doors.push_back(door);
+		runs->doors.push_back(door);
+		if (certificate) {
+			runs->certificates[door.get()] = std::move(certificate);
+		}
+		return true;
+	}
+
+	void DoorStopped(const shared_ptr<TdsDoorControl> &door) override {
+		unique_ptr<DoorCertificateWatcher> certificate;
+		{
+			lock_guard<mutex> guard(runs->lock);
+			auto &doors = runs->doors;
+			doors.erase(std::remove(doors.begin(), doors.end(), door), doors.end());
+			auto entry = runs->certificates.find(door.get());
+			if (entry != runs->certificates.end()) {
+				certificate = std::move(entry->second);
+				runs->certificates.erase(entry);
+			}
+		}
+		if (!certificate) {
+			return;
+		}
+		certificate->Stop(); // waits for its thread, after which nothing reports this door
+		if (auto held = store.lock()) {
+			held->ForgetDoorCertificate(CertificateKey(*door));
+		}
+	}
+
+	//! As the Flight and the quack door's (spec 140): one interval, one report, one audit event
+	bool FollowsCertificates() override {
 		return true;
 	}
 
@@ -366,6 +412,46 @@ private:
 	    "the node may not serve: it has no policy source, or acl_allow_anonymous_admin is on";
 	static bool MayServe(PolicyStore &held) {
 		return held.CatalogEnabled() && !held.CatalogAnonymousAdminAllowed();
+	}
+
+	//! Null when there is nothing to look at again: a secret, which the door looks at itself, a file of another
+	//! machine, or acl_door_certificate_refresh = 0
+	static unique_ptr<DoorCertificateWatcher> Follow(const shared_ptr<PolicyStore> &held,
+	                                                 const shared_ptr<TdsDoorControl> &door) {
+		auto db = held->instance.lock();
+		auto refresh = db ? DoorCertificateRefresh(*db) : 0;
+		if (refresh == 0 || !IsLocalCertificatePath(door->CertificatePath()) ||
+		    !IsLocalCertificatePath(door->KeyPath())) {
+			return nullptr;
+		}
+		auto cert_path = LocalCertificatePath(door->CertificatePath());
+		auto key_path = LocalCertificatePath(door->KeyPath());
+		// the door has read the files, and they may have changed since: what is read here is handed over. A pair it
+		// does not take is none that was seen, so the first look judges it
+		string cert, key, why;
+		if (!ReadFile(cert_path, cert) || !ReadFile(key_path, key) || !door->UseCertificate(cert, key, why)) {
+			cert.clear();
+			key.clear();
+		}
+		weak_ptr<PolicyStore> weak_store = held;
+		auto report_key = CertificateKey(*door);
+		return make_uniq<DoorCertificateWatcher>(
+		    DOOR, cert_path, key_path, refresh, cert, key,
+		    [door](const string &renewed_cert, const string &renewed_key) {
+			    string refused;
+			    return door->UseCertificate(renewed_cert, renewed_key, refused);
+		    },
+		    [weak_store, report_key](const DoorCertificateStatus &status, bool failed) {
+			    auto store_now = weak_store.lock();
+			    if (!store_now) {
+				    return;
+			    }
+			    store_now->NoteDoorCertificate(report_key, status);
+			    if (failed) {
+				    store_now->AuditDoor(DOOR, "certificate_refresh_failed", false, "unavailable",
+				                         "acl: the door's renewed certificate was not taken (" + status.error + ")");
+			    }
+		    });
 	}
 
 	//! A driver appends the paths of the endpoints by itself: Entra's issuer without its version
@@ -497,16 +583,30 @@ TdsLoad TdsLoadOf(const PolicyStore &store) {
 	if (!store.tds_runs) {
 		return load;
 	}
-	vector<shared_ptr<const TdsDoorView>> doors;
+	vector<std::pair<shared_ptr<TdsDoorControl>, bool>> doors;
 	{
 		lock_guard<mutex> guard(store.tds_runs->lock);
-		doors = store.tds_runs->doors;
-	}
-	for (auto &door : doors) {
-		auto now = door->Read();
-		if (now.open) {
-			load.doors.push_back({now.address, now.connections, now.running, now.bytes_held});
+		for (auto &door : store.tds_runs->doors) {
+			doors.emplace_back(door, store.tds_runs->certificates.count(door.get()) > 0);
 		}
+	}
+	for (auto &entry : doors) {
+		auto now = entry.first->Read();
+		if (!now.open) {
+			continue;
+		}
+		TdsLoad::Door door;
+		door.address = now.address;
+		door.connections = now.connections;
+		door.running = now.running;
+		door.bytes_held = now.bytes_held;
+		door.followed = entry.second;
+		door.from_secret = entry.first->CertificatePath().empty();
+		door.not_after = Date::ToString(Timestamp::GetDate(now.certificate_expires)) + "T" +
+		                 Time::ToString(Timestamp::GetTime(now.certificate_expires)) + "Z";
+		door.taken_at = Timestamp::GetEpochSeconds(now.certificate_taken);
+		door.certificate_error = now.certificate_error;
+		load.doors.push_back(std::move(door));
 	}
 	return load;
 }

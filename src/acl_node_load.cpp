@@ -312,6 +312,7 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 		          ",\"parked\":" + std::to_string(pool.parked) + ",\"forced\":" + std::to_string(pool.forced) + "}";
 	}
 #endif
+	auto door_certificates = store.DoorCertificates();
 	string tds = "null";
 #ifdef ACL_TSQL_ENABLED
 	{
@@ -322,6 +323,15 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 			         ",\"connections\":" + std::to_string(door.connections) +
 			         ",\"running\":" + std::to_string(door.running) +
 			         ",\"held_bytes\":" + std::to_string(door.bytes_held) + "}";
+			if (!door.followed) {
+				DoorCertificateStatus certificate;
+				certificate.door = "tds";
+				certificate.watched = door.from_secret;
+				certificate.not_after = door.not_after;
+				certificate.refreshed_at = door.taken_at;
+				certificate.error = door.certificate_error;
+				door_certificates.push_back(std::move(certificate));
+			}
 		}
 		tds = "{\"doors\":[" + doors + "]}";
 	}
@@ -329,7 +339,7 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	// spec 140: the served doors' certificates - when each expires, when its pair was taken, and the class
 	// of a renewal it refused (a door that re-reads its files says watched)
 	string certificates;
-	for (auto &certificate : store.DoorCertificates()) {
+	for (auto &certificate : door_certificates) {
 		certificates +=
 		    string(certificates.empty() ? "" : ",") + "{\"door\":" + JsonQuote(certificate.door) +
 		    ",\"watched\":" + (certificate.watched ? "true" : "false") +

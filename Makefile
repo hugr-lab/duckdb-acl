@@ -289,6 +289,7 @@ test-flight:
 test-tds:
 	test/e2e/tds/run.sh
 	test/e2e/tds/memory.sh
+	test/e2e/tds/certificate.sh
 
 # --- libFuzzer over the OIDC core's parsers (release plan 3.6) -----------------------------------
 # The bytes an IdP or a door answers are the node's pre-authentication network input. The module

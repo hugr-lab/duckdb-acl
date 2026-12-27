@@ -19,6 +19,18 @@ SELECT acl_tds_stop('tds://0.0.0.0:1433');
 The certificate and the key are paths of PEM files, and every connection is encrypted. As at every door the node needs a
 policy source, and `acl_allow_anonymous_admin` has to be off.
 
+A renewed certificate is taken from the same files without a restart, as at the other doors (see
+[Serving](../serving.md#the-flight-sql-door), `acl_door_certificate_refresh`): new connections get it, open ones go on. An
+operator without files opens the door with a secret instead, and the door takes the pair again when the secret is
+replaced:
+
+```sql
+CREATE SECRET door (TYPE tsql_certificate, CERT '-----BEGIN CERTIFICATE-----...', KEY '-----BEGIN PRIVATE KEY-----...');
+CALL tsql_serve('tds://0.0.0.0:1433', secret := 'door');
+```
+
+Such a door looks at its secret every `tsql_certificate_refresh` seconds (60).
+
 T-SQL is translated to functions of the category `tsql`, which a new policy catalog grants to every role. A catalog
 that was made before has no such category, and its clients are refused at functions named `tsql_...`: make the category
 with `acl_create_function_category`, fill it with the names of `schema/function_categories/tsql.txt` and grant it to
