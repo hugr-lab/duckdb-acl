@@ -110,10 +110,7 @@ public:
 			}
 		}
 		if (admitted) {
-			ask.threads = ThreadsLocked(ask, threads, now);
-			ask.read *= ask.threads;
-			ask.percent = PercentOf(ask, now.limit);
-			running.push_back(Running {ask, Clock::now(), false});
+			RunLocked(ask, threads, now);
 		}
 		cv.notify_all();
 		return admitted;
@@ -125,10 +122,11 @@ public:
 		lock_guard<mutex> guard(lock);
 		auto now = room();
 		working = now.working;
-		ask.percent = PercentOf(ask, now.limit);
+		auto threads = MaxValue<idx_t>(ask.threads, 1);
+		ask.read /= threads;
 		ask.ticket = next_ticket++;
 		SettleDemandLocked();
-		running.push_back(Running {ask, Clock::now(), false});
+		RunLocked(ask, threads, now);
 	}
 
 	//! A statement ended
@@ -280,6 +278,14 @@ private:
 		auto taken = MinValue(MaxValue(room.working, counted.compute) + counted.starting, room.limit);
 		auto most = idx_t(double(room.limit) * double(ask.max_percent) / 100);
 		return MinValue(room.limit - taken, most - MinValue(most, counted.ReadBytes()));
+	}
+
+	//! `ask`, for one thread so far, starts: with its threads, and counted for them
+	void RunLocked(MemoryAsk &ask, idx_t threads, const MemoryRoom &now) {
+		ask.threads = ThreadsLocked(ask, threads, now);
+		ask.read *= ask.threads;
+		ask.percent = PercentOf(ask, now.limit);
+		running.push_back(Running {ask, Clock::now(), false});
 	}
 
 	//! The threads of a read that starts: all it can use on a node with nothing else to do. Beside others it leaves

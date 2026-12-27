@@ -45,7 +45,8 @@ it asks `acl_read_buffers_per_thread` for ONE thread and starts when that fits t
 - one at least.
 
 `LimitReadThreads` puts an operator on the plan's root that passes the rows on and tells duckdb the number (`GlobalOperatorState::
-MaxThreads`): the same at both doors, whatever collects the result. It binds the pipeline that feeds the client, not a
+MaxThreads`): the same at all three doors, whatever collects the result. A TDS request beside a running one of its session (MARS)
+does not wait (spec 250), and gets its threads by the same rule. It binds the pipeline that feeds the client, not a
 join's build side. The rest of spec 248 stays: a read counts for its threads' ask while it warms up, then for what is held.
 
 `acl_read_free_percent` changes its meaning: it was the part of the free memory a read had to fit to start.
@@ -90,9 +91,10 @@ The line decides only when a statement starts and with how many threads. None of
 - `test/cpp/test_acl_stream_budget.cpp`: a statement cancelled in the line and one refused leave the connection able to wait again.
 - `test/cpp/test_acl_memory_line.cpp`: a read alone gets all its threads, others fewer and one at least, within the reads'
   share; beside computations; a plan run with 1, 2 and 4 threads gives the same rows in the same order, a second time too.
-- `test/cpp/test_acl_session_scripts.cpp`, `test/e2e/flight/stream.sh`: the operators' limit - off, the node's, a group's over it, one set
+- `test/cpp/test_acl_session_scripts.cpp`, `test/e2e/flight/stream.sh`, `test/e2e/tds/memory.sh`: the operators' limit - off, the node's, a group's over it, one set
   outright; `test/sql/acl_client_settings.test`: not a client's to set.
 - `test/cpp/test_acl_stream_budget.cpp`: a statement is served beside an open stream while the pool is full (refused before).
+- `test/e2e/tds/memory.sh`: a MARS request beside a read of four threads runs with one.
 - To come: the first table again on a node of that size, with and without the operators' limit.
 
 ## Alternatives

@@ -227,6 +227,21 @@ int main() {
 			Check(!node.Take(Read(800)), "others wait for its memory");
 			node.line.Release(beside);
 			Check(node.Now().reading == 0 && node.Take(Read(800)), "until it ends");
+			// spec 254: nor does it take every thread for that
+			Node busy(4000);
+			auto waits_for = Read(500);
+			Check(busy.Take(waits_for), "a read");
+			auto join = [&busy](MemoryAsk ask) {
+				ask.free_percent = busy.free_percent;
+				ask.max_percent = busy.max_percent;
+				ask.warmup = busy.warmup;
+				busy.line.Join(ask, [&busy] { return busy.room; });
+				return ask;
+			};
+			auto joined = join(Threads(8, 50));
+			Check(joined.threads == 2 && busy.Now().read_bytes == 600, "a quarter of the 500 left: two threads of 50");
+			busy.line.Release(joined);
+			Check(join(Threads(8, 500)).threads == 1, "one at least");
 		});
 
 		Scenario("computations: only their limits hold them, and a read never does", [] {

@@ -62,7 +62,7 @@ plan's root, before the collector is made - a prepared statement's plan is run a
 ones together for what is at work, at most their asks (`CountLocked`; so `Now` takes the room); a computation: the
 promises together fit the limit; the first of its kind always runs. Each kind has its own order, the reads one for each
 `acl_read_max_percent`. **Spec 254**: `acl_operator_memory_limit` ('' = off, the default; `auto` = pool / threads; a size) sets
-the session's `operator_memory_limit` as it opens, after its scripts (`ApplyOperatorLimit` in `RunSessionScripts`, both doors; a
+the session's `operator_memory_limit` as it opens, after its scripts (`ApplyOperatorLimit` in `RunSessionScripts`, every door; a
 session of no script too: `NodeHasOperatorLimit`), unless one is set outright. The settings are session-scoped: the node's by SET GLOBAL, a role's or a group's by its
 session script, never a client's; their defaults are constants in `acl_memory_ask.hpp`, nowhere else. `promised_bytes`,
 `reading`, `demand_percent` (taken and asked, of the room the kind has: above 100 statements wait; averaged over 30 s -

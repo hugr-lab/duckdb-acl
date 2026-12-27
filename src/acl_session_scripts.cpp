@@ -115,7 +115,7 @@ bool SessionScriptsOf(PolicyStore &store, const string &handle, const string &do
 bool RunSessionScripts(PolicyStore &store, ClientContext &context, const string &handle,
                        const vector<SessionScript> &scripts, const string &door) {
 	if (scripts.empty()) {
-		ApplyOperatorLimit(*con.context); // spec 254: the node's own
+		ApplyOperatorLimit(context); // spec 254: the node's own
 		return true;
 	}
 	PolicyStore::SessionRef ref;
@@ -152,7 +152,7 @@ bool RunSessionScripts(PolicyStore &store, ClientContext &context, const string 
 				return false;
 			}
 		}
-		ApplyOperatorLimit(*con.context);
+		ApplyOperatorLimit(context);
 		return true;
 	} catch (std::exception &ex) {
 		store.AuditSessionScript(door, handle, nullptr, ErrorClass(ErrorData(ex)), "refused");
