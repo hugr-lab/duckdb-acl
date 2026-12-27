@@ -141,7 +141,11 @@ begun = time.monotonic()
 check("a read runs once the forgotten one gave way", rows(other, MID), 100000)
 check("... soon after its client was forgotten", time.monotonic() - begun < 8, True)
 try:
-    got = len(holder[1].fetchall())
+    # this driver now and then ends with the rows it had and no error, of a lost connection to SQL Server too: the next
+    # statement tells
+    holder[1].fetchall()
+    holder[1].execute("SELECT 1 AS one")
+    got = "connected"
 except mssql_python.Error as ex:
     got = "error: " + str(ex)
 check("... whose client was disconnected", got, lambda text: str(text).startswith("error"))

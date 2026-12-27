@@ -42,7 +42,7 @@ research/thinking lives in a local `design/` folder (gitignored).
   - **Extension pins**: httpfs and mysql_scanner are the submodule's own (`.github/config/extensions/`, patches
     included - none at v2.0.1). ducklake, postgres_scanner and mssql are pins of ours (spec 131): ducklake (08089b1,
     with duckdb's test patches) and postgres_scanner (8b9d0bb) the v2.0.1 release's own (spec 185), mssql its main
-    (1a47de8, spec 186: its openssl override is azure's 3.6.0 - v2.0.1 refuses two that differ). quack is the
+    (c13cfce, spec 257; its openssl override is azure's 3.6.0 - v2.0.1 refuses two that differ). quack is the
     submodule's pin (3bc63c0); duckdb carries no patch for it at v2.0.1, and `sync.py` copies the pin as it is into
     the embedded server.
   - **On a pin bump**: run the whole gate (`'test/sql/*'`, `make test-cpp`, the e2e); re-run spec 139's sweep of the

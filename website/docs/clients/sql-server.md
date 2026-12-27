@@ -50,9 +50,10 @@ the role `''` (see [Functions](../functions.md)).
 
 ```sql
 EXEC sp_addlinkedserver @server = 'acl', @srvproduct = '', @provider = 'MSOLEDBSQL', @datasrc = 'node.example,1433',
-    @provstr = 'Encrypt=Mandatory';
+    @provstr = 'Encrypt=yes';
 EXEC sp_addlinkedsrvlogin 'acl', 'false', NULL, 'reports', '<password>';
 EXEC sp_serveroption 'acl', 'rpc out', 'true';
+EXEC sp_serveroption 'acl', 'remote proc transaction promotion', 'false';
 
 SELECT * FROM acl.sales.dbo.orders WHERE id > 100;
 SELECT * FROM OPENQUERY(acl, 'SELECT region, sum(amount) AS amount FROM orders GROUP BY region');
@@ -61,6 +62,35 @@ EXEC ('INSERT INTO orders (id, tenant) VALUES (?, ?)', 7, 'acme') AT acl;
 
 A write goes by `EXEC (...) AT`: `INSERT INTO acl.sales.dbo.orders` opens a server cursor, which the door does not
 have.
+
+`INSERT INTO #t EXEC (...) AT acl` needs `remote proc transaction promotion` off: the door takes no part in a distributed
+transaction. So a `ROLLBACK` in SQL Server does not take back what the node has written.
+
+### Joining on text
+
+Text comes as UTF-8 and compares byte by byte, `A` is not `a`. Its collation is `Latin1_General_100_BIN2_UTF8`, and SQL
+Server does not compare it with a column of another one: name the collation at your own column.
+
+```sql
+SELECT r.name, s.amount FROM dbo.regions r
+JOIN acl.sales.dbo.sales s ON r.region COLLATE Latin1_General_100_BIN2_UTF8 = s.region;
+```
+
+SQL Server sends the whole text to the node when all of its tables are there. In a `UNION ALL` of a column and a text of
+your own write the text as `N'...'`: without the `N`, SQL Server 2022 may show letters that are not Latin as `???`.
+
+### A job whose data are in SQL Server
+
+A node that has this SQL Server attached can read from it and write to it by itself. The job sends the statement, and the
+rows do not pass through the linked server:
+
+```sql
+EXEC ('INSERT INTO sales.totals SELECT region, sum(amount) FROM erp.orders GROUP BY region') AT acl;
+```
+
+The node reads with a connection of its own. If the job has changed `erp.orders` in a transaction that is still open, the
+node waits for the job and the job for the node, until `mssql_query_timeout` ends the statement with an error. Commit
+before the call. In a database with `READ_COMMITTED_SNAPSHOT` on the node does not wait and reads the rows as they were.
 
 ## Who may use it
 
@@ -87,4 +117,6 @@ Clients do not sign in again by themselves after these: `sqlcmd`, go-mssqldb, Fr
 - A statement waits for memory in the same line as those of the other doors
   ([Serving](../serving.md)). A client that takes nothing of its answer for `acl_flight_stream_idle` seconds is
   disconnected when another statement needs the memory.
+  Microsoft's ODBC driver may then end with the rows it had and no error, as it does when it loses a real SQL Server: a
+  client that pauses inside a long answer should compare the number of rows.
 - With MARS one session has several connections of DuckDB; inside a transaction they are one.

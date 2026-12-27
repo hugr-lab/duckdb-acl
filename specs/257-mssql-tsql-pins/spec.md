@@ -1,0 +1,42 @@
+# Spec 257: mssql-extension and duckdb-tsql re-pinned - a linked server of SQL Server 2022
+
+- **Status**: implemented
+- **Date**: 2026-12-27
+- **Author**: the agent, for the owner's run on EKS (hugr-platform spec 038), whose jobs come from a SQL Server and go back
+
+## Problem
+
+1. **SQL Server 2022 hangs up on longer answers.** Its MSOLEDBSQL 18 closes the connection (10054) when a TLS record holds
+   more than one TDS packet: through a linked server 100 rows arrive, 300 do not. SQL Server 2025, ODBC and FreeTDS read them.
+2. **mssql's pool gives out dead connections.** The pin 1a47de8 (2026-11-30) lacks its #753: a connection that the server
+   closed is used again, and the statement fails.
+3. **A query timeout over TLS is told as a closed connection** (its #966): the job that waits for its own open
+   transaction ends after `mssql_query_timeout` with a text that names another cause.
+
+## Design
+
+- `third_party/tsql`: 5fd37f8, duckdb-tsql's main with its PR 60: one packet in a TLS record. The door's code here does not change.
+- `mssql` in `extension_config.cmake`: c13cfce, its main. Its sources need its submodule `duckdb-ext-common` now, so the
+  load names it (`SUBMODULES`); hugr-node takes the block as it is. Its openssl override is 3.6.0 still (spec 186).
+- `website/docs/clients/sql-server.md`: the linked server's options that were found to be needed, a join on text, `N'...'` in
+  a `UNION ALL`, and a job whose data are in the SQL Server that the node has attached.
+
+## Enforcement & security
+
+Nothing of the gate changes. mssql's `*_query` / `*_execute` functions stay in the never set.
+
+## Testing
+
+- The SQL suite, `make test-cpp`, `make test-tds`; the SQL Server scenarios of `test/sql/integration`.
+- Through a linked server of SQL Server 2022 to the door, 50 s of jobs at once: reads, `OPENQUERY`, `INSERT ... EXEC AT`, joins, the
+  loop, refusals, the job that waits for itself.
+
+- Run on macOS: the SQL suite (191 cases), test-cpp, test-tds, the three SQL Server scenarios; the jobs for 60 s against SQL Server
+  2022: 1,054 of 1,054 right.
+- `memory.sh` failed in 4 of 30 runs: a client that the door had disconnected in the middle of an answer got 70 thousand rows and
+  no error. Not the door's: the same driver (mssql_python 1.20.0) behind a proxy that cuts a real SQL Server 2022's answer did it
+  in 2 of 24, FreeTDS in none. The test asks the connection with a statement now, and the page for clients says it.
+
+## Alternatives considered
+
+- **`tsql_send_buffer_size = '1KB'`**: works without the fix, and makes every client's answers slower.
