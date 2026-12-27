@@ -1,6 +1,6 @@
 # Spec 254: a read asks little first, and the line spoils nothing
 
-- **Status**: draft (implemented; `auto` to be measured on other nodes)
+- **Status**: implemented
 - **Date**: 2026-12-27
 - **Author**: the owner's request, the agent
 - **Amends**: spec 247 (what a read asks), spec 248 (how it is counted), spec 080 (the streams' line)
