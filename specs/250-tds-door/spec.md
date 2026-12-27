@@ -111,7 +111,8 @@ What went wrong at the quack door (specs 187, 244-248), and what holds here:
   interrupt before `Submit` is lost) and takes the wait into `TdsUsed::queued` (`Waited`).
 - `Ended` never waits for the line: the thread that asks it also accepts clients. `TdsRuns`' lock is held over no wait.
 - While it waits: the cancel of the client, the end of the session, `SessionTouch`. The refusal comes after
-  `acl_stream_queue_timeout`, with the line's words; its number is 50000 until the contract lets a statement be refused
+  `acl_stream_queue_timeout`, with the line's words, as an exception that leaves an open transaction alive
+  (`RESOURCE_IN_USE`: nothing has run); its number is 50000 until the contract lets a statement be refused
   as busy (40501, which drivers try again).
 - **MARS**: a request beside another of its session (`BesideAnother`) must not wait for that one, whose rows wait for
   the client. It takes its place without waiting, counted (`MemoryLine::Join`), also when it comes to stand beside

@@ -92,6 +92,8 @@ check("a computation", rows(other, "SELECT i % 7 AS k, count(*) AS n FROM big GR
 transaction = odbc()
 transaction.autocommit = False
 check("inside a transaction it waits too", rows(transaction, MID), lambda got: "no room for another" in str(got))
+check("... and its transaction lives on", rows(transaction, "SELECT count(*) AS n FROM big"), 1)
+transaction.commit()
 transaction.close()
 
 # --- the door in the load report ---------------------------------------------------------------------------------------

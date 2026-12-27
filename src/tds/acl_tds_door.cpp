@@ -232,7 +232,8 @@ private:
 			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - entered));
 			if (outcome == MemoryPlace::Outcome::REFUSED) {
 				held->AuditDoor(DOOR, "stream_refused", false, "at_capacity", refusal, handle);
-				throw InvalidInputException(refusal);
+				// of a type that leaves the client's transaction as it is: nothing has run, and it may try again
+				throw Exception(ExceptionType::RESOURCE_IN_USE, refusal);
 			}
 		}
 		if (gone()) {
