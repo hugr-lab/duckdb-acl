@@ -461,6 +461,7 @@ arrow::Result<vector<string>> SchemasFor(ClientContext &context, QueryResult &ta
 		Value comment, object_tags;   // the object's
 	};
 	vector<ParsedTableSchema> parsed;
+	std::unordered_map<string, LogicalType> types;
 	context.RunFunctionInTransaction([&]() {
 		for (idx_t row = 0; row < tables.RowCount(); row++) {
 			auto key = key_of(table_rows, row);
@@ -481,7 +482,13 @@ arrow::Result<vector<string>> SchemasFor(ClientContext &context, QueryResult &ta
 				for (auto column_row : found->second) {
 					entry.names.push_back(column_rows.GetValue(3, column_row).ToString());
 					entry.texts.push_back(column_rows.GetValue(4, column_row).ToString());
-					entry.types.push_back(TransformStringToLogicalType(entry.texts.back(), context));
+					// each text is parsed once: a catalog of 200,000 columns has a few types
+					auto known = types.find(entry.texts.back());
+					if (known == types.end()) {
+						auto type = TransformStringToLogicalType(entry.texts.back(), context);
+						known = types.emplace(entry.texts.back(), std::move(type)).first;
+					}
+					entry.types.push_back(known->second);
 					// duckdb_columns' is_nullable: a boolean, true where nothing is declared
 					auto nullable = column_rows.GetValue(5, column_row);
 					entry.non_nullable.push_back(!nullable.IsNull() && !BooleanValue::Get(nullable));
