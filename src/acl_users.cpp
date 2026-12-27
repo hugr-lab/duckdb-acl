@@ -527,63 +527,6 @@ void RegisterNativeUserSecretType(ExtensionLoader &loader) {
 	loader.RegisterFunction(std::move(function));
 }
 
-// --- the limits
-// -------------------------------------------------------------------------------------------------------
-
-bool SignInLimits::Allowed(const string &key, int64_t now) {
-	lock_guard<mutex> guard(lock);
-	auto entry = windows.find(key);
-	if (entry == windows.end()) {
-		return true;
-	}
-	if (now - entry->second.start >= WINDOW_SECONDS) {
-		windows.erase(entry);
-		return true;
-	}
-	return entry->second.failures < FAILURES;
-}
-
-void SignInLimits::Failed(const string &key, int64_t now) {
-	lock_guard<mutex> guard(lock);
-	if (windows.size() >= MAX_KEYS && windows.find(key) == windows.end()) {
-		// bounded: windows that ended go first; a map still full forgets its first entry
-		for (auto entry = windows.begin(); entry != windows.end();) {
-			entry = now - entry->second.start >= WINDOW_SECONDS ? windows.erase(entry) : std::next(entry);
-		}
-		if (windows.size() >= MAX_KEYS) {
-			windows.erase(windows.begin());
-		}
-	}
-	auto &window = windows[key];
-	if (window.failures == 0 || now - window.start >= WINDOW_SECONDS) {
-		window.start = now;
-		window.failures = 0;
-	}
-	window.failures++;
-}
-
-void SignInLimits::Forget(const string &key) {
-	lock_guard<mutex> guard(lock);
-	windows.erase(key);
-}
-
-bool SignInLimits::Acquire(int64_t wait_ms) {
-	std::unique_lock<std::mutex> guard(slots_lock);
-	if (!slot_freed.wait_for(guard, std::chrono::milliseconds(wait_ms), [&] { return running < CHECKS; })) {
-		return false;
-	}
-	running++;
-	return true;
-}
-
-void SignInLimits::Release() {
-	{
-		std::lock_guard<std::mutex> guard(slots_lock);
-		running--;
-	}
-	slot_freed.notify_one();
-}
-
 // --- the store ------------------------------------------------------------------------------------------------------
 
 string PolicyStore::NativeUserStorage(const string &named) {
@@ -860,14 +803,14 @@ PolicyStore::SignInResult PolicyStore::NativeSignIn(const string &login, const s
 	if (!sign_in_limits.Allowed(login_key, now)) {
 		return refuse("throttled", "principal", "acl: too many failed sign-ins - try again later");
 	}
-	if (!sign_in_limits.Acquire(check_wait_ms)) {
-		return refuse("at_capacity", "at_capacity", "acl: the node is checking too many sign-ins - try again later");
-	}
 	// an unknown login costs what a known one does: the answer's time tells nothing
 	static const string NO_USER = "$argon2id$v=19$m=19456,t=2,p=1$YWNsLW5vLXVzZXItc2FsdA$"
 	                              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-	bool matches = VerifierMatches(known ? user.verifier : NO_USER, password) && known;
-	sign_in_limits.Release();
+	bool matches = false;
+	if (!sign_in_limits.Run([&] { matches = VerifierMatches(known ? user.verifier : NO_USER, password) && known; },
+	                        check_wait_ms)) {
+		return refuse("at_capacity", "at_capacity", "acl: the node is checking too many sign-ins - try again later");
+	}
 	if (!matches) {
 		sign_in_limits.Failed(login_key, now);
 		return refuse("bad_password", "principal", "acl: the login or the password is wrong");

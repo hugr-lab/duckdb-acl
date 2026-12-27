@@ -10,11 +10,8 @@
 
 #pragma once
 
+#include "acl_sign_in_limits.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
-#include "duckdb/common/mutex.hpp"
-
-#include <condition_variable>
-#include <unordered_map>
 
 namespace duckdb {
 class ExtensionLoader;
@@ -87,36 +84,6 @@ struct PolicyStore;
 //! spec 192: the secret type, acl_create_user / acl_alter_user / acl_reset_user_password / acl_drop_user,
 //! acl_user_sign_in and acl_users()
 void RegisterAclNativeUsers(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store);
-
-//! The limits on signing in (spec 192), one per node: failures per login within a window, and how many argon2id checks
-//! run at once
-class SignInLimits {
-public:
-	static constexpr int64_t WINDOW_SECONDS = 300;
-	static constexpr int FAILURES = 5;
-	static constexpr idx_t MAX_KEYS = 10000;
-	static constexpr int CHECKS = 4;
-	static constexpr int64_t CHECK_WAIT_MS = 10000;
-
-	//! Whether `key` may try now: fewer than FAILURES failures inside its window
-	bool Allowed(const string &key, int64_t now);
-	void Failed(const string &key, int64_t now);
-	void Forget(const string &key);
-	//! A slot for one check; false when none came free within `wait_ms`
-	bool Acquire(int64_t wait_ms = CHECK_WAIT_MS);
-	void Release();
-
-private:
-	struct Window {
-		int64_t start = 0;
-		int failures = 0;
-	};
-	mutex lock;
-	std::unordered_map<string, Window> windows;
-	std::mutex slots_lock;
-	std::condition_variable slot_freed;
-	int running = 0;
-};
 
 } // namespace acl
 } // namespace duckdb

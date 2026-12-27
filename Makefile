@@ -126,6 +126,10 @@ $(TEST_CPP_DIR)/test_acl_tds_sign_in: TEST_CPP_EXTRA := -I third_party/tsql/src/
 $(TEST_CPP_DIR)/test_acl_list_items: src/acl_list_items.cpp src/include/acl_list_items.hpp
 $(TEST_CPP_DIR)/test_acl_list_items: TEST_CPP_EXTRA := src/acl_list_items.cpp
 
+# spec 192: the threads that check a password, compiled in
+$(TEST_CPP_DIR)/test_acl_sign_in_limits: src/acl_sign_in_limits.cpp src/include/acl_sign_in_limits.hpp
+$(TEST_CPP_DIR)/test_acl_sign_in_limits: TEST_CPP_EXTRA := src/acl_sign_in_limits.cpp
+
 # spec 247: what a plan asks of the memory, read off plans made from SQL
 $(TEST_CPP_DIR)/test_acl_memory_line: src/acl_memory_ask.cpp src/include/acl_memory_ask.hpp src/include/acl_memory_line.hpp
 $(TEST_CPP_DIR)/test_acl_memory_line: TEST_CPP_EXTRA := src/acl_memory_ask.cpp

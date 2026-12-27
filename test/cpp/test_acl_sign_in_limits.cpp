@@ -1,0 +1,90 @@
+// A password is checked in a few threads of the node's own (spec 192), whoever asks: a check fills 19 MiB, and glibc
+// keeps what a thread filled for that thread - a hundred connections that tried to sign in left a gigabyte behind on
+// Linux. Build + run via `GEN=ninja make test-cpp`.
+
+#include "acl_test_util.hpp"
+
+#include "acl_sign_in_limits.hpp"
+
+#include <atomic>
+#include <set>
+
+using namespace duckdb;
+using namespace acl_test;
+using duckdb::acl::SignInLimits;
+
+int main() {
+	return RunMain("spec 192: the threads that check a password", [] {
+		Scenario("many callers, few threads", [] {
+			SignInLimits limits;
+			std::mutex lock;
+			std::set<std::thread::id> ids;
+			std::atomic<int> now {0}, most {0}, ran {0}, refused {0};
+			std::vector<std::thread> callers;
+			for (int i = 0; i < 64; i++) {
+				callers.emplace_back([&] {
+					auto began = limits.Run([&] {
+						auto at_once = ++now;
+						for (auto seen = most.load(); seen < at_once && !most.compare_exchange_weak(seen, at_once);) {
+						}
+						{
+							std::lock_guard<std::mutex> guard(lock);
+							ids.insert(std::this_thread::get_id());
+						}
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+						ran++;
+						now--;
+					});
+					refused += began ? 0 : 1;
+				});
+			}
+			for (auto &caller : callers) {
+				caller.join();
+			}
+			Check(ran == 64 && refused == 0, "every check ran: " + std::to_string(ran));
+			Check(ids.size() <= idx_t(SignInLimits::CHECKS), "in " + std::to_string(ids.size()) + " threads");
+			Check(most > 1, "several at once: " + std::to_string(most));
+		});
+
+		Scenario("a caller that cannot wait is told so, and its check never runs", [] {
+			SignInLimits limits;
+			std::atomic<bool> go {false}, late {false};
+			std::atomic<int> began {0};
+			std::vector<std::thread> callers;
+			for (int i = 0; i < SignInLimits::CHECKS; i++) {
+				callers.emplace_back([&] {
+					limits.Run([&] {
+						began++;
+						while (!go) {
+							std::this_thread::sleep_for(std::chrono::milliseconds(1));
+						}
+					});
+				});
+			}
+			while (began < SignInLimits::CHECKS) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			Check(!limits.Run([&] { late = true; }, 20), "refused when none came free");
+			go = true;
+			for (auto &caller : callers) {
+				caller.join();
+			}
+			bool ran = false;
+			Check(limits.Run([&] { ran = true; }) && ran, "the next one runs");
+			Check(!late, "the refused one did not");
+		});
+
+		Scenario("an error of a check is its caller's", [] {
+			SignInLimits limits;
+			string said;
+			try {
+				limits.Run([] { throw std::runtime_error("no memory"); });
+			} catch (std::exception &ex) {
+				said = ex.what();
+			}
+			Check(said == "no memory", "said: " + said);
+			bool ran = false;
+			Check(limits.Run([&] { ran = true; }) && ran, "the thread goes on");
+		});
+	});
+}

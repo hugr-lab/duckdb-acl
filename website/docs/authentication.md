@@ -554,7 +554,9 @@ cluster refuses its Flight calls within a minute (it keeps a user's key for 60 s
 secrets service and verifies the ticket.
 
 **The limits.** Five failed sign-ins of one login within five minutes refuse that login for the rest of the window (a
-front or a NAT gives every client one address, so nothing is counted per address). At most four argon2id checks run at once per node; the next waits up to 10 s.
+front or a NAT gives every client one address, so nothing is counted per address). At most four
+argon2id checks run at once per node, in four threads of the node's own that keep their memory (19 MiB each, or what
+a verifier states); the next waits up to 10 s.
 An unknown login and a wrong password get one answer. A refusal is a `session` event (refused, `principal` /
 `at_capacity` / `source_error`) naming the login; the counter is `acl.users.sign_in{door, outcome}`. Nothing logs a
 password, a verifier, a key or a ticket.
