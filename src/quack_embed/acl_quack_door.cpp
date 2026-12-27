@@ -769,6 +769,7 @@ AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection)
 		return;
 	}
 	auto &context = *connection.context;
+	refusals = make_uniq<MemoryRefusalScope>(context);
 	auto limits = AclQuackLimitsOf(context);
 	auto want = AclQuackStreamAdmitBytes(db, limits.get());
 	auto timeout = std::chrono::seconds(SettingOr(db, "acl_stream_queue_timeout", STREAM_QUEUE_TIMEOUT_DEFAULT));
@@ -815,7 +816,7 @@ void AclQuackStreamSlot::Planned(ClientContext &context, const PhysicalOperator 
 	case MemoryPlace::Outcome::INTERRUPTED:
 		throw InterruptException();
 	case MemoryPlace::Outcome::REFUSED:
-		throw InvalidInputException(refusal);
+		refusals->Refuse(refusal);
 	}
 	auto known = context.registered_state->GetOrCreate<AclQuackMemoryPlace>(AclQuackMemoryPlace::KEY);
 	lock_guard<mutex> guard(known->lock);

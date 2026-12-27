@@ -433,6 +433,10 @@ got="$(client consume "SELECT * FROM mid")"
 echo "$got" | grep -q "node at capacity - no room for another stream" || fail "a second read ran past the reads' share: $got"
 got="$(server_says "SELECT verdict, reason_code FROM acl_audit_events() WHERE kind = 'door' AND detail = 'stream_refused'")"
 [ "$got" = "denied,at_capacity" ] || fail "the refusal is not in the audit once: $got"
+# spec 253: nothing of a refused statement has run, so its client's transaction goes on
+got="$(client transaction "SELECT * FROM mid")"
+echo "$got" | grep -q "'read': .*no room for another stream.*'next': 1, 'commit': [0-9]" ||
+	fail "a refusal for memory ended its client's transaction: $got"
 got="$(client consume "SELECT 1 AS ok")"
 echo "$got" | grep -q "'rows': 1}" || fail "a statement that reads no table waited: $got"
 got="$(client consume "SELECT i % 7 AS k, count(*) AS n FROM (SELECT i FROM big LIMIT 1000000) GROUP BY ALL")"

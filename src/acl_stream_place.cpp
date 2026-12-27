@@ -82,6 +82,23 @@ MemoryPlace::Outcome MemoryPlace::Take(DatabaseInstance &db, const shared_ptr<Po
 	return Outcome::TAKEN;
 }
 
+MemoryRefusalScope::MemoryRefusalScope(ClientContext &context_p)
+    : context(context_p), policy(context.transaction.GetInvalidationPolicy()) {
+}
+
+MemoryRefusalScope::~MemoryRefusalScope() {
+	if (refused) {
+		context.transaction.SetInvalidationPolicy(policy);
+	}
+}
+
+void MemoryRefusalScope::Refuse(const string &refusal) {
+	refused = true;
+	context.transaction.SetInvalidationPolicy(TransactionInvalidationPolicy::SYNTACTIC_ERRORS_DO_NOT_INVALIDATE);
+	// a type that policy lets a transaction outlive
+	throw Exception(ExceptionType::RESOURCE_IN_USE, refusal);
+}
+
 MemoryPlace::MemoryPlace(shared_ptr<PolicyStore> store_p, const MemoryAsk &ask_p)
     : store(std::move(store_p)), ask(ask_p) {
 }
