@@ -15,7 +15,8 @@
 
 ## Design
 
-- `third_party/tsql`: 5fd37f8, duckdb-tsql's main with its PR 60: one packet in a TLS record. The door's code here does not change.
+- `third_party/tsql`: 9701e42, duckdb-tsql's main with its PR 60 (one packet in a TLS record) and PR 61 (its own
+  logins' scrypt in DuckDB's memory). The door's code here does not change.
 - `mssql` in `extension_config.cmake`: c13cfce, its main. Its sources need its submodule `duckdb-ext-common` now, so the
   load names it (`SUBMODULES`); hugr-node takes the block as it is. Its openssl override is 3.6.0 still (spec 186).
 - `website/docs/clients/sql-server.md`: the linked server's options that were found to be needed, a join on text, `N'...'` in
