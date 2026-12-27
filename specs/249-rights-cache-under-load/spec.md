@@ -164,6 +164,9 @@ The first listing of a kind on a node, and the first after a write of what it sh
 - `acl_listing_prepared.test`: one prepared listing and several roles, a later grant, comment and revoke, a client's
   transaction. `test_acl_listing_pool.cpp`: eight clients of four roles at once, the number kept, a run cut short, the
   database closes, what a write reads again.
+- `test_acl_listing_rows_held.cpp`: four roles' listings and a cache with room for one. Under a load with dbt writing
+  the policy a node died (SIGSEGV in `ListingFactsInit`, three cores of one stack): the loop over the shown objects held
+  no reference to the rows, and the cache let go of them meanwhile. Whoever walks kept rows names their owner first.
 - `test_acl_policy_load.cpp`: grants loaded beside a writer that never pauses; a dropped object, a dropped catalog.
 - `integration/acl_catalog_postgres.test`: the indexes, and a catalog that lacks one migrated.
 - `acl_comments_listed.test`: a comment written on anything that has one is what every listing shows next.
