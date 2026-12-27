@@ -9,9 +9,7 @@
 #endif
 #include "acl_oidc_secret.hpp"
 
-#ifdef ACL_FLIGHT_ENABLED
 #include "acl_flight_door.hpp"
-#endif
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/settings.hpp"
