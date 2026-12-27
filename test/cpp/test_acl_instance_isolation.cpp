@@ -101,6 +101,7 @@ void Run() {
 				Exec(ca, "SET force_mbedtls_unsafe = 'true'");
 				Exec(cb, "SET force_mbedtls_unsafe = 'true'");
 			}
+			Exec(ca, "SET GLOBAL acl_default_doors = 'flight,quack'");
 			auto served = ca.Query("SELECT acl_quack_serve('quack:localhost:31990', 'server-token')");
 			if (CheckOk(*served, "instance A opens a quack door")) {
 				auto foreign_stop = cb.Query("SELECT acl_quack_stop('quack:localhost:31990')");

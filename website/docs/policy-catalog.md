@@ -91,6 +91,7 @@ object of booleans (`{"select": true, "manage": true}`), extensible without a mi
 | `schema_dropped` | records dropped on purpose from an expanded schema, so a `REFRESH` does not bring them back |
 | `roles` | the roles and their comments, a role's session script (`session_script`, `session_on_error`; spec 181) |
 | `role_claims` | a role's default claims (`role, claim, value`) |
+| `role_doors` | the doors a role may come through (`role, door`; spec 251); one row with the door `''` is a role with none, no row takes `acl_default_doors` |
 | `role_catalogs` | catalog grants: `is_main`, caps, RLS, `rls_checked`, `versions`, `comment` (a column list is no longer written, spec 158) |
 | `role_schemas` | schema grants: caps, whether inherited, `into` (the physical home for `create`), `virtual_only` |
 | `role_object_caps` | object grants: caps, RLS, `columns` (the test: names, `*`, `* EXCLUDE (…)`), `masks`, `versions` (spec 158), `comment` |

@@ -516,6 +516,8 @@ ALTER ROLE <role> SET USER CONTEXT SCRIPT '<sql>' [ON ERROR FAIL CALL | CONTINUE
 ALTER ROLE <role> DROP USER CONTEXT SCRIPT
 ALTER ROLE <role> SET ACT FOR ROLES (<role>, …)                                    -- spec 223: A pool acts for its users
 ALTER ROLE <role> DROP ACT FOR
+ALTER ROLE <role> SET DOORS (<door>, …) | ()                                       -- spec 251: flight, quack, tds
+ALTER ROLE <role> DROP DOORS
 DROP ROLE [IF EXISTS] <role>
 ```
 
@@ -525,6 +527,15 @@ The set as written replaces the one held; a role that administers (a bundle, a c
 `platform`) is refused, and a target that comes to administer later is never taken. The `policy` bundle's alone
 (`platform.set_act_for(role, '["a", "b"]')` / `platform.drop_act_for(role)`); `platform.roles.act_for` lists it, and
 dropping either role drops the right.
+
+`SET DOORS` says through which doors a principal of the role may come: `flight`, `quack`, `tds`; the set as written
+replaces the one held, and `()` is none (a role only a gateway speaks for). A role that states nothing, or `DROP DOORS`,
+has the doors of the node's setting `acl_default_doors`: `flight` alone, unless the node says otherwise. Roles add up: a
+principal may use a door when one of its roles may, and a role without doors of its own brings the default ones. The
+right is judged where a session opens - an open session stays, end it with `acl_session_kill` - and a gateway's prefix
+(`ACL ROLE`, `ACL TOKEN`) is not judged. The `policy` bundle's alone (`platform.set_doors(role, '["flight", "tds"]')` /
+`platform.drop_doors(role)`); `platform.roles.doors` lists it: `NULL` is a role that states nothing, `[]` one with no
+door.
 
 In the list form a claim's name is one word or a quoted name (`"custom:tenant"`, `"tenant id"`). A value is a word,
 words joined by `.`, a signed number (`-1`), or a quoted literal (`'eu-west'`), which may hold `,`, `=` or `'`
@@ -623,7 +634,7 @@ DROP CLIENT [IF EXISTS] <name>
     | ATTRIBUTES (<name> = '<path>' | <name> = ('<path>', …) | <name> = CONSTANT '<v>', …)
     | CLAIM MAP (<jwt path> => <name>, …) | CLAIM MAP '<json>'
     | SUBJECT '<path>' | SUBJECT ('<path>', …) | TOKEN TYPE '<typ>'
-    | CLIENT ID '<id>' | FLOWS (password | authcode | device | client_credentials, …)
+    | CLIENT ID '<id>' | FLOWS (password | authcode | device | client_credentials | tds, …)
 ```
 
 An issuer is the trust anchor of one IdP (spec 095); a client is which of its tokens count and what
@@ -1688,6 +1699,7 @@ A document is one entry or a list of them, in any order.
   | `sources` | the names, as in `GRANT SOURCE` |
   | `mapped_from` | `{group}` or `{claim}`, with its `client` or `issuer` |
   | `act_for` | role names; the one set, as written |
+  | `doors` | `flight`, `quack`, `tds`; the one set, as written |
 
 - A table's **column** is `name`, `expr`, `comment`, or `{"expr": "*"}` with `exclude`, `replace`, `rename`. A view's
   and a function's result's is `name`, `type`, `nullable`, `comment`; a scalar's `returns` is one type.
@@ -1695,6 +1707,7 @@ A document is one entry or a list of them, in any order.
 - `on` and `args` of a reference are objects: `{"customer_id": "id"}`, `{"<parameter>": "<column>"}`.
 - A field left out, or `null`, is a clause left out: what the statement does without it. **Comments, scripts, `default`,
   `types`, a category's `functions` and `act_for`** left out stay as they are; `""`, `{}` or `[]` takes them off.
+  `doors` left out stay too, but `[]` is a role without a door, as `SET DOORS ()` is.
 - A misspelt field is refused, and so are two entries for one thing.
 - `note` is for the file's readers and is not stored.
 - A role that holds an administration bundle or a grant on the `platform` catalog is refused. A catalog's `manage` is a
@@ -1797,7 +1810,7 @@ The files are those of a load, in SQL or JSON. They are judged as a load is, or 
 | --- | --- |
 | `resource_groups` | the resource groups |
 | `functions` | the function categories, and what every role may call |
-| `roles` | roles with their claims, resource groups, functions, sources, mappings and `ACT FOR` |
+| `roles` | roles with their claims, resource groups, functions, sources, mappings, doors and `ACT FOR` |
 | `objects` | virtual catalogs, schemas, tables, views, functions, references, their comments |
 | `grants` | grants on catalogs, schemas and objects |
 | `all` | all of these |
@@ -1929,7 +1942,7 @@ and changes the sets and gives the rights. `DROP POLICY SET` takes the rights to
 | Sources | only those granted to the role: `GRANT SOURCE sales_pg TO ROLE sales_policy_ci`. For tables, for `GRANT SCHEMA … INTO`, and to grant one on |
 | A view's or a mask's functions | only those the role may call |
 | `manage` on a catalog | refused: neither given, nor taken from a role that has it |
-| `ACT FOR` | refused |
+| `ACT FOR`, a role's doors | refused |
 | Mapping to a role that administers | refused, as for the `policy` bundle |
 | The role itself | not in the files: a role with a right to a set administers |
 

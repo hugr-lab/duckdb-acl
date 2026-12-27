@@ -118,9 +118,17 @@ $(TEST_CPP_DIR)/test_acl_session_state: TEST_CPP_EXTRA := src/acl_session_state.
 $(TEST_CPP_DIR)/test_acl_session_renewed: src/acl_session_hooks.cpp src/include/acl_session_hooks.hpp
 $(TEST_CPP_DIR)/test_acl_session_renewed: TEST_CPP_EXTRA := src/acl_session_hooks.cpp
 
+# spec 250: the door's contract is a header of the tsql submodule
+$(TEST_CPP_DIR)/test_acl_tds_sign_in: third_party/tsql/src/include/tds_platform.hpp
+$(TEST_CPP_DIR)/test_acl_tds_sign_in: TEST_CPP_EXTRA := -I third_party/tsql/src/include
+
 # specs 150 4e / 195: the list readers and duckdb's tokens, run beside duckdb's parser
 $(TEST_CPP_DIR)/test_acl_list_items: src/acl_list_items.cpp src/include/acl_list_items.hpp
 $(TEST_CPP_DIR)/test_acl_list_items: TEST_CPP_EXTRA := src/acl_list_items.cpp
+
+# spec 192: the threads that check a password, compiled in
+$(TEST_CPP_DIR)/test_acl_sign_in_limits: src/acl_sign_in_limits.cpp src/include/acl_sign_in_limits.hpp
+$(TEST_CPP_DIR)/test_acl_sign_in_limits: TEST_CPP_EXTRA := src/acl_sign_in_limits.cpp
 
 # spec 247: what a plan asks of the memory, read off plans made from SQL
 $(TEST_CPP_DIR)/test_acl_memory_line: src/acl_memory_ask.cpp src/include/acl_memory_ask.hpp src/include/acl_memory_line.hpp
@@ -283,6 +291,14 @@ test-flight:
 	test/e2e/flight/prepared.sh
 	test/e2e/flight/admin.sh
 
+# The TDS door end to end (specs/250): Microsoft's ODBC driver and FreeTDS. Skips itself without the door or the
+# clients of test/e2e/tds/requirements.txt
+.PHONY: test-tds
+test-tds:
+	test/e2e/tds/run.sh
+	test/e2e/tds/memory.sh
+	test/e2e/tds/certificate.sh
+
 # --- libFuzzer over the OIDC core's parsers (release plan 3.6) -----------------------------------
 # The bytes an IdP or a door answers are the node's pre-authentication network input. The module
 # takes nothing from duckdb but its bundled httplib and yyjson (spec 060), so the target is one TU
@@ -297,7 +313,7 @@ FUZZ_SECONDS ?= 30
 # fine: `brew install llvm`); on macOS the SDK path must be handed over, or every <system> header is
 # "not found". Findings in duckdb's and arrow's headers are not ours and are filtered out.
 LLVM_BIN ?= $(shell ls -d /opt/homebrew/opt/llvm/bin 2>/dev/null || echo /usr/bin)
-TIDY_SOURCES := $(wildcard src/*.cpp src/flight/*.cpp src/oidc/*.cpp) src/quack_embed/acl_quack_door.cpp
+TIDY_SOURCES := $(wildcard src/*.cpp src/flight/*.cpp src/oidc/*.cpp src/tds/*.cpp) src/quack_embed/acl_quack_door.cpp
 TIDY_SYSROOT := $(shell xcrun --show-sdk-path 2>/dev/null)
 .PHONY: tidy
 tidy:

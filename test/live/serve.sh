@@ -70,7 +70,7 @@ HTTPFS_LOAD="LOAD httpfs;"
 QUACK_SERVE="SELECT 'quack door: not started' AS quack;"
 if [ "$MODE" != "flight" ] && [ -n "$QUACK_EXT" ]; then
 	# quack's crypto needs httpfs loaded (the same `require httpfs` its integration tests carry)
-	QUACK_SERVE="$HTTPFS_LOAD LOAD '$QUACK_EXT'; SELECT acl_quack_serve('quack:localhost:$QPORT', 'live-server-token');"
+	QUACK_SERVE="$HTTPFS_LOAD LOAD '$QUACK_EXT'; SET GLOBAL acl_default_doors = 'flight,quack'; SELECT acl_quack_serve('quack:localhost:$QPORT', 'live-server-token');"
 elif [ "$MODE" = "all" ] && [ -z "$QUACK_EXT" ]; then
 	QUACK_SERVE="SELECT 'quack door: not built (rebuild with ACL_QUACK=1)' AS quack;"
 fi

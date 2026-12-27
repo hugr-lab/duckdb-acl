@@ -14,7 +14,8 @@ extension:
   version: 0.1.0
   language: C++
   build: cmake
-  license: MIT
+  # tsql - the T-SQL dialect and the TDS door, built in - is under the BSL 1.1 (specs/250, NOTICE)
+  license: MIT AND BUSL-1.1
   # macOS still ships bison 2.3, and thrift - which arrow pulls in - has a grammar it cannot parse.
   # This is the documented way to ask for a modern one (brew install bison flex; winflexbison3 on
   # Windows). `airport` carries the same line for the same reason.

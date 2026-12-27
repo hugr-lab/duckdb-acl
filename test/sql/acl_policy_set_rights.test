@@ -240,6 +240,12 @@ ACL ROLE "ci" SYNC POLICY SET people '{"kind": "role", "name": "nobody", "act_fo
 ----
 needs the policy bundle
 
+# spec 251: nor who comes through which door
+statement error
+ACL ROLE "ci" SYNC POLICY SET people '{"kind": "role", "name": "nobody", "doors": ["quack"]}';
+----
+needs the policy bundle
+
 statement ok
 ACL ROLE "ci" SYNC POLICY SET people '{"kind": "role", "name": "nobody", "sources": ["phys"]}';
 

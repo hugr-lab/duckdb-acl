@@ -3,6 +3,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "acl_node_load.hpp"
+#ifdef ACL_TSQL_ENABLED
+#include "acl_tds_door.hpp"
+#endif
 #include "acl_stream_place.hpp"
 
 #include "acl_connection.hpp"
@@ -309,10 +312,34 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 		          ",\"parked\":" + std::to_string(pool.parked) + ",\"forced\":" + std::to_string(pool.forced) + "}";
 	}
 #endif
+	auto door_certificates = store.DoorCertificates();
+	string tds = "null";
+#ifdef ACL_TSQL_ENABLED
+	{
+		// spec 250: a door seats who it likes up to its own cap; its statements wait in the line of `streams`
+		string doors;
+		for (auto &door : TdsLoadOf(store).doors) {
+			doors += string(doors.empty() ? "" : ",") + "{\"uri\":" + JsonQuote(door.address) +
+			         ",\"connections\":" + std::to_string(door.connections) +
+			         ",\"running\":" + std::to_string(door.running) +
+			         ",\"held_bytes\":" + std::to_string(door.bytes_held) + "}";
+			if (!door.followed) {
+				DoorCertificateStatus certificate;
+				certificate.door = "tds";
+				certificate.watched = door.from_secret;
+				certificate.not_after = door.not_after;
+				certificate.refreshed_at = door.taken_at;
+				certificate.error = door.certificate_error;
+				door_certificates.push_back(std::move(certificate));
+			}
+		}
+		tds = "{\"doors\":[" + doors + "]}";
+	}
+#endif
 	// spec 140: the served doors' certificates - when each expires, when its pair was taken, and the class
 	// of a renewal it refused (a door that re-reads its files says watched)
 	string certificates;
-	for (auto &certificate : store.DoorCertificates()) {
+	for (auto &certificate : door_certificates) {
 		certificates +=
 		    string(certificates.empty() ? "" : ",") + "{\"door\":" + JsonQuote(certificate.door) +
 		    ",\"watched\":" + (certificate.watched ? "true" : "false") +
@@ -337,7 +364,7 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	       ",\"extension\":" + std::to_string(extension) + ",\"object_cache\":" + std::to_string(object_cache) +
 	       ",\"temp_used\":" + std::to_string(temp_used) +
 	       ",\"temp_limit\":" + (temp_limited ? std::to_string(temp_max.GetIndex()) : string("null")) +
-	       ",\"critical\":" + (memory_critical ? "true" : "false") + "},\"quack\":" + quack +
+	       ",\"critical\":" + (memory_critical ? "true" : "false") + "},\"quack\":" + quack + ",\"tds\":" + tds +
 	       ",\"streams\":" + streams + ",\"certificates\":[" + certificates + "]" +
 	       ",\"admit\":{\"new_session\":" + (session_room ? "true" : "false") +
 	       ",\"new_quack_client\":" + (session_room && quack_room ? "true" : "false") +

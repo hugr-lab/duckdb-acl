@@ -1627,10 +1627,10 @@ void AclDropSessionScriptFunc(DataChunk &args, ExpressionState &state, Vector &r
 //! spec 223: acl_set_act_for(role, roles) / acl_drop_act_for(role) - the roles a pool's role may act for: `roles` a
 //! JSON array of role names (ALTER ROLE r SET ACT FOR ROLES (a, b) compiles to '["a","b"]'), the set as written
 //! replacing the one held
-vector<string> ActForRolesArg(const string &json, const char *fn) {
+vector<string> NamesArg(const string &json, const char *fn, const char *expected) {
 	using namespace duckdb_yyjson; // NOLINT: yyjson_arr_foreach names the library's own
 	auto fail = [&]() {
-		throw InvalidInputException("%s: roles is a JSON array of role names, e.g. '[\"analyst\"]'", fn);
+		throw InvalidInputException("%s: %s", fn, expected);
 	};
 	auto doc = yyjson_read(json.c_str(), json.size(), 0);
 	if (!doc) {
@@ -1659,7 +1659,8 @@ vector<string> ActForRolesArg(const string &json, const char *fn) {
 void AclSetActForFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto role = RequiredArg(args, 0, row, "acl_set_act_for", "role");
-		auto roles = ActForRolesArg(RequiredArg(args, 1, row, "acl_set_act_for", "roles"), "acl_set_act_for");
+		auto roles = NamesArg(RequiredArg(args, 1, row, "acl_set_act_for", "roles"), "acl_set_act_for",
+		                      "roles is a JSON array of role names, e.g. '[\"analyst\"]'");
 		StoreOf(state).CatalogSetActFor(role, roles, false);
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
@@ -1667,6 +1668,24 @@ void AclSetActForFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 void AclDropActForFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		StoreOf(state).CatalogSetActFor(RequiredArg(args, 0, row, "acl_drop_act_for", "role"), {}, true);
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+
+//! spec 251: acl_set_doors(role, doors) / acl_drop_doors(role) - the doors a role may come through, a JSON array of
+//! 'flight' / 'quack' / 'tds' ('[]': none), the set as written replacing the one held
+void AclSetDoorsFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto role = RequiredArg(args, 0, row, "acl_set_doors", "role");
+		auto doors = NamesArg(RequiredArg(args, 1, row, "acl_set_doors", "doors"), "acl_set_doors",
+		                      "doors is a JSON array of doors, e.g. '[\"flight\", \"tds\"]' ('[]' for none)");
+		StoreOf(state).CatalogSetDoors(role, doors, false);
+	}
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+void AclDropDoorsFunc(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		StoreOf(state).CatalogSetDoors(RequiredArg(args, 0, row, "acl_drop_doors", "role"), {}, true);
 	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
@@ -3146,6 +3165,9 @@ void RegisterAclAdminFunctions(ExtensionLoader &loader, shared_ptr<PolicyStore> 
 	// spec 223: the roles a pool's role may act for
 	register_admin("acl_set_act_for", {v, v}, AclSetActForFunc);
 	register_admin("acl_drop_act_for", {v}, AclDropActForFunc);
+	// spec 251: the doors a role may come through
+	register_admin("acl_set_doors", {v, v}, AclSetDoorsFunc);
+	register_admin("acl_drop_doors", {v}, AclDropDoorsFunc);
 	// the session contract both doors stand on (spec 040): open once, prefix every statement, close
 	auto register_session_text = [&](const string &name, vector<LogicalType> arguments, const scalar_function_t &fn) {
 		ScalarFunction function(Identifier(name), std::move(arguments), LogicalType::VARCHAR, fn);

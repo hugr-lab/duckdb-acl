@@ -88,6 +88,8 @@ bool FunctionNeverCallable(const string &name, const string &database) {
 	    // spec 185: duckdb 2.0.1's function form of `SET active_grammar_extensions` - the grammar is the connection
 	    // owner's (spec 132), and a gateway's connection is shared by the next principal
 	    "add_grammar_extension", "remove_grammar_extension",
+	    // spec 250: tsql's doors are the operator's, and its translator reads any text
+	    "tsql_serve", "tsql_stop", "tsql_doors", "tsql_connections", "tsql_transpile",
 	    // the engine's own: how it invokes, combines and
 	    // finalizes, and what a mask says with error()
 	    "error", "constant_or_null", "create_sort_key", "invoke", "combine", "finalize", "to_aggregate_state"};

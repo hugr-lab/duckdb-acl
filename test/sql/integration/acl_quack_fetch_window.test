@@ -66,6 +66,10 @@ SET GLOBAL acl_quack_fetch_window_max = 2;
 statement ok
 SET quack_fetch_read_ahead = 16;
 
+# spec 251: a role that states no doors has Flight alone
+statement ok
+SET GLOBAL acl_default_doors = 'flight,quack';
+
 query I
 SELECT acl_quack_serve('quack:localhost:31492', 'window-server-token');
 ----

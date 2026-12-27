@@ -179,7 +179,7 @@ ACL ADMIN CREATE CLIENT etl ISSUER github AUDIENCES ('acl-node')
 | `SUBJECT 'path'` / `('path', …)` | the subject (default `sub`): never a grant's, but the user's identity to the audit and to a secrets service that acts for sessions (`<issuer URL>|<subject>`) - keep it a claim the IdP owns |
 | `TOKEN TYPE 'at+jwt'` | refuse a token of another `typ` (RFC 9068: no ID token as an access token) |
 | `CLIENT ID '…'` | the OAuth client a driver or the door runs a flow as |
-| `FLOWS (…)` | `password` (the door's handshake), `authcode`, `device` (drivers), `client_credentials` |
+| `FLOWS (…)` | `password` (the door's handshake), `authcode`, `device` (drivers), `client_credentials`, `tds` (the client a SQL Server driver gets its token for, see [SQL Server clients](clients/sql-server.md)) |
 | `FROM SECRET s [IN c]` | an `oidc_client` secret: `AUDIENCES`, `CLIENT_ID`, `CLIENT_SECRET` |
 
 A claim path is first looked up as one key (Entra's URL-shaped claim names), then walked as a dot
@@ -554,7 +554,9 @@ cluster refuses its Flight calls within a minute (it keeps a user's key for 60 s
 secrets service and verifies the ticket.
 
 **The limits.** Five failed sign-ins of one login within five minutes refuse that login for the rest of the window (a
-front or a NAT gives every client one address, so nothing is counted per address). At most four argon2id checks run at once per node; the next waits up to 10 s.
+front or a NAT gives every client one address, so nothing is counted per address). At most four
+argon2id checks run at once per node, in four threads of the node's own that keep their memory (19 MiB each, or what
+a verifier states); the next waits up to 10 s.
 An unknown login and a wrong password get one answer. A refusal is a `session` event (refused, `principal` /
 `at_capacity` / `source_error`) naming the login; the counter is `acl.users.sign_in{door, outcome}`. Nothing logs a
 password, a verifier, a key or a ticket.

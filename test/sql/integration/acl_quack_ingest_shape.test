@@ -52,6 +52,10 @@ ACL ADMIN GRANT TABLE c.pairs TO ROLE analyst CAPS '{"select": true, "insert": t
 statement ok
 SET GLOBAL acl_allow_anonymous_admin=false;
 
+# spec 251: a role that states no doors has Flight alone
+statement ok
+SET GLOBAL acl_default_doors = 'flight,quack';
+
 statement ok
 SELECT acl_quack_serve('quack:localhost:31580', 'integration-server-token');
 

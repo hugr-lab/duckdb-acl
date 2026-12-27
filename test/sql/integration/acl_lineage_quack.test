@@ -54,6 +54,10 @@ SET GLOBAL acl_lineage_level = 'on';
 statement ok
 SET GLOBAL acl_lineage_namespace = 'acl://it';
 
+# spec 251: a role that states no doors has Flight alone
+statement ok
+SET GLOBAL acl_default_doors = 'flight,quack';
+
 query I
 SELECT acl_quack_serve('quack:localhost:31906', 'lineage-server-token');
 ----

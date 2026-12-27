@@ -1235,6 +1235,11 @@ arrow::Status SessionRefused(const string &code) {
 		return flight::MakeFlightError(flight::FlightStatusCode::Unavailable,
 		                               "acl: the node cannot decide now - try again");
 	}
+	if (code == "door") {
+		// spec 251: the token is good, so another one is no help; which roles may is the audit's
+		return flight::MakeFlightError(flight::FlightStatusCode::Unauthorized,
+		                               "acl: this principal may not use the Flight door");
+	}
 	return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated, "acl: authentication failed");
 }
 
@@ -4679,7 +4684,7 @@ private:
 			if (!moving.hold.owns_lock()) {
 				running = std::unique_lock<std::mutex>(conn->exec);
 			}
-			prepared = RunSessionScripts(*state->store, *conn->con, handle, scripts, "flight");
+			prepared = RunSessionScripts(*state->store, *conn->con->context, handle, scripts, "flight");
 			if (prepared) {
 				conn->NoteScriptState(); // what they left pins no move (spec 135)
 			}

@@ -188,6 +188,12 @@ statement ok
 ACL ADMIN ALTER ROLE pool SET ACT FOR ROLES (analyst);
 
 statement ok
+ACL ADMIN ALTER ROLE pool SET DOORS (flight, tds);
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET DOORS ();
+
+statement ok
 ACL ADMIN GRANT FUNCTION CATEGORY meta TO ALL ROLES;
 
 statement ok
@@ -259,7 +265,7 @@ written
 
 foreach copy as_json as_sql
 
-foreach table roles role_claims catalogs role_catalogs schemas role_schemas relation_columns relation_types relation_write_values column_comments object_columns role_object_caps functions references cluster_items admins issuers clients role_mappings cluster_deps function_categories function_category_members function_grants platform_grants reference_columns resource_groups role_act_for role_resource_groups schema_dropped source_cache_reset
+foreach table roles role_claims catalogs role_catalogs schemas role_schemas relation_columns relation_types relation_write_values column_comments object_columns role_object_caps functions references cluster_items admins issuers clients role_mappings cluster_deps function_categories function_category_members function_grants platform_grants reference_columns resource_groups role_act_for role_doors role_resource_groups schema_dropped source_cache_reset
 
 query I
 SELECT count(*) FROM ((FROM one.acl."{table}" EXCEPT FROM {copy}.acl."{table}") UNION ALL (FROM {copy}.acl."{table}" EXCEPT FROM one.acl."{table}"));

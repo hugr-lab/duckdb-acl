@@ -309,6 +309,7 @@ int main(int argc, char *argv[]) {
 			Exec(con, "LOAD '" + httpfs_ext + "'");
 			Exec(con, "LOAD '" + quack_ext + "'");
 			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+			Exec(con, "SET GLOBAL acl_default_doors = 'flight,quack'");
 			Exec(con, "SELECT acl_quack_serve('quack:localhost:31596', 'hooks-server-token')");
 			auto seen = observer->Events().size();
 			auto through = Scalar(con, std::string("SELECT * FROM quack_query('quack:localhost:31596', ") +

@@ -574,6 +574,10 @@ public:
 		if (multi.statements.size() < 2) {
 			Deny(Reason::STATEMENT_TYPE, "statement type MULTI is not permitted under ACL");
 		}
+		if (AtTdsDoor() && !IsPivotEnumCreate(*multi.statements[0])) {
+			RewriteAfterOptions(multi);
+			return;
+		}
 		for (idx_t i = 0; i + 1 < multi.statements.size(); i++) {
 			auto &sub = *multi.statements[i];
 			if (!IsPivotEnumCreate(sub)) {
@@ -604,6 +608,55 @@ public:
 			// the class is the statement's own; the shape the parser gave it is the detail
 			trail->statement = StringUtil::Lower(StatementTypeToString(last.type));
 			trail->detail = "pivot";
+		}
+	}
+
+	bool AtTdsDoor() {
+		return !principal.session.empty() && store.SessionDoorOf(principal.session) == "tds";
+	}
+
+	//! spec 250: an option of T-SQL's SET (NOCOUNT, XACT_ABORT, ...), which tsql notes for itself in a variable
+	//! `tsql_set_<option>` of the connection and nothing else reads. SQL Server's clients set some before they ask
+	//! anything. The value is a constant, the connection the client's own
+	bool IsTsqlOption(const SQLStatement &stmt) {
+		if (stmt.type != StatementType::SET_STATEMENT || !principal.session_connection || !AtTdsDoor()) {
+			return false;
+		}
+		auto &set = stmt.Cast<SetStatement>();
+		if (set.scope != SetScope::VARIABLE || set.set_type != SetType::SET ||
+		    !StringUtil::StartsWith(StringUtil::Lower(set.name.GetIdentifierName()), "tsql_set_")) {
+			return false;
+		}
+		auto &value = set.Cast<SetVariableStatement>().value;
+		return value && value->GetExpressionType() == ExpressionType::VALUE_CONSTANT;
+	}
+
+	//! spec 250: Elastic Query, and drivers as they connect, write T-SQL's options before a statement, in one text.
+	//! That and no more is taken here: the door runs the parts one by one, each decided now, so nothing in them may
+	//! depend on what an earlier one made. The statement keeps the text (its decision is found by it), an option gets
+	//! one of its own
+	void RewriteAfterOptions(MultiStatement &multi) {
+		for (idx_t i = 0; i + 1 < multi.statements.size(); i++) {
+			auto &option = *multi.statements[i];
+			if (!IsTsqlOption(option)) {
+				Deny(Reason::STATEMENT_TYPE, "a batch of several statements is not permitted under ACL: send them one "
+				                             "at a time (only options, as SET NOCOUNT ON, may stand before one)");
+			}
+			option.query = option.ToString();
+			option.stmt_location = QueryLocation(0, option.query.size());
+		}
+		auto &last = *multi.statements.back();
+		after_options = last;
+		RewriteStatement(last);
+		last.query = multi.query;
+		last.stmt_location = QueryLocation(0, last.query.size());
+		if (replacement || drop_statement || HasCatalogRecord()) {
+			Deny(Reason::STATEMENT_TYPE, "statement type " + StatementTypeToString(last.type) +
+			                                 " is not permitted after options in one text: send it alone");
+		}
+		if (trail) {
+			trail->statement = StringUtil::Lower(StatementTypeToString(last.type));
+			trail->detail = "options";
 		}
 	}
 
@@ -641,6 +694,9 @@ public:
 		if ((StringUtil::CIEquals(name, "schema") || StringUtil::CIEquals(name, "acl_use_schema")) &&
 		    (stmt.scope == SetScope::AUTOMATIC || stmt.scope == SetScope::SESSION)) {
 			RewriteUse(stmt); // spec 114: USE (a GLOBAL or a VARIABLE of that name stays refused below)
+			return;
+		}
+		if (IsTsqlOption(stmt)) {
 			return;
 		}
 		if (stmt.scope == SetScope::VARIABLE || !ClientSettingAllowed(name)) {
@@ -749,6 +805,8 @@ public:
 	//! SELECT that answers it (spec 031). The caller puts this in its place, so an enclosing EXPLAIN
 	//! keeps explaining the statement the principal actually runs.
 	unique_ptr<SQLStatement> replacement;
+	//! spec 250: the statement behind T-SQL's options in one text; the door runs it by itself
+	optional_ptr<SQLStatement> after_options;
 	//! Set when the statement itself must not run: its record is the whole of it (a view, a USE, VIRTUAL ONLY -
 	//! which registers what exists, never creates), or it is a no-op (IF NOT EXISTS on a taken name)
 	bool drop_statement = false;
@@ -6670,6 +6728,9 @@ void RewriteStatements(vector<unique_ptr<SQLStatement>> &statements, const Princ
 		} else if (!rewriter.follow_ups.empty()) {
 			guarded = rewriter.follow_ups.front().get();
 		}
+		if (rewriter.after_options) {
+			guarded = rewriter.after_options; // spec 250: it runs by itself
+		}
 		if (!rewriter.guards.empty() && guarded) {
 			// spec 157 / 159: each read by the hash of its text, the keys at the end of the statement's text - every
 			// execution of it carries them; the same read is one entry whoever reads it
@@ -6679,7 +6740,8 @@ void RewriteStatements(vector<unique_ptr<SQLStatement>> &statements, const Princ
 				// a record's guards are its author's resolution with the claims left as markers (the view's shape):
 				// bound with each marker a NULL, as the shape's own probes bind it
 				auto read = guard;
-				if (guarded.get() != stmt.get() && guarded.get() != rewriter.replacement.get()) {
+				if (guarded.get() != stmt.get() && guarded.get() != rewriter.replacement.get() &&
+				    guarded.get() != rewriter.after_options.get()) {
 					read.sql = BakeTemplateForProbe(guard.sql, ParserOptions::Builtin(), false, {});
 				}
 				auto key = WriteGuardKey(read);

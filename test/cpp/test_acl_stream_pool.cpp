@@ -219,6 +219,7 @@ int main(int argc, char *argv[]) {
 		// over it (forced). With room for a few, clients that keep up on a slow runner never ran out of it
 		Exec(con, "SET GLOBAL acl_quack_target_batch_bytes = 262144");
 		Exec(con, "SET GLOBAL acl_node_stream_budget = 1");
+		Exec(con, "SET GLOBAL acl_default_doors = 'flight,quack'");
 		Exec(con, "SELECT acl_quack_serve('quack:localhost:31599', 'pool-server-token')");
 
 		Scenario("the door: clients reading past the budget all finish, and every byte goes back", [&] {

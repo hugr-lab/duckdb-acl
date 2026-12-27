@@ -3121,6 +3121,23 @@ arena_ptr<TransformResultValue> FinalizeAlterRoleActFor(PEGTransformer &transfor
 	return MgmtResult(transformer, std::move(data));
 }
 
+// AclAlterRoleDoors <- 'ALTER' 'ROLE' AclName AclDoorsChange; AclDoorsChange <- AclSetDoors / AclDropDoors;
+// AclSetDoors <- 'SET' 'DOORS' AclDoorSet; AclDoorSet <- AclNameList / AclNoDoors; AclDropDoors <- 'DROP' 'DOORS'
+arena_ptr<TransformResultValue> FinalizeAlterRoleDoors(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto role = NameOf(list.GetChild(2), "a role name");
+	auto &change = Strip(list.GetChild(3)).Cast<ListParseResult>();
+	if (change.Name() == "AclDropDoors") {
+		auto data = Call("acl_drop_doors");
+		data->args = {Value(role)};
+		return MgmtResult(transformer, std::move(data));
+	}
+	auto &doors = Strip(change.GetChild(2));
+	auto data = Call("acl_set_doors");
+	data->args = {Value(role), Value(doors.Name() == "AclNoDoors" ? string("[]") : UserRolesJson(doors))};
+	return MgmtResult(transformer, std::move(data));
+}
+
 arena_ptr<TransformResultValue> FinalizeDropResourceGroup(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
 	auto data = Call("acl_drop_resource_group");
@@ -3898,6 +3915,14 @@ public:
 		changes.push_back(GrammarChange::AddRule("AclActForChange <- AclSetActFor / AclDropActFor"));
 		changes.push_back(GrammarChange::AddRule("AclAlterRoleActFor <- 'ALTER' 'ROLE' AclName AclActForChange",
 		                                         Start<FinalizeAlterRoleActFor>));
+		// spec 251: the doors a role may come through
+		changes.push_back(GrammarChange::AddRule("AclNoDoors <- '(' ')'"));
+		changes.push_back(GrammarChange::AddRule("AclDoorSet <- AclNameList / AclNoDoors"));
+		changes.push_back(GrammarChange::AddRule("AclSetDoors <- 'SET' 'DOORS' AclDoorSet"));
+		changes.push_back(GrammarChange::AddRule("AclDropDoors <- 'DROP' 'DOORS'"));
+		changes.push_back(GrammarChange::AddRule("AclDoorsChange <- AclSetDoors / AclDropDoors"));
+		changes.push_back(GrammarChange::AddRule("AclAlterRoleDoors <- 'ALTER' 'ROLE' AclName AclDoorsChange",
+		                                         Start<FinalizeAlterRoleDoors>));
 		changes.push_back(GrammarChange::AddRule("AclAlterUserClaims <- 'SET' 'CLAIMS' AclClaimItems"));
 		changes.push_back(GrammarChange::AddRule("AclAlterUserComment <- 'SET' AclComment"));
 		changes.push_back(GrammarChange::AddRule("AclAlterUserSecret <- 'SET' AclUserSecret"));
@@ -3943,7 +3968,7 @@ public:
 		changes.push_back(GrammarChange::AddRule(
 		    "AclMgmtStatement <- AclKillSession / AclSessionAuditLevel / AclProfileSession / AclNodeOperation / "
 		    "AclMigrateCatalog / AclCreateRole / AclAlterRoleComment / AclAlterRoleClaims / AclAlterRoleScript / "
-		    "AclAlterRoleActFor / "
+		    "AclAlterRoleActFor / AclAlterRoleDoors / "
 		    "AclDropRole / "
 		    "AclGrantAdmin / AclRevokeAdmin / AclRevokeAdminScope / AclMapRole / AclDropMap / AclViewAs / "
 		    "AclResetViewAs / AclSessionTrace / AclResetSessionTrace / AclCreateCatalog / AclCreateReference / "

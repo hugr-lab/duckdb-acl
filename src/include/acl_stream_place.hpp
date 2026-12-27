@@ -47,6 +47,9 @@ public:
 	                    std::chrono::steady_clock::time_point deadline, const std::function<bool()> &interrupted,
 	                    shared_ptr<MemoryPlace> &place, string &refusal);
 
+	//! ... and takes it without waiting, for a statement that must not. Null when it asks nothing
+	static shared_ptr<MemoryPlace> Join(DatabaseInstance &db, const shared_ptr<PolicyStore> &store, MemoryAsk ask);
+
 	MemoryPlace(shared_ptr<PolicyStore> store, const MemoryAsk &ask);
 	~MemoryPlace();
 	MemoryPlace(const MemoryPlace &) = delete;

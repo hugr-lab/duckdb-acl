@@ -4111,6 +4111,55 @@ vector<string> PolicyStore::ActForTargets(const vector<string> &roles) {
 	return catalog->ActForTargets(roles);
 }
 
+CatalogBackend::StatedDoors CatalogBackend::DoorsOf(const vector<string> &roles) {
+	if (function_mode || roles.empty()) {
+		return {};
+	}
+	EnsureFresh();
+	auto sorted = roles;
+	std::sort(sorted.begin(), sorted.end()); // roles compare exactly: name order is byte order
+	sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+	// spec 220: each role with its generation - a role's doors are the role's change
+	uint64_t read_at;
+	auto cache_key = CacheKey(RoleSetSig(sorted), read_at);
+	if (auto kept = Kept<StatedDoors>("acl_doors", cache_key)) {
+		return *kept;
+	}
+	// a role the policy does not know (an IdP's own) states nothing and adds nothing
+	auto result = Query("SELECT r.\"role\", d.\"door\" FROM " + Tbl("roles") + " r LEFT JOIN " + Tbl("role_doors") +
+	                    " d ON d.\"role\" = r.\"role\" WHERE r.\"role\" IN (" + LitList(sorted) + ") ORDER BY 2");
+	ResultRows rows(*result);
+	StatedDoors out;
+	out.unstated = rows.Count() == 0;
+	idx_t bytes = sizeof(StatedDoors) + TextBytes(cache_key);
+	for (idx_t row = 0; row < rows.Count(); row++) {
+		auto door = rows.GetValue(1, row);
+		if (door.IsNull()) {
+			out.unstated = true;
+			continue;
+		}
+		auto name = door.ToString();
+		if (!name.empty() && (out.doors.empty() || out.doors.back() != name)) { // '' is a role with none
+			bytes += TextBytes(name);
+			out.doors.push_back(std::move(name));
+		}
+	}
+	Keep("acl_doors", cache_key, read_at, make_shared_ptr<const StatedDoors>(out), bytes, CacheTags().Roles(sorted));
+	return out;
+}
+
+vector<string> PolicyStore::DoorsFor(const vector<string> &roles) {
+	auto stated = catalog ? catalog->DoorsOf(roles) : CatalogBackend::StatedDoors();
+	if (stated.unstated) {
+		// what is no list of doors - the setting refuses one - opens none
+		for (auto &door :
+		     DoorsOfSetting(catalog ? catalog->SettingString("acl_default_doors", DEFAULT_DOORS) : DEFAULT_DOORS)) {
+			stated.doors.push_back(door);
+		}
+	}
+	return stated.doors;
+}
+
 vector<SessionScript> PolicyStore::SessionScriptsFor(const vector<string> &roles, const string &group, bool call) {
 	if (!catalog) {
 		return {}; // memory mode keeps no session scripts (their writers refuse there, as the groups' do)

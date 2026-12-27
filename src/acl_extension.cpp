@@ -72,6 +72,10 @@
 // in production they are the read-only policy loaders described by the contract (offline token verify +
 // bounded LRU policy cache).
 
+#ifdef ACL_TSQL_ENABLED
+#include "acl_tds_door.hpp"
+#endif
+
 namespace duckdb {
 namespace {
 
@@ -93,6 +97,9 @@ void OneAllocator(DBConfig &config) {
 
 shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	auto &db = loader.GetDatabaseInstance();
+#ifdef ACL_TSQL_ENABLED
+	acl::RefuseBesideTsql(db); // before anything is registered
+#endif
 	auto &config = DBConfig::GetConfig(db);
 	OneAllocator(config);
 
@@ -538,6 +545,22 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		    value = Value(lowered);
 	    },
 	    SetScope::GLOBAL);
+	// spec 251: what a role that states no doors has
+	config.AddExtensionOption(
+	    "acl_default_doors",
+	    "acl: the doors a principal may come through when its role states none (ALTER ROLE ... SET DOORS) - a "
+	    "comma-separated list of flight, quack, tds; '' is none",
+	    LogicalType::VARCHAR, Value(acl::DEFAULT_DOORS),
+	    [](ClientContext &, SetScope scope, Value &value) {
+		    if (scope != SetScope::GLOBAL) {
+			    throw InvalidInputException("acl_default_doors is global - use SET GLOBAL");
+		    }
+		    if (value.IsNull()) {
+			    throw InvalidInputException("acl_default_doors is a list of doors like 'flight,quack' ('' for none)");
+		    }
+		    value = Value(StringUtil::Join(acl::DoorsOfSetting(value.ToString()), ","));
+	    },
+	    SetScope::GLOBAL);
 	config.AddExtensionOption("acl_max_sessions",
 	                          "acl: how many sessions may live at once; at the cap a new one is refused "
 	                          "rather than an old one evicted, and 0 means unlimited (spec 044). Each "
@@ -713,6 +736,27 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		hooks->Gauges().Register("acl.streams.released", {}, "{result}",
 		                         "unread results released because their client went silent (spec 230)",
 		                         streams("released"));
+#ifdef ACL_TSQL_ENABLED
+		// spec 250: the TDS doors; their statements in the line for memory are among acl.streams.*
+		auto tds = [weak_store](uint64_t acl::TdsLoad::Door::*what) {
+			return [weak_store, what]() -> int64_t {
+				auto locked = weak_store.lock();
+				uint64_t sum = 0;
+				if (locked) {
+					for (auto &door : acl::TdsLoadOf(*locked).doors) {
+						sum += door.*what;
+					}
+				}
+				return NumericCast<int64_t>(sum);
+			};
+		};
+		hooks->Gauges().Register("acl.tds.connections", {}, "{connection}", "clients of the TDS doors",
+		                         tds(&acl::TdsLoad::Door::connections));
+		hooks->Gauges().Register("acl.tds.running", {}, "{request}", "requests the TDS doors run",
+		                         tds(&acl::TdsLoad::Door::running));
+		hooks->Gauges().Register("acl.tds.held_bytes", {}, "By", "what the TDS doors hold of requests and answers",
+		                         tds(&acl::TdsLoad::Door::bytes_held));
+#endif
 		// spec 188: the Flight ingests' received batches in the pool
 		auto ingest = [weak_store](bool forced) {
 			return [weak_store, forced]() -> int64_t {
@@ -800,6 +844,9 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	db.GetObjectCache().GetOrCreate<acl::PolicyStoreHandle>(acl::PolicyStoreHandle::ObjectType())->store = store;
 	acl::RegisterAclAdminFunctions(loader, store);
 	acl::RegisterAclNativeUsers(loader, store); // spec 192: the acl_user secret type, CREATE USER's functions
+#ifdef ACL_TSQL_ENABLED
+	acl::RegisterAclTdsDoor(loader, store); // spec 250: tsql, with acl deciding about its door's clients
+#endif
 	return store;
 }
 

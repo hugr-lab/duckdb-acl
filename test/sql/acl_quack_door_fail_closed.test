@@ -46,6 +46,10 @@ ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN;
 statement ok
 SET GLOBAL acl_audit_level='all';
 
+# spec 251: a role that states no doors has Flight alone
+statement ok
+SET GLOBAL acl_default_doors = 'flight,quack';
+
 # the healthy source: the callback opens a session and binds the connection
 query I
 SELECT acl_quack_authenticate('conn-1',

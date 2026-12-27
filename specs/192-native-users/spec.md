@@ -290,3 +290,11 @@ policy gives the nodes' principal those rights (a follow-up there).
 
 Tests: `test_acl_secrets.cpp` - with no principal a user is not written to the service; a malformed principal and a
 session-scoped one are refused; a create and every write grant the user to the principal; the user signs in.
+
+## The memory of a check (2026-12-27)
+
+A check fills 19 MiB, and it ran in the thread of whoever asked. glibc keeps such memory in the arena of the thread that
+freed it. The TDS door has a thread per connection, so 96 sign-ins at once, three times over, took a Linux process from
+58 MB to 2154 MB, and most of it stayed; refused ones did the same, before anybody was let in. `SignInLimits` now runs
+the checks in up to four threads of its own, begun as they are needed: 442 MB with the 96 connections open, 278 MB after
+them, no growth from one round to the next, and the sign-ins as fast. Test: `test_acl_sign_in_limits.cpp`.

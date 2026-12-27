@@ -63,30 +63,30 @@ string VariablesSql(const vector<string> &roles, const vector<string> &groups, c
 //! never starts inside a transaction it did not begin - its writes never land in one a move would lose, and the
 //! connection a CONTINUE serves always answers. Returns '' when the connection is in autocommit after it, else the
 //! failure's class.
-string SettleTransaction(Connection &con) {
-	if (con.IsAutoCommit()) {
+string SettleTransaction(ClientContext &context) {
+	if (context.transaction.IsAutoCommit()) {
 		return string();
 	}
 	auto rollback = [&]() {
 		try {
-			if (!con.IsAutoCommit()) {
-				con.Query("ROLLBACK");
+			if (!context.transaction.IsAutoCommit()) {
+				context.Query("ROLLBACK", QueryParameters());
 			}
 		} catch (...) { // NOLINT: the connection is the session's; what it refuses next is the client's to see
 		}
 	};
-	auto &transaction = con.context->transaction;
+	auto &transaction = context.transaction;
 	if (transaction.HasActiveTransaction() && ValidChecker::IsInvalidated(transaction.ActiveTransaction())) {
 		rollback();
 		return Exception::ExceptionTypeToString(ExceptionType::TRANSACTION);
 	}
-	auto commit = con.Query("COMMIT");
+	auto commit = context.Query("COMMIT", QueryParameters());
 	if (commit->HasError()) {
 		auto error_class = ErrorClass(commit->GetErrorObject());
 		rollback();
 		return error_class;
 	}
-	if (!con.IsAutoCommit()) {
+	if (!context.transaction.IsAutoCommit()) {
 		rollback();
 		return Exception::ExceptionTypeToString(ExceptionType::TRANSACTION);
 	}
@@ -111,8 +111,8 @@ bool SessionScriptsOf(PolicyStore &store, const string &handle, const string &do
 	}
 }
 
-bool RunSessionScripts(PolicyStore &store, Connection &con, const string &handle, const vector<SessionScript> &scripts,
-                       const string &door) {
+bool RunSessionScripts(PolicyStore &store, ClientContext &context, const string &handle,
+                       const vector<SessionScript> &scripts, const string &door) {
 	if (scripts.empty()) {
 		return true;
 	}
@@ -121,20 +121,21 @@ bool RunSessionScripts(PolicyStore &store, Connection &con, const string &handle
 		return false; // ended while it was being prepared
 	}
 	// spec 200: on the session's bound connection, the scripts are the node's - unbound while they run
-	DoorInternalScope internal(*con.context);
+	DoorInternalScope internal(context);
 	try {
-		auto set = con.Query(VariablesSql(ref.principal.roles, ref.limits.groups, store.SessionScriptGroup(ref.limits),
-		                                  ref.principal.subject));
+		auto set = context.Query(VariablesSql(ref.principal.roles, ref.limits.groups,
+		                                      store.SessionScriptGroup(ref.limits), ref.principal.subject),
+		                         QueryParameters());
 		if (set->HasError()) {
 			store.AuditSessionScript(door, handle, nullptr, ErrorClass(set->GetErrorObject()), "refused");
 			return false;
 		}
 		for (auto &script : scripts) {
 			// as the node: unprefixed, as written - the override leaves a text that is no ACL statement alone
-			auto result = con.Query(script.sql);
+			auto result = context.Query(script.sql, QueryParameters());
 			auto error_class = result->HasError() ? ErrorClass(result->GetErrorObject()) : string();
 			// what it left open is committed - or, invalidated or refused at COMMIT, rolled back and its failure
-			auto settled = SettleTransaction(con);
+			auto settled = SettleTransaction(context);
 			if (error_class.empty()) {
 				error_class = settled;
 			}
@@ -217,7 +218,7 @@ bool RunCallScripts(PolicyStore &store, Connection &con, const string &handle, c
 			}
 			auto result = con.Query(script.sql);
 			auto failed = result->HasError() ? ErrorClass(result->GetErrorObject()) : string();
-			auto settled = SettleTransaction(con);
+			auto settled = SettleTransaction(*con.context);
 			if (failed.empty()) {
 				failed = settled;
 			}
@@ -241,12 +242,12 @@ bool RunCallScripts(PolicyStore &store, Connection &con, const string &handle, c
 	return false;
 }
 
-bool PrepareSession(PolicyStore &store, Connection &con, const string &handle, const string &door) {
+bool PrepareSession(PolicyStore &store, ClientContext &context, const string &handle, const string &door) {
 	vector<SessionScript> scripts;
 	if (!SessionScriptsOf(store, handle, door, scripts)) {
 		return false;
 	}
-	return RunSessionScripts(store, con, handle, scripts, door);
+	return RunSessionScripts(store, context, handle, scripts, door);
 }
 
 //===--------------------------------------------------------------------===//
@@ -593,7 +594,7 @@ unique_ptr<GlobalTableFunctionState> TryInit(ClientContext &context, TableFuncti
 			LineColumn(script.sql, run.offset.GetIndex(), line, column);
 		}
 		// what it left open is committed, or rolled back and its failure - as a session settles it
-		auto settled = SettleTransaction(con);
+		auto settled = SettleTransaction(*con.context);
 		if (error_class.empty() && !settled.empty()) {
 			error_class = settled;
 			message = "the transaction it left open could not be committed";

@@ -261,6 +261,16 @@ only the budget (`CarrySessionState(…, acting)`) and the caller's `statement` 
 pool connection, the pool's temps / variables / transaction unreachable, prepared and tickets per user, the cut, every
 refusal, the records' cap, a token's expiry, the pool's end).
 
+**Spec 251 — which doors a role may use**: `ALTER ROLE r SET DOORS (flight | quack | tds, …)` / `SET DOORS ()` / `DROP
+DOORS` (`acl_set_doors(role, '<json array>')` / `acl_drop_doors`, `CatalogSetDoors`; schema v38, min_reader 38:
+`role_doors(role, door)`, the door `''` is "none"; `PolicyBundleOnly`; `CanonicalDoors` refuses another name;
+`platform.roles.doors` NULL = unstated, `[]` = none; `acl_role_doors()`). Judged in `SessionOpenBody` for every door but
+`session` (the gateway's `acl_session_open`), after the drain and before the resource group: `DoorsFor(roles)` = the
+roles' union, plus the setting `acl_default_doors` (global, `flight`; `DoorsOfSetting`) when a role the policy knows
+states nothing or it knows none; `DoorsOf` cached `acl_doors` per role set. Reason code `door`: Flight PERMISSION_DENIED,
+quack and TDS a failed sign-in. A test that serves quack sets `acl_default_doors`. Policy files: `doors` (`[]` = none);
+policy sets: the kind `doors`. Tests `acl_doors.test`, e2e `flight/auth.sh`, `tds/run.sh`.
+
 **Spec 227 — who a caller is, and what a refusal says**: `PrincipalIdentity(principal)` (`acl_policy.hpp`) is the ONE
 answer to "is this the same caller": issuer, subject, sorted roles and claims, each after its length - a session behind
 a cookie (find, `CloseSession`), a reservation's owner (`OwnerOf`: then `act_as` + the pool's ops id, the view-as mode

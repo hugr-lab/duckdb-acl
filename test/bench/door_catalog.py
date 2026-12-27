@@ -230,7 +230,7 @@ def main():
                       f"ATTACH '{phys}' AS phys (READ_ONLY);\nATTACH '{served}' AS store;\n"
                       "SELECT acl_use_db('store', 'acl');\n"
                       f"SELECT acl_flight_serve('grpc://localhost:{fport}');\n"
-                      f"SELECT acl_quack_serve('quack:localhost:{qport}', '{SERVER_TOKEN}');\n",
+                      f"SET GLOBAL acl_default_doors = 'flight,quack'; SELECT acl_quack_serve('quack:localhost:{qport}', '{SERVER_TOKEN}');\n",
                       qport, tok)
         try:
             # a quack client shows the server's catalogs as schemas of the attached one: c.s001 is r.c.s001
@@ -251,7 +251,7 @@ def concurrent(a, phys, served):
                   f"ATTACH '{phys}' AS phys (READ_ONLY);\nATTACH '{served}' AS store;\n"
                   "SELECT acl_use_db('store', 'acl');\n"
                   f"SELECT acl_flight_serve('grpc://localhost:{fport}');\n"
-                  f"SELECT acl_quack_serve('quack:localhost:{qport}', '{SERVER_TOKEN}');\n",
+                  f"SET GLOBAL acl_default_doors = 'flight,quack'; SELECT acl_quack_serve('quack:localhost:{qport}', '{SERVER_TOKEN}');\n",
                   qport, token(1, sub="probe", first=999))
     try:
         print(f"{a.clients} quack clients at once, each a user holding {k} role(s), "

@@ -1078,7 +1078,7 @@ bool AclQuackSessionOpened(Connection &connection, const string &connection_id) 
 		}
 		// spec 200: everything on it is the session's - no text names its principal
 		BindSession(*connection.context, handle, "quack", connection_id);
-		return PrepareSession(*store, connection, handle, "quack");
+		return PrepareSession(*store, *connection.context, handle, "quack");
 	} catch (...) {
 		return false; // fail closed: a session whose scripts did not run as written is not served
 	}

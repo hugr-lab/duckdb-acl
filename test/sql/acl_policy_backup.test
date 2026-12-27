@@ -192,6 +192,12 @@ statement ok
 ACL ADMIN ALTER ROLE pool SET ACT FOR ROLES (analyst);
 
 statement ok
+ACL ADMIN ALTER ROLE pool SET DOORS (flight, tds);
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET DOORS ();
+
+statement ok
 ACL ADMIN GRANT FUNCTION CATEGORY meta TO ALL ROLES;
 
 statement ok
@@ -376,7 +382,7 @@ SELECT ("value"::BIGINT) - getvariable('version') FROM two.acl.meta WHERE "key" 
 ----
 1
 
-foreach table roles role_claims catalogs role_catalogs schemas role_schemas relations relation_columns relation_types relation_write_values column_comments object_columns keys role_object_caps functions references reference_columns cluster_items cluster_deps admins issuers clients role_mappings function_categories function_category_members function_grants platform_grants resource_groups role_act_for role_resource_groups schema_dropped source_cache_reset policy_sets policy_set_items
+foreach table roles role_claims catalogs role_catalogs schemas role_schemas relations relation_columns relation_types relation_write_values column_comments object_columns keys role_object_caps functions references reference_columns cluster_items cluster_deps admins issuers clients role_mappings function_categories function_category_members function_grants platform_grants resource_groups role_act_for role_doors role_resource_groups schema_dropped source_cache_reset policy_sets policy_set_items
 
 query I
 SELECT count(*) FROM ((FROM one.acl."{table}" EXCEPT FROM two.acl."{table}") UNION ALL (FROM two.acl."{table}" EXCEPT FROM one.acl."{table}"));

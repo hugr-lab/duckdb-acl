@@ -103,7 +103,7 @@ ACL ADMIN CREATE ISSUER kc URL 'https://kc.example/realm';
 statement ok
 CREATE TABLE document AS SELECT '[
  {"kind": "everyone", "functions": [{"category": "meta"}]},
- {"kind": "role", "name": "pool", "act_for": ["analyst"]}, {"kind": "role", "name": "builder", "sources": ["phys"]},
+ {"kind": "role", "name": "pool", "act_for": ["analyst"], "doors": ["tds", "flight"]}, {"kind": "role", "name": "builder", "sources": ["phys"]},
  {"kind": "reference", "catalog": "sales", "name": "ordered_by", "from": "sales.orders", "to": "sales.customers",
   "on": {"customer": "id"}, "cardinality": "many_to_one", "optional": true, "comment": "who ordered"},
  {"kind": "reference", "catalog": "sales", "name": "bigger", "from": "sales.orders", "to_function": "sales.big",

@@ -13,6 +13,7 @@
 #include "acl_policy.hpp"
 
 namespace duckdb {
+class ClientContext;
 class Connection;
 class ExtensionLoader;
 
@@ -23,15 +24,15 @@ namespace acl {
 //! that the session could not be prepared. An unknown session runs nothing (true, none).
 bool SessionScriptsOf(PolicyStore &store, const string &handle, const string &door, vector<SessionScript> &scripts);
 
-//! Run `scripts` on `con`, the session's own connection, outside any statement of it - first the variables
+//! Run `scripts` on `context`, the session's own connection, outside any statement of it - first the variables
 //! acl_session_roles / acl_session_groups / acl_session_group / acl_session_subject, then each script as the node.
 //! False = refused: a script ON ERROR FAIL SESSION failed (the caller ends the session); a CONTINUE one that failed is
 //! recorded and the rest run. Never throws.
-bool RunSessionScripts(PolicyStore &store, Connection &con, const string &handle, const vector<SessionScript> &scripts,
-                       const string &door);
+bool RunSessionScripts(PolicyStore &store, ClientContext &context, const string &handle,
+                       const vector<SessionScript> &scripts, const string &door);
 
 //! Both, for a door that already holds the connection: false = refuse the session
-bool PrepareSession(PolicyStore &store, Connection &con, const string &handle, const string &door);
+bool PrepareSession(PolicyStore &store, ClientContext &context, const string &handle, const string &door);
 
 //! spec 212: the user context scripts the session `handle`'s calls run, in their order (resolved as its session scripts
 //! are, cached per policy version). False = the call fails: the session ended, or the scripts could not be read

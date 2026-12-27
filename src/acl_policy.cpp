@@ -384,6 +384,32 @@ string PolicyStore::SessionOpen(const string &token, const string &door, const s
 	}
 }
 
+vector<string> CanonicalDoors(const vector<string> &names, const string &what) {
+	vector<string> out;
+	for (auto &name : names) {
+		auto door = StringUtil::Lower(name);
+		if (door != "flight" && door != "quack" && door != "tds") {
+			throw InvalidInputException("%s: \"%s\" is no door - flight, quack, tds", what, name);
+		}
+		out.push_back(std::move(door));
+	}
+	std::sort(out.begin(), out.end());
+	out.erase(std::unique(out.begin(), out.end()), out.end());
+	return out;
+}
+
+vector<string> DoorsOfSetting(const string &text) {
+	vector<string> names;
+	for (auto &item : StringUtil::Split(text, ',')) {
+		auto name = item;
+		StringUtil::Trim(name);
+		if (!name.empty()) {
+			names.push_back(std::move(name));
+		}
+	}
+	return CanonicalDoors(names, "acl_default_doors");
+}
+
 string PrincipalIdentity(const Principal &principal) {
 	string out;
 	// each part after its length, each list after its count: a value that holds a separator is never two parts
@@ -513,6 +539,14 @@ string PolicyStore::SessionOpenBody(const string &token, const string &door, Pri
 	}
 	if (draining_now && !MayOperateNode(principal)) {
 		return drain_refusal(principal);
+	}
+	// spec 251: the right to the door, before anything else is said of the node. The gateway's own call
+	// (acl_session_open) comes through none
+	if (door != "session") {
+		auto doors = DoorsFor(principal.roles);
+		if (std::find(doors.begin(), doors.end(), door) == doors.end()) {
+			return refused(principal, "door", "acl: no role of the principal may use the door " + door);
+		}
 	}
 	// The session's own audit level (spec 069): the door's policy - the extended extension's rule
 	// per role, user and door - answers once, here; no opinion means the instance's level applies.
@@ -1149,6 +1183,9 @@ PolicyStore::SessionTally PolicyStore::Tally(const string &besides, bool judge_l
 	// the doors of the base are always listed, at zero when idle: a gauge that vanishes at zero is
 	// one a dashboard cannot tell from a node that stopped reporting
 	std::map<string, int64_t> doors {{"flight", 0}, {"quack", 0}, {"session", 0}};
+	if (tds_runs) {
+		doors["tds"] = 0;
+	}
 	std::map<string, std::pair<idx_t, idx_t>> groups;
 	SessionTally tally;
 	{

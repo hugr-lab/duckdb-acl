@@ -300,6 +300,10 @@ const std::unordered_map<string, Describe> &Statements() {
 	     [](CallArgs &a) {
 		     return Link("act_for", string(), "act for", a.Text(0));
 	     }},
+	    {"acl_set_doors",
+	     [](CallArgs &a) {
+		     return Link("doors", string(), "doors", a.Text(0));
+	     }},
 	    {"acl_map_role",
 	     [](CallArgs &a) {
 		     auto source = StringUtil::Lower(a.Text(2));
@@ -336,6 +340,9 @@ PolicyThing NamedThing(PolicyStep step, const string &name, const string &role) 
 	const string group = "resource group ";
 	if (step != PolicyStep::LINK) {
 		return Thing(step, "", name, string(), role);
+	}
+	if (name == "doors") {
+		return Link("doors", string(), name, role);
 	}
 	return StringUtil::StartsWith(name, group) ? Link("group_grant", name.substr(group.size()), name, role)
 	                                           : Link("act_for", string(), name, role);

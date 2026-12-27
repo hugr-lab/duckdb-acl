@@ -167,6 +167,20 @@ int main() {
 			Check(!node.Take(Read(10)), "not a second");
 		});
 
+		Scenario("a statement that must not wait is counted, whether or not it fits", [] {
+			Node node(4000);
+			auto first = Read(1000);
+			Check(node.Take(first) && !node.Take(Read(100)), "the reads' share is taken");
+			auto beside = Read(300);
+			beside.warmup = node.warmup;
+			node.line.Join(beside, [&node] { return node.room; });
+			Check(node.Now().read_bytes == 1300 && node.Now().reading == 2, "it runs, and counts");
+			node.End(first);
+			Check(!node.Take(Read(800)), "others wait for its memory");
+			node.line.Release(beside);
+			Check(node.Now().reading == 0 && node.Take(Read(800)), "until it ends");
+		});
+
 		Scenario("computations: only their limits hold them, and a read never does", [] {
 			Node node(4000);
 			Check(node.Take(Read(1000)), "a read");

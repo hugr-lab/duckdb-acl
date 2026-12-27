@@ -25,7 +25,7 @@ namespace acl {
 
 //! What a served door's certificate is, as its watcher last saw it (the load report's `certificates`).
 struct DoorCertificateStatus {
-	//! "flight" or "quack"
+	//! "flight", "quack" or "tds"
 	string door;
 	//! the door is served from local files and re-reads them (spec 140); false: read once
 	bool watched = false;

@@ -82,7 +82,7 @@ const char *PartOf(const string &space, const string &role) {
 		return "grants";
 	}
 	if (space == "role" || space == "group_grant" || space == "source_grant" || space == "act_for" ||
-	    space == "mapping") {
+	    space == "doors" || space == "mapping") {
 		return "roles";
 	}
 	return "objects";
@@ -421,6 +421,17 @@ const vector<FactTable> &FactTables() {
 		     {},
 		     "",
 		     ""},
+		    {"role_doors", // spec 251
+		     "'doors'",
+		     "''",
+		     "''",
+		     "''",
+		     "\"role\"",
+		     "CASE \"door\" WHEN '' THEN 'no door' ELSE 'door ' || \"door\" END",
+		     {"role", "door"},
+		     {},
+		     "",
+		     ""},
 		    {"platform_grants",
 		     "'source_grant'",
 		     KeyFoldSql("\"object\""),
@@ -549,11 +560,11 @@ namespace {
 
 //! Every kind, a thing before what needs it
 const char *const SPACES[] = {
-    "function_category",  "resource_group", "role",          "extension",    "source",       "node_setting",
-    "node_script",        "source_set",     "catalog",       "schema",       "relation",     "table_function",
-    "scalar_function",    "reference",      "catalog_grant", "schema_grant", "object_grant", "group_grant",
-    "category_grant",     "function_grant", "source_grant",  "act_for",      "mapping",      "session_script",
-    "user_context_script"};
+    "function_category", "resource_group",     "role",          "extension",    "source",       "node_setting",
+    "node_script",       "source_set",         "catalog",       "schema",       "relation",     "table_function",
+    "scalar_function",   "reference",          "catalog_grant", "schema_grant", "object_grant", "group_grant",
+    "category_grant",    "function_grant",     "source_grant",  "act_for",      "doors",        "mapping",
+    "session_script",    "user_context_script"};
 
 } // namespace
 
@@ -627,6 +638,9 @@ string RemovalOf(const HeldThing &thing) {
 	}
 	if (space == "act_for") {
 		return "ALTER ROLE " + Ident(thing.role) + " DROP ACT FOR";
+	}
+	if (space == "doors") {
+		return "ALTER ROLE " + Ident(thing.role) + " DROP DOORS";
 	}
 	if (space == "session_script" || space == "user_context_script") {
 		return "ALTER " +

@@ -66,6 +66,10 @@ SELECT json_array_length(acl_node_load()::JSON->'quack'->'doors'), (acl_node_loa
 statement ok
 SET GLOBAL acl_quack_client_depth = 512;
 
+# spec 251: a role that states no doors has Flight alone
+statement ok
+SET GLOBAL acl_default_doors = 'flight,quack';
+
 statement ok
 SELECT acl_quack_serve('quack:localhost:31493', 'seats-server-token');
 

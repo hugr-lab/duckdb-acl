@@ -72,6 +72,7 @@ inet	true
 json	true
 node_facts	true
 spatial	true
+tsql	true
 
 # every function of this build is in a category or in the never set: nothing is uncategorized (the
 # names, so a build that grows one says which - a platform-specific one shows on one leg only)
@@ -223,6 +224,42 @@ query I
 SELECT status FROM acl_function_status() WHERE name = 'query_table' AND kind = 'table';
 ----
 never
+
+# spec 250: the TDS door and tsql's translator, in a build with them or without
+statement error
+SELECT acl_grant_function('etl', 'tsql_serve TABLE');
+----
+<REGEX>:.*never callable.*
+
+statement error
+SELECT acl_grant_function('etl', 'tsql_stop TABLE');
+----
+<REGEX>:.*never callable.*
+
+statement error
+SELECT acl_grant_function('etl', 'tsql_doors TABLE');
+----
+<REGEX>:.*never callable.*
+
+statement error
+SELECT acl_grant_function('etl', 'tsql_connections TABLE');
+----
+<REGEX>:.*never callable.*
+
+statement error
+SELECT acl_grant_function('etl', 'tsql_transpile');
+----
+<REGEX>:.*never callable.*
+
+statement error
+SELECT acl_grant_function('etl', 'acl_tds_serve');
+----
+<REGEX>:.*never callable.*
+
+statement error
+SELECT acl_grant_function('etl', 'acl_tds_stop');
+----
+<REGEX>:.*never callable.*
 
 # --- an admin's macro is a key of its own, admitted only by a grant on that key ---------------------
 

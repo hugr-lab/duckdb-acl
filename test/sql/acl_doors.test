@@ -1,0 +1,328 @@
+# name: test/sql/acl_doors.test
+# description: spec 251 - the doors a role may come through: ALTER ROLE r SET DOORS (...) / DROP DOORS and their refusals,
+#   who writes them (the policy bundle alone), acl_default_doors for a role that states none, how roles add up, where a
+#   session is refused and what the audit says, the listings, a policy file and a policy set. The sign-ins here are the
+#   quack door's callback, which is SQL; Flight's and TDS's are in test/e2e/flight/auth.sh and test/e2e/tds.
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+SET GLOBAL acl_jwks_locations = 'test/idp/';
+
+statement ok
+SELECT acl_define_issuer('test/idp/s', '{"url": "test/idp/s", "client": {"audiences": ["api://acl-test"], "roles_from": ["roles"], "attributes": {"tid": "tenant"}}}');
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE ROLE other;
+
+statement ok
+ACL ADMIN CREATE ROLE pol;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE pol;
+
+statement ok
+ACL ADMIN CREATE ROLE root;
+
+statement ok
+ACL ADMIN GRANT ADMIN passthrough TO ROLE root;
+
+# a token of the role `analyst` signs in at the quack door
+statement ok
+CREATE MACRO signs_in(connection) AS acl_quack_authenticate(connection,
+    'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9zIiwiYXVkIjoiYXBpOi8vYWNsLXRlc3QiLCJleHAiOjQxMDI0NDQ4MDAsInN1YiI6InUiLCJyb2xlcyI6WyJhbmFseXN0Il0sInRpZCI6ImFjbWUifQ.C2rTehH2D3jptrk0TWAepMNA5XjhgHBCEYVr1NzJm7xa7ygxGtgCV9NpejZV3FFT2ex7QaC5xaoFHy59n5VbOw8I9t5_5qUvGkbDuSvyEYCLBlzdSczLOn7Su7k9rSIsMVvmbamtp_IhgyF1_ct0e1hm03Q2Vrm509omfcDvs9W8AyV9aPHUWui8bC-7hzw__gyiiZsRH8PEqZr3JqSPL5FdHp54d7YdGkgMZAR-TkB68NhjvcEmIaNG4Dr2ncL78Brj21nwtTIo3HbeNmhKzUbEp0uwH_-XkV2kxkKQXc2Tysjble9-G50jiFYfciBfmh6rGkct3o-XcVwdC3YV1A',
+    'ignored');
+
+# --- nothing stated: the node's acl_default_doors, Flight alone ----------------------------------------------------
+
+query T
+SELECT current_setting('acl_default_doors');
+----
+flight
+
+query I
+SELECT signs_in('c1');
+----
+false
+
+statement ok
+SELECT acl_audit_flush();
+
+query TTT
+SELECT door, reason_code, reason FROM acl_audit_events() WHERE kind = 'session' ORDER BY seq DESC LIMIT 1;
+----
+quack	door	acl: no role of the principal may use the door quack
+
+statement ok
+SET GLOBAL acl_default_doors = ' Quack, flight,quack ';
+
+query T
+SELECT current_setting('acl_default_doors');
+----
+flight,quack
+
+query I
+SELECT signs_in('c1');
+----
+true
+
+statement ok
+SET GLOBAL acl_default_doors = '';
+
+query I
+SELECT signs_in('c2');
+----
+false
+
+statement error
+SET GLOBAL acl_default_doors = 'flight,http';
+----
+<REGEX>:.*acl_default_doors: "http" is no door - flight, quack, tds.*
+
+statement error
+SET GLOBAL acl_default_doors = NULL;
+----
+<REGEX>:.*acl_default_doors is a list of doors.*
+
+statement error
+SET SESSION acl_default_doors = 'quack';
+----
+<REGEX>:.*
+
+# --- what a role states is what it has, whatever the default --------------------------------------------------------
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET DOORS (tds, Quack, quack);
+
+query TT
+SELECT role, door FROM acl_role_doors() ORDER BY ALL;
+----
+analyst	quack
+analyst	tds
+
+query I
+SELECT signs_in('c3');
+----
+true
+
+statement ok
+SET GLOBAL acl_default_doors = 'flight,quack,tds';
+
+# the set as written replaces the one held
+statement ok
+ACL ADMIN ALTER ROLE analyst SET DOORS (tds);
+
+query I
+SELECT signs_in('c4');
+----
+false
+
+# no door at all: a gateway's role
+statement ok
+ACL ADMIN ALTER ROLE analyst SET DOORS ();
+
+query I
+SELECT signs_in('c4');
+----
+false
+
+# ... which a gateway still speaks for
+query I
+ACL ROLE "analyst" SELECT 1;
+----
+1
+
+query I
+SELECT length(acl_session_open('eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9zIiwiYXVkIjoiYXBpOi8vYWNsLXRlc3QiLCJleHAiOjQxMDI0NDQ4MDAsInN1YiI6InUiLCJyb2xlcyI6WyJhbmFseXN0Il0sInRpZCI6ImFjbWUifQ.C2rTehH2D3jptrk0TWAepMNA5XjhgHBCEYVr1NzJm7xa7ygxGtgCV9NpejZV3FFT2ex7QaC5xaoFHy59n5VbOw8I9t5_5qUvGkbDuSvyEYCLBlzdSczLOn7Su7k9rSIsMVvmbamtp_IhgyF1_ct0e1hm03Q2Vrm509omfcDvs9W8AyV9aPHUWui8bC-7hzw__gyiiZsRH8PEqZr3JqSPL5FdHp54d7YdGkgMZAR-TkB68NhjvcEmIaNG4Dr2ncL78Brj21nwtTIo3HbeNmhKzUbEp0uwH_-XkV2kxkKQXc2Tysjble9-G50jiFYfciBfmh6rGkct3o-XcVwdC3YV1A')) > 0;
+----
+true
+
+# a session that was open stays
+query I
+SELECT acl_quack_authorize('c3', 'SELECT 1') IS NOT NULL;
+----
+true
+
+query TT
+ACL ROLE "root" SELECT role, doors FROM platform.roles WHERE role IN ('analyst', 'other') ORDER BY 1;
+----
+analyst	[]
+other	NULL
+
+statement ok
+ACL ADMIN ALTER ROLE analyst DROP DOORS;
+
+query I
+SELECT signs_in('c4');
+----
+true
+
+query I
+SELECT count(*) FROM acl_role_doors();
+----
+0
+
+# --- refusals ------------------------------------------------------------------------------------------------------
+
+statement error
+ACL ADMIN ALTER ROLE analyst DROP DOORS;
+----
+<REGEX>:.*doors of its own.*
+
+statement error
+ACL ADMIN ALTER ROLE analyst SET DOORS (http);
+----
+<REGEX>:.*acl_set_doors: "http" is no door - flight, quack, tds.*
+
+statement error
+ACL ADMIN ALTER ROLE ghost SET DOORS (flight);
+----
+<REGEX>:.*role "ghost" does not exist.*
+
+statement error
+SELECT acl_set_doors('analyst', 'flight');
+----
+<REGEX>:.*doors is a JSON array of doors.*
+
+statement error
+ACL ROLE "analyst" ALTER ROLE analyst SET DOORS (tds);
+----
+<REGEX>:.*no ACL administration scope.*
+
+statement error
+ACL ROLE "root" GRANT FUNCTION platform.set_doors TO ROLE analyst;
+----
+<REGEX>:.*platform.set_doors is the policy bundle's - it is never granted by name.*
+
+query I
+SELECT count(*) FROM acl_role_doors();
+----
+0
+
+# --- the policy bundle writes them, by statement and by function ----------------------------------------------------
+
+statement ok
+ACL ROLE "pol" ALTER ROLE other SET DOORS (flight);
+
+statement ok
+ACL ROLE "pol" SELECT platform.set_doors('analyst', '["tds", "flight"]');
+
+query TT
+ACL ROLE "pol" SELECT role, doors FROM platform.roles WHERE role IN ('analyst', 'other') ORDER BY 1;
+----
+analyst	[flight, tds]
+other	[flight]
+
+statement ok
+ACL ROLE "pol" SELECT platform.drop_doors('analyst');
+
+# --- a policy file, and a dropped role ------------------------------------------------------------------------------
+
+query T
+SELECT outcome FROM acl_load_policy('[{"kind": "role", "name": "analyst", "doors": []}, {"kind": "role", "name": "other", "doors": ["quack"]}]');
+----
+written
+
+query TT
+ACL ROLE "root" SELECT role, doors FROM platform.roles WHERE role IN ('analyst', 'other') ORDER BY 1;
+----
+analyst	[]
+other	[quack]
+
+# left out, they stay
+query T
+SELECT outcome FROM acl_load_policy('[{"kind": "role", "name": "analyst", "comment": "a"}]');
+----
+written
+
+query I
+SELECT signs_in('c5');
+----
+false
+
+statement ok
+ACL ADMIN DROP ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+query TT
+SELECT role, door FROM acl_role_doors() ORDER BY ALL;
+----
+other	quack
+
+# --- roles add up; one the policy does not know adds nothing ---------------------------------------------------------
+
+statement ok
+SET GLOBAL acl_default_doors = 'quack';
+
+statement ok
+ACL ADMIN MAP CLAIM 'analyst' FROM CLIENT "test/idp/s" TO ROLE other;
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET DOORS ();
+
+query I
+SELECT signs_in('c6');
+----
+true
+
+statement ok
+ACL ADMIN ALTER ROLE other SET DOORS (tds);
+
+query I
+SELECT signs_in('c7');
+----
+false
+
+statement ok
+ACL ADMIN ALTER ROLE other DROP DOORS;
+
+query I
+SELECT signs_in('c7');
+----
+true
+
+# --- a policy set holds a role's doors, and takes them off when its file no longer says them --------------------------
+
+statement ok
+ACL ADMIN CREATE POLICY SET people CONTAINS (roles);
+
+query TTTTT
+SELECT action, kind, role, before, after FROM acl_plan_policy_set('[{"kind": "role", "name": "file", "doors": ["tds"]}, {"kind": "role", "name": "none", "doors": []}]', '', 'people') WHERE kind = 'doors' ORDER BY role;
+----
+create	doors	file	NULL	door tds
+create	doors	none	NULL	no door
+
+statement ok
+CREATE TEMP TABLE synced AS FROM acl_sync_policy_set('[{"kind": "role", "name": "file", "doors": ["tds"]}, {"kind": "role", "name": "none", "doors": []}]', '', 'people');
+
+query TT
+SELECT role, door FROM acl_role_doors() WHERE role IN ('file', 'none') ORDER BY ALL;
+----
+file	tds
+none	(empty)
+
+statement ok
+SET VARIABLE id = (SELECT name FROM acl_plan_policy_set('[{"kind": "role", "name": "file"}, {"kind": "role", "name": "none", "doors": ["flight"]}]', '', 'people') WHERE action = 'plan');
+
+statement ok
+CREATE OR REPLACE TEMP TABLE synced AS FROM acl_sync_policy_set('[{"kind": "role", "name": "file"}, {"kind": "role", "name": "none", "doors": ["flight"]}]', '', 'people', '', getvariable('id'));
+
+query TT
+SELECT role, door FROM acl_role_doors() WHERE role IN ('file', 'none') ORDER BY ALL;
+----
+none	flight

@@ -8,6 +8,7 @@ SELECT acl_use_db('store', 'acl', true);          -- the policy catalog
 -- ... issuers, virtual catalog, roles, grants (see Management SQL) ...
 SELECT acl_flight_serve('grpc://localhost:32700');            -- Arrow Flight SQL door
 SELECT acl_flight_serve('grpc://0.0.0.0:32700', cert, key);   -- ... over TLS (spec 053)
+SET GLOBAL acl_default_doors = 'flight,quack';                -- who names no doors: Flight alone by default
 SELECT acl_quack_serve('quack:localhost:31700', server_token); -- quack door (cleartext; proxy-terminate TLS)
 ```
 

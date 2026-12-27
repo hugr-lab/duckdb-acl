@@ -27,7 +27,8 @@ principal's roles uniting into cells none of them reads (`role_union_widens`, sp
 id - never the handle), what (the statement class - never the text), the verdict, and on a refusal
 one `reason_code` from a bounded taxonomy (`no_access`, `capability`, `read_only`, `function_denied`,
 `statement_type`, `unchecked_predicate`, `setting_denied`, `parse`, `principal`,
-`mgmt_unauthorized`, `ddl_home`, `draining`, `at_capacity`, `wrong_resource_group`, `session_script` (a session
+`mgmt_unauthorized`, `ddl_home`, `draining`, `at_capacity`, `wrong_resource_group`, `door` (no role
+of the principal may use the door - spec 251), `session_script` (a session
 script refused the session, or failed under `CONTINUE` - spec 181), `source_error`,
 `unavailable`, `write_policy`, `policy_error`, `write_conflict`, `store_error`, `act_as` (a pool's call acting for a
 user that cannot be run as the user - spec 223)) plus the refusal text. An event of a statement a pool ran for a user

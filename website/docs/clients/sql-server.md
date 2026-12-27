@@ -1,0 +1,90 @@
+# SQL Server clients (TDS)
+
+A node can answer SQL Server's protocol with T-SQL, so a linked server, ODBC, JDBC, SqlClient or `sqlcmd` reads it as a
+SQL Server. The policy is the same as at every door: a client sees its catalogs, rows and masks, and nothing else.
+
+:::note License
+The T-SQL dialect and this door are duckdb-tsql's, under the Business Source License 1.1. The door is free for your own
+internal use; in a product or a service that you offer commercially it needs a commercial license. The rest of
+duckdb-acl is MIT. See `NOTICE`.
+:::
+
+## Opening the door
+
+```sql
+SELECT acl_tds_serve('tds://0.0.0.0:1433', '/etc/acl/tds.crt', '/etc/acl/tds.key');
+SELECT acl_tds_stop('tds://0.0.0.0:1433');
+```
+
+The certificate and the key are paths of PEM files, and every connection is encrypted. As at every door the node needs a
+policy source, and `acl_allow_anonymous_admin` has to be off.
+
+A renewed certificate is taken from the same files without a restart, as at the other doors (see
+[Serving](../serving.md#the-flight-sql-door), `acl_door_certificate_refresh`): new connections get it, open ones go on. An
+operator without files opens the door with a secret instead, and the door takes the pair again when the secret is
+replaced:
+
+```sql
+CREATE SECRET door (TYPE tsql_certificate, CERT '-----BEGIN CERTIFICATE-----...', KEY '-----BEGIN PRIVATE KEY-----...');
+CALL tsql_serve('tds://0.0.0.0:1433', secret := 'door');
+```
+
+Such a door looks at its secret every `tsql_certificate_refresh` seconds (60).
+
+T-SQL is translated to functions of the category `tsql`, which a new policy catalog grants to every role. A catalog
+that was made before has no such category, and its clients are refused at functions named `tsql_...`: make the category
+with `acl_create_function_category`, fill it with the names of `schema/function_categories/tsql.txt` and grant it to
+the role `''` (see [Functions](../functions.md)).
+
+## Signing in
+
+- **A login and a password** are those of a [native user](../authentication.md). A password is never passed on to an
+  identity provider.
+- **An access token** (`SQL_COPT_SS_ACCESS_TOKEN`, `accessToken`, `AccessToken`) of any issuer of the policy, issued
+  for the policy's own audience. A token for Azure SQL is refused.
+
+`Database` names a catalog the principal holds; without one it is the main catalog. `dbo` is the catalog's schema
+`main`, unless it has a schema `dbo`.
+
+## A linked server
+
+```sql
+EXEC sp_addlinkedserver @server = 'acl', @srvproduct = '', @provider = 'MSOLEDBSQL', @datasrc = 'node.example,1433',
+    @provstr = 'Encrypt=Mandatory';
+EXEC sp_addlinkedsrvlogin 'acl', 'false', NULL, 'reports', '<password>';
+EXEC sp_serveroption 'acl', 'rpc out', 'true';
+
+SELECT * FROM acl.sales.dbo.orders WHERE id > 100;
+SELECT * FROM OPENQUERY(acl, 'SELECT region, sum(amount) AS amount FROM orders GROUP BY region');
+EXEC ('INSERT INTO orders (id, tenant) VALUES (?, ?)', 7, 'acme') AT acl;
+```
+
+A write goes by `EXEC (...) AT`: `INSERT INTO acl.sales.dbo.orders` opens a server cursor, which the door does not
+have.
+
+## Who may use it
+
+A role has to name this door, or the node make it a default one: `ALTER ROLE reports SET DOORS (flight, tds)`, or
+`SET GLOBAL acl_default_doors = 'flight,tds'` ([Who may use a door](../serving.md#who-may-use-a-door)). Otherwise the
+sign-in fails.
+
+## When a sign-in is refused
+
+| Error | Meaning |
+| --- | --- |
+| 18456 | the login or the password is wrong, the token is not accepted, or no role of the user may use this door; the reason is in the audit |
+| 50100, then 18456 | the login is right, and the user belongs to the resource groups that the text names, which this node does not serve |
+| 40501, state 2 | the node, or the user's resource group on it, is at its `max_sessions` |
+| 40501, state 1 | not now: the node is draining, checks too many passwords, or cannot read its policy |
+
+Clients do not sign in again by themselves after these: `sqlcmd`, go-mssqldb, FreeTDS and a linked server do not.
+
+## What to know
+
+- One statement a text. Only options may stand before it: `SET NOCOUNT ON; SELECT ...`.
+- `#t` needs the capability `temp` on the main catalog's grant.
+- A text that begins with `QUACK` is DuckDB's SQL instead of T-SQL, under the same policy.
+- A statement waits for memory in the same line as those of the other doors
+  ([Serving](../serving.md)). A client that takes nothing of its answer for `acl_flight_stream_idle` seconds is
+  disconnected when another statement needs the memory.
+- With MARS one session has several connections of DuckDB; inside a transaction they are one.
