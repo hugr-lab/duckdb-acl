@@ -56,6 +56,7 @@ class AuditPipeline;   // the audit's own side (spec 069), acl_audit_pipeline.hp
 class LineageWorker;   // spec 107, acl_lineage.hpp
 class ListingPool;     // spec 249, acl_listing_run.hpp
 class AclGrammarCache; // spec 150 / 193, acl_grammar.hpp
+struct TdsRuns;        // spec 250, src/tds/acl_tds_door.cpp
 struct LineageWalk;    // spec 107, acl_lineage_walker.hpp
 class AuditHooks;      // its registry, acl_audit.hpp
 
@@ -718,6 +719,8 @@ struct PolicyStore {
 	StreamBudget stream_budget;
 	//! spec 247: the line the statements of both doors wait in for memory
 	MemoryLine memory_line;
+	//! spec 250: the statements the TDS doors run, and the doors (acl_tds_door.hpp). Null in a build without them
+	shared_ptr<TdsRuns> tds_runs;
 	//! spec 187: the bytes the node's quack streams hold in duckdb's pool; shared with every batch that
 	//! holds some, so a batch freed after the store still gives its bytes back to the pool's account
 	shared_ptr<StreamPool> stream_pool = make_shared_ptr<StreamPool>();

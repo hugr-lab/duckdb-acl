@@ -6,16 +6,21 @@
 #include "acl_name_path.hpp"
 #include "acl_policy.hpp"
 #include "acl_session_scripts.hpp"
+#include "acl_stream_place.hpp"
 
 #include "tsql_embedding.hpp"
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/execution/operator/helper/physical_result_collector.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/prepared_statement_data.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -23,14 +28,37 @@
 namespace duckdb {
 namespace acl {
 
+//! The statements of clients' requests that run now, each on a connection of its own, and the doors. No lock here is
+//! held over a wait or over a call into the door
+struct TdsRuns {
+	struct Run {
+		shared_ptr<tsql::door::TdsTicket> ticket;
+		//! In the line for memory; null for a statement that asks none, or that has not been planned
+		shared_ptr<MemoryPlace> place;
+	};
+
+	mutex lock;
+	unordered_map<const ClientContext *, Run> runs;
+	vector<shared_ptr<const tsql::door::TdsDoorView>> doors;
+	std::atomic<int64_t> looked {0};
+	std::atomic<int64_t> judged {0};
+
+	//! Each session's Ended asks, several times a second; one of them looks, for all. A read whose client takes nothing
+	//! for `acl_flight_stream_idle` s is no demand, and gives way when a statement waits for its memory: the longest
+	//! forgotten one, one at a look
+	void JudgeForgotten(DatabaseInstance &db, PolicyStore &store);
+};
+
 namespace {
 
 using tsql::door::TdsCredentialKind;
+using tsql::door::TdsDoorView;
 using tsql::door::TdsPlatform;
 using tsql::door::TdsPlatformLogin;
 using tsql::door::TdsPlatformSession;
 using tsql::door::TdsSessionEnd;
 using tsql::door::TdsSignIn;
+using tsql::door::TdsTicket;
 using tsql::door::TdsTokenSource;
 using tsql::door::TdsUsed;
 
@@ -38,10 +66,10 @@ constexpr const char *DOOR = "tds";
 
 //! A client's session: one of acl's, whatever the number of its DuckDB connections - each MARS session that runs
 //! beside another has its own. It holds the store weakly: the door outlives the database for a moment
-class AclTdsSession final : public TdsPlatformSession {
+class AclTdsSession final : public TdsPlatformSession, public enable_shared_from_this<AclTdsSession> {
 public:
-	AclTdsSession(weak_ptr<PolicyStore> store_p, string handle_p, string name_p)
-	    : store(std::move(store_p)), handle(std::move(handle_p)), name(std::move(name_p)) {
+	AclTdsSession(weak_ptr<PolicyStore> store_p, shared_ptr<TdsRuns> runs_p, string handle_p, string name_p)
+	    : store(std::move(store_p)), runs(std::move(runs_p)), handle(std::move(handle_p)), name(std::move(name_p)) {
 	}
 
 	string Name() override {
@@ -56,10 +84,21 @@ public:
 		}
 		try {
 			BindSession(context, handle, DOOR);
-			if (PrepareSession(*held, context, handle, DOOR)) {
-				return true;
+			if (!PrepareSession(*held, context, handle, DOOR)) {
+				why = "the session could not be prepared (a session script)";
+				return false;
 			}
-			why = "the session could not be prepared (a session script)";
+			// duckdb asks for a result's collector when the statement is planned and no worker has started. The door
+			// copies the hook to the session's other connections: it goes by the context it is given
+			weak_ptr<AclTdsSession> self = shared_from_this();
+			ClientConfig::GetConfig(context).get_result_collector = [self](ClientContext &planned,
+			                                                               PreparedStatementData &data) {
+				if (auto session = self.lock()) {
+					session->Planned(planned, data.physical_plan->Root());
+				}
+				return PhysicalResultCollector::GetResultCollector(planned, data);
+			};
+			return true;
 		} catch (std::exception &ex) {
 			why = ErrorData(ex).RawMessage();
 		}
@@ -78,6 +117,21 @@ public:
 
 	void EndUse(const TdsUsed &) override {
 		in_use--;
+	}
+
+	void BeginRun(ClientContext &context, const shared_ptr<TdsTicket> &ticket) override {
+		lock_guard<mutex> guard(runs->lock);
+		runs->runs[&context] = {ticket, nullptr};
+	}
+
+	void EndRun(ClientContext &context) override {
+		TdsRuns::Run ended; // its place goes after the lock
+		lock_guard<mutex> guard(runs->lock);
+		auto entry = runs->runs.find(&context);
+		if (entry != runs->runs.end()) {
+			ended = std::move(entry->second);
+			runs->runs.erase(entry);
+		}
 	}
 
 	bool BeginInternal(ClientContext &context, string &why) override {
@@ -122,6 +176,12 @@ public:
 			why = "the policy store is gone";
 			return true;
 		}
+		try {
+			if (auto db = held->instance.lock()) {
+				runs->JudgeForgotten(*db, *held);
+			}
+		} catch (std::exception &) { // NOLINT: looked at again, and no reason to end this session
+		}
 		// a client that waits for its answer is no idle one
 		if (in_use > 0 ? held->SessionTouch(handle) : held->SessionAlive(handle)) {
 			return false;
@@ -139,7 +199,57 @@ public:
 	}
 
 private:
+	//! Waits for the memory the plan asks, in the line all doors share (specs 247, 248). A statement without a run
+	//! (SET, COMMIT, the door's own) waits for nothing. Beside another request of its session it takes its place at
+	//! once: that one may be waiting for the client, who waits for this one
+	void Planned(ClientContext &context, const PhysicalOperator &root) {
+		auto held = store.lock();
+		shared_ptr<TdsTicket> ticket;
+		{
+			lock_guard<mutex> guard(runs->lock);
+			auto entry = runs->runs.find(&context);
+			if (entry != runs->runs.end()) {
+				ticket = entry->second.ticket;
+				entry->second.place.reset();
+			}
+		}
+		if (!held || !ticket) {
+			return;
+		}
+		auto &db = *context.db;
+		auto ask = MemoryAskOf(context, root);
+		shared_ptr<MemoryPlace> place;
+		auto gone = [&]() {
+			return ticket->Cancelled() || context.IsInterrupted();
+		};
+		if (!ticket->BesideAnother()) {
+			auto entered = std::chrono::steady_clock::now();
+			string refusal;
+			auto outcome = MemoryPlace::Take(
+			    db, held, ask, held->QueuePriorityFor(handle), StreamQueueDeadline(db),
+			    [&]() { return gone() || ticket->BesideAnother(); }, place, refusal);
+			ticket->Waited(
+			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - entered));
+			if (outcome == MemoryPlace::Outcome::REFUSED) {
+				held->AuditDoor(DOOR, "stream_refused", false, "at_capacity", refusal, handle);
+				throw InvalidInputException(refusal);
+			}
+		}
+		if (gone()) {
+			throw InterruptException();
+		}
+		if (!place) {
+			place = MemoryPlace::Join(db, held, ask);
+		}
+		lock_guard<mutex> guard(runs->lock);
+		auto entry = runs->runs.find(&context);
+		if (entry != runs->runs.end()) {
+			entry->second.place = std::move(place);
+		}
+	}
+
 	weak_ptr<PolicyStore> store;
+	const shared_ptr<TdsRuns> runs;
 	const string handle;
 	const string name;
 	std::atomic<idx_t> in_use {0};
@@ -152,7 +262,23 @@ bool Passing(const string &refusal) {
 
 class AclTdsPlatform final : public TdsPlatform {
 public:
-	explicit AclTdsPlatform(const shared_ptr<PolicyStore> &store_p) : store(store_p) {
+	explicit AclTdsPlatform(const shared_ptr<PolicyStore> &store_p) : store(store_p), runs(store_p->tds_runs) {
+	}
+
+	//! As every door before it serves (RefuseUnlessServable): this one may be opened by tsql_serve
+	bool DoorStarts(const shared_ptr<const TdsDoorView> &door, string &why) override {
+		auto held = store.lock();
+		if (!held || !MayServe(*held)) {
+			why = held ? NOT_SERVABLE : "the policy store is gone";
+			return false;
+		}
+		lock_guard<mutex> guard(runs->lock);
+		auto &doors = runs->doors;
+		doors.erase(std::remove_if(doors.begin(), doors.end(),
+		                           [](const shared_ptr<const TdsDoorView> &known) { return !known->Read().open; }),
+		            doors.end());
+		doors.push_back(door);
+		return true;
 	}
 
 	TdsSignIn Open(const TdsPlatformLogin &login, shared_ptr<TdsPlatformSession> &session, string &why) override {
@@ -161,9 +287,8 @@ public:
 			why = "the policy store is gone";
 			return TdsSignIn::REFUSED;
 		}
-		// as every door before it serves (RefuseUnlessServable): this one may have been opened by tsql_serve
-		if (!held->CatalogEnabled() || held->CatalogAnonymousAdminAllowed()) {
-			why = "the node may not serve: it has no policy source, or acl_allow_anonymous_admin is on";
+		if (!MayServe(*held)) { // the settings may have changed since the door started
+			why = NOT_SERVABLE;
 			held->AuditSessionRefused(DOOR, "policy_error", why);
 			return TdsSignIn::REFUSED;
 		}
@@ -198,7 +323,7 @@ public:
 			why = "the session is gone (" + reason + ")";
 			return TdsSignIn::REFUSED;
 		}
-		session = make_shared_ptr<AclTdsSession>(store, std::move(handle), principal.subject);
+		session = make_shared_ptr<AclTdsSession>(store, runs, std::move(handle), principal.subject);
 		return TdsSignIn::OPEN;
 	}
 
@@ -234,6 +359,12 @@ public:
 	}
 
 private:
+	static constexpr const char *NOT_SERVABLE =
+	    "the node may not serve: it has no policy source, or acl_allow_anonymous_admin is on";
+	static bool MayServe(PolicyStore &held) {
+		return held.CatalogEnabled() && !held.CatalogAnonymousAdminAllowed();
+	}
+
 	//! A driver appends the paths of the endpoints by itself: Entra's issuer without its version
 	static string AuthorityOf(string url) {
 		StringUtil::RTrim(url, "/");
@@ -255,6 +386,7 @@ private:
 	}
 
 	weak_ptr<PolicyStore> store;
+	const shared_ptr<TdsRuns> runs;
 };
 
 //! tsql's own function, as the node: what it checks of an address and a certificate it checks there
@@ -306,7 +438,75 @@ void AclTdsStopFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	}
 }
 
+int64_t NowMillis() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
 } // namespace
+
+void TdsRuns::JudgeForgotten(DatabaseInstance &db, PolicyStore &store) {
+	static constexpr int64_t LOOK_MS = 200;
+	static constexpr int64_t JUDGE_MS = 2000; // nobody waits: only what counts as demand changes
+	//! A client that reads by then hears why its answer ends; another one is disconnected, and only that gives the
+	//! memory back: the door's thread waits in a write to it. It has read nothing for much longer already
+	static constexpr auto PATIENCE = std::chrono::milliseconds(1000);
+	auto now = NowMillis();
+	auto last = looked.load();
+	if (now - last < LOOK_MS || !looked.compare_exchange_strong(last, now)) {
+		return;
+	}
+	auto stuck = MemoryLineStuck(db, store);
+	if (!stuck && now - judged.load() < JUDGE_MS) {
+		return;
+	}
+	judged = now;
+	std::chrono::milliseconds idle = std::chrono::seconds(store.FlightStreamIdleSeconds());
+	if (idle.count() <= 0) {
+		return;
+	}
+	vector<Run> placed;
+	{
+		lock_guard<mutex> guard(lock);
+		for (auto &entry : runs) {
+			if (entry.second.place) {
+				placed.push_back(entry.second);
+			}
+		}
+	}
+	shared_ptr<tsql::door::TdsTicket> longest;
+	auto most = idle;
+	for (auto &run : placed) {
+		auto unread = run.ticket->Unread();
+		run.place->SetForgotten(unread >= idle);
+		if (unread >= most) {
+			most = unread;
+			longest = run.ticket;
+		}
+	}
+	if (stuck && longest) {
+		longest->YieldPlace(PATIENCE);
+	}
+}
+
+TdsLoad TdsLoadOf(const PolicyStore &store) {
+	TdsLoad load;
+	if (!store.tds_runs) {
+		return load;
+	}
+	vector<shared_ptr<const TdsDoorView>> doors;
+	{
+		lock_guard<mutex> guard(store.tds_runs->lock);
+		doors = store.tds_runs->doors;
+	}
+	for (auto &door : doors) {
+		auto now = door->Read();
+		if (now.open) {
+			load.doors.push_back({now.address, now.connections, now.running, now.bytes_held});
+		}
+	}
+	return load;
+}
 
 void RefuseBesideTsql(DatabaseInstance &db) {
 	if (tsql::IsLoaded(db)) {
@@ -315,6 +515,7 @@ void RefuseBesideTsql(DatabaseInstance &db) {
 }
 
 void RegisterAclTdsDoor(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {
+	store->tds_runs = make_shared_ptr<TdsRuns>();
 	tsql::Load(loader, make_shared_ptr<AclTdsPlatform>(store));
 
 	auto text = LogicalType::VARCHAR;

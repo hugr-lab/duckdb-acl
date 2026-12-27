@@ -501,7 +501,7 @@ vector<PlatformView> BuildViews() {
 	    {"node_doors",
 	     PV::NODE,
 	     {{"door", V}, {"uri", V}, {"seats", I}, {"seated", I}, {"seats_left", I}},
-	     "the quack doors serving and their seats (spec 079)"},
+	     "the quack doors serving and their seats (spec 079), the TDS doors and their connections (spec 250)"},
 	    {"node_streams",
 	     PV::NODE,
 	     {{"budget_bytes", I},
@@ -3850,6 +3850,16 @@ vector<vector<Value>> NodeRows(ClientContext &context, PolicyStore &store, const
 			while (auto door = duckdb_yyjson::yyjson_arr_iter_next(&iter)) {
 				rows.push_back({Value("quack"), JsonText(Field(door, "uri")), JsonBigint(Field(quack, "seats")),
 				                JsonBigint(Field(door, "seated")), JsonBigint(Field(door, "seats_left"))});
+			}
+		}
+		// spec 250: a TDS door counts its connections; seats are the quack door's
+		auto tds = Field(Field(root, "tds"), "doors");
+		if (tds && duckdb_yyjson::yyjson_is_arr(tds)) {
+			duckdb_yyjson::yyjson_arr_iter iter;
+			duckdb_yyjson::yyjson_arr_iter_init(tds, &iter);
+			while (auto door = duckdb_yyjson::yyjson_arr_iter_next(&iter)) {
+				rows.push_back({Value("tds"), JsonText(Field(door, "uri")), Value(LogicalType::BIGINT),
+				                JsonBigint(Field(door, "connections")), Value(LogicalType::BIGINT)});
 			}
 		}
 		return rows;

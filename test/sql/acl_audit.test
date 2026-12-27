@@ -121,7 +121,9 @@ SELECT value FROM acl_metrics() WHERE name = 'acl.sessions.closed' AND attribute
 # base's doors are listed at zero rather than missing
 query III
 SELECT name, attributes, value FROM acl_metrics()
-WHERE name IN ('acl.sessions.live', 'acl.node.draining', 'acl.sessions.max') ORDER BY name, attributes;
+WHERE name IN ('acl.sessions.live', 'acl.node.draining', 'acl.sessions.max')
+  AND attributes::VARCHAR NOT LIKE '%"tds"%' -- a build with the TDS door has it too
+ORDER BY name, attributes;
 ----
 acl.node.draining	{}	0
 acl.sessions.live	{"door":"flight"}	0

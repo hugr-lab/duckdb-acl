@@ -736,6 +736,27 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		hooks->Gauges().Register("acl.streams.released", {}, "{result}",
 		                         "unread results released because their client went silent (spec 230)",
 		                         streams("released"));
+#ifdef ACL_TSQL_ENABLED
+		// spec 250: the TDS doors; their statements in the line for memory are among acl.streams.*
+		auto tds = [weak_store](uint64_t acl::TdsLoad::Door::*what) {
+			return [weak_store, what]() -> int64_t {
+				auto locked = weak_store.lock();
+				uint64_t sum = 0;
+				if (locked) {
+					for (auto &door : acl::TdsLoadOf(*locked).doors) {
+						sum += door.*what;
+					}
+				}
+				return NumericCast<int64_t>(sum);
+			};
+		};
+		hooks->Gauges().Register("acl.tds.connections", {}, "{connection}", "clients of the TDS doors",
+		                         tds(&acl::TdsLoad::Door::connections));
+		hooks->Gauges().Register("acl.tds.running", {}, "{request}", "requests the TDS doors run",
+		                         tds(&acl::TdsLoad::Door::running));
+		hooks->Gauges().Register("acl.tds.held_bytes", {}, "By", "what the TDS doors hold of requests and answers",
+		                         tds(&acl::TdsLoad::Door::bytes_held));
+#endif
 		// spec 188: the Flight ingests' received batches in the pool
 		auto ingest = [weak_store](bool forced) {
 			return [weak_store, forced]() -> int64_t {

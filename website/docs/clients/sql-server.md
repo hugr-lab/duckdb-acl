@@ -61,4 +61,7 @@ sign-in fails.
 - One statement a text. Only options may stand before it: `SET NOCOUNT ON; SELECT ...`.
 - `#t` needs the capability `temp` on the main catalog's grant.
 - A text that begins with `QUACK` is DuckDB's SQL instead of T-SQL, under the same policy.
+- A statement waits for memory in the same line as those of the other doors
+  ([Serving](../serving.md)). A client that takes nothing of its answer for `acl_flight_stream_idle` seconds is
+  disconnected when another statement needs the memory.
 - With MARS one session has several connections of DuckDB; inside a transaction they are one.

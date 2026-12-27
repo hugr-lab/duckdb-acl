@@ -108,6 +108,18 @@ public:
 		return admitted;
 	}
 
+	//! A statement that must not wait (what it would wait for waits for it) takes its place at once: counted, whether
+	//! or not it fits
+	void Join(MemoryAsk &ask, const RoomNow &room) {
+		lock_guard<mutex> guard(lock);
+		auto now = room();
+		working = now.working;
+		ask.percent = PercentOf(ask, now.limit);
+		ask.ticket = next_ticket++;
+		SettleDemandLocked();
+		running.push_back(Running {ask, Clock::now(), false});
+	}
+
 	//! A statement ended
 	void Release(const MemoryAsk &ask) {
 		{

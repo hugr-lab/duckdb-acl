@@ -12,9 +12,8 @@ SQL Server's protocol and T-SQL are duckdb-tsql's (`third_party/tsql`, a submodu
 may do and when its session ends is acl's. A fault in the protocol, the dialect or the codecs is fixed there and
 re-pinned here.
 
-**Spec 250 — the TDS door** (steps 1-3 built; the memory line, the load report and the measurement on Linux to come -
-not for a node before that): `acl_sources.cmake` compiles tsql's own source list in with `TSQL_EMBEDDED`
-(`ACL_TSQL_ENABLED`; without it: `ACL_NO_TSQL=1`, `ACL_NO_FLIGHT`, WASM). `RefuseBesideTsql` refuses an instance that
+**Spec 250 — the TDS door** (built and local; not for a node before duckdb-tsql's own main has what the pin names):
+`acl_sources.cmake` compiles tsql's own source list in with `TSQL_EMBEDDED` (`ACL_TSQL_ENABLED`; without it: `ACL_NO_TSQL=1`, `ACL_NO_FLIGHT`, WASM). `RefuseBesideTsql` refuses an instance that
 has tsql loaded by itself; `RegisterAclTdsDoor` loads it with `AclTdsPlatform`, the contract of
 `third_party/tsql/src/include/tds_platform.hpp`. `acl_tds_serve(uri, cert, key)` (paths, never PEM; TLS always) /
 `acl_tds_stop(uri)` run tsql's `tsql_serve` / `tsql_stop` as the node, refused through a TDS door itself.
@@ -31,5 +30,12 @@ has tsql loaded by itself; `RegisterAclTdsDoor` loads it with `AclTdsPlatform`, 
   its own noted as decided. Batches come with plducksql.
 - **Functions**: category `tsql` of the seed (every role); `tsql_serve`, `_stop`, `_doors`, `_connections`,
   `_transpile` are never callable.
-- Tests: `make test-tds` (ODBC, FreeTDS; `ACL_TDS_MSSQL` a linked server), `acl_function_categories.test`,
-  `acl_identity.test`.
+- **The line for memory** (`TdsRuns`, one for the node, `PolicyStore::tds_runs`): `Bind` sets the connection's
+  `get_result_collector`, which finds the request by its `ClientContext` (`BeginRun` / `EndRun`; none = SET, COMMIT, the
+  door's own: no wait) and takes a `MemoryPlace`. Beside another request of its session it does not wait but is counted
+  (`MemoryPlace::Join`): that one may wait for the client. In a transaction it waits. `JudgeForgotten`, from `Ended`,
+  marks reads nobody takes (`acl_flight_stream_idle`) and lets the longest one give way when the line is stuck.
+- **Reported**: `tds.doors` in the load report, rows of `platform.node_doors`, gauges `acl.tds.*`. `DoorStarts` refuses
+  `tsql_serve` as `acl_tds_serve` is refused.
+- Tests: `test/e2e/tds/memory.sh`, `test_acl_memory_line.cpp`, `make test-tds` (ODBC, FreeTDS; `ACL_TDS_MSSQL` a
+  linked server), `acl_function_categories.test`, `acl_identity.test`; `test/bench/tds_memory.py` (Linux).

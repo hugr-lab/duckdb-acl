@@ -8,6 +8,8 @@
 #pragma once
 
 #include "duckdb/common/shared_ptr.hpp"
+#include "duckdb/common/string.hpp"
+#include "duckdb/common/vector.hpp"
 
 namespace duckdb {
 class DatabaseInstance;
@@ -15,6 +17,18 @@ class ExtensionLoader;
 
 namespace acl {
 struct PolicyStore;
+
+//! What the TDS doors do now
+struct TdsLoad {
+	struct Door {
+		string address;
+		uint64_t connections = 0;
+		uint64_t running = 0;
+		uint64_t bytes_held = 0;
+	};
+	vector<Door> doors;
+};
+TdsLoad TdsLoadOf(const PolicyStore &store);
 
 //! Throws when the database has tsql already, loaded by itself: two of them do not fit into one
 void RefuseBesideTsql(DatabaseInstance &db);

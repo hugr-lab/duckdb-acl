@@ -82,6 +82,15 @@ MemoryPlace::Outcome MemoryPlace::Take(DatabaseInstance &db, const shared_ptr<Po
 	return Outcome::TAKEN;
 }
 
+shared_ptr<MemoryPlace> MemoryPlace::Join(DatabaseInstance &db, const shared_ptr<PolicyStore> &store, MemoryAsk ask) {
+	if (!ask.Any()) {
+		return nullptr;
+	}
+	store->memory_line.Join(ask, [&db]() { return MemoryRoomNow(db); });
+	store->CountQueue("memory", ask.compute > 0 ? "compute" : "read", "joined", std::chrono::steady_clock::duration(0));
+	return make_shared_ptr<MemoryPlace>(store, ask);
+}
+
 MemoryPlace::MemoryPlace(shared_ptr<PolicyStore> store_p, const MemoryAsk &ask_p)
     : store(std::move(store_p)), ask(ask_p) {
 }

@@ -101,32 +101,59 @@ What went wrong at the quack door (specs 187, 244-248), and what holds here:
 
 - **The line for memory.** `Admit` comes before there is a plan, so it cannot know what a statement asks. `Bind` sets
   the connection's `get_result_collector`: after planning and before a worker starts it takes a `MemoryPlace` for a
-  read, as Flight's `SubmitStream` does, and returns DuckDB's own collector (another one is refused beside the door's
-  result format). The place goes at the statement's end (`QueryEnd`). The hook captures no connection: the door copies
+  read or a computation, as Flight's `SubmitStream` does, and returns DuckDB's own collector (another one is refused
+  beside the door's result format). The place goes with `EndRun`. The hook captures no connection: the door copies
   `ClientConfig`, the hook in it, between the connections of a session.
 - Only reads of a batch or a call wait. What the door runs itself, the login's `USE` and `DB_NAME()`, and BEGIN / COMMIT
   / ROLLBACK never do: a COMMIT in the line would hold what it is about to give back.
-- The hook has to know the request it works for, and with MARS that cannot be guessed. The contract tells which ticket
-  is on which `ClientContext`, whether it was cancelled (an interrupt before `Submit` is lost), and takes the wait into
-  `TdsUsed::queued`.
-- `Ended` never waits for a lock of the hook: the thread that asks it also accepts clients.
-- While it waits: the cancel of the client, the end of the session, `SessionTouch`; the refusal comes after
-  `acl_stream_queue_timeout` as error 40501.
-- **MARS and transactions**: a request beside another of its session (`BesideAnother`) must not wait for that one, whose
-  rows wait for the client; nor one inside an open transaction, which holds the connection the others take turns on.
-  They take their place without waiting, counted.
-- `Admit` judges what needs no plan: the session lives, the node's cap of requests.
+- The hook has to know the request it works for, and with MARS that cannot be guessed. `BeginRun` / `EndRun` tell which
+  ticket is on which `ClientContext` (`TdsRuns`, one for the node); the ticket says whether it was cancelled (an
+  interrupt before `Submit` is lost) and takes the wait into `TdsUsed::queued` (`Waited`).
+- `Ended` never waits for the line: the thread that asks it also accepts clients. `TdsRuns`' lock is held over no wait.
+- While it waits: the cancel of the client, the end of the session, `SessionTouch`. The refusal comes after
+  `acl_stream_queue_timeout`, with the line's words; its number is 50000 until the contract lets a statement be refused
+  as busy (40501, which drivers try again).
+- **MARS**: a request beside another of its session (`BesideAnother`) must not wait for that one, whose rows wait for
+  the client. It takes its place without waiting, counted (`MemoryLine::Join`), also when it comes to stand beside
+  another while it waits. One inside a transaction does wait: drivers open one by default (autocommit off), so without
+  it most reads would pass the line.
+- `Admit` has nothing to judge: what needs no plan is the session's life, and `Ended` watches that.
 - **A client that does not read**: `Unread()` past `acl_flight_stream_idle` marks the place forgotten; when the line is
-  stuck, `YieldPlace` ends it, the longest first, by the keeper the other doors have.
+  stuck, `YieldPlace` ends the longest forgotten one. The sessions' `Ended` looks, one of them for all, at most every
+  200 ms: no keeper of its own. Such a client is disconnected after a second, as only that frees the thread that writes
+  to it; one that reads by then hears why its answer ends.
+- `max_result_rows` is a Flight stream's cap, not applied here, as at the quack door.
 - **The encoded rows** are the codecs' of mssql-extension, which duckdb-tsql compiles in; they go into memory of DuckDB's
   allocator since tsql 068798f (a commit of its branch: pinned to its main before ours is merged). The measurement of
   step 5 comes **before the merge into main**.
+- **Measured on Linux** (`test/bench/tds_memory.py`; glibc, 7 CPUs, `memory_limit` 1 GB, 8 clients, 2026-12-27): the
+  process's anonymous memory less what the pool counts and less what it was before the first client. A round is fast
+  readers, clients that do not read, clients that come and go, and two at once with a value of 60 MB.
+
+  | | highest | 5 s after a phase | rounds |
+  | --- | --- | --- | --- |
+  | as it is | 551 MiB | 77-551 MiB | 5: 506, 464, 530, 551, 446 after the last phase |
+  | `allocator_background_threads = true` | 505 MiB | 77-325 MiB | 2 |
+  | `MALLOC_ARENA_MAX=1` | 238 MiB | 10-231 MiB | 2, for comparison |
+
+  It is a height, not a growth: five rounds of 7 M rows end where the first did, no request failed, and the pool was
+  back at 6-9 MiB after every phase. Flight and quack left 552-987 MiB in spec 246's measurement (at 2 GB, other
+  queries). A node leaves room for it by `acl_node_memory_reserve`, as for the other doors.
+
+  **Whose it is**: free memory of glibc's malloc (small objects: strings, vectors, OpenSSL's). After the short reads 312
+  of the process's 408 MiB were resident in glibc's arenas, 19 of them in use; the rest is duckdb's allocator, whose own
+  peak (the value of 60 MB) goes back by itself. `malloc_trim`, which duckdb calls, returned nothing: it leaves the free
+  end of a thread's arena alone, and glibc raises the size from which it gives that end back by itself (up to 64 MiB an
+  arena) as big blocks are freed. With that size fixed at its own default, `mallopt(M_TRIM_THRESHOLD, 128 KiB)`, the
+  same phases left 25, -11, 213 (the big value, gone by the next phase) and 24 MiB instead of 76, 277, 436 and 312, in
+  the same time. It is a setting of the process for every door, so not one of this spec: the owner's to decide.
 - No environment variables for allocators (the owner's decision for the images).
 
 ### What is reported
 
-The load report and `platform.node_load` get the door (`TdsDoorView`: connections, running, waiting, bytes held); gauges
-`acl.tds.*`; audit events of the door `tds`, never a statement's text or a credential.
+The load report has `tds.doors` (`TdsDoorView`: address, connections, running, bytes held), `platform.node_doors` a row
+for each, `sessions.by_door` a `tds`; its statements are among `streams`. Gauges `acl.tds.connections`, `.running`,
+`.held_bytes`; audit events of the door `tds`, never a statement's text or a credential.
 
 ### License
 
@@ -149,6 +176,8 @@ duckdb-acl stays MIT; tsql is under the BSL 1.1. The README and the description 
 - Negative tests as a restricted principal, by batch, `sp_executesql`, `sp_prepare`, and in MARS sessions: rows, masks,
   hidden tables, writes, functions; a text of several statements is refused whole.
 - One session on several bound connections: `USE`, `#t`, `BEGIN`, a reset, a script.
+- The line for memory: `test/e2e/tds/memory.sh` (wait, refusal, cancel, a forgotten read, MARS, a transaction, the load
+  report), `test_acl_memory_line.cpp` (`Join`).
 - `make test-tds` (`test/e2e/tds/run.sh`): Microsoft's ODBC driver and FreeTDS; with `ACL_TDS_MSSQL` a real SQL Server
   reads the door as a linked server (`linked_server.py`, by hand). Its four-part `INSERT` opens a server cursor, which
   tsql does not have; a write goes by `EXEC (...) AT`.
@@ -161,9 +190,10 @@ duckdb-acl stays MIT; tsql is under the BSL 1.1. The README and the description 
 
 ## The contract, version 5
 
-duckdb-tsql's to write and its owner's to accept; what acl asks for: the ticket of a `ClientContext`,
-its `Cancelled()` and a mark for a wait after `Admit`; `DoorStarts` that may refuse; a certificate read again while the
-door runs (acl's spec 140; today the door has to be restarted). Steps 1 and 2 need none of it: version 4 is enough.
+duckdb-tsql's spec 013 (c96ddef, a commit of its branch): `BeginRun` / `EndRun` with the ticket, its `Cancelled()` and
+`Waited()`, and `DoorStarts` that may refuse, so that `tsql_serve` called directly is refused as `acl_tds_serve` is.
+Still open: a refusal of a planned statement as busy; a certificate read again while the door runs (acl's spec 140;
+today the door has to be restarted).
 
 ## Steps
 

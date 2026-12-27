@@ -53,7 +53,8 @@ READ (a scan streaming to the client: from the root to it no operator that takes
 side streams) asks `acl_read_buffers_per_thread` a thread it can keep busy (a row group each, less than one = nothing);
 a plan that sorts, joins or aggregates asks the session's `operator_memory_limit`, nothing without one. Both doors wait
 in `PolicyStore::memory_line` (`MemoryLine`, header-only; `MemoryPlace`, `acl_stream_place.hpp`), asked in the result
-collector's hook, after planning and before a worker starts. A read: ask <= `acl_read_free_percent` of free (the limit
+collector's hook, after planning and before a worker starts; the TDS door too (spec 250), whose MARS requests `Join`.
+A read: ask <= `acl_read_free_percent` of free (the limit
 less what is at work, `EvictableMemory` left out, and what the starting reads asked) and all reads <=
 `acl_read_max_percent` of the limit; a running read counts for its ask during `acl_read_warmup` (5 s), then the warm
 ones together for what is at work, at most their asks (`CountLocked`; so `Now` takes the room); a computation: the

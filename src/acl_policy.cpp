@@ -1183,6 +1183,9 @@ PolicyStore::SessionTally PolicyStore::Tally(const string &besides, bool judge_l
 	// the doors of the base are always listed, at zero when idle: a gauge that vanishes at zero is
 	// one a dashboard cannot tell from a node that stopped reporting
 	std::map<string, int64_t> doors {{"flight", 0}, {"quack", 0}, {"session", 0}};
+	if (tds_runs) {
+		doors["tds"] = 0;
+	}
 	std::map<string, std::pair<idx_t, idx_t>> groups;
 	SessionTally tally;
 	{
