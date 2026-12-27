@@ -1247,7 +1247,9 @@ What the group's reads ask for, and how much of the pool reads may have, is set 
     in a setting a session carries (spec 135's portable settings) travels in the state cookie like the client's own.
     A temp table the scripts made pins no move: the next node runs its scripts first, which make it again - so rows
     the client wrote into a script's own temp table do not carry across a move. One the client made, or dropped and
-    made again under the scripts' name, pins as before, and so does the client's own transaction.
+    made again under the scripts' name, pins as before, and so does the client's own transaction. DuckDB reads a
+    script's temp table first wherever a bare name is written, a physical view's text too: give it a name no table
+    of the sources has.
   - quack: on the connection quack makes for the client, right after it authenticated and before quack publishes
     the connection - no request reaches it and its heartbeat lease starts once the scripts are done. While they run
     the client holds one of the node's seats as authenticating.
