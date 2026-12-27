@@ -178,6 +178,9 @@ duckdb-acl stays MIT; tsql is under the BSL 1.1. The README and the description 
 - One session on several bound connections: `USE`, `#t`, `BEGIN`, a reset, a script.
 - The line for memory: `test/e2e/tds/memory.sh` (wait, refusal, cancel, a forgotten read, MARS, a transaction, the load
   report), `test_acl_memory_line.cpp` (`Join`).
+- `test/e2e/tds/token_source.py`: a driver without a token, the whole exchange, with the fixture's tokens; an issuer named
+  as Entra names its own. MARS: statements prepared once and executed on two sessions beside an open read.
+- CI's flight job runs `make test-tds`.
 - `make test-tds` (`test/e2e/tds/run.sh`): Microsoft's ODBC driver and FreeTDS; with `ACL_TDS_MSSQL` a real SQL Server
   reads the door as a linked server (`linked_server.py`, by hand). Its four-part `INSERT` opens a server cursor, which
   tsql does not have; a write goes by `EXEC (...) AT`.

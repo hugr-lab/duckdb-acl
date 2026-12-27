@@ -157,6 +157,15 @@ first.execute("SELECT i FROM numbers")
 check("the first answer begins", len(first.fetchmany(10)), 10)
 check("another statement beside it", ask(mars, "SELECT count(*) FROM orders"), [(3,)])
 check("a refusal beside it", ask(mars, "SELECT * FROM secret"), refused())
+# prepared once and executed again, on two of its sessions at once, while the first answer is open
+by_id, by_tenant = mars.cursor(), mars.cursor()
+for low, tenant, rows in ((0, "acme", (3, 3)), (2, "globex", (2, 0)), (4, "acme", (1, 3))):
+    by_id.execute("SELECT id FROM orders WHERE id >= ?", low)
+    by_tenant.execute("SELECT id FROM orders WHERE tenant = ?", tenant)
+    check(f"prepared beside it: {low}, {tenant}", (len(by_id.fetchall()), len(by_tenant.fetchall())), rows)
+check("prepared beside it: refused", ask(mars, "SELECT * FROM secret WHERE answer = ?", 42), refused())
+by_id.execute("SELECT id FROM orders WHERE id >= ?", 0)
+check("... the others stay prepared", len(by_id.fetchall()), 3)
 check("the first one goes on", len(first.fetchall()), 299990)
 mars.close()
 

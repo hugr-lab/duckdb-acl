@@ -2,7 +2,8 @@
 # The TDS door (spec 250): duckdb-tsql compiled into acl, asked by Microsoft's ODBC driver and by FreeTDS.
 #
 # A native user and a bearer of a token sign in, see their slice and are refused the rest; MARS, transactions, a
-# temporary table; a killed session's client is disconnected; the door's stop ends the sessions.
+# temporary table; a killed session's client is disconnected; a driver without a token is told where to get one; the
+# door's stop ends the sessions.
 #
 # Skips (exit 0, saying why) without a build that has the door, openssl, or the clients (requirements.txt - or
 # ACL_TDS_PYTHON, a python that has them).
@@ -118,6 +119,30 @@ wait "$CLIENT_PID" || status=1
 CLIENT_PID=""
 cat "$TMP/client.log"
 [ "$status" = 0 ] || { tail -20 "$TMP/server.log" >&2; fail "a check of the clients did not hold"; }
+
+# a driver that brings no token is told where to get one: the policy's client with FLOWS (tds)
+sends_to() { # <"flows" of the client at an issuer like Entra's> <those of the fixture's>: what the driver prints
+	cat >&3 <<SQL
+SET GLOBAL acl_allow_anonymous_admin = true;
+SELECT acl_define_issuer('https://login.example/tenant/v2.0', '{"url": "https://login.example/tenant/v2.0", "client": {"audiences": ["door-app"], "client_id": "door-app", "flows": [$1], "roles_from": ["roles"]}}');
+SELECT acl_define_issuer('test/idp/s', '{"url": "test/idp/s", "client": {"audiences": ["api://acl-test"], "client_id": "s-app", "flows": [$2], "roles_from": ["roles"], "attributes": {"tid": "tenant"}}}');
+SET GLOBAL acl_allow_anonymous_admin = false;
+SELECT 'flows [$1] [$2]';
+SQL
+	for _ in $(seq 100); do
+		grep -qF "flows [$1] [$2]" "$TMP/server.log" && break
+		sleep 0.1
+	done
+	python3 "$HERE/token_source.py" "$port" "$TMP/token" 2>&1 | tr '\n' ' ' || true # a failure is told by the text
+}
+got="$(sends_to '"tds"' '')"
+[ "$got" = "https://login.example/tenant api://door-app who=u " ] || { tail -20 "$TMP/server.log" >&2; fail "a driver without a token: $got"; }
+got="$(sends_to '' '"tds"')"
+[ "$got" = "test/idp/s api://acl-test who=u " ] || fail "a driver without a token, another issuer: $got"
+for flows in ' ' '"tds" "tds"'; do
+	got="$(sends_to "${flows% *}" "${flows#* }")"
+	case "$got" in "refused: "*) ;; *) fail "no client or two of them is no answer: $got" ;; esac
+done
 
 # a real SQL Server, by hand: ACL_TDS_MSSQL="<host> <port> <user> <the host this door is on, as that server sees it>"
 if [ -n "${ACL_TDS_MSSQL:-}" ]; then
