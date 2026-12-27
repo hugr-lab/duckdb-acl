@@ -118,6 +118,10 @@ $(TEST_CPP_DIR)/test_acl_session_state: TEST_CPP_EXTRA := src/acl_session_state.
 $(TEST_CPP_DIR)/test_acl_session_renewed: src/acl_session_hooks.cpp src/include/acl_session_hooks.hpp
 $(TEST_CPP_DIR)/test_acl_session_renewed: TEST_CPP_EXTRA := src/acl_session_hooks.cpp
 
+# spec 250: the door's contract is a header of the tsql submodule
+$(TEST_CPP_DIR)/test_acl_tds_sign_in: third_party/tsql/src/include/tds_platform.hpp
+$(TEST_CPP_DIR)/test_acl_tds_sign_in: TEST_CPP_EXTRA := -I third_party/tsql/src/include
+
 # specs 150 4e / 195: the list readers and duckdb's tokens, run beside duckdb's parser
 $(TEST_CPP_DIR)/test_acl_list_items: src/acl_list_items.cpp src/include/acl_list_items.hpp
 $(TEST_CPP_DIR)/test_acl_list_items: TEST_CPP_EXTRA := src/acl_list_items.cpp

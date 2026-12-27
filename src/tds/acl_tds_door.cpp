@@ -330,7 +330,8 @@ public:
 		return true;
 	}
 
-	TdsSignIn Open(const TdsPlatformLogin &login, shared_ptr<TdsPlatformSession> &session, string &why) override {
+	TdsSignIn Open(const TdsPlatformLogin &login, shared_ptr<TdsPlatformSession> &session, vector<string> &groups,
+	               string &why) override {
 		auto held = store.lock();
 		if (!held) {
 			why = "the policy store is gone";
@@ -359,11 +360,18 @@ public:
 			return TdsSignIn::BUSY;
 		}
 		string placement, refusal;
-		auto handle = held->SessionOpen(ticket.empty() ? login.credential : ticket, DOOR, string(), &placement, nullptr,
+		auto handle = held->SessionOpen(ticket.empty() ? login.credential : ticket, DOOR, string(), &placement, &groups,
 		                                false, false, &refusal);
 		if (handle.empty()) {
 			why = placement.empty() ? "no session (" + refusal + ")" : placement;
-			return placement.empty() && Passing(refusal) ? TdsSignIn::BUSY : TdsSignIn::REFUSED;
+			// both come after the login was checked. A front seats the client on another node by them, as quack's
+			if (refusal == "wrong_resource_group") {
+				return TdsSignIn::OTHER_GROUP;
+			}
+			if (refusal == "at_capacity") {
+				return TdsSignIn::NO_ROOM;
+			}
+			return Passing(refusal) ? TdsSignIn::BUSY : TdsSignIn::REFUSED;
 		}
 		Principal principal;
 		string reason;

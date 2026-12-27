@@ -1,4 +1,8 @@
-"""A driver that signs in through Entra and brings no token: <port> [<file with a token>].
+"""A sign-in written out, for what the drivers do not show: <port> [<file with a token>] | <port> --as <user> <password>.
+
+--as signs in with a password and prints the numbers and the states of a refusal, which a front goes by.
+
+Otherwise it is a driver that signs in through Entra and brings no token.
 
 It asks the door where to get one (FEDAUTHINFO), as Microsoft's drivers do, prints the authority and the resource, and
 signs in with the token of the file. Then it prints who it is. A refusal is printed as "refused: ...". The drivers
@@ -36,22 +40,31 @@ def receive(sock):
     return body
 
 
-def login():
-    features = struct.pack("<BIBB", 0x02, 2, MSAL << 1 | 1, 1) + b"\xff"
-    empty, names, start = struct.pack("<HH", 94, 0), b"", 94
-    # nine fields, the third of which points at the features; the client's id; three more and a long length
-    extension = struct.pack("<HH", start, 4)
-    names = empty * 5 + extension + empty * 3 + bytes(6) + empty * 3 + bytes(4)
-    tail = struct.pack("<I", start + 4) + features
+def login(user="", password=None):
+    """LOGIN7 with a password, or by a token that is still to be fetched"""
+    start = 94
+    name = user.encode("utf-16-le")
+    hidden = bytes(((byte << 4 | byte >> 4) & 0xFF) ^ 0xA5 for byte in (password or "").encode("utf-16-le"))
+    federated = struct.pack("<BIBB", 0x02, 2, MSAL << 1 | 1, 1) if password is None else b""
+    texts = name + hidden
+    empty = struct.pack("<HH", start, 0)
+    names = empty + struct.pack("<HHHH", start, len(name) // 2, start + len(name), len(hidden) // 2) + empty * 2
+    # the sixth field points at the features; the client's id; three more and a long length
+    names += struct.pack("<HH", start + len(texts), 4) + empty * 3 + bytes(6) + empty * 3 + bytes(4)
+    tail = texts + struct.pack("<I", start + len(texts) + 4) + federated + b"\xff"
     fixed = struct.pack("<IIIIIBBBBiI", 0x74000004, 4096, 7, 1, 0, 0xE0, 0x03, 0, 0x10, 0, 0x409)
     message = fixed + names + tail
     return struct.pack("<I", len(message) + 4) + message
 
 
 def refusal(body):
-    """The text of the first ERROR"""
-    size = struct.unpack_from("<H", body, 9)[0]
-    return "refused: " + body[11:11 + 2 * size].decode("utf-16-le")
+    """Every ERROR of the answer: its number, its state and its text"""
+    errors = []
+    while body and body[0] == ERROR:
+        length, number, state, _, size = struct.unpack_from("<HiBBH", body, 1)
+        errors.append(f"{number}/{state} {body[11:11 + 2 * size].decode('utf-16-le')}")
+        body = body[3 + length:]
+    return "refused: " + " | ".join(errors)
 
 
 context = ssl.create_default_context()
@@ -63,6 +76,11 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10) as pl
         # VERSION, ENCRYPTION = strict, FEDAUTHREQUIRED
         send(sock, PRELOGIN, struct.pack(">BHHBHHBHHB", 0, 16, 6, 1, 22, 1, 6, 23, 1, 0xFF) + bytes(6) + b"\x08\x01")
         receive(sock)
+        if sys.argv[2:3] == ["--as"]:
+            send(sock, LOGIN7, login(*sys.argv[3:5]))
+            body = receive(sock)
+            print(refusal(body) if body[0] == ERROR else "signed in")
+            sys.exit(0)
         send(sock, LOGIN7, login())
         body = receive(sock)
         if body[0] == ERROR:

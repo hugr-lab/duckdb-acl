@@ -68,6 +68,17 @@ A role has to name this door, or the node make it a default one: `ALTER ROLE rep
 `SET GLOBAL acl_default_doors = 'flight,tds'` ([Who may use a door](../serving.md#who-may-use-a-door)). Otherwise the
 sign-in fails.
 
+## When a sign-in is refused
+
+| Error | Meaning |
+| --- | --- |
+| 18456 | the login or the password is wrong, the token is not accepted, or no role of the user may use this door; the reason is in the audit |
+| 50100, then 18456 | the login is right, and the user belongs to the resource groups that the text names, which this node does not serve |
+| 40501, state 2 | the node, or the user's resource group on it, is at its `max_sessions` |
+| 40501, state 1 | not now: the node is draining, checks too many passwords, or cannot read its policy |
+
+Clients do not sign in again by themselves after these: `sqlcmd`, go-mssqldb, FreeTDS and a linked server do not.
+
 ## What to know
 
 - One statement a text. Only options may stand before it: `SET NOCOUNT ON; SELECT ...`.

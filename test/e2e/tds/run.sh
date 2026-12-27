@@ -148,6 +148,19 @@ for flows in ' ' '"tds" "tds"'; do
 	case "$got" in "refused: "*) ;; *) fail "no client or two of them is no answer: $got" ;; esac
 done
 
+# what a front reads of a refusal: the numbers and the states. Which refusal is which: test_acl_tds_sign_in.cpp
+signs_in() { python3 "$HERE/token_source.py" "$port" --as "$1" "$2" 2>&1 || true; }
+got="$(signs_in nat native-pw)"
+[ "$got" = "signed in" ] || fail "a native user did not sign in: $got"
+got="$(signs_in nat wrong)"
+case "$got" in "refused: 18456/1 "*"|"*) fail "a wrong password is one error: $got" ;; "refused: 18456/1 "*) ;; *) fail "a wrong password: $got" ;; esac
+echo "SELECT 'held: ' || (acl_session_open('$(cat "$TMP/token")') IS NOT NULL); SET GLOBAL acl_max_sessions = 1; SELECT 'capped';" >&3
+for _ in $(seq 100); do grep -q "^capped" "$TMP/server.log" && break; sleep 0.1; done
+grep -q "held: true" "$TMP/server.log" || { tail -5 "$TMP/server.log" >&2; fail "the operator opened no session"; }
+got="$(signs_in nat native-pw)"
+case "$got" in "refused: 40501/2 "*) ;; *) fail "a full node is 40501 with state 2: $got" ;; esac
+echo "SELECT 'freed: ' || acl_session_kill(id) FROM (SELECT unnest(regexp_extract_all(acl_sessions(), '\"id\":\\s*\"([^\"]+)\"', 1)) AS id); SET GLOBAL acl_max_sessions = 0;" >&3
+
 # a real SQL Server, by hand: ACL_TDS_MSSQL="<host> <port> <user> <the host this door is on, as that server sees it>"
 if [ -n "${ACL_TDS_MSSQL:-}" ]; then
 	read -r ms_host ms_port ms_user ms_door <<<"$ACL_TDS_MSSQL"

@@ -18,7 +18,9 @@ has tsql loaded by itself; `RegisterAclTdsDoor` loads it with `AclTdsPlatform`, 
 `third_party/tsql/src/include/tds_platform.hpp`. `acl_tds_serve(uri, cert, key)` (paths, never PEM; TLS always) /
 `acl_tds_stop(uri)` run tsql's `tsql_serve` / `tsql_stop` as the node, refused through a TDS door itself.
 - **Sign-in** (`Open`): a password is a native user's alone (`NativeSignIn`, door `tds`, the login's deadline as
-  `check_wait_ms`), a token `SessionOpen`'s; at_capacity, source_error, unavailable, draining are `BUSY`. No policy
+  `check_wait_ms`), a token `SessionOpen`'s; source_error, unavailable, draining and too many
+  passwords being checked are `BUSY`; after the check `wrong_resource_group` is `OTHER_GROUP` with the groups and
+  `at_capacity` `NO_ROOM`, by which a front seats the client elsewhere (`test_acl_tds_sign_in.cpp`). No policy
   source or anonymous admin on: refused, also when the operator called `tsql_serve` directly. `FLOWS (tds)` names the
   one client a driver without a token is sent to (`TokenSource`; a driver's flow of no other door).
 - **One session, several DuckDB connections** (MARS; inside a transaction one is shared), unlike Flight and quack:

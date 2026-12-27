@@ -111,7 +111,7 @@ What went wrong at the quack door (specs 187, 244-248), and what holds here:
   interrupt before `Submit` is lost) and takes the wait into `TdsUsed::queued` (`Waited`).
 - `Ended` never waits for the line: the thread that asks it also accepts clients. `TdsRuns`' lock is held over no wait.
 - While it waits: the cancel of the client, the end of the session, `SessionTouch`. The refusal comes after
-  `acl_stream_queue_timeout`, with the line's words, as error 40501, which drivers try again (`TdsTicket::Refuse`; 50000
+  `acl_stream_queue_timeout`, with the line's words, as error 40501, "busy, try again" (`TdsTicket::Refuse`; 50000
   when another statement of the same request has run already). The hook throws `RESOURCE_IN_USE`, which leaves an open
   transaction alive: nothing has run.
 - **MARS**: a request beside another of its session (`BesideAnother`) must not wait for that one, whose rows wait for
@@ -190,15 +190,25 @@ duckdb-acl stays MIT; tsql is under the BSL 1.1. The README and the description 
   `anon` beside `duckdb_memory()`; 1, 8 and 32 clients, fast ones and ones that do not read, wide rows, a value of 100
   MB; the peak, and what stays after they left. The Flight door with the same queries is the reference.
 - The whole gate with and without `ACL_NO_TSQL`.
-- `mssql` loaded beside: `ACL_TDS_BESIDE=<mssql.duckdb_extension> test/e2e/tds/run.sh`. **It fails to load after acl**
-  (520d0bf): tsql has taken its type's name, `MSSQL_VARCHAR`. duckdb-tsql has to leave the name; with that tried on
-  Linux, mssql v0.3.0 loads and the test passes. Until then the door is not merged.
+- `mssql` loaded beside: `ACL_TDS_BESIDE=<mssql.duckdb_extension> test/e2e/tds/run.sh`, on Linux and macOS. tsql had
+  taken the name of its type, `MSSQL_VARCHAR`, and mssql did not load after acl; tsql no longer registers it (its PR 56).
+  Before the merge, by hand: mssql reading a real SQL Server beside acl.
+- Why a sign-in was refused: `test_acl_tds_sign_in.cpp`, each answer of `Open`; `run.sh`, the numbers and states.
 
 ## The contract, version 6
 
 duckdb-tsql's spec 013 (407e143, its main): `BeginRun` / `EndRun` with the ticket, its `Cancelled()` and
 `Waited()`, `Refuse()` for a planned statement, and `DoorStarts` that may refuse, so that `tsql_serve` called directly is refused as `acl_tds_serve` is.
 A renewed certificate came with its spec 014, version 7 (below, "A renewed certificate at this door").
+
+Its spec 015, version 8, tells a front why a sign-in was refused. All but `BUSY` come after the login was checked:
+
+| acl | `Open` | the client gets |
+| --- | --- | --- |
+| `wrong_resource_group` | `OTHER_GROUP` with the groups | 50100 with the groups as in `x-acl-resource-groups`, then 18456 |
+| `at_capacity` of `SessionOpen`: the node's or the group's `max_sessions` | `NO_ROOM` | 40501, state 2 |
+| too many passwords being checked, `source_error`, `unavailable`, `draining` | `BUSY` | 40501, state 1 |
+| anything else | `REFUSED` | 18456 |
 
 ## Steps
 
@@ -210,7 +220,7 @@ All local, nothing is pushed until the owner says so.
 4. The memory line, forgotten reads, the load report.
 5. The measurement on Linux, with the codecs' new buffer.
 6. Entra: `FLOWS (tds)`, `TokenSource`.
-7. A renewed certificate, with the contract's version 7.
+7. A renewed certificate, with the contract's version 7; the reasons of a refusal, with version 8.
 8. Docs, the rules file `tds-door.md`.
 
 Then, each with a spec of its own: hugr-node (whether the door is open, its port and certificate are the node's
@@ -225,8 +235,8 @@ one, or when the node refuses for want of room.
   the default group, over TDS 8. The two refusals above come before a session exists; the front then tries another node,
   as often as for the other doors. Every other refusal goes to the client.
 - A group with no node is woken as for quack (the owner, 2026-12-27; hugr-platform spec 011). The client is held a few
-  seconds and then answered 40613, as Azure SQL answers for a database that sleeps: drivers try that login again. The
-  front's own spec is hugr-platform's 037.
+  seconds and then answered 40613, as Azure SQL answers for a database that sleeps: JDBC, SqlClient and mssql try that
+  login again. The front's own spec is hugr-platform's 037.
 - After the login it copies bytes: one connection of the client is one connection to a node, so there is no table of
   sessions and no label. A node that is gone ends the connection, and the client signs in again.
 - A node that drains is left as at quack: the Lease keeps new clients off it, those it has go on until the operator ends
@@ -238,7 +248,7 @@ one, or when the node refuses for want of room.
 - The client's address is not passed on, as at the other doors.
 - Before it knows a node it answers PRELOGIN: MARS always, FEDAUTHREQUIRED as any node answers it. A client of TDS 7.x
   gets packets of 16383 bytes at most, TDS 8 allows a node 32767: the front lowers what LOGIN7 asks for.
-- Needed of duckdb-tsql: version 8 of the contract, `Open` with the kind of a refusal and the groups as fields.
+- The two refusals reach it as 50100 and as 40501 with state 2 (above, version 8). It goes by the numbers.
 
 **Certificates in the cluster** (the owner, 2026-12-27): two TLS connections, each with a certificate of its own, as for
 Flight and quack. cert-manager renews both, and nobody does it by hand.
