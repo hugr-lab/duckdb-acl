@@ -192,7 +192,8 @@ duckdb-acl stays MIT; tsql is under the BSL 1.1. The README and the description 
 - The whole gate with and without `ACL_NO_TSQL`.
 - `mssql` loaded beside: `ACL_TDS_BESIDE=<mssql.duckdb_extension> test/e2e/tds/run.sh`, on Linux and macOS. tsql had
   taken the name of its type, `MSSQL_VARCHAR`, and mssql did not load after acl; tsql no longer registers it (its PR 56).
-  Before the merge, by hand: mssql reading a real SQL Server beside acl.
+  By hand (2026-12-27, macOS): mssql reads SQL Server 2025 beside acl, and a TDS client reads that table through the
+  door - `varchar`, `nvarchar`, `decimal`, NULLs, a grant's RLS.
 - Why a sign-in was refused: `test_acl_tds_sign_in.cpp`, each answer of `Open`; `run.sh`, the numbers and states.
 
 ## The contract, version 6
