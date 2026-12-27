@@ -7,6 +7,7 @@
 #
 # Skips (exit 0, saying why) without a build that has the door, openssl, or the clients (requirements.txt - or
 # ACL_TDS_PYTHON, a python that has them).
+# ACL_TDS_BESIDE=<path of mssql.duckdb_extension>: with mssql loaded beside, which has the same codecs.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -50,7 +51,9 @@ SERVER_PID=$!
 exec 3>"$TMP/in"
 cat >&3 <<SQL
 SET secret_directory = '$TMP/secrets';
+${ACL_TDS_BESIDE:+SET allow_extensions_metadata_mismatch = true; LOAD '$ACL_TDS_BESIDE';}
 LOAD '$ACL_EXT';
+SELECT 'beside: ' || extension_name FROM duckdb_extensions() WHERE loaded AND extension_name = 'mssql';
 CREATE TABLE orders AS SELECT i AS id, CASE WHEN i % 2 = 0 THEN 'acme' ELSE 'globex' END AS tenant FROM range(6) t(i);
 CREATE TABLE people AS SELECT i AS id, 'ssn-' || i AS ssn, i * 1000 AS salary FROM range(3) t(i);
 CREATE TABLE secret AS SELECT 42 AS answer;
@@ -93,6 +96,7 @@ for _ in $(seq 150); do
 	sleep 0.2
 done
 [ -n "$port" ] || { cat "$TMP/server.log" >&2; fail "the door did not open"; }
+[ -z "${ACL_TDS_BESIDE:-}" ] || grep -q "beside: mssql" "$TMP/server.log" || { cat "$TMP/server.log" >&2; fail "mssql is not loaded"; }
 grep -q "unsafe: tds" "$TMP/server.log" && fail "a door opened while anonymous admin is on"
 grep -q "acl_allow_anonymous_admin" "$TMP/server.log" || fail "the refusal does not name the setting"
 grep -q "are paths of files" "$TMP/server.log" || fail "PEM text was not refused by its name"

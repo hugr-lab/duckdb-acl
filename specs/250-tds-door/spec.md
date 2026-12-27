@@ -189,7 +189,10 @@ duckdb-acl stays MIT; tsql is under the BSL 1.1. The README and the description 
 - **Memory on Linux** (macOS has no second allocator), in a container of 9 GB and 4 CPU as for spec 244: the cgroup's
   `anon` beside `duckdb_memory()`; 1, 8 and 32 clients, fast ones and ones that do not read, wide rows, a value of 100
   MB; the peak, and what stays after they left. The Flight door with the same queries is the reference.
-- The whole gate with and without `ACL_NO_TSQL`; `mssql` loaded beside on Linux.
+- The whole gate with and without `ACL_NO_TSQL`.
+- `mssql` loaded beside: `ACL_TDS_BESIDE=<mssql.duckdb_extension> test/e2e/tds/run.sh`. **It fails to load after acl**
+  (520d0bf): tsql has taken its type's name, `MSSQL_VARCHAR`. duckdb-tsql has to leave the name; with that tried on
+  Linux, mssql v0.3.0 loads and the test passes. Until then the door is not merged.
 
 ## The contract, version 6
 
