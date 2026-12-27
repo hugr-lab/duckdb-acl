@@ -172,7 +172,7 @@ static void DriveQuery(QuackConnection &connection, shared_ptr<QuackResultStream
 			acl::AclQuackStreamSlot acl_stream_slot(*connection.duckdb_connection, *stream);
 			// acl (spec 247): and, once a statement is planned, for the memory its plan asks
 			config.get_result_collector = [stream, &acl_stream_slot](ClientContext &ctx, PreparedStatementData &data) {
-				acl_stream_slot.Planned(ctx, data.physical_plan->Root());
+				acl_stream_slot.Planned(ctx, *data.physical_plan);
 				return MakeQuackFetchCollector(ctx, data, stream);
 			};
 			result = connection.duckdb_connection->Query(sql);

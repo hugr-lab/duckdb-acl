@@ -25,7 +25,7 @@ class ExtensionLoader;
 class Connection;
 class DatabaseInstance;
 class QueryResult;
-class PhysicalOperator;
+class PhysicalPlan;
 class MemoryStream;
 class ClientContext;
 class InterruptState;
@@ -100,8 +100,9 @@ public:
 	AclQuackStreamSlot &operator=(const AclQuackStreamSlot &) = delete;
 
 	//! spec 247: a statement of the text is planned and has not started (a sync.py patch in the driver's collector
-	//! hook): waits here for the memory its plan asks. Throws as the constructor does
-	void Planned(ClientContext &context, const PhysicalOperator &root);
+	//! hook): waits here for the memory its plan asks, and limits its read to the threads there is memory for (spec 254).
+	//! Throws as the constructor does
+	void Planned(ClientContext &context, PhysicalPlan &plan);
 
 private:
 	shared_ptr<PolicyStore> store;

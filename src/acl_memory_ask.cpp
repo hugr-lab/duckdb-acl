@@ -6,6 +6,7 @@
 
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_operator.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
@@ -86,6 +87,43 @@ bool Computes(const PhysicalOperator &op) {
 	return false;
 }
 
+//! Passes the rows on; its pipeline runs with at most `threads`
+class PhysicalThreadLimit : public PhysicalOperator {
+public:
+	static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::EXTENSION;
+
+	PhysicalThreadLimit(PhysicalPlan &plan, vector<LogicalType> types, idx_t estimated_cardinality)
+	    : PhysicalOperator(plan, TYPE, std::move(types), estimated_cardinality) {
+	}
+
+	idx_t threads = 1;
+
+	class State : public GlobalOperatorState {
+	public:
+		explicit State(idx_t threads) : threads(threads) {
+		}
+		idx_t MaxThreads(idx_t source_max_threads) override {
+			return MinValue(source_max_threads, threads);
+		}
+		const idx_t threads;
+	};
+
+	string GetName() const override {
+		return "ACL_THREADS";
+	}
+	unique_ptr<GlobalOperatorState> GetGlobalOperatorState(ClientContext &context) const override {
+		return make_uniq<State>(threads);
+	}
+	OperatorResultType Execute(ExecutionContext &context, DataChunk &input, DataChunk &chunk,
+	                           GlobalOperatorState &gstate, OperatorState &state) const override {
+		chunk.Reference(input);
+		return OperatorResultType::NEED_MORE_INPUT;
+	}
+	bool ParallelOperator() const override {
+		return true;
+	}
+};
+
 //! The session's own, else the node's
 Value SessionSetting(ClientContext &context, const char *name, const Value &fallback) {
 	Value value;
@@ -116,7 +154,9 @@ MemoryAsk MemoryAskOf(ClientContext &context, const PhysicalOperator &root) {
 	if (per_thread > 0) {
 		auto workers = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
 		auto threads = MinValue(StreamingScanThreads(context, root), workers);
-		ask.read = threads == 0 ? 0 : (per_thread > pool / threads ? pool : per_thread * threads);
+		ask.threads = MaxValue<idx_t>(threads, 1);
+		// a pool too small for all of them: what each may have of it
+		ask.read = threads == 0 ? 0 : MinValue(per_thread, pool / threads) * threads;
 	}
 	ask.free_percent =
 	    SessionSetting(context, "acl_read_free_percent", Value::UBIGINT(READ_FREE_PERCENT_DEFAULT)).GetValue<idx_t>();
@@ -129,6 +169,23 @@ MemoryAsk MemoryAskOf(ClientContext &context, const PhysicalOperator &root) {
 		ask.compute = MinValue(limit.GetIndex(), pool);
 	}
 	return ask;
+}
+
+void LimitReadThreads(PhysicalPlan &plan, idx_t threads, idx_t wanted) {
+	auto &root = plan.Root();
+	// a prepared statement keeps its plan: the last run's limit is in it
+	auto known = dynamic_cast<PhysicalThreadLimit *>(&root);
+	if (known) {
+		known->threads = threads;
+		return;
+	}
+	if (threads >= wanted) {
+		return;
+	}
+	auto &limit = plan.Make<PhysicalThreadLimit>(root.types, root.estimated_cardinality).Cast<PhysicalThreadLimit>();
+	limit.threads = threads;
+	limit.children.push_back(root);
+	plan.SetRoot(limit);
 }
 
 } // namespace acl

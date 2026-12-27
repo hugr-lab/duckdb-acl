@@ -16,6 +16,7 @@
 #include "acl_pool_bytes.hpp"
 #include "acl_stream_place.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer/buffer_pool.hpp"
@@ -808,15 +809,16 @@ AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection, QuackResultStream
 	admitted = true;
 }
 
-void AclQuackStreamSlot::Planned(ClientContext &context, const PhysicalOperator &root) {
+void AclQuackStreamSlot::Planned(ClientContext &context, PhysicalPlan &plan) {
 	if (!store) {
 		return;
 	}
 	place.reset(); // the text's statement before this one is over
 	string refusal;
+	auto ask = MemoryAskOf(context, plan.Root());
 	switch (MemoryPlace::Take(
-	    *context.db, store, MemoryAskOf(context, root), priority, deadline,
-	    [&context]() { return context.IsInterrupted(); }, place, refusal)) {
+	    *context.db, store, ask, priority, deadline, [&context]() { return context.IsInterrupted(); }, place,
+	    refusal)) {
 	case MemoryPlace::Outcome::TAKEN:
 		break;
 	case MemoryPlace::Outcome::INTERRUPTED:
@@ -824,6 +826,7 @@ void AclQuackStreamSlot::Planned(ClientContext &context, const PhysicalOperator 
 	case MemoryPlace::Outcome::REFUSED:
 		refusals->Refuse(refusal);
 	}
+	LimitReadThreads(plan, place ? place->Threads() : ask.threads, ask.threads);
 	auto known = context.registered_state->GetOrCreate<AclQuackMemoryPlace>(AclQuackMemoryPlace::KEY);
 	lock_guard<mutex> guard(known->lock);
 	known->place = place;

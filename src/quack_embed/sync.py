@@ -208,7 +208,7 @@ PATCHES = {
             "\t\t\tacl::AclQuackStreamSlot acl_stream_slot(*connection.duckdb_connection, *stream);\n"
             "\t\t\t// acl (spec 247): and, once a statement is planned, for the memory its plan asks\n"
             "\t\t\tconfig.get_result_collector = [stream, &acl_stream_slot](ClientContext &ctx, PreparedStatementData &data) {\n"
-            "\t\t\t\tacl_stream_slot.Planned(ctx, data.physical_plan->Root());\n"
+            "\t\t\t\tacl_stream_slot.Planned(ctx, *data.physical_plan);\n"
             "\t\t\t\treturn MakeQuackFetchCollector(ctx, data, stream);\n"
             "\t\t\t};\n"
             "\t\t\tresult = connection.duckdb_connection->Query(sql);\n"

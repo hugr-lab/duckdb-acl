@@ -267,7 +267,8 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		}
 	};
 	config.AddExtensionOption("acl_read_free_percent",
-	                          "acl: a read starts when it asks at most this percentage of the pool's free memory. A "
+	                          "acl: the threads of a read that starts beside others take at most this percentage of "
+	                          "what is left for reads; one it always has. A "
 	                          "role's or a group's session script may set its own",
 	                          LogicalType::UBIGINT, Value::UBIGINT(acl::READ_FREE_PERCENT_DEFAULT), percent,
 	                          SetScope::SESSION);

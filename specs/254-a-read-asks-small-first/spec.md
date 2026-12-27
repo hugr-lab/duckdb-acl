@@ -1,6 +1,6 @@
 # Spec 254: a read asks little first, and the line spoils nothing
 
-- **Status**: draft (part 1 implemented; parts 2-4 await the owner)
+- **Status**: draft (parts 1 and 2 implemented; 3 and 4 to do)
 - **Date**: 2026-12-27
 - **Author**: the owner's request, the agent
 - **Amends**: spec 247 (what a read asks), spec 248 (how it is counted), spec 080 (the streams' line)
@@ -35,11 +35,39 @@ Flight door for 40 s with a table of 60 million rows, and a query of one key eac
 **1. A cancel ends with its statement** (implemented). A quack statement clears the flag before it waits, and sees a cancel of its
 own by its stream, which a cancel fails before it interrupts. The Flight door waits inside the query, after duckdb cleared the flag.
 
-**2. A read takes the threads there is memory for.** What a read holds goes with the threads that scan for it. So it asks
-`acl_read_buffers_per_thread` for ONE thread, starts when that fits, and takes as many more threads at its start as the reads' limit
-allows. The result's collector tells duckdb the number (`GlobalSinkState::MaxThreads`). An idle node gives all of them, as today; a busy one
-starts more reads with fewer threads each. Nothing that runs is ever stopped. The number is fixed at the start: a long read begun
-on a busy node keeps its few threads. To measure: how much that costs, and whether a second is needed as the least.
+**2. A read takes the threads there is memory for** (implemented). What a read holds goes with the threads that scan for it. So
+it asks `acl_read_buffers_per_thread` for ONE thread and starts when that fits the free memory and the reads' limit
+(`acl_read_max_percent`). Then it is given its threads, once:
+
+- all its scan can keep busy, when no other read and no computation is in the line;
+- beside a computation, as many as the reads' limit and the free memory hold;
+- beside other reads, as many as `acl_read_free_percent` of what is left holds, so that the next ones start too;
+- one at least.
+
+`LimitReadThreads` puts an operator on the plan's root that passes the rows on and tells duckdb the number (`GlobalOperatorState::
+MaxThreads`): the same at both doors, whatever collects the result. It binds the pipeline that feeds the client, not a
+join's build side. The rest of spec 248 stays: a read counts for its threads' ask while it warms up, then for what is held.
+
+`acl_read_free_percent` changes its meaning: it was the part of the free memory a read had to fit to start.
+
+The number is fixed at the start: duckdb gives a running pipeline no more threads. A long read begun on a busy node keeps
+its few, also when the node is idle later.
+
+Measured on Linux, 4 cores, the wide parquet table of spec 247, spec 248's build and this one side by side, 24 s, one run each;
+"small" is a query of one key each 200 ms beside the load:
+
+| load, over Flight | pool | | spec 248 | this |
+| --- | --- | --- | --- | --- |
+| 8 readers | 4 GB | reads done / rows | 20 / 246 M | 32 / 416 M |
+| | | small: answers, p95 | 4, 9.1 s | 57, 0.21 s |
+| 8 readers | 2 GB | reads done / rows | 12 / 149 M | 27 / 363 M |
+| | | small: answers, p95 | 3, 15.4 s | 7, 3.7 s |
+| 4 readers, 4 sorts, a limit of 512 MB | 4 GB | reads / sorts done | 7 / 71 | 10 / 59 |
+| | | small: answers, p95 | 4, 7.7 s | 54, 0.38 s |
+| 8 readers over quack, 16 s | 2 GB | reads done | 29 | 30 |
+
+Nothing failed in any of them. The sorts give up a sixth to the reads. On 2 GB a small query still waits: 5 threads are
+all the reads have there.
 
 **3. `auto` for the operators' limit, off by default.** A setting of ours (name to decide): empty = off, a size, or `auto` - a part of
 the pool by the node's threads. It sets the session's `operator_memory_limit`, which stays duckdb's own; one set outright wins. For the
@@ -56,10 +84,12 @@ The line decides only when a statement starts and with how many threads. None of
 ## Tests
 
 - `test/cpp/test_acl_stream_budget.cpp`: a statement cancelled in the line and one refused leave the connection able to wait again.
-- To come: the ask of one thread and the threads given; 8 readers of a wide table on 2 GB without a failure; the table above again,
-  with and without the operators' limit.
+- `test/cpp/test_acl_memory_line.cpp`: a read alone gets all its threads, others fewer and one at least, within the reads'
+  share; beside computations; a plan run with 1, 2 and 4 threads gives the same rows in the same order, a second time too.
+- To come: the first table again on a node of that size, with and without the operators' limit.
 
 ## Alternatives
 
 - **A smaller default**: right for the loads above, `Out of Memory` for wide tables on a small pool.
+- **Fewer threads for a read by the number of readers alone**: it says nothing of the memory.
 - **Ask more while running and pause when refused**: a paused read keeps what it holds, and two of them can wait for each other.

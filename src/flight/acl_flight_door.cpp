@@ -3724,12 +3724,13 @@ public:
 			} unhook {hook};
 			MemoryRefusalScope scope(*conn.con->context);
 			hook = [&](ClientContext &context, PreparedStatementData &data) {
-				outcome = MemoryPlace::Take(state->db, state->store, MemoryAskOf(context, data.physical_plan->Root()),
-				                            state->store->QueuePriorityFor(handle), StreamQueueDeadline(state->db),
-				                            gone, place, refusal);
+				auto ask = MemoryAskOf(context, data.physical_plan->Root());
+				outcome = MemoryPlace::Take(state->db, state->store, ask, state->store->QueuePriorityFor(handle),
+				                            StreamQueueDeadline(state->db), gone, place, refusal);
 				if (outcome != MemoryPlace::Outcome::TAKEN) {
 					scope.Refuse(refusal.empty() ? "acl: the wait for memory ended" : refusal);
 				}
+				LimitReadThreads(*data.physical_plan, place ? place->Threads() : ask.threads, ask.threads);
 				return PhysicalResultCollector::GetResultCollector(context, data);
 			};
 			result = stmt.Submit(values);

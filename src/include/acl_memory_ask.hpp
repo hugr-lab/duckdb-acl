@@ -11,6 +11,7 @@
 namespace duckdb {
 class ClientContext;
 class PhysicalOperator;
+class PhysicalPlan;
 
 namespace acl {
 
@@ -27,6 +28,10 @@ static constexpr idx_t READ_WARMUP_SECONDS_MAX = 86400;
 //! acl_read_buffers_per_thread for each thread it can keep busy (a row group each; less than one asks nothing), a sort,
 //! a join or an aggregation anywhere in the plan asks the session's operator_memory_limit
 MemoryAsk MemoryAskOf(ClientContext &context, const PhysicalOperator &root);
+
+//! Has the rows of a planned read scanned by at most `threads` of the `wanted` its plan can keep busy (spec 254).
+//! Before its result's collector is made: that is put on the plan's root
+void LimitReadThreads(PhysicalPlan &plan, idx_t threads, idx_t wanted);
 
 //! acl_read_buffers_per_thread as written ('100MB'): its bytes, 0 for '' and '0'; throws on what is no size
 idx_t ParseReadBuffers(const string &text);

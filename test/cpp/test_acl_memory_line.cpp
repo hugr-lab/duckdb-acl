@@ -27,6 +27,12 @@ MemoryAsk Read(idx_t bytes, idx_t compute = 0) {
 	ask.compute = compute;
 	return ask;
 }
+//! One that can use this many threads, each asking as much
+MemoryAsk Threads(idx_t threads, idx_t each) {
+	auto ask = Read(threads * each);
+	ask.threads = threads;
+	return ask;
+}
 MemoryAsk Compute(idx_t bytes) {
 	return Read(0, bytes);
 }
@@ -102,11 +108,53 @@ int main() {
 		Scenario("the limit moves with the free memory", [] {
 			Node node(8000);
 			node.room.working = 6000;
-			Check(node.Take(Read(400)) && node.Take(Read(400)), "a quarter of the free 2000 is 500");
-			node.room.working = 6800;
-			Check(!node.Take(Read(400)), "a quarter of 1200 is not enough");
+			Check(node.Take(Read(400)) && node.Take(Read(400)), "there is room");
+			node.room.working = 6900;
+			Check(!node.Take(Read(400)), "of the free 1100 the two that start take 800");
 			node.room.working = 1000;
 			Check(node.Take(Read(400)), "the computations gave memory back");
+		});
+
+		Scenario("a read starts with one thread's memory and is given more by what is left (spec 254)", [] {
+			// the measured case: a pool of 7000, 8 threads, 95 each: 760 asked by every read, and three were its share
+			Node node(7000);
+			auto given = [&] {
+				return node.running.back().threads;
+			};
+			Check(node.Take(Threads(8, 95)) && given() == 8, "a read alone gets all: " + std::to_string(given()));
+			idx_t reads = 1, all = 8;
+			while (node.Take(Threads(8, 95))) {
+				Check(given() >= 1 && given() < 8, "beside others fewer: " + std::to_string(given()));
+				all += given();
+				reads++;
+			}
+			Check(reads >= 8 && all * 95 <= 1750,
+			      std::to_string(reads) + " reads, " + std::to_string(all) + " threads");
+			Check(node.Now().read_bytes == all * 95, "they count for the threads they have");
+			for (auto running = node.running; !running.empty(); running.pop_back()) {
+				node.End(running.back());
+			}
+			Check(node.Now().read_bytes == 0 && node.Take(Threads(8, 95)) && given() == 8, "alone again: all");
+		});
+
+		Scenario("computations at work leave a read a thread, and its own limit stays promised (spec 254)", [] {
+			Node node(7000);
+			for (int i = 0; i < 6; i++) {
+				Check(node.Take(Compute(512)), "a sort");
+			}
+			node.room.working = 6500;
+			auto given = [&] {
+				return node.running.back().threads;
+			};
+			Check(node.Take(Threads(8, 95)) && given() == 5, "500 are free: " + std::to_string(given()));
+			Node full(1000);
+			Check(full.Take(Compute(900)), "a sort");
+			auto both = Threads(8, 95);
+			both.compute = 200;
+			Check(!full.Take(both), "a join waits for its limit");
+			Check(full.Take(Threads(8, 95)) && full.running.back().threads == 1, "a read has the 100 left: one thread");
+			Node none(0);
+			Check(none.Take(Threads(8, 95)) && none.running.back().threads == 8, "no memory_limit: all");
 		});
 
 		Scenario("what reads were promised counts before they hold it", [] {
@@ -115,7 +163,7 @@ int main() {
 			while (node.Take(Read(400))) {
 				taken++;
 			}
-			Check(taken == 7, "though nothing is at work yet: " + std::to_string(taken));
+			Check(taken == 10, "though nothing is at work yet: " + std::to_string(taken));
 		});
 
 		Scenario("a read that has warmed up counts for what is at work, at most what it asked", [] {
@@ -307,6 +355,10 @@ int main() {
 			Check(!result->HasError(), sql + ": " + (result->HasError() ? result->GetError() : ""));
 			return seen;
 		};
+		get_result_collector_t hook;
+		auto same = [](QueryResult &a, QueryResult &b) {
+			return a.Equals(b);
+		};
 		auto expect = [&](const std::string &sql, idx_t read_mb, idx_t compute_mb) {
 			auto seen = asks(sql);
 			Check(seen.read == read_mb * 1000000 && seen.compute == compute_mb * 1000000,
@@ -325,6 +377,39 @@ int main() {
 			       40, 0);
 			run("PREPARE p AS SELECT * FROM big WHERE id > $1");
 			expect("EXECUTE p(5)", 40, 0);
+		});
+
+		Scenario("a plan's read runs with the threads it was given (spec 254)", [&] {
+			run("SET preserve_insertion_order = true");
+			run("PRAGMA enable_profiling = 'no_output'"); // the execution profile walks the plan too
+			for (auto threads : {1, 2, 4}) {
+				ClientConfig::GetConfig(*con.context).get_result_collector = [&](ClientContext &context,
+				                                                                 PreparedStatementData &data) {
+					LimitReadThreads(*data.physical_plan, threads, 4);
+					LimitReadThreads(*data.physical_plan, threads, 4); // a plan that runs again
+					return PhysicalResultCollector::GetResultCollector(context, data);
+				};
+				for (std::string sql :
+				     {"SELECT * FROM big", "SELECT id, k FROM big JOIN small USING (k)",
+				      "SELECT * FROM big UNION ALL SELECT * FROM two", "SELECT * FROM big LIMIT 700000",
+				      "WITH m AS MATERIALIZED (SELECT * FROM two) SELECT m.id, m.k FROM m UNION ALL SELECT * FROM m"}) {
+					auto limited = con.Query("SELECT count(*), sum(id) FROM big"); // the hook on a plan that is no read
+					Check(!limited->HasError(), "a computation runs");
+					auto result = con.Query(sql);
+					if (!CheckOk(*result, sql)) {
+						continue;
+					}
+					ClientConfig::GetConfig(*con.context).get_result_collector.swap(hook);
+					auto plain = con.Query(sql);
+					ClientConfig::GetConfig(*con.context).get_result_collector.swap(hook);
+					// a join gives its rows in no order of its own
+					Check(sql.find("JOIN") == std::string::npos ? same(*plain, *result)
+					                                            : plain->RowCount() == result->RowCount(),
+					      sql + ": the same rows in the same order with " + std::to_string(threads));
+				}
+				ClientConfig::GetConfig(*con.context).get_result_collector = nullptr;
+			}
+			run("PRAGMA disable_profiling");
 		});
 
 		Scenario("a plan that computes first is no read", [&] {
