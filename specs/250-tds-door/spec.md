@@ -218,12 +218,24 @@ configuration), and the front.
 
 ### The front (hugr-platform), in outline
 
-The front ends TLS and the login on its side, repeats the login at a node of the default group with the same password or
-token, and follows `wrong_resource_group` to a node of the group named, as for the other doors. After that it copies
-bytes: one connection of the client is one connection to a node, so no table of sessions and no label is needed.
-Balancing is by connection; pools keep theirs, so a drain and a rebalance close idle ones and the client signs in again.
-The groups of a refusal need a form a program can read, and a node shows them to the front only, which it has to
-recognise by proof and not by a name. The front is Go and needs the client's side of the login.
+As for quack (the owner, 2026-12-27): the front moves a client to another node only when its resource group is another
+one, or when the node refuses for want of room.
+
+- The front ends the client's TLS, reads its LOGIN7 and repeats the login, with the same password or token, at a node of
+  the default group, over TDS 8. The two refusals above come before a session exists; the front then tries another node,
+  as often as for the other doors. Every other refusal goes to the client.
+- After the login it copies bytes: one connection of the client is one connection to a node, so there is no table of
+  sessions and no label. A node that is gone ends the connection, and the client signs in again.
+- A node that drains is left as at quack: the Lease keeps new clients off it, those it has go on until the operator ends
+  them.
+- The node tells the groups in a form a program can read, as `x-acl-resource-groups` does, and only once the password or
+  the token was checked: any client may read them, so the node need not recognise the front. A wrong login says no more
+  than today. The want of room is told apart from the other reasons of a 40501.
+- The front holds the password or the token in memory until the login is over, and logs neither.
+- The client's address is not passed on, as at the other doors.
+- Before it knows a node it answers PRELOGIN: MARS always, FEDAUTHREQUIRED as any node answers it. A client of TDS 7.x
+  gets packets of 16383 bytes at most, TDS 8 allows a node 32767: the front lowers what LOGIN7 asks for.
+- Needed of duckdb-tsql: version 8 of the contract, `Open` with the kind of a refusal and the groups as fields.
 
 **Certificates in the cluster** (the owner, 2026-12-27): two TLS connections, each with a certificate of its own, as for
 Flight and quack. cert-manager renews both, and nobody does it by hand.
