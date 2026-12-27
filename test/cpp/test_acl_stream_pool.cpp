@@ -210,6 +210,8 @@ int main(int argc, char *argv[]) {
 		          "[\"api://acl-test\"], \"roles_from\": [\"roles\"], \"attributes\": {\"tid\": \"tenant\"}}}')");
 		Exec(con, "ACL ADMIN CREATE VIRTUAL CATALOG c");
 		Exec(con, "ACL ADMIN CREATE VIRTUAL VIEW c.big AS SELECT i, md5(i::VARCHAR) AS h FROM range(2000000) t(i)");
+		Exec(con, "CREATE TABLE stored AS SELECT i, md5(i::VARCHAR) AS h FROM range(2000000) t(i)");
+		Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE c.stored AS memory.main.stored");
 		Exec(con, "ACL ADMIN CREATE ROLE analyst");
 		Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN");
 		Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
@@ -379,6 +381,41 @@ int main(int argc, char *argv[]) {
 			}
 			Exec(con, "RESET GLOBAL acl_quack_unread_silence_max");
 			con.Query("DETACH paused");
+		});
+		Scenario("the door: a read refused for memory leaves the client's transaction alive (spec 253)", [&] {
+			// far less than the open read's result: it is still at work when the second one comes
+			Exec(con, "SET GLOBAL acl_node_stream_budget = 33554432");
+			Exec(con, "SET GLOBAL acl_read_max_percent = 1");
+			Exec(con, "SET GLOBAL acl_stream_queue_timeout = 1");
+			for (auto name : {"holder", "writer"}) {
+				Exec(con, "ATTACH 'quack:localhost:31599' AS " + std::string(name) + " (TYPE quack, TOKEN '" +
+				              std::string(TOKEN) + "')");
+			}
+			auto remote = [&](const std::string &sql) {
+				return con.Query("SELECT * FROM quack_query_by_name('writer', '" + sql + "')");
+			};
+			Connection reading(db);
+			{
+				QueryResultStream<> held(reading.Submit("SELECT i, h FROM holder.main.stored"));
+				auto first = held.Fetch();
+				Check(first && first->size() > 0, "a read is open");
+				CheckOk(*remote("BEGIN"), "a transaction begins");
+				auto refused = remote("SELECT * FROM stored");
+				Check(refused->HasError() &&
+				          refused->GetError().find("no room for another stream") != std::string::npos,
+				      "a second read is refused: " + (refused->HasError() ? refused->GetError() : "it ran"));
+				CheckOk(*remote("SELECT 1"), "the transaction's next statement runs");
+				CheckOk(*remote("COMMIT"), "and it commits");
+				CheckOk(*remote("BEGIN"), "another one begins");
+				Check(remote("SELECT * FROM stored")->HasError(), "a read is refused in it");
+				Check(remote("SELECT * FROM nowhere")->HasError(), "then a statement fails by itself");
+				Check(remote("SELECT 1")->HasError(), "which ends the transaction as ever: only a refusal does not");
+				CheckOk(*remote("ROLLBACK"), "rolled back");
+			}
+			Exec(con, "RESET GLOBAL acl_read_max_percent");
+			Exec(con, "RESET GLOBAL acl_stream_queue_timeout");
+			con.Query("DETACH holder");
+			con.Query("DETACH writer");
 		});
 		Exec(con, "SELECT acl_quack_stop('quack:localhost:31599')");
 	});

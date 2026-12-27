@@ -7,6 +7,8 @@
 #include "acl_memory_ask.hpp"
 #include "acl_policy.hpp"
 
+#include "duckdb/parser/parsed_data/transaction_info.hpp"
+
 namespace duckdb {
 namespace acl {
 
@@ -14,6 +16,25 @@ namespace acl {
 MemoryRoom MemoryRoomNow(DatabaseInstance &db);
 //! The caches in the pool, which duckdb evicts whenever it needs room
 idx_t EvictableMemory(DatabaseInstance &db);
+
+//! Around a statement that may be refused in its collector's hook (spec 253). duckdb ends a client's transaction at any
+//! error by its default; nothing of a refused statement has run, so the transaction goes on. Only the refusal changes
+//! the connection's rule, and it holds until the statement's error is out
+class MemoryRefusalScope {
+public:
+	explicit MemoryRefusalScope(ClientContext &context);
+	~MemoryRefusalScope();
+	MemoryRefusalScope(const MemoryRefusalScope &) = delete;
+	MemoryRefusalScope &operator=(const MemoryRefusalScope &) = delete;
+
+	//! In the hook
+	[[noreturn]] void Refuse(const string &refusal);
+
+private:
+	ClientContext &context;
+	const TransactionInvalidationPolicy policy;
+	bool refused = false;
+};
 
 //! A statement's place in the line, held until it ends (a Flight result: until its stream is closed)
 class MemoryPlace {

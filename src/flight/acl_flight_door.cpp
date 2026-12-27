@@ -3722,12 +3722,13 @@ public:
 					hook = nullptr;
 				}
 			} unhook {hook};
+			MemoryRefusalScope scope(*conn.con->context);
 			hook = [&](ClientContext &context, PreparedStatementData &data) {
 				outcome = MemoryPlace::Take(state->db, state->store, MemoryAskOf(context, data.physical_plan->Root()),
 				                            state->store->QueuePriorityFor(handle), StreamQueueDeadline(state->db),
 				                            gone, place, refusal);
 				if (outcome != MemoryPlace::Outcome::TAKEN) {
-					throw InvalidInputException(refusal.empty() ? "acl: the wait for memory ended" : refusal);
+					scope.Refuse(refusal.empty() ? "acl: the wait for memory ended" : refusal);
 				}
 				return PhysicalResultCollector::GetResultCollector(context, data);
 			};

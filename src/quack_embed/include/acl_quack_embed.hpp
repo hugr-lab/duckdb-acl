@@ -35,6 +35,7 @@ struct QuackConnection;
 namespace acl {
 
 class MemoryPlace;
+class MemoryRefusalScope;
 
 //! spec 079: the workers a quack client reserves by default - its default read-ahead (64 on 16 cores)
 static constexpr idx_t ACL_QUACK_CLIENT_DEPTH_DEFAULT = 64;
@@ -109,6 +110,8 @@ private:
 	//! One wait for both lines: the client's own HTTP timeout must not pass first
 	std::chrono::steady_clock::time_point deadline;
 	shared_ptr<MemoryPlace> place;
+	//! spec 253: a refusal leaves the client's transaction alive
+	unique_ptr<MemoryRefusalScope> refusals;
 };
 
 //! spec 085: the resource limits of the session a door connection's statement runs under - put on the

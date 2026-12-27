@@ -63,7 +63,9 @@ promises together fit the limit; the first of its kind always runs. Each kind ha
 session script, never a client's; their defaults are constants in `acl_memory_ask.hpp`, nowhere else. `promised_bytes`,
 `reading`, `demand_percent` (taken and asked, of the room the kind has: above 100 statements wait; averaged over 30 s -
 the autoscaler's number; a forgotten result is none) in `streams`, `platform.node_streams`, gauges. `StreamBudget` is
-the quack batches' line alone. Tests: `test_acl_memory_line.cpp`, `test_acl_stream_budget.cpp`,
+the quack batches' line alone. A refusal leaves the client's open transaction alive (spec 253): duckdb
+ends it at any error by default, so `MemoryRefusalScope::Refuse` changes the connection's invalidation policy for that
+one error. Tests: `test_acl_memory_line.cpp`, `test_acl_stream_budget.cpp`, `test_acl_stream_pool.cpp`,
 `test/e2e/flight/stream.sh`.
 
 **Spec 246 - one allocator**: at load `OneAllocator` (`acl_extension.cpp`) points the extension's default allocator at
