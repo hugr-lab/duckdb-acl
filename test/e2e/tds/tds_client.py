@@ -135,6 +135,20 @@ check("a temporary table", ask(writer, "CREATE TABLE #t (id int)"), lambda got: 
 check("written", ask(writer, "INSERT INTO #t VALUES (1), (2)"), 2)
 check("read", ask(writer, "SELECT count(*) FROM #t"), [(2,)])
 check("another client's", ask(native, "SELECT count(*) FROM #t"), refused())
+# a table a call makes ends with the call
+def calls(connection, text):
+    try:
+        connection.cursor().callproc("sp_executesql", (text,))
+        return "done"
+    except pymssql.Error as ex:
+        return "error: " + str(ex)
+
+
+caller = pymssql.connect(server="127.0.0.1", port=str(PORT), user="writer", password="writer-pw", autocommit=True)
+for attempt in ("first", "second"):
+    check("a call's own temporary table, the " + attempt, calls(caller, "CREATE TABLE #s (id int)"), "done")
+check("... is gone after it", ask(caller, "SELECT count(*) FROM #s"), refused())
+caller.close()
 
 # --- MARS: a result open beside another statement, one session of acl -------------------------------------------------
 mars = odbc(user="writer", password="writer-pw", attributes={MARS: 1})
