@@ -224,6 +224,10 @@ one, or when the node refuses for want of room.
 - The front ends the client's TLS, reads its LOGIN7 and repeats the login, with the same password or token, at a node of
   the default group, over TDS 8. The two refusals above come before a session exists; the front then tries another node,
   as often as for the other doors. Every other refusal goes to the client.
+- A group with no node is woken as for quack (the owner, 2026-12-27; hugr-platform spec 011): the front writes the
+  group's demand Lease and holds the client while the operator starts a node, then seats it there. TDS has no way to
+  tell a client that waits, so its login timeout decides (often 15 s): one that gave up signs in again, and the node goes
+  on starting meanwhile. The user docs say to raise that timeout for a group that stops when idle.
 - After the login it copies bytes: one connection of the client is one connection to a node, so there is no table of
   sessions and no label. A node that is gone ends the connection, and the client signs in again.
 - A node that drains is left as at quack: the Lease keeps new clients off it, those it has go on until the operator ends
