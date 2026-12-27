@@ -121,7 +121,8 @@ int main() {
 			auto given = [&] {
 				return node.running.back().threads;
 			};
-			Check(node.Take(Threads(8, 95)) && given() == 8, "a read alone gets all: " + std::to_string(given()));
+			bool taken = node.Take(Threads(8, 95)); // not in the check: its text may be made first, before one runs
+			Check(taken && given() == 8, "a read alone gets all: " + std::to_string(given()));
 			idx_t reads = 1, all = 8;
 			while (node.Take(Threads(8, 95))) {
 				Check(given() >= 1 && given() < 8, "beside others fewer: " + std::to_string(given()));
@@ -146,7 +147,8 @@ int main() {
 			auto given = [&] {
 				return node.running.back().threads;
 			};
-			Check(node.Take(Threads(8, 95)) && given() == 5, "500 are free: " + std::to_string(given()));
+			bool taken = node.Take(Threads(8, 95));
+			Check(taken && given() == 5, "500 are free: " + std::to_string(given()));
 			Node full(1000);
 			Check(full.Take(Compute(900)), "a sort");
 			auto both = Threads(8, 95);
