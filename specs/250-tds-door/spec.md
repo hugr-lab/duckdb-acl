@@ -192,7 +192,7 @@ duckdb-acl stays MIT; tsql is under the BSL 1.1. The README and the description 
 
 duckdb-tsql's spec 013 (407e143, its main): `BeginRun` / `EndRun` with the ticket, its `Cancelled()` and
 `Waited()`, `Refuse()` for a planned statement, and `DoorStarts` that may refuse, so that `tsql_serve` called directly is refused as `acl_tds_serve` is.
-Still open: a certificate read again while the door runs (acl's spec 140; today the door has to be restarted).
+Still open: a renewed certificate (below, "A renewed certificate at this door").
 
 ## Steps
 
@@ -204,7 +204,8 @@ All local, nothing is pushed until the owner says so.
 4. The memory line, forgotten reads, the load report.
 5. The measurement on Linux, with the codecs' new buffer.
 6. Entra: `FLOWS (tds)`, `TokenSource`.
-7. Docs, the rules file `tds-door.md`.
+7. A renewed certificate, with the contract's version 7.
+8. Docs, the rules file `tds-door.md`.
 
 Then, each with a spec of its own: hugr-node (whether the door is open, its port and certificate are the node's
 configuration), and the front.
@@ -217,6 +218,38 @@ bytes: one connection of the client is one connection to a node, so no table of 
 Balancing is by connection; pools keep theirs, so a drain and a rebalance close idle ones and the client signs in again.
 The groups of a refusal need a form a program can read, and a node shows them to the front only, which it has to
 recognise by proof and not by a name. The front is Go and needs the client's side of the login.
+
+**Certificates in the cluster** (the owner, 2026-12-27): two TLS connections, each with a certificate of its own, as for
+Flight and quack. cert-manager renews both, and nobody does it by hand.
+
+| | client to front | front to node |
+| --- | --- | --- |
+| checked by | the client's driver | the front, against the platform's internal CA, by the group's name |
+| issued by | the organisation's CA: cert-manager, or a Secret it brings (who brings it renews it) | the internal CA, by cert-manager's csi-driver for each pod |
+| the key | a Secret mounted into the front's pod | made in the node's pod, in memory, never in etcd |
+| life | the installation's | 720 h, renewed at two thirds |
+| a renewed one is taken by | the front, which watches its files already | the node's door: spec 140 at Flight and quack, below here |
+
+- A renewed pair serves new connections; open ones go on with theirs. Doors of one node take it each at its own time.
+- The door may use the pair of the node's other doors: it names the group's Service. The front may show its public one.
+- The front has to end the client's TLS itself: before TDS 8 it runs inside PRELOGIN. A balancer before the front works
+  on TCP only.
+- A SQL Server whose linked server this is has to trust the front's public certificate.
+- The front reads the internal CA at its start only, for every door: a new root needs both roots in the bundle and a
+  restart of the front before the old one goes.
+
+### A renewed certificate at this door
+
+duckdb-tsql's spec 014 (a draft, its contract's version 7). acl follows the files, as for its other doors:
+
+- `FollowsCertificates()` is true. `DoorStarts` gets the paths, whoever called `tsql_serve`, and starts a
+  `DoorCertificateWatcher` whose `apply` is `UseCertificate`; `DoorStopped` stops it. The interval, the audit's
+  `certificate_refresh_failed` and `certificates` of the load report are spec 140's.
+- `DoorStarts` reads the files itself and hands that pair over at once: files renewed between the door's reading and the
+  watcher's would else count as served already.
+- A certificate from a DuckDB secret (`tsql_serve(..., secret := ...)`) is allowed and followed by the door itself. The
+  cluster does not use it: a node has files.
+- To be built with that version; until then a renewed certificate needs the door restarted, so no node opens it.
 
 One to one comes first (the owner, 2026-12-27: not many connections are expected). The pool of duckdb-tsql's
 `docs/design.md` 6 may follow.
