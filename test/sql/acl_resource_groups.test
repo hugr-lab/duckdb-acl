@@ -151,6 +151,10 @@ true
 statement ok
 SELECT acl_session_close(handle) FROM first;
 
+# spec 251: a role that states no doors has Flight alone
+statement ok
+SET GLOBAL acl_default_doors = 'flight,quack';
+
 query I
 SELECT acl_quack_authenticate('conn-1', 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9zIiwiYXVkIjoiYXBpOi8vYWNsLXRlc3QiLCJleHAiOjQxMDI0NDQ4MDAsInN1YiI6InUiLCJyb2xlcyI6WyJyIl0sInRpZCI6ImFjbWUifQ.YX4sX651QcVUG5Nk_4PFAJ-xoES-PILeC0DwgFPRWdx7T92n9HKl49TkesaBJXgIde9H4fhUxgvNTCdGsWIHHwOXfyIuIhS5qhhwNOgFFFKJtRNZ_sgzVeSQrAcDeDQuI9EP9igUxhiKVEadVmQiOQdREddBVV-emQC1TQvR-qvDKDnlyzsdoR46X052B9IDz-C2adrCEOvO-ygoC57nZGDVRQsvySh5gn8cHahS6A0CR7hQYqScyVrNY1emC3GBt2QSvQDm3b0Tz6U30tdVl3jvFkNR2uniYbiKwnzYeG2WWIa7mWjksUZUgvece6OKA77i5qQAWu5aXjjXlMYRVA', 'ignored');
 ----

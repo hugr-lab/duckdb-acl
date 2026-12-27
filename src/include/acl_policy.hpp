@@ -1163,6 +1163,12 @@ struct PolicyStore {
 	void CatalogSetActFor(const string &role, const vector<string> &targets, bool remove);
 	//! spec 223: the roles a principal of these roles may act for - the union of their ACT FOR sets (empty: none)
 	vector<string> ActForTargets(const vector<string> &roles);
+	//! spec 251: ALTER ROLE r SET DOORS (…) / DROP DOORS - the doors r may come through, the set as written replacing
+	//! the one held; an empty set is none, no set the node's acl_default_doors
+	void CatalogSetDoors(const string &role, const vector<string> &doors, bool remove);
+	//! spec 251: the doors a principal of these roles may come through - what its roles state, and acl_default_doors
+	//! when one of them, or none the policy knows, states nothing
+	vector<string> DoorsFor(const vector<string> &roles);
 	//! spec 093: the cluster profile. Each change checks, writes the item and bumps config_version in
 	//! one catalog transaction, and applies a `hot` change on this node before the commit - a failure
 	//! there rolls the write back. `scope` "" is the whole cluster, otherwise a resource group.
@@ -1464,7 +1470,7 @@ struct PolicyStore {
 	//! `per_call` (spec 066's addendum): the session lives for one call and closes on its way out (a cookie-less
 	//! Flight call, spec 050) - the one kind a draining node seats for a principal who may resume it.
 	//! `refusal` (spec 227) receives the refusal's code beside the empty handle - draining, principal, policy_error,
-	//! source_error, wrong_resource_group, at_capacity: a door answers by it, the reason stays the audit's.
+	//! source_error, door, wrong_resource_group, at_capacity: a door answers by it, the reason stays the audit's.
 	string SessionOpen(const string &token, const string &door = "session", const string &replacing = string(),
 	                   string *placement = nullptr, vector<string> *placement_groups = nullptr,
 	                   bool despite_drain = false, bool per_call = false, string *refusal = nullptr);
@@ -1755,8 +1761,7 @@ struct PolicyStore {
 		string refusal;
 	};
 	SignInResult NativeSignIn(const string &login, const string &password, const string &door,
-	                          bool unknown_falls_through = false,
-	                          int64_t check_wait_ms = SignInLimits::CHECK_WAIT_MS);
+	                          bool unknown_falls_through = false, int64_t check_wait_ms = SignInLimits::CHECK_WAIT_MS);
 	void AuditSignInRefused(const string &door, const string &login, const char *reason_code, const string &reason);
 	//! Ends this node's sessions of one principal (a native user whose password changed or who was dropped)
 	idx_t SessionKillPrincipal(const string &issuer, const string &subject);
@@ -2100,6 +2105,13 @@ void RegisterIdentitySecretTypes(ExtensionLoader &loader);
 //! answer to "is this the same caller": a session's owner, a ticket's, a moved state's, a pool's record. Never shown or
 //! stored
 string PrincipalIdentity(const Principal &principal);
+
+//! spec 251: door names as the policy keeps them - folded, each once, in order. One that is no door is refused, `what`
+//! naming who asks
+vector<string> CanonicalDoors(const vector<string> &names, const string &what);
+//! ... and those of acl_default_doors, a comma-separated list ('' is none)
+vector<string> DoorsOfSetting(const string &text);
+constexpr const char *DEFAULT_DOORS = "flight";
 
 //! The code of a verification that threw `message`: the note it left (taken), else `principal` for a token the policy
 //! refused and `source_error` for anything else - the node could not judge it

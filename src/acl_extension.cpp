@@ -545,6 +545,22 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		    value = Value(lowered);
 	    },
 	    SetScope::GLOBAL);
+	// spec 251: what a role that states no doors has
+	config.AddExtensionOption(
+	    "acl_default_doors",
+	    "acl: the doors a principal may come through when its role states none (ALTER ROLE ... SET DOORS) - a "
+	    "comma-separated list of flight, quack, tds; '' is none",
+	    LogicalType::VARCHAR, Value(acl::DEFAULT_DOORS),
+	    [](ClientContext &, SetScope scope, Value &value) {
+		    if (scope != SetScope::GLOBAL) {
+			    throw InvalidInputException("acl_default_doors is global - use SET GLOBAL");
+		    }
+		    if (value.IsNull()) {
+			    throw InvalidInputException("acl_default_doors is a list of doors like 'flight,quack' ('' for none)");
+		    }
+		    value = Value(StringUtil::Join(acl::DoorsOfSetting(value.ToString()), ","));
+	    },
+	    SetScope::GLOBAL);
 	config.AddExtensionOption("acl_max_sessions",
 	                          "acl: how many sessions may live at once; at the cap a new one is refused "
 	                          "rather than an old one evicted, and 0 means unlimited (spec 044). Each "

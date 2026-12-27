@@ -67,6 +67,7 @@ def signs_in(connect):
 check("a native user", signs_in(lambda: odbc()), True)
 check("a wrong password", signs_in(lambda: odbc(password="wrong")), False)
 check("an unknown login", signs_in(lambda: odbc(user="nobody")), False)
+check("a role this door is not stated for (spec 251)", signs_in(lambda: odbc(user="unstated")), False)
 check("no password", signs_in(lambda: pymssql.connect(server="127.0.0.1", port=str(PORT), user="nat", password="")), False)
 check("a token as a password", signs_in(lambda: odbc(password=TOKEN[:128])), False)
 check("a token", signs_in(lambda: odbc(token=TOKEN)), True)

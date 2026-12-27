@@ -135,6 +135,12 @@ statement ok
 ACL ADMIN ALTER ROLE pool SET ACT FOR ROLES (analyst);
 
 statement ok
+ACL ADMIN ALTER ROLE pool SET DOORS (flight, tds);
+
+statement ok
+ACL ADMIN ALTER ROLE analyst SET DOORS ();
+
+statement ok
 ACL ADMIN GRANT FUNCTION CATEGORY meta TO ALL ROLES;
 
 # --- the same as one load, the entries in no order
@@ -148,12 +154,12 @@ ACL ADMIN CREATE ISSUER kc URL 'https://kc.example/realm';
 statement ok
 CREATE TABLE document AS SELECT '[
  {"kind": "everyone", "functions": [{"category": "meta"}]},
- {"kind": "role", "name": "pool", "act_for": ["analyst"]}, {"kind": "role", "name": "builder", "sources": ["phys"]},
+ {"kind": "role", "name": "pool", "act_for": ["analyst"], "doors": ["tds", "FLIGHT"]}, {"kind": "role", "name": "builder", "sources": ["phys"]},
  {"kind": "reference", "catalog": "sales", "name": "ordered_by", "from": "sales.orders", "to": "sales.customers",
   "on": {"customer": "id"}, "cardinality": "many_to_one", "optional": true, "comment": "who ordered"},
  {"kind": "reference", "catalog": "sales", "name": "bigger", "from": "sales.orders", "to_function": "sales.big",
   "args": {"threshold": "amount"}, "cardinality": "one_to_many"},
- {"kind": "role", "name": "analyst",
+ {"kind": "role", "name": "analyst", "doors": [],
   "session_script": {"sql": "SET VARIABLE a = 1", "on_error": "continue"}, "user_context_script": {"sql": "SET VARIABLE b = 1"},
   "grants": [{"catalog": "sales", "caps": ["select"], "main": true}],
   "resource_groups": [{"group": "etl", "session_script": {"sql": "SET VARIABLE c = 1"}}],
@@ -181,7 +187,7 @@ SELECT outcome, message FROM acl_load_policy('', 'SELECT entries FROM memory.doc
 ----
 written	<REGEX>:.*policy version 3
 
-foreach table functions object_columns keys references reference_columns function_categories function_category_members function_grants resource_groups role_resource_groups role_act_for role_mappings platform_grants roles role_catalogs role_object_caps relation_types column_comments
+foreach table functions object_columns keys references reference_columns function_categories function_category_members function_grants resource_groups role_resource_groups role_act_for role_doors role_mappings platform_grants roles role_catalogs role_object_caps relation_types column_comments
 
 query I
 SELECT count(*) FROM ((FROM one.acl."{table}" EXCEPT FROM many.acl."{table}") UNION ALL (FROM many.acl."{table}" EXCEPT FROM one.acl."{table}"));

@@ -67,4 +67,5 @@ SET GLOBAL acl_metrics_endpoint=true;
 SET GLOBAL acl_observe_unauthenticated=true;
 
 -- --- the door ------------------------------------------------------------------------------------
+SET GLOBAL acl_default_doors = 'flight,quack';
 SELECT acl_quack_serve('quack:localhost:${ACL_E2E_PORT}', '${ACL_E2E_SERVER_TOKEN}');

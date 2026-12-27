@@ -162,8 +162,10 @@ int main(int argc, char *argv[]) {
 			auto key = secrets + "-key.pem";
 			Shell("openssl req -x509 -newkey rsa:2048 -keyout '" + key + "' -out '" + cert +
 			      "' -days 2 -nodes -subj /CN=localhost -addext subjectAltName=DNS:localhost 2>/dev/null");
+			Exec(con, "SET GLOBAL acl_default_doors = 'flight,quack'");
 			Exec(con, "SELECT acl_quack_serve('" + std::string(TLS_DOOR) + "', 'server-token', '" + cert + "', '" +
 			              key + "')");
+			Exec(con, "SET GLOBAL acl_default_doors = 'flight,quack'");
 			Exec(con, "SELECT acl_quack_serve('" + std::string(PLAIN_DOOR) + "', 'server-token')");
 			auto discovery = Shell("curl -sk https://localhost:31992/.well-known/openid-configuration");
 			Check(discovery.find("\"token_endpoint\":\"https://localhost:31992/acl/token\"") != std::string::npos,

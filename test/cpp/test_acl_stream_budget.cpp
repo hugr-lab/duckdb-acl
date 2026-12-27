@@ -274,6 +274,7 @@ int main(int argc, char *argv[]) {
 		// room for exactly one producing statement, and a short wait
 		Exec(con, "SET GLOBAL acl_node_stream_budget = 1");
 		Exec(con, "SET GLOBAL acl_stream_queue_timeout = 1");
+		Exec(con, "SET GLOBAL acl_default_doors = 'flight,quack'");
 		Exec(con, "SELECT acl_quack_serve('quack:localhost:31598', 'budget-server-token')");
 		auto through = [&](const std::string &view) {
 			return std::string("SELECT * FROM quack_query('quack:localhost:31598', 'SELECT * FROM ") + view +

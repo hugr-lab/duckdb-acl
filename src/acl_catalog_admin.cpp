@@ -1157,6 +1157,7 @@ const char *const POLICY_TABLES[] = {"meta",
                                      "resource_groups",
                                      "role_resource_groups",
                                      "role_act_for",
+                                     "role_doors",
                                      "cluster_items",
                                      "cluster_deps",
                                      "column_comments",
@@ -3902,7 +3903,7 @@ void PolicyStore::CatalogDropRole(const string &role) {
 		// begins with nothing (spec 239: its rights on `platform` and to functions stayed)
 		for (auto table :
 		     {"role_claims", "role_catalogs", "role_object_caps", "role_schemas", "admins", "platform_grants",
-		      "function_grants", "role_mappings", "role_resource_groups", "role_act_for"}) {
+		      "function_grants", "role_mappings", "role_resource_groups", "role_act_for", "role_doors"}) {
 			statements.push_back("DELETE FROM " + catalog->Tbl(table) + " WHERE \"role\" = " + Lit(role));
 		}
 		// spec 223: a pool's right to act for the role goes too - each such pool's role is a change (none declared when
@@ -4189,6 +4190,39 @@ void PolicyStore::CatalogSetActFor(const string &role, const vector<string> &tar
 		for (auto &target : wanted) {
 			statements.push_back("INSERT INTO " + catalog->Tbl("role_act_for") + " (\"role\", \"target\") VALUES (" +
 			                     Lit(role) + ", " + Lit(target) + ")");
+		}
+	};
+	catalog->WriteWithReads(write, nullptr, &changes);
+}
+
+void PolicyStore::CatalogSetDoors(const string &role, const vector<string> &doors, bool remove) {
+	auto fn = remove ? "acl_drop_doors" : "acl_set_doors";
+	RequireCatalog(catalog, fn);
+	// spec 251: the doors a role may come through - the role is what changes (spec 220)
+	vector<CatalogBackend::PolicyChange> changes {{string(), role, "role"}};
+	auto wanted = CanonicalDoors(doors, fn);
+	if (wanted.empty()) {
+		wanted.emplace_back(); // SET DOORS (): the row that says "none", where no row says nothing
+	}
+	auto write = [&](const ReadFn &read, vector<string> &statements) {
+		auto role_exists = read("SELECT 1 FROM " + catalog->Tbl("roles") + " WHERE \"role\" = " + Lit(role));
+		if (role_exists->RowCount() == 0) {
+			throw BinderException("acl admin: role \"%s\" does not exist", role);
+		}
+		if (remove) {
+			auto held = read("SELECT 1 FROM " + catalog->Tbl("role_doors") + " WHERE \"role\" = " + Lit(role));
+			if (held->RowCount() == 0) {
+				ThrowNothingToRevoke(role, "doors of its own");
+			}
+		}
+		// the set as written replaces the one held
+		statements.push_back("DELETE FROM " + catalog->Tbl("role_doors") + " WHERE \"role\" = " + Lit(role));
+		if (remove) {
+			return;
+		}
+		for (auto &door : wanted) {
+			statements.push_back("INSERT INTO " + catalog->Tbl("role_doors") + " (\"role\", \"door\") VALUES (" +
+			                     Lit(role) + ", " + Lit(door) + ")");
 		}
 	};
 	catalog->WriteWithReads(write, nullptr, &changes);

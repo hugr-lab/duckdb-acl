@@ -287,7 +287,8 @@ vector<PlatformView> BuildViews() {
 	      {"session_on_error", V},
 	      {"call_script", V},
 	      {"call_on_error", V},
-	      {"act_for", LV}},
+	      {"act_for", LV},
+	      {"doors", LV}},
 	     "the roles"},
 	    {"role_claims", PV::POLICY, {{"role", V}, {"claim", V}, {"value", V}}, "the default claims of each role"},
 	    {"grants",
@@ -1238,6 +1239,25 @@ vector<PlatformFunction> BuildFunctions() {
 	     false,
 	     B,
 	     "take away a pool's right to act for roles (spec 223)"},
+	    // spec 251: who comes through which door - the policy bundle's alone (PolicyBundleOnly)
+	    {"set_doors",
+	     "acl_set_doors",
+	     {role, A("doors")},
+	     {2},
+	     -1,
+	     PR::POLICY,
+	     false,
+	     B,
+	     "the doors a role may come through - a JSON array of 'flight', 'quack', 'tds', '[]' for none (spec 251)"},
+	    {"drop_doors",
+	     "acl_drop_doors",
+	     {role},
+	     {1},
+	     -1,
+	     PR::POLICY,
+	     false,
+	     B,
+	     "a role takes the node's acl_default_doors again (spec 251)"},
 	    {"grant_resource_group",
 	     "acl_grant_resource_group",
 	     {role, A("group_name")},
@@ -1590,7 +1610,7 @@ bool PolicyBundleOnly(const string &target) {
 	static const char *ONLY[] = {
 	    "acl_session_view_as", "acl_set_session_script", "acl_drop_session_script", "acl_session_scripts",
 	    "acl_try_session_script", "acl_create_user", "acl_alter_user", "acl_reset_user_password", "acl_drop_user",
-	    "acl_set_act_for", "acl_drop_act_for",
+	    "acl_set_act_for", "acl_drop_act_for", "acl_set_doors", "acl_drop_doors",
 	    // spec 239: whoever says what a set may hold, or who syncs it, says what a role may write
 	    "acl_create_policy_set", "acl_alter_policy_set", "acl_grant_policy_set", "acl_revoke_policy_set"};
 	for (auto name : ONLY) {
@@ -3187,14 +3207,16 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 			// a catalog admin sees the NAMES of the roles holding its catalogs, nothing about them
 			return "SELECT DISTINCT \"role\", NULL AS \"comment\", NULL AS \"session_script\", NULL AS "
 			       "\"session_on_error\", NULL AS \"call_script\", NULL AS \"call_on_error\", NULL::VARCHAR[] AS "
-			       "\"act_for\" FROM " +
+			       "\"act_for\", NULL::VARCHAR[] AS \"doors\" FROM " +
 			       table("role_catalogs") + where("\"vcat\"");
 		}
 		// spec 181: ON ERROR as written - FAIL SESSION is the default, stored as NULL. Spec 223: the roles it may act
-		// for, by name
+		// for, by name. Spec 251: its doors - NULL is none stated, [] is none
 		return "SELECT \"role\", \"comment\", " + ScriptColumnsSql(scripts_shown) +
 		       ", (SELECT list(a.\"target\" ORDER BY a.\"target\") FROM " + table("role_act_for") +
-		       " a WHERE a.\"role\" = r.\"role\") AS \"act_for\" FROM " + table("roles") + " r";
+		       " a WHERE a.\"role\" = r.\"role\") AS \"act_for\", (SELECT CASE WHEN count(*) > 0 THEN "
+		       "coalesce(list(d.\"door\" ORDER BY d.\"door\") FILTER (WHERE d.\"door\" <> ''), []) END FROM " +
+		       table("role_doors") + " d WHERE d.\"role\" = r.\"role\") AS \"doors\" FROM " + table("roles") + " r";
 	}
 	if (view == "role_claims") {
 		return "SELECT \"role\", \"claim\", \"value\" FROM " + table("role_claims");

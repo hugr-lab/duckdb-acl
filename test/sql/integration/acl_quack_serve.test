@@ -53,6 +53,10 @@ SET GLOBAL acl_allow_anonymous_admin=false;
 
 # --- one call opens it -------------------------------------------------------------------------------
 
+# spec 251: a role that states no doors has Flight alone
+statement ok
+SET GLOBAL acl_default_doors = 'flight,quack';
+
 query I
 SELECT acl_quack_serve('quack:localhost:31491', 'integration-server-token');
 ----

@@ -47,6 +47,20 @@ Two doors ship in the extension (built by default on every non-WASM target):
 A build without the Flight door has no `acl_flight_serve` at all; the e2e scripts test for it with
 `SELECT count(*) FROM duckdb_functions() WHERE function_name='acl_flight_serve'`.
 
+## Who may use a door
+
+An open door serves the principals whose roles may use it (spec 251). A role names its doors with
+[`ALTER ROLE … SET DOORS`](management-sql.md#roles); one that names none has those of `acl_default_doors`, which is
+`flight` alone. **A node that serves quack or TDS to such roles has to say so:**
+
+```sql
+SET GLOBAL acl_default_doors = 'flight,quack';
+```
+
+This changed with spec 251: before it any role came through any door, so a node that serves quack sets this at the
+upgrade. A client refused for it gets `PERMISSION_DENIED` at the Flight door and a failed sign-in at the others; the
+audit has a `session` / `refused` event with the reason code `door`.
+
 ## Preconditions to open any door
 
 Both `acl_flight_serve` and `acl_quack_serve` run the same check (`RefuseUnlessServable`) before a
@@ -264,6 +278,7 @@ audit's `session` / `refused` event:
 | gRPC code, text | cause (`reason_code`) | what helps |
 | --- | --- | --- |
 | `UNAUTHENTICATED` `acl: authentication failed` | no token, one that does not verify or had expired at open (`principal`), a policy that does not route it (`policy_error`) | another token |
+| `PERMISSION_DENIED` `acl: this principal may not use the Flight door` | none of its roles may (`door`) | the right: `ALTER ROLE … SET DOORS`, or `acl_default_doors` |
 | `UNAVAILABLE` `acl: node at capacity - it seats no new session now; try another node` | `acl_max_sessions`, or the resource group's `max_sessions` (`at_capacity`) | another node, or later |
 | `UNAVAILABLE` `acl: the node cannot decide now - try again` | the policy source or the issuer's keys could not be read (`source_error`) | later |
 | `UNAVAILABLE` `acl: node is draining - not accepting new sessions` | the node is in drain (`draining`) | another node |
@@ -377,6 +392,7 @@ DBeaver or DataGrip over the JDBC driver `platform` is one more catalog in the t
 ## The quack door
 
 ```sql
+SET GLOBAL acl_default_doors = 'flight,quack';  -- a role that names no doors has Flight alone (spec 251)
 SELECT acl_quack_serve('quack:localhost:31700', 'live-server-token');                 -- embedded, discovery on, cleartext, loopback only
 SELECT acl_quack_serve('quack:0.0.0.0:31700', token, '/etc/acl/cert.pem', '/etc/acl/key.pem');  -- embedded + TLS, any address
 SELECT acl_quack_serve('quack:0.0.0.0:31700', token, 'plain');                        -- bare quack server, cleartext, TLS terminated upstream

@@ -324,6 +324,7 @@ int main(int argc, char *argv[]) {
 		if (quack_loaded) {
 			Scenario("the round trip: a TOKEN-less ATTACH rides the provider's secret through the door", [&] {
 				SetupFixture(con);
+				Exec(con, "SET GLOBAL acl_default_doors = 'flight,quack'");
 				Exec(con, "SELECT acl_quack_serve('quack:localhost:31961', 'test-server-token')");
 				Exec(con, "CREATE OR REPLACE SECRET rt (TYPE quack, PROVIDER oidc, SCOPE "
 				          "'quack:localhost:31961', FLOW 'password', ISSUER '" +

@@ -47,7 +47,7 @@ int Child(const std::string &extension) {
 	         "[\"api://acl-test\"], \"roles_from\": [\"roles\"], \"attributes\": {\"tid\": \"tenant\"}}}')",
 	         "ACL ADMIN CREATE VIRTUAL CATALOG c", "ACL ADMIN CREATE VIRTUAL VIEW c.light AS SELECT 42 AS answer",
 	         "ACL ADMIN CREATE ROLE analyst", "ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN",
-	         "SET GLOBAL acl_allow_anonymous_admin=false",
+	         "SET GLOBAL acl_allow_anonymous_admin=false", "SET GLOBAL acl_default_doors = 'flight,quack'",
 	         "SELECT acl_quack_serve('quack:localhost:31612', 'exit-server-token')",
 	         std::string("ATTACH 'quack:localhost:31612' AS remote (TYPE quack, TOKEN '") + TOKEN + "')"}) {
 		auto result = con.Query(sql);

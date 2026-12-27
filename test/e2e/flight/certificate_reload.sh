@@ -114,6 +114,7 @@ SET GLOBAL acl_allow_anonymous_admin=false;
 SET allow_parser_override_extension='strict';
 SET GLOBAL acl_door_certificate_refresh = 1;
 SELECT acl_flight_serve('grpc+tls://localhost:$PORT', '$LIVE/tls.crt', '$LIVE/tls.key');
+SET GLOBAL acl_default_doors = 'flight,quack';
 SELECT acl_quack_serve('quack:localhost:$((PORT+1))', 'server-token', '$LIVE/tls.crt', '$LIVE/tls.key');
 SELECT acl_flight_serve('grpc+tls://localhost:$((PORT+2))', (SELECT content FROM read_text('$TMP/a/tls.crt')),
     (SELECT content FROM read_text('$TMP/a/tls.key')));

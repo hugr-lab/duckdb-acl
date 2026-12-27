@@ -221,6 +221,7 @@ int main(int argc, char *argv[]) {
 		Exec(con, "LOAD '" + extension + "'");
 		Exec(con, "LOAD '" + quack_ext + "'"); // the CLIENT half, for the ATTACH leg; no clash (acl_quack_* names)
 		SetupFixture(con, httpfs_ext, idp.Issuer());
+		Exec(con, "SET GLOBAL acl_default_doors = 'flight,quack'");
 		Exec(con, "SELECT acl_quack_serve('quack:localhost:31975', 'server-token')");
 
 		Scenario("the door advertises its issuers, unauthenticated", [&] {
@@ -687,6 +688,7 @@ int main(int argc, char *argv[]) {
 			auto before = con.Query("SELECT count(*)::BIGINT FROM moving.main.orders");
 			CheckOk(*before, "the connection reads while the node knows it");
 			Exec(con, "SELECT acl_quack_stop('quack:localhost:31975')");
+			Exec(con, "SET GLOBAL acl_default_doors = 'flight,quack'");
 			Exec(con, "SELECT acl_quack_serve('quack:localhost:31975', 'server-token')");
 			auto after = con.Query("SELECT count(*)::BIGINT FROM moving.main.orders");
 			Check(after->HasError() &&
@@ -774,6 +776,7 @@ int main(int argc, char *argv[]) {
 				std::remove(key.c_str());
 				return;
 			}
+			Exec(con, "SET GLOBAL acl_default_doors = 'flight,quack'");
 			auto served = con.Query("SELECT acl_quack_serve('quack:localhost:31976', 'server-token', '" + cert +
 			                        "', '" + key + "')");
 			if (served->HasError()) {
@@ -800,6 +803,7 @@ int main(int argc, char *argv[]) {
 			Exec(con, "SELECT acl_define_issuer('test/idp/s', '{\"url\": \"test/idp/s\", \"client\": {\"audiences\": "
 			          "[\"api://acl-test\"], \"roles_from\": [\"roles\"], \"attributes\": {\"tid\": \"tenant\"}}}')");
 			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+			Exec(con, "SET GLOBAL acl_default_doors = 'flight,quack'");
 			Exec(con, "SELECT acl_quack_serve('quack:localhost:31978', 'server-token', 'plain')");
 			auto disc = duckdb::acl::oidc::HttpGet("http://localhost:31978/.well-known/quack-auth");
 			// the route is not registered in plain mode, so discovery does not carry the issuers list
@@ -824,6 +828,7 @@ int main(int argc, char *argv[]) {
 			Connection bc(bare);
 			Exec(bc, "LOAD '" + extension + "'");
 			SetupFixture(bc, /* no httpfs */ "", "");
+			Exec(bc, "SET GLOBAL acl_default_doors = 'flight,quack'");
 			auto served = bc.Query("SELECT acl_quack_serve('quack:localhost:31979', 'server-token')");
 			bool ok = !served->HasError();
 			// A build with OpenSSL (the flight build) registers acl's own RNG util, so serve succeeds. A
@@ -848,6 +853,7 @@ int main(int argc, char *argv[]) {
 				Exec(dc, "LOAD '" + extension + "'");
 				Exec(dc, "LOAD '" + quack_ext + "'");
 				SetupFixture(dc, httpfs_ext, "");
+				Exec(dc, "SET GLOBAL acl_default_doors = 'flight,quack'");
 				Exec(dc, "SELECT acl_quack_serve('quack:localhost:31977', 'server-token')");
 				// no acl_quack_stop: the instance is destroyed here, leaking its embedded server
 			}

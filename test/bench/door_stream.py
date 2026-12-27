@@ -74,7 +74,7 @@ ACL ADMIN CREATE VIRTUAL VIEW c.slow AS SELECT i, i::VARCHAR AS s FROM range({sl
 ACL ADMIN CREATE ROLE analyst;
 ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN;
 SET GLOBAL acl_allow_anonymous_admin=false;
-{sets}SELECT acl_quack_serve('quack:localhost:{port}', '{SERVER_TOKEN}');
+{sets}SET GLOBAL acl_default_doors = 'flight,quack'; SELECT acl_quack_serve('quack:localhost:{port}', '{SERVER_TOKEN}');
 """
 
 

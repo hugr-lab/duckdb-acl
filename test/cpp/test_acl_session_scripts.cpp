@@ -122,6 +122,7 @@ int main(int argc, char *argv[]) {
 		     "|| ''|'' || array_to_string(getvariable(''acl_session_roles''), '','') || ''|'' || "
 		     "array_to_string(getvariable(''acl_session_groups''), '','')'");
 		Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+		Exec(con, "SET GLOBAL acl_default_doors = 'flight,quack'");
 		Exec(con, std::string("SELECT acl_quack_serve('") + DOOR + "', 'server-token')");
 
 		Scenario("the layers run in order on the session's connection, before its first statement", [&] {

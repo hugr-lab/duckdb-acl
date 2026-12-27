@@ -1235,6 +1235,11 @@ arrow::Status SessionRefused(const string &code) {
 		return flight::MakeFlightError(flight::FlightStatusCode::Unavailable,
 		                               "acl: the node cannot decide now - try again");
 	}
+	if (code == "door") {
+		// spec 251: the token is good, so another one is no help; which roles may is the audit's
+		return flight::MakeFlightError(flight::FlightStatusCode::Unauthorized,
+		                               "acl: this principal may not use the Flight door");
+	}
 	return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated, "acl: authentication failed");
 }
 

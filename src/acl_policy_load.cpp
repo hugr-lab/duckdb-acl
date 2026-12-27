@@ -742,7 +742,7 @@ private:
 		}
 	}
 
-	//! What a role is bound to: each adds, as its GRANT does - but `act_for`, one set
+	//! What a role is bound to: each adds, as its GRANT does - but `act_for` and `doors`, one set each
 	void ReadLinks(Fields &entry, const string &role) {
 		auto to_role = " TO ROLE " + Ident(role);
 		vector<Fields> groups;
@@ -795,6 +795,12 @@ private:
 				item.statements.push_back("ALTER ROLE " + Ident(role) + " SET ACT FOR ROLES (" + NameList(targets) +
 				                          ")");
 			}
+		}
+		// spec 251: the set as written - `[]` is a role no door serves, as SET DOORS () is
+		vector<string> doors;
+		if (entry.Texts("doors", doors)) {
+			AddLink("doors", role)
+			    .statements.push_back("ALTER ROLE " + Ident(role) + " SET DOORS (" + NameList(doors) + ")");
 		}
 	}
 
@@ -1441,6 +1447,7 @@ const case_insensitive_map_t<vector<string>> &LoadedTables() {
 	    {"resource_groups", {"'group', '', \"group\""}},
 	    {"role_resource_groups", {"'role', \"group\", role"}},
 	    {"role_act_for", {"'role', '', role"}},
+	    {"role_doors", {"'role', '', role"}},
 	    {"platform_grants", {"'role', '', role"}},
 	    {"role_mappings", {}},
 	    {"references", {}},

@@ -78,7 +78,7 @@ becomes an anonymous block, one new statement of DuckDB, which acl decides by it
 ### Which doors a role may use
 
 A right of its own, for every door and not for this one alone (spec 251): a role says which doors it may come through.
-Flight and quack are what an unstated role has, `tds` has to be named. Judged where every door opens a session.
+A role that states none has the node's `acl_default_doors` (`flight`). Judged where every door opens a session.
 
 ### Functions
 

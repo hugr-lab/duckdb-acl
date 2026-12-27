@@ -131,6 +131,10 @@ CREATE TABLE IF NOT EXISTS acl."role_resource_groups"("role" VARCHAR, "group" VA
 -- is refused where written and never taken at use.
 CREATE TABLE IF NOT EXISTS acl."role_act_for"("role" VARCHAR, "target" VARCHAR, PRIMARY KEY ("role", "target"));
 
+-- spec 251 (schema v38): the doors a role may come through ('flight', 'quack', 'tds'), the set as written; one row with
+-- the door '' is a role with none. A role without a row takes the node's acl_default_doors.
+CREATE TABLE IF NOT EXISTS acl."role_doors"("role" VARCHAR, "door" VARCHAR, PRIMARY KEY ("role", "door"));
+
 -- spec 093 (schema v16): the cluster profile - the shared part of every node's bootstrap, as desired
 -- state only (no history: who changed what is the audit's, the previous state the orchestrator's).
 -- `scope` '' is the whole cluster, otherwise a resource group; `spec` is JSON and never a credential;
@@ -181,7 +185,7 @@ INSERT INTO acl."function_grants"("role", "category", "database", "schema", "nam
 
 INSERT INTO acl."meta" SELECT 'function_seed', '1' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'function_seed');
 
-INSERT INTO acl."meta" SELECT 'schema_version', '37' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'schema_version');
+INSERT INTO acl."meta" SELECT 'schema_version', '38' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'schema_version');
 
 INSERT INTO acl."meta" SELECT 'policy_version', '1' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'policy_version');
 
@@ -193,4 +197,4 @@ INSERT INTO acl."meta" SELECT 'config_version', '0' WHERE NOT EXISTS (SELECT 1 F
 
 -- spec 094: the oldest build that may read this catalog (it then serves, and never writes). Equal to the
 -- min_reader the latest step in schema/migrations/ declares; gen_schema checks the two agree.
-INSERT INTO acl."meta" SELECT 'min_reader_version', '34' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'min_reader_version');
+INSERT INTO acl."meta" SELECT 'min_reader_version', '38' WHERE NOT EXISTS (SELECT 1 FROM acl."meta" WHERE "key" = 'min_reader_version');

@@ -99,6 +99,7 @@ void IdleIsRefusedBeforeAnySweep(Connection &con) {
 void RebindingEndsWhatItReplaces(Connection &con) {
 	Exec(con, "SELECT acl_session_sweep()");
 	auto before = Scalar(con, "SELECT acl_session_count()");
+	Exec(con, "SET GLOBAL acl_default_doors = 'flight,quack'"); // spec 251: the door of the connection below
 	Check(!con.Query(std::string("SELECT acl_quack_authenticate('conn-x', '") + TOKEN + "', 'srv')")->HasError(),
 	      "a connection authenticates");
 	Check(!con.Query(std::string("SELECT acl_quack_authenticate('conn-x', '") + TOKEN + "', 'srv')")->HasError(),

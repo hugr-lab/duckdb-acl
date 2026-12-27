@@ -1241,6 +1241,13 @@ struct CatalogBackend {
 	vector<SessionScript> SessionScripts(const vector<string> &roles, const string &group, bool call = false);
 	//! spec 223: the roles these roles may act for (role_act_for), sorted - per role set and policy version
 	vector<string> ActForTargets(const vector<string> &roles);
+	//! spec 251: the doors these roles state (role_doors), sorted - per role set and policy version. `unstated`: a role
+	//! the policy knows states nothing, or it knows none of them
+	struct StatedDoors {
+		vector<string> doors;
+		bool unstated = true;
+	};
+	StatedDoors DoorsOf(const vector<string> &roles);
 	void LoadRoleClaims(Principal &principal);
 
 	bool SettingBool(const char *name, bool fallback);

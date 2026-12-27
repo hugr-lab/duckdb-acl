@@ -195,7 +195,7 @@ private:
 	static bool IsRoles(const HeldThing &thing) {
 		auto &space = thing.space;
 		return space == "group_grant" || space == "category_grant" || space == "function_grant" ||
-		       space == "source_grant" || space == "act_for" || space == "mapping" ||
+		       space == "source_grant" || space == "act_for" || space == "doors" || space == "mapping" ||
 		       (!thing.role.empty() && (space == "session_script" || space == "user_context_script"));
 	}
 	bool Held(const string &space, const string &name, const string &role) const {
@@ -253,7 +253,8 @@ private:
 			json.Said("comment", tables.One("roles", {"role"}, {role})["comment"]);
 		}
 		Scripts(json, tables.One("roles", {"role"}, {role}), string(), role);
-		vector<string> functions, sources, mappings, targets;
+		vector<string> functions, sources, mappings, targets, doors;
+		bool doors_stated = false;
 		std::map<string, Json> groups;
 		for (auto &link : links[role]) {
 			auto pieces = StringUtil::Split(link.pieces, '\x1f');
@@ -276,6 +277,13 @@ private:
 				for (auto &row : tables.Of("role_act_for", {"role"}, {role}, "\"target\"")) {
 					targets.push_back(row["target"]);
 				}
+			} else if (link.space == "doors") {
+				doors_stated = true;
+				for (auto &row : tables.Of("role_doors", {"role"}, {role}, "\"door\"")) {
+					if (!row["door"].empty()) { // '' is a role with none: `[]`
+						doors.push_back(row["door"]);
+					}
+				}
 			}
 		}
 		// ... and `apart`, a script of the role in a group whose grant is not the export's
@@ -290,6 +298,9 @@ private:
 		json.List("mapped_from", mappings);
 		if (!targets.empty()) {
 			json.Raw("act_for", Texts(targets));
+		}
+		if (doors_stated) {
+			json.Raw("doors", Texts(doors));
 		}
 		entry.json = json.Done();
 		if (!everyone && !stated) {

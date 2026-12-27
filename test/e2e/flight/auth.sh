@@ -254,6 +254,24 @@ TOKEN="$(python3 "$ROOT/test/scripts/idp_fixtures.py" mint \
 got="$(ask "$URI" bearer "$TOKEN" "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
 echo "$got" | grep -q "'n': \[3\]" || fail "the plain bearer path regressed: $got"
 
+# --- spec 251: a role whose doors are others has no session here, and gets this one back ---------------------------
+# the token is good, so the refusal is PERMISSION_DENIED and not UNAUTHENTICATED: a driver does not look for another
+doors() { printf "SET GLOBAL acl_allow_anonymous_admin=true;\nACL ADMIN ALTER ROLE analyst %s;\nSET GLOBAL acl_allow_anonymous_admin=false;\n" "$1" >&3; }
+doors "SET DOORS (tds, quack)"
+for _ in $(seq 1 40); do
+	got="$(ask "$URI" bearer "$TOKEN" "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
+	case "$got" in *"'n': [3]"*) sleep 0.25;; *) break;; esac
+done
+case "$got" in *FlightUnauthorizedError*"may not use the Flight door"*) ;; *) fail "a role without the Flight door: $got";; esac
+case "$got" in *analyst*|*quack*) fail "the refusal says more than the door: $got";; esac
+doors "DROP DOORS"
+for _ in $(seq 1 40); do
+	got="$(ask "$URI" bearer "$TOKEN" "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
+	case "$got" in *"'n': [3]"*) break;; esac
+	sleep 0.25
+done
+echo "$got" | grep -q "'n': \[3\]" || fail "a role that states no doors lost Flight: $got"
+
 # --- a policy source that stops answering refuses, and says nothing about itself -------------------
 # spec 040 addendum: the handshake and the bearer path both read the source before anyone is
 # authenticated, and a source fails with a message that can name a DSN or a catalog. Break it under

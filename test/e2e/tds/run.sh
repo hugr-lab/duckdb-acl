@@ -74,6 +74,11 @@ ACL ADMIN GRANT TABLE c.orders TO ROLE analyst RLS 'tenant = acl_claim(''tenant'
 ACL ADMIN GRANT TABLE c.orders TO ROLE writer RLS 'tenant = acl_claim(''tenant'')';
 ACL ADMIN GRANT TABLE c.people TO ROLE analyst COLUMNS (id, ssn) MASK (ssn AS '***');
 ACL ADMIN CREATE USER nat PASSWORD 'native-pw' ROLES (analyst) CLAIMS (tenant = 'acme');
+ACL ADMIN CREATE ROLE elsewhere;
+ACL ADMIN GRANT CATALOG c TO ROLE elsewhere WITH (select) MAIN;
+ACL ADMIN CREATE USER unstated PASSWORD 'native-pw' ROLES (elsewhere);
+ACL ADMIN ALTER ROLE analyst SET DOORS (tds);
+ACL ADMIN ALTER ROLE writer SET DOORS (flight, tds);
 ACL ADMIN CREATE USER writer PASSWORD 'writer-pw' ROLES (writer) CLAIMS (tenant = 'acme');
 SET GLOBAL acl_allow_anonymous_admin = false;
 SELECT 'pem: ' || acl_tds_serve('tds://127.0.0.1:0', '-----BEGIN', '-----BEGIN');

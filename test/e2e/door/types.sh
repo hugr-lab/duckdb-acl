@@ -89,6 +89,7 @@ ACL ADMIN CREATE VIRTUAL TABLE c.nested AS phys.main.nested
     COLUMNS (id, list_transform(items, lambda e: struct_pack(price := e.price)) AS items);
 ACL ADMIN GRANT TABLE c.nested TO ROLE analyst COLUMNS (id, items);
 SET GLOBAL acl_allow_anonymous_admin=false;
+SET GLOBAL acl_default_doors = 'flight,quack';
 SELECT acl_quack_serve('quack:localhost:$PORT', '$SERVER_TOKEN');
 EOF
 

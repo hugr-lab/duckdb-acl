@@ -50,6 +50,12 @@ EXEC ('INSERT INTO orders (id, tenant) VALUES (?, ?)', 7, 'acme') AT acl;
 A write goes by `EXEC (...) AT`: `INSERT INTO acl.sales.dbo.orders` opens a server cursor, which the door does not
 have.
 
+## Who may use it
+
+A role has to name this door, or the node make it a default one: `ALTER ROLE reports SET DOORS (flight, tds)`, or
+`SET GLOBAL acl_default_doors = 'flight,tds'` ([Who may use a door](../serving.md#who-may-use-a-door)). Otherwise the
+sign-in fails.
+
 ## What to know
 
 - One statement a text. Only options may stand before it: `SET NOCOUNT ON; SELECT ...`.

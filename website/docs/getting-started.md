@@ -115,7 +115,8 @@ SET GLOBAL acl_allow_anonymous_admin = false;   -- a door refuses to open while 
 -- Arrow Flight SQL: ADBC, JDBC (DBeaver), Power BI
 SELECT acl_flight_serve('grpc+tls://0.0.0.0:31337', 'cert.pem', 'key.pem');
 
--- quack: another DuckDB attaches this one
+-- quack: another DuckDB attaches this one. A role that names no doors has Flight alone, unless the node says more
+SET GLOBAL acl_default_doors = 'flight,quack';
 SELECT acl_quack_serve('quack:0.0.0.0:9494', 'a-server-token', 'cert.pem', 'key.pem');
 ```
 
