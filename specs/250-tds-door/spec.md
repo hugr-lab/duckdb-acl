@@ -96,7 +96,7 @@ What went wrong at the quack door (specs 187, 244-248), and what holds here:
 | --- | --- |
 | an extension's own default allocator, a second jemalloc on Linux | `OneAllocator` (246) covers tsql's code, as it is in the same binary |
 | batches kept ahead of the client, not counted | the door holds one piece (1 MB) for a client that does not read; its buffers are counted under `EXTENSION` (tsql 010). No `StreamBudget` here |
-| rows encoded through malloc | **still so here**: the encoder of mssql-extension writes into a `std::vector`. Counted, but glibc's arenas keep it |
+| rows encoded through malloc | the encoder of mssql-extension writes into the door's buffer, which DuckDB's allocator gives (tsql 068798f); what Linux gives back is not measured yet |
 | no line for what a plan needs | the shared `MemoryLine` (247, 248) |
 
 - **The line for memory.** `Admit` comes before there is a plan, so it cannot know what a statement asks. `Bind` sets
@@ -118,9 +118,9 @@ What went wrong at the quack door (specs 187, 244-248), and what holds here:
 - `Admit` judges what needs no plan: the session lives, the node's cap of requests.
 - **A client that does not read**: `Unread()` past `acl_flight_stream_idle` marks the place forgotten; when the line is
   stuck, `YieldPlace` ends it, the longest first, by the keeper the other doors have.
-- **The encoded rows** are the codecs' of mssql-extension, which duckdb-tsql compiles in. The change is prepared there;
-  duckdb-tsql re-pins when it is in that main, and acl re-pins duckdb-tsql. The risk is accepted while this stays on its
-  branch (the owner, 2026-12-27); the measurement of step 5 comes **before the merge into main**.
+- **The encoded rows** are the codecs' of mssql-extension, which duckdb-tsql compiles in; they go into memory of DuckDB's
+  allocator since tsql 068798f (a commit of its branch: pinned to its main before ours is merged). The measurement of
+  step 5 comes **before the merge into main**.
 - No environment variables for allocators (the owner's decision for the images).
 
 ### What is reported
