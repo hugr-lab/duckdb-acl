@@ -328,6 +328,19 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		    }
 	    },
 	    SetScope::GLOBAL);
+	// spec 256: how much a worker puts into one Arrow batch of a streamed read
+	config.AddExtensionOption(
+	    "acl_flight_batch_bytes",
+	    "acl: bytes of rows in one batch of a read the Flight door streams - more: fewer messages and a faster big "
+	    "read, but each worker holds that much and a slow query's first rows come later. A role's or a group's "
+	    "session script may set its own",
+	    LogicalType::BIGINT, Value::BIGINT(acl::FLIGHT_BATCH_BYTES_DEFAULT),
+	    [](ClientContext &, SetScope, Value &value) {
+		    if (value.IsNull() || value.GetValue<int64_t>() < 1) {
+			    throw InvalidInputException("acl_flight_batch_bytes is one byte at least");
+		    }
+	    },
+	    SetScope::SESSION);
 	// spec 175: the critical memory level - past this share of memory_limit or of max_temp_directory_size the load
 	// report admits no new session or stream (the front seats a new client on another node)
 	config.AddExtensionOption(

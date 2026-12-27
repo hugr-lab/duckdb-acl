@@ -64,6 +64,7 @@ Byte values are written as the node shows them, with the size in parentheses.
 | setting | type | default | scope | profile | what it does | explained in |
 | --- | --- | --- | --- | --- | --- | --- |
 | `acl_max_result_rows` | BIGINT | `0` | global | cluster | rows one statement may hand out: exactly that many go out, then the stream ends in a refusal; `0` = unlimited | [Serving: the Flight SQL door](serving.md#the-flight-sql-door) |
+| `acl_flight_batch_bytes` | BIGINT | `2097152` (2 MiB) | session | cluster | bytes of rows in one Arrow batch of a read the door streams; each worker of the read holds one. Not a client's to set: the node's, or a role's or a group's session script's | [Serving: the Flight door](serving.md#the-flight-sql-door) |
 | `acl_flight_stream_idle` | BIGINT | `30` | global | cluster | seconds an open result may sit unread before a Flight session's next statement, or one of either door that waits for its memory, ends it and runs; `0` = never, the statement waits for the stream | [Serving: the Flight SQL door](serving.md#the-flight-sql-door) |
 | `acl_flight_prepared_lifetime` | BIGINT | `0` | global | cluster | seconds a prepared statement runs as it was decided; past them its next execution prepares it again, under the policy of then; `0` = as long as its session lives | [Serving: the Flight SQL door](serving.md#the-flight-sql-door) |
 | `acl_max_ingest_rows` | BIGINT | `0` | global | cluster | rows one bulk ingest may stream; `0` = unlimited | [Serving: the Flight SQL door](serving.md#the-flight-sql-door) |

@@ -60,8 +60,10 @@ refusal is the gate; TLS-only by refusal.
 **Spec 070 — the Flight door streams**: `DoGet` submits the statement (`PreparedStatement::Submit`, a handle; a
 statement the door does not stream - `StreamsAtDoor`, duckdb's rule for a reader that may stop: anything but a read-only
 SELECT, so a write is never undone by a client that stops reading - runs to completion instead) and hands gRPC a
-`RecordBatchStream` over `AclResultReader`, which pulls ONE duckdb chunk per Arrow batch through the `QueryResultStream`
-opened on the handle — nothing beyond the chunk in flight is held, whatever the result's size. The stream lives in a
+`RecordBatchStream` over `AclResultReader`, which pulls Arrow batches through the `QueryResultStream<DoorArrowFormat>`
+opened on the handle. **Spec 256**: `SubmitStream` submits with it, so the query's workers convert, a batch of about
+`acl_flight_batch_bytes` (2 MiB, session-scoped, never a client's) each as the appender counts them - duckdb's
+`ArrowFormat` counts rows, and a batch is outside the pool; `NextPiece` keeps a message under `FLIGHT_MESSAGE_BYTES` (3 MiB); a result that does not stream is converted by the reader. The stream lives in a
 slot (`FlightDoorState::ResultStream`) the reader and the session connection share: every pull takes
 `SessionConn::exec` + `stream_lock` and releases them, so the session's next statement (`LockForStatement`, every former `lock_guard(exec)`
 site) can end a stream that sat unpulled for `acl_flight_stream_idle` seconds (30; 0 = never, the statement waits) from

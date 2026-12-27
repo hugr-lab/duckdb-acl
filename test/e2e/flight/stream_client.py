@@ -125,6 +125,17 @@ def main():
                 print({"rows": rows})
             except Exception as ex:  # noqa: BLE001 - the assertion is about the text
                 print({"rows": rows, "error": str(ex)})
+        elif mode == "batches":
+            # spec 256: how the rows were cut - the first column numbers them
+            sizes, bytes_, rows = [], [], 0
+            ordered = True
+            for chunk in open_stream(arg):
+                numbers = chunk.data.column(0)
+                ordered = ordered and numbers[0].as_py() == rows and numbers[-1].as_py() == rows + len(numbers) - 1
+                rows += len(numbers)
+                sizes.append(len(numbers))
+                bytes_.append(chunk.data.nbytes)
+            print({"rows": rows, "batches": len(sizes), "ordered": ordered, "largest": max(bytes_)})
         elif mode == "transaction":
             open_stream("SELECT 1 AS warm").read_all()
             answer = {}

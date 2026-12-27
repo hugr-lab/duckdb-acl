@@ -15,6 +15,11 @@
 namespace duckdb {
 namespace acl {
 
+//! acl_flight_batch_bytes' default (spec 256)
+static constexpr int64_t FLIGHT_BATCH_BYTES_DEFAULT = 2LL * 1024 * 1024;
+//! A larger batch goes out in pieces: under the 4 MiB gRPC takes in one message unless a client raises it
+static constexpr int64_t FLIGHT_MESSAGE_BYTES = 3LL * 1024 * 1024;
+
 //! Register `acl_flight_serve(uri[, options])` and `acl_flight_stop(uri)`. Both are the door's, not a
 //! principal's - the `acl_` prefix keeps them out of a rewritten statement by construction.
 void RegisterAclFlightDoor(ExtensionLoader &loader, shared_ptr<PolicyStore> store);

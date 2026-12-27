@@ -127,6 +127,26 @@ profile="$(server_says "SELECT door, statement, verdict, rows_out, decision_seq 
 [ "$profile" = "flight,select,ok,5,true" ] || fail "the consumed stream's profile: $profile"
 echo "  pass the stream's profile is linked and counts its rows ($profile)"
 
+# --- the workers make the rows into Arrow, batches of acl_flight_batch_bytes (spec 256) ----------
+batches_of() { echo "$1" | sed -n "s/.*'batches': \([0-9]*\).*/\1/p"; }
+got="$(client batches "SELECT i, i + 1 AS j FROM mid")"
+echo "$got" | grep -q "'rows': 2000000, .*'ordered': True" || fail "the rows of a read in batches: $got"
+[ "$(batches_of "$got")" -lt 100 ] || fail "2000000 rows of 16 bytes are some twenty batches of 2 MiB: $got"
+wide="$(client batches "SELECT i, repeat('x', 10000) AS w FROM mid WHERE i < 5000")"
+echo "$wide" | grep -q "'rows': 5000, .*'ordered': True" || fail "wide rows: $wide"
+largest="$(echo "$wide" | sed -n "s/.*'largest': \([0-9]*\).*/\1/p")"
+[ "$largest" -lt 4194304 ] || fail "a message of rows of 10 KB is past gRPC's 4 MiB: $wide"
+# one value for all the rows is small in duckdb and written out in Arrow: a batch ends by the latter
+same="$(client batches "SELECT i, repeat('x', 100) AS s FROM mid")"
+largest="$(echo "$same" | sed -n "s/.*'largest': \([0-9]*\).*/\1/p")"
+[ "$largest" -lt 2500000 ] || fail "a batch of one value written out is past acl_flight_batch_bytes: $same"
+echo "SET GLOBAL acl_flight_batch_bytes = 1;" >&3
+server_says "SELECT 1" >/dev/null
+small="$(client batches "SELECT i, i + 1 AS j FROM mid")"
+[ "$(batches_of "$small")" -gt 900 ] || fail "with batches of one byte every chunk is a batch: $small"
+echo "RESET GLOBAL acl_flight_batch_bytes;" >&3
+echo "  pass batches of 2 MiB in order, wide rows under 4 MiB a message ($got; $wide)"
+
 # --- a forgotten cursor is superseded by the session's next statement ---------------------------
 # spec 074 slice 3 rides on this: while the session's second statement waits for the idle stream
 # (2s), the operator switches the session's profiling off - the superseded stream's own profile
