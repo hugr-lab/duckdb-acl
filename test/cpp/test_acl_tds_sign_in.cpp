@@ -8,6 +8,7 @@
 #include "acl_test_util.hpp"
 
 #include "acl_policy.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "tds_platform.hpp"
 
 using namespace duckdb;
@@ -50,6 +51,13 @@ int main(int argc, char *argv[]) {
 		DBConfig config;
 		DuckDB db(nullptr, &config);
 		Connection con(db);
+		// a native user's password is a persistent secret: not in the home of who runs this
+		const string secrets = "build/test_acl_tds_sign_in.secrets";
+		auto &files = FileSystem::GetFileSystem(*db.instance);
+		if (files.DirectoryExists(secrets)) {
+			files.RemoveDirectory(secrets);
+		}
+		Exec(con, "SET secret_directory='" + secrets + "'");
 		Exec(con, "LOAD acl");
 		auto door = con.Query("SELECT 1 FROM duckdb_functions() WHERE function_name = 'acl_tds_serve'");
 		if (door->HasError() || door->RowCount() == 0) {
@@ -123,5 +131,6 @@ int main(int argc, char *argv[]) {
 			Exec(con, "SELECT acl_drain()");
 			CheckRefused(SignIn(*platform, "ann", "ann-pw"), TdsSignIn::BUSY, {}, "busy");
 		});
+		files.RemoveDirectory(secrets);
 	});
 }
