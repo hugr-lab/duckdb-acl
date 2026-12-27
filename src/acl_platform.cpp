@@ -496,7 +496,8 @@ vector<PlatformView> BuildViews() {
 	      {"memory_critical", B},
 	      {"admit_new_session", B},
 	      {"admit_new_quack_client", B},
-	      {"admit_new_stream", B}},
+	      {"admit_new_stream", B},
+	      {"cpu_wait_percent", I}},
 	     "the node's load report (spec 079), one row"},
 	    {"node_doors",
 	     PV::NODE,
@@ -3838,7 +3839,8 @@ vector<vector<Value>> NodeRows(ClientContext &context, PolicyStore &store, const
 		                JsonBool(Field(memory, "critical")),
 		                JsonBool(Field(admit, "new_session")),
 		                JsonBool(Field(admit, "new_quack_client")),
-		                JsonBool(Field(admit, "new_stream"))});
+		                JsonBool(Field(admit, "new_stream")),
+		                JsonBigint(Field(Field(root, "cpu"), "wait_percent"))});
 		return rows;
 	}
 	if (view == "node_doors") {

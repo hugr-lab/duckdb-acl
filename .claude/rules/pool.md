@@ -38,7 +38,9 @@ projection and keep their rows in a `ColumnDataCollection` of the buffer manager
 report adds `memory.container_used` / `container_limit` (`ReadContainerMemory`: cgroup v2 `anon` / `memory.max`, else v1;
 null with none), `container_reserve` = `acl_node_memory_reserve`, 0.15, of it: critical past the rest,
 less duckdb's cache. Tests: `acl_listing_memory.test`,
-`test/cpp/test_acl_container_memory.cpp`.
+`test/cpp/test_acl_container_memory.cpp`. **Spec 258**: beside it `cpu.wait_percent` (`ReadContainerCpuWait`: `some avg60`
+of cgroup v2's `cpu.pressure`, null without), `platform.node_load.cpu_wait_percent`, gauge
+`acl.container.cpu_wait_percent` - what the platform's scaler grows a group by; admits nothing by itself.
 
 **Spec 187 - the streams in duckdb's pool**: a quack batch's bytes are the buffer pool's (tag `EXTENSION`) - accounted
 while built (`AclQuackPoolGrowth`), reserved before it is published (`AclQuackPoolAdmit`, `StreamPool` in

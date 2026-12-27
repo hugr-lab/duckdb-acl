@@ -761,6 +761,16 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		hooks->Gauges().Register("acl.streams.released", {}, "{result}",
 		                         "unread results released because their client went silent (spec 230)",
 		                         streams("released"));
+		if (acl::ReadContainerCpuWait().IsValid()) {
+			hooks->Gauges().Register(
+			    "acl.container.cpu_wait_percent", {}, "%",
+			    "the share of the last minute in which a thread of the node's container waited for "
+			    "a CPU (spec 258)",
+			    []() {
+				    auto wait = acl::ReadContainerCpuWait();
+				    return wait.IsValid() ? NumericCast<int64_t>(wait.GetIndex()) : int64_t(0);
+			    });
+		}
 #ifdef ACL_TSQL_ENABLED
 		// spec 250: the TDS doors; their statements in the line for memory are among acl.streams.*
 		auto tds = [weak_store](uint64_t acl::TdsLoad::Door::*what) {

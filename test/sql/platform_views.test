@@ -125,7 +125,7 @@ comment	VARCHAR
 query I
 ACL ROLE "root" SELECT count(*) FROM information_schema.columns WHERE table_catalog = 'platform' AND table_schema = 'main' AND table_name NOT IN ('cluster_items', 'cluster_effective', 'drift');
 ----
-327
+328
 
 foreach view catalogs relations relation_columns schemas functions function_columns references reference_columns keys roles role_claims grants schema_grants object_grants admins platform_grants issuers clients role_mappings jwks_cache function_categories function_category_members function_grants function_status resource_groups policy_sets policy_set_items role_resource_groups users catalog_schema sessions node_load node_doors node_streams drain lineage_status audit_events
 
@@ -232,6 +232,12 @@ query III
 ACL ROLE "obs" SELECT memory_extension >= 0, memory_object_cache >= 0, (memory_container_used IS NULL) = (memory_container_limit IS NULL) FROM platform.node_load;
 ----
 true	true	true
+
+# spec 258: how long the container's threads wait for a CPU (NULL where the kernel does not say)
+query I
+ACL ROLE "obs" SELECT coalesce(cpu_wait_percent, 0) BETWEEN 0 AND 100 FROM platform.node_load;
+----
+true
 
 query TT
 ACL ROLE "obs" SELECT draining, sessions FROM platform.drain;

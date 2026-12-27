@@ -112,6 +112,12 @@ SELECT json_keys(json_extract(acl_node_load(), '$.memory'));
 ----
 [used, working, limit, container_used, container_limit, container_reserve, extension, object_cache, temp_used, temp_limit, critical]
 
+# spec 258: the wait for a CPU, null where the kernel does not say
+query II
+SELECT json_keys(json_extract(acl_node_load(), '$.cpu')), coalesce((acl_node_load()->>'$.cpu.wait_percent')::INT, 0) BETWEEN 0 AND 100;
+----
+[wait_percent]	true
+
 # a persistent table's blocks, once read, stay in the buffer pool as cache duckdb drops when it needs room (and so do
 # the object cache's entries and remote reads' file cache): used, not
 # working (the owner, 2026-11-19 - a node that read a lot would otherwise sit at its limit with nothing running)

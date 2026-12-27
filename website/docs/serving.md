@@ -579,6 +579,11 @@ and whether a new session or quack client would be admitted. Since spec 175 it a
   so a front seats a new client on another node while the running queries keep what is left. An in-memory table
   (a session's temp table, staging) is working memory: it leaves RAM only for the spill. The report only says it -
   a client that connects to the node directly is still seated;
+- `cpu.wait_percent`: the share of the last minute in which a thread of the node's container was ready to run and had no
+  CPU (the kernel's `some avg60` of `cpu.pressure`); `null` outside a container, with cgroup v1, or on a kernel without
+  pressure accounting. The CPU's use says little, as DuckDB takes every thread it is given: one big query fills all cores
+  and waits for nothing. The wait grows with the statements that share the cores, and their time with it, so scale by it.
+  A node with more threads than cores waits with one query already;
 - `sessions.idle_since`: since when the node has had no live session (unix seconds; `null` while it has one) - the
   latest end of a session (one that lapsed idle: its last use) or `last_used` of a lingering one, the node's start
   before any. An autoscaler stops a node idle long enough. A cookie-less SQL read of the report (one session per
