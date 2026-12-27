@@ -179,6 +179,8 @@ catalogs and schemas still read theirs whole). The physical readers take the rol
 reads by name too. Tests `acl_listing_own_catalogs.test`, `test_acl_policy_version_writes.cpp` (a later grant).
 The rows are kept an object at a time (`acl_object_facts`, key with its `NameGeneration`; the store is asked for the
 missing ones, `LoadOnce`), whole catalogs' as one entry (`acl_listing_facts`, `CatalogsSig`).
+What the cache answers (`ListingObjects`) is a `shared_ptr` it may let go of at any moment: keep it in a variable while
+its rows are walked, never `for (… : *ListingObjects(…))` (`test_acl_listing_rows_held.cpp`).
 **A listing is planned once**: where the client is in no transaction of its own, `BuildMetadataSubquery` writes
 `acl_listing(surface, roles, catalogs, schemas, tables)`, which runs `MetadataListingSql` with `scope.of_run` (roles and
 scope `NULL`, version -1) prepared on a connection of `ListingPool` (`acl_listing_run.hpp`); the producers take roles and

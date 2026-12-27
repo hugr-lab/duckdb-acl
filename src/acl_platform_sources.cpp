@@ -1513,7 +1513,9 @@ unique_ptr<GlobalTableFunctionState> ListingFactsInit(ClientContext &context, Ta
 					catalogs.insert(row[1].ToString());
 				}
 			} else {
-				for (auto &row : *bind.store->ListingObjects(roles, scope, bind.version, false)) {
+				// held while it is walked: the cache may let go of it meanwhile, a range-for holds no temporary's owner
+				auto listed = bind.store->ListingObjects(roles, scope, bind.version, false);
+				for (auto &row : *listed) {
 					objects.emplace(row[0].ToString(), row[1].ToString());
 				}
 			}
