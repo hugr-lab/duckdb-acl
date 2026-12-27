@@ -239,7 +239,9 @@ What the door serves, every RPC authenticated per call from the `authorization: 
   catalog grant (never in the unstated default). They live in the held connection's private temp
   catalog, resolve by bare name (a virtual name always wins), appear in the session's own
   `SHOW TABLES`/`GetTables`, and are reclaimed by duckdb when the session ends. `adbc_ingest(...,
-  temporary=True)` stages into one; a cookie-less call is refused (`lives in the session`).
+  temporary=True)` stages into one; a cookie-less call is refused (`lives in the session`). `x`, `temp.x` and
+  `temp.main.x` name the same table; a column is `x.col`. A physical view or macro never reads a session's temp table:
+  a name in its text is the one its author meant.
 - **Transactions** (spec 055): `BeginTransaction` opens one on the session's connection and mints a
   `transaction_id`; statements carrying it are validated against the session's own (`acl: unknown
   transaction - it belongs to no open transaction of this session (begin one, or omit the id for

@@ -162,3 +162,217 @@ statement error
 ACL ROLE "plain" DROP TABLE anything;
 ----
 <REGEX>:.*no schema of the catalog allows dropping.*
+
+# --- spec 252: a session's tables live beside `main` of the temp catalog, not in it --------------------------------
+# a name in the text of a physical view or macro is its author's: it means the table the author meant, whatever the
+# session made
+
+statement ok
+CREATE TABLE phys.main.regions(tenant VARCHAR);
+
+statement ok
+INSERT INTO phys.main.regions VALUES ('acme');
+
+statement ok
+CREATE VIEW phys.main.written_bare AS SELECT count(*) AS n FROM regions;
+
+statement ok
+CREATE VIEW phys.main.written_whole AS SELECT count(*) AS n FROM phys.main.regions;
+
+statement ok
+CREATE MACRO phys.main.of_macro() AS TABLE SELECT count(*) AS n FROM phys.main.written_bare;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.written_bare AS phys.main.written_bare;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.written_whole AS phys.main.written_whole;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.of_macro() AS SELECT n FROM phys.main.of_macro();
+
+foreach form regions temp.regions temp.main.regions
+
+statement ok
+ACL ROLE "scratch" CREATE TEMP TABLE {form} AS SELECT 'x' AS tenant FROM range(5);
+
+query I
+ACL ROLE "scratch" SELECT count(*) FROM {form};
+----
+5
+
+foreach read written_bare written_whole of_macro()
+
+query I
+ACL ROLE "scratch" SELECT n FROM {read};
+----
+1
+
+endloop
+
+statement ok
+ACL ROLE "scratch" DROP TABLE {form};
+
+endloop
+
+# a replacement is the same
+statement ok
+ACL ROLE "scratch" CREATE OR REPLACE TEMP TABLE regions AS SELECT 'x' AS tenant FROM range(3);
+
+query I
+ACL ROLE "scratch" SELECT n FROM written_bare;
+----
+1
+
+# the three spellings are one table
+query III
+ACL ROLE "scratch" SELECT (SELECT count(*) FROM regions), (SELECT count(*) FROM temp.regions), (SELECT count(*) FROM temp.main.regions);
+----
+3	3	3
+
+query I
+ACL ROLE "scratch" SELECT DISTINCT temp.main.regions.tenant FROM temp.main.regions;
+----
+x
+
+statement ok
+ACL ROLE "scratch" INSERT INTO temp.main.regions VALUES ('y');
+
+statement ok
+ACL ROLE "scratch" UPDATE temp.regions SET tenant = 'z' WHERE tenant = 'y';
+
+query I
+ACL ROLE "scratch" SELECT count(*) FROM regions WHERE tenant = 'z';
+----
+1
+
+statement ok
+ACL ROLE "scratch" CREATE TEMP TABLE IF NOT EXISTS regions(other INTEGER);
+
+statement error
+ACL ROLE "scratch" CREATE TEMP TABLE regions(other INTEGER);
+----
+<REGEX>:.*already exists.*
+
+query I
+ACL ROLE "scratch" SELECT count(*) FROM regions;
+----
+4
+
+statement ok
+ACL ROLE "scratch" DROP TABLE temp.main.regions;
+
+# in a transaction, before and after its end
+statement ok
+BEGIN;
+
+statement ok
+ACL ROLE "scratch" CREATE TEMP TABLE regions AS SELECT 'x' AS tenant FROM range(2);
+
+query II
+ACL ROLE "scratch" SELECT (SELECT count(*) FROM regions), (SELECT n FROM written_bare);
+----
+2	1
+
+statement ok
+ROLLBACK;
+
+statement error
+ACL ROLE "scratch" SELECT * FROM regions;
+----
+<REGEX>:.*does not exist.*
+
+# keys between the session's tables
+statement ok
+ACL ROLE "scratch" CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY);
+
+statement ok
+ACL ROLE "scratch" CREATE TEMP TABLE child(id INTEGER REFERENCES parent(id));
+
+statement error
+ACL ROLE "scratch" INSERT INTO child VALUES (1);
+----
+<REGEX>:.*breaks a FOREIGN KEY constraint.*
+
+statement ok
+ACL ROLE "scratch" DROP TABLE child;
+
+statement ok
+ACL ROLE "scratch" DROP TABLE parent;
+
+# --- what the node made on the connection (a session script does) is the session's too, where the node put it ------
+
+statement ok
+CREATE TEMP TABLE prepared AS SELECT 1 AS one;
+
+query I
+ACL ROLE "scratch" SELECT one FROM prepared;
+----
+1
+
+statement error
+ACL ROLE "scratch" CREATE TEMP TABLE prepared(one INTEGER);
+----
+<REGEX>:.*already exists.*
+
+statement ok
+ACL ROLE "scratch" CREATE TEMP TABLE IF NOT EXISTS prepared(other INTEGER);
+
+# a replacement is the session's own, over the node's - from the statement on, whatever ends the transaction
+statement ok
+BEGIN;
+
+statement ok
+ACL ROLE "scratch" CREATE OR REPLACE TEMP TABLE prepared AS SELECT 3 AS one;
+
+query I
+ACL ROLE "scratch" SELECT one FROM prepared;
+----
+3
+
+statement ok
+ROLLBACK;
+
+query I
+ACL ROLE "scratch" SELECT one FROM prepared;
+----
+1
+
+statement ok
+ACL ROLE "scratch" CREATE OR REPLACE TEMP TABLE prepared AS SELECT 2 AS one;
+
+query I
+ACL ROLE "scratch" SELECT one FROM prepared;
+----
+2
+
+query I
+SELECT one FROM temp.main.prepared;
+----
+1
+
+statement ok
+ACL ROLE "scratch" DROP TABLE prepared;
+
+query I
+ACL ROLE "scratch" SELECT one FROM prepared;
+----
+1
+
+statement ok
+ACL ROLE "scratch" DROP TABLE prepared;
+
+statement error
+SELECT one FROM temp.main.prepared;
+----
+<REGEX>:.*does not exist.*
+
+# the schema is no way to the node's names, and is not dropped
+statement error
+ACL ROLE "scratch" DROP SCHEMA temp.acl_session CASCADE;
+----
+
+statement error
+ACL ROLE "plain" SELECT * FROM temp.acl_session.anything;
+----
+<REGEX>:.*no access to object.*

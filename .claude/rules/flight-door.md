@@ -35,7 +35,10 @@ cookie (a cookie-less call gets a per-call session - ending with the call, or wi
 under the explicit `temp` capability of the MAIN catalog grant (never in the unstated default), bare names resolve
 virtual-first then via a direct no-transaction read of the connection's temp catalog (the thread-local exec-context seam
 the door sets around Prepare; without it — quack — the rewriter temp-qualifies and the bind decides), DML/DROP are
-symmetric, `SHOW TABLES`/tables listings include the session's own temps, and ingest `temporary = true` stages into a
+symmetric (**spec 252**: a principal's temp tables live in `temp.acl_session` - `TEMP_HOME`, made by `EnsureTempHome`
+through the catalog's API, on no search path of duckdb's -, not in `temp.main`, where a script's and `ACL NATIVE`'s stay;
+every name goes through `TempName` / `TempWritten`: the session's own, else the node's; test `acl_temp.test`),
+`SHOW TABLES`/tables listings include the session's own temps, and ingest `temporary = true` stages into a
 session temp the client then moves with plain SQL. duckdb reclaims everything with the connection; `acl_sessions()` /
 `acl_session_kill(id)` are the ops surface (each session also shows its door, the audit level in force and which of
 instance / policy / override decided it - spec 069's addendum, and the answer to acl_otel's spec 004). **Spec 051**:
