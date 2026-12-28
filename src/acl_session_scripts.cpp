@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "acl_session_scripts.hpp"
+#include "acl_memory_ask.hpp"
 #include "acl_binding.hpp"
 #include "acl_policy_catalog.hpp"
 #include "acl_list_items.hpp"
@@ -114,6 +115,7 @@ bool SessionScriptsOf(PolicyStore &store, const string &handle, const string &do
 bool RunSessionScripts(PolicyStore &store, ClientContext &context, const string &handle,
                        const vector<SessionScript> &scripts, const string &door) {
 	if (scripts.empty()) {
+		ApplyOperatorLimit(context); // spec 254: the node's own
 		return true;
 	}
 	PolicyStore::SessionRef ref;
@@ -150,6 +152,7 @@ bool RunSessionScripts(PolicyStore &store, ClientContext &context, const string 
 				return false;
 			}
 		}
+		ApplyOperatorLimit(context);
 		return true;
 	} catch (std::exception &ex) {
 		store.AuditSessionScript(door, handle, nullptr, ErrorClass(ErrorData(ex)), "refused");

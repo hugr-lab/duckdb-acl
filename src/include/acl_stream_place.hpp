@@ -55,6 +55,10 @@ public:
 	MemoryPlace(const MemoryPlace &) = delete;
 	MemoryPlace &operator=(const MemoryPlace &) = delete;
 
+	//! How many threads its read may use
+	idx_t Threads() const {
+		return ask.threads;
+	}
 	//! Whether its client stopped taking its rows
 	void SetForgotten(bool forgotten);
 

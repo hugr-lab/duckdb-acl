@@ -632,8 +632,8 @@ pool (specs 080, 187), so `memory_limit` bounds them with everything else.
 - **Bulk loads.** The rows a client loads wait for its `INSERT` in the same share. A batch with no room keeps its
   request open, so the client sends more slowly; the batch the `INSERT` reads next is always admitted.
 - **Starting.** Each producing stream is promised what it holds at least: a batch being built on each worker, and
-  one for the client. A new statement starts when its promise fits beside the others', or when nothing else
-  produces. It waits on the node,
+  one for the client. A new statement starts when its promise fits the streams' share beside the others', or when
+  nothing else produces. Memory that computations use does not hold it back. It waits on the node,
   by priority then arrival, for up to `acl_stream_queue_timeout`. It then fails with the reason: `acl: node at
   capacity - no room for another stream ...`.
 - **Memory.** Before a statement of either door starts, it may wait for memory too: see
@@ -665,19 +665,27 @@ within a part of the pool, and a computation waits only if its session has an `o
 
 | the statement | what it asks before it starts |
 | --- | --- |
-| its rows come from a table's scan as they are taken: `SELECT * FROM t WHERE ...`, the big side of a join | `acl_read_buffers_per_thread` for each thread its scan can keep busy |
+| its rows come from a table's scan as they are taken: `SELECT * FROM t WHERE ...`, the big side of a join | `acl_read_buffers_per_thread` for one thread, and as much for each more it is given |
 | it sorts, joins or aggregates | the session's `operator_memory_limit`, if it has one; else nothing |
 | both, such as a join over a big table | both |
 | anything else: `SELECT 1`, a listing, a table of less than one row group (122,880 rows) | nothing |
 
-A read starts when it asks at most `acl_read_free_percent` of the memory that is free, and the running reads, it
-included, count for at most `acl_read_max_percent` of `memory_limit`. A read counts for all it asked in its first
+A read starts when there is room for one thread: that much memory is free, and the running reads, it included, count for
+at most `acl_read_max_percent` of `memory_limit`. How many threads it gets is decided then, once:
+
+- alone on a node that computes nothing, all that its scan can keep busy;
+- beside other reads, as many as fit `acl_read_free_percent` of what is left for reads, so there is room for the next
+  ones;
+- one at least.
+
+So a busy node runs more reads with fewer threads each, and a small query does not wait for the large ones. A long read
+that started on a busy node keeps its few threads to its end. A read counts for all its threads in its first
 `acl_read_warmup` seconds, while its buffers fill. After that the running reads count together for the memory in use,
 at most for what they asked. The caches duckdb evicts by itself count as free. A
 read always runs when no other does. Otherwise it waits, by the group's `queue_priority` and then arrival among the
 reads with the same `acl_read_max_percent`, for up to `acl_stream_queue_timeout`; then it fails with `acl: node at
-capacity ...` (`UNAVAILABLE` at the Flight door). In an open transaction that failure ends the transaction, as any
-error does.
+capacity ...` (`UNAVAILABLE` at the Flight door). An open transaction outlives that failure: nothing of the statement has
+run.
 
 These are defaults, not limits of the product. Set your own for the node with `SET GLOBAL`, or for the sessions of a
 role or a resource group in its [session script](management-sql.md#session-scripts):
@@ -685,7 +693,7 @@ role or a resource group in its [session script](management-sql.md#session-scrip
 | setting | default | raise it | lower it |
 | --- | --- | --- | --- |
 | `acl_read_buffers_per_thread` | `100MB` | tables with many or wide columns; reads fail with `Out of Memory` | narrow tables; reads wait while memory is free |
-| `acl_read_free_percent` | `25` | the node mostly serves reads | reads start while computations need the memory |
+| `acl_read_free_percent` | `25` | few large reads run at once and are to get more threads | many reads come at once and some still wait |
 | `acl_read_max_percent` | `25` | the node mostly serves reads | the node mostly computes |
 | `acl_read_warmup` | `5` (seconds) | a slow source fills a read's buffers later than that | many short waits before reads of narrow tables |
 
@@ -694,16 +702,27 @@ ACL ADMIN ALTER RESOURCE GROUP dashboards SET SESSION SCRIPT
   'SET acl_read_buffers_per_thread = ''50MB''; SET acl_read_max_percent = 50';
 ```
 
-**How many reads run at once.** That depends on what they hold. The fewest is the reads' share of the pool divided by
-what one read asks: with the defaults and 4 threads a read of a big table asks 400 MB, so a node with an 8 GB pool runs
-5 of them at least, and one with 4 GB runs 2. That is the case of wide tables, whose reads hold all they ask, and of a
-node whose computations fill the pool. Reads of narrower tables hold less, and more of them run. To size a node for the
-worst case, turn it around: `memory_limit` = reads at once x threads x buffers per thread x 100 /
-`acl_read_max_percent`. More threads make each read ask more.
+**How many reads run at once.** That depends on what they hold. The most is the reads' share of the pool divided
+by what one thread asks, each with one thread: with the defaults 20 on a node with an 8 GB pool, 10 on one with 4 GB. The first ones
+have more threads, so somewhat fewer start at once. That is the case of wide tables, whose reads hold all they ask. Reads
+of narrower tables hold less, and once they are warm more of them run. To size a node for it, turn it around:
+`memory_limit` = reads at once x threads for each x buffers per thread x 100 / `acl_read_max_percent`.
 
 **When to set `operator_memory_limit`.** It bounds one session's sorts, joins and aggregations, and they spill earlier.
-No default is needed. Set it for a role whose single statement crowds out the others. Computations that have it wait for
-each other when their limits together do not fit `memory_limit`, so a limit that is too large makes them run one by one.
+Computations that have it wait for each other when their limits together do not fit `memory_limit`, so a limit that is too
+large makes them run one by one. Without it they all start at once. That is right for many small ones, and wrong when
+many heavy ones come together: they spill, or fail for memory.
+
+By default there is none. For a group whose roles run heavy sorts, joins and aggregations, let the node work it out:
+
+```sql
+ACL ADMIN ALTER RESOURCE GROUP reports SET SESSION SCRIPT 'SET acl_operator_memory_limit = ''auto''';
+```
+
+`auto` is `memory_limit` divided by the node's threads: 1 GB on a node with an 8 GB pool and 8 threads. So as many heavy
+statements run together as the node has threads, and the rest wait. A size (`'2GB'`) says it yourself, `SET GLOBAL` sets it
+for all sessions of the node, and an `operator_memory_limit` that a script sets outright wins. It is worked out when the
+session opens: a later change of `memory_limit` reaches new sessions only.
 
 **A result nobody takes.** A client that has taken no row for `acl_flight_stream_idle` seconds keeps its result while
 nobody needs the memory. When another statement waits for it, the result is ended, at both doors, and its client is told
@@ -912,7 +931,8 @@ failed:
 A setting that bounds what a statement may cost is never on the list: `operator_memory_limit` - the session's memory
 budget - is the node's, set by a session script (management-sql.md, Session scripts) or the operator, and a principal
 may neither raise it, lower it, nor `RESET` what a script set. The same goes for what its reads ask
-(`acl_read_buffers_per_thread`, `acl_read_free_percent`, `acl_read_max_percent`, `acl_read_warmup`).
+(`acl_read_buffers_per_thread`, `acl_read_free_percent`, `acl_read_max_percent`, `acl_read_warmup`) and for
+`acl_operator_memory_limit`.
 
 The gateway path may never set one: a gateway shares connections between principals, and a
 per-statement `SET` is exactly how one principal's time zone becomes the next principal's wrong

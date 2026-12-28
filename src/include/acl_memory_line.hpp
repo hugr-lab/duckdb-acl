@@ -5,10 +5,11 @@
 // takes them - asks its scan's buffers, which duckdb cannot spill; a COMPUTATION - a sort, a join, an aggregation -
 // asks its session's operator_memory_limit, and nothing without one. Computing is a node's main work: it waits
 // only when all that was promised does not fit the pool, the reads for each other within a limit that moves with the
-// free memory. A read is counted as it asked while it starts; after its `warmup` the reads that run are counted by what
-// is at work in the pool, at most what they asked. Each kind has its own order (priority, then arrival; spec 085), so a
-// read that waits holds no computation back.
-// Header-only: tested on its own (test/cpp/test_acl_memory_line.cpp).
+// free memory. A read starts when there is room for ONE of the threads it could use, and is given more by what is left:
+// what it holds goes with its threads (spec 254). It is counted for those while it starts; after its `warmup` the reads
+// that run are counted by what is at work in the pool, at most what they asked. Each kind has its own order (priority,
+// then arrival; spec 085), so a read that waits holds no computation back. Header-only: tested on its own
+// (test/cpp/test_acl_memory_line.cpp).
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -28,13 +29,16 @@ namespace duckdb {
 namespace acl {
 
 struct MemoryAsk {
-	//! its scan's buffers, held while its client takes the rows (0 = no read)
+	//! its scan's buffers, held while its client takes the rows (0 = no read): asked for `threads`, granted for as many
 	idx_t read = 0;
+	//! the threads its scan can keep busy; the line says how many it may use
+	idx_t threads = 1;
 	//! its session's operator_memory_limit, when its plan computes (0 = it does not, or the session has none)
 	idx_t compute = 0;
-	//! The reads' limit as this statement's session has it (percentages): it asks at most this part of what is free ...
+	//! The reads' limit as this statement's session has it (percentages): its threads after the first take at most this
+	//! part of what is left for reads ...
 	idx_t free_percent = 100;
-	//! ... and all reads together, it included, at most this part of the pool
+	//! ... and all reads together, it included, take at most this part of the pool
 	idx_t max_percent = 100;
 	//! How long after its start a read is counted as it asked: by then its scan holds what it will hold
 	std::chrono::milliseconds warmup {0};
@@ -64,11 +68,15 @@ public:
 	using Clock = std::chrono::steady_clock;
 	using RoomNow = std::function<MemoryRoom()>;
 
-	//! Wait until `ask` fits the room (`room` is asked at each look: memory frees elsewhere) or `deadline`. False when
-	//! it did not fit in time (counted as refused) or `interrupted` said so (`was_interrupted`)
+	//! Wait until `ask` fits the room (`room` is asked at each look: memory frees elsewhere) or `deadline`; a read fits
+	//! with one thread, and `ask` says how many it was given. False when it did not fit in time (counted as refused) or
+	//! `interrupted` said so (`was_interrupted`)
 	bool Acquire(MemoryAsk &ask, const RoomNow &room, Clock::time_point deadline,
 	             const std::function<bool()> &interrupted, bool &was_interrupted, int64_t priority = 0) {
 		was_interrupted = false;
+		auto threads = MaxValue<idx_t>(ask.threads, 1);
+		ask.read /= threads;
+		ask.threads = 1;
 		std::unique_lock<std::mutex> guard(lock);
 		auto now = room();
 		working = now.working;
@@ -102,7 +110,7 @@ public:
 			}
 		}
 		if (admitted) {
-			running.push_back(Running {ask, Clock::now(), false});
+			RunLocked(ask, threads, now);
 		}
 		cv.notify_all();
 		return admitted;
@@ -114,10 +122,11 @@ public:
 		lock_guard<mutex> guard(lock);
 		auto now = room();
 		working = now.working;
-		ask.percent = PercentOf(ask, now.limit);
+		auto threads = MaxValue<idx_t>(ask.threads, 1);
+		ask.read /= threads;
 		ask.ticket = next_ticket++;
 		SettleDemandLocked();
-		running.push_back(Running {ask, Clock::now(), false});
+		RunLocked(ask, threads, now);
 	}
 
 	//! A statement ended
@@ -256,14 +265,47 @@ private:
 			if (promised + ask.Total() > room.limit) {
 				return false;
 			}
-			// what has just started holds little yet, and a computation may still grow to its limit
-			auto taken = MinValue(MaxValue(room.working, counted.compute) + counted.starting, room.limit);
-			if (double(ask.read) > double(room.limit - taken) * double(ask.free_percent) / 100 ||
-			    double(counted.ReadBytes() + ask.read) > double(room.limit) * double(ask.max_percent) / 100) {
+			if (ask.read > LeftForReads(ask, counted, room)) {
 				return false;
 			}
 		}
 		return true;
+	}
+
+	//! What the pool has free, and at most what the reads may still have of it
+	static idx_t LeftForReads(const MemoryAsk &ask, const Counted &counted, const MemoryRoom &room) {
+		// what has just started holds little yet, and a computation may still grow to its limit
+		auto taken = MinValue(MaxValue(room.working, counted.compute) + counted.starting, room.limit);
+		auto most = idx_t(double(room.limit) * double(ask.max_percent) / 100);
+		return MinValue(room.limit - taken, most - MinValue(most, counted.ReadBytes()));
+	}
+
+	//! `ask`, for one thread so far, starts: with its threads, and counted for them
+	void RunLocked(MemoryAsk &ask, idx_t threads, const MemoryRoom &now) {
+		ask.threads = ThreadsLocked(ask, threads, now);
+		ask.read *= ask.threads;
+		ask.percent = PercentOf(ask, now.limit);
+		running.push_back(Running {ask, Clock::now(), false});
+	}
+
+	//! The threads of a read that starts: all it can use on a node with nothing else to do. Beside others it leaves
+	//! most of the room to the next ones, or a few large reads would hold every small one back
+	idx_t ThreadsLocked(const MemoryAsk &ask, idx_t wanted, const MemoryRoom &room) const {
+		if (room.limit == 0 || ask.read == 0) {
+			return wanted;
+		}
+		auto counted = CountLocked(Clock::now(), room.working);
+		if (counted.reads == 0 && counted.computing == 0 && ask.compute == 0) {
+			return wanted;
+		}
+		auto left = double(LeftForReads(ask, counted, room));
+		if (counted.reads > 0) {
+			left = left * double(ask.free_percent) / 100;
+		}
+		// the limits of the computations stay promised, its own included
+		auto promised = MinValue(counted.compute + counted.ReadBytes() + ask.compute, room.limit);
+		left = MinValue(left, double(room.limit - promised));
+		return MaxValue<idx_t>(MinValue(idx_t(left / double(ask.read)), wanted), 1);
 	}
 
 	static double PercentOf(const MemoryAsk &ask, idx_t limit) {

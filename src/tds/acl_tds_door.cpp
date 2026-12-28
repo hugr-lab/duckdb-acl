@@ -102,7 +102,7 @@ public:
 			ClientConfig::GetConfig(context).get_result_collector = [self](ClientContext &planned,
 			                                                               PreparedStatementData &data) {
 				if (auto session = self.lock()) {
-					session->Planned(planned, data.physical_plan->Root());
+					session->Planned(planned, *data.physical_plan);
 				}
 				return PhysicalResultCollector::GetResultCollector(planned, data);
 			};
@@ -210,7 +210,7 @@ private:
 	//! Waits for the memory the plan asks, in the line all doors share (specs 247, 248). A statement without a run
 	//! (SET, COMMIT, the door's own) waits for nothing. Beside another request of its session it takes its place at
 	//! once: that one may be waiting for the client, who waits for this one
-	void Planned(ClientContext &context, const PhysicalOperator &root) {
+	void Planned(ClientContext &context, PhysicalPlan &plan) {
 		auto held = store.lock();
 		shared_ptr<TdsTicket> ticket;
 		{
@@ -225,7 +225,7 @@ private:
 			return;
 		}
 		auto &db = *context.db;
-		auto ask = MemoryAskOf(context, root);
+		auto ask = MemoryAskOf(context, plan.Root());
 		shared_ptr<MemoryPlace> place;
 		auto gone = [&]() {
 			return ticket->Cancelled() || context.IsInterrupted();
@@ -252,6 +252,7 @@ private:
 		if (!place) {
 			place = MemoryPlace::Join(db, held, ask);
 		}
+		LimitReadThreads(plan, place ? place->Threads() : ask.threads, ask.threads); // spec 254
 		lock_guard<mutex> guard(runs->lock);
 		auto entry = runs->runs.find(&context);
 		if (entry != runs->runs.end()) {

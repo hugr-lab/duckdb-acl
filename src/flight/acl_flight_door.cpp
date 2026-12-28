@@ -3724,12 +3724,13 @@ public:
 			} unhook {hook};
 			MemoryRefusalScope scope(*conn.con->context);
 			hook = [&](ClientContext &context, PreparedStatementData &data) {
-				outcome = MemoryPlace::Take(state->db, state->store, MemoryAskOf(context, data.physical_plan->Root()),
-				                            state->store->QueuePriorityFor(handle), StreamQueueDeadline(state->db),
-				                            gone, place, refusal);
+				auto ask = MemoryAskOf(context, data.physical_plan->Root());
+				outcome = MemoryPlace::Take(state->db, state->store, ask, state->store->QueuePriorityFor(handle),
+				                            StreamQueueDeadline(state->db), gone, place, refusal);
 				if (outcome != MemoryPlace::Outcome::TAKEN) {
 					scope.Refuse(refusal.empty() ? "acl: the wait for memory ended" : refusal);
 				}
+				LimitReadThreads(*data.physical_plan, place ? place->Threads() : ask.threads, ask.threads);
 				return PhysicalResultCollector::GetResultCollector(context, data);
 			};
 			result = stmt.Submit(values);
@@ -4674,11 +4675,12 @@ private:
 		}
 		// spec 181: the session's scripts, as the node, on its own connection before its first statement - and before
 		// a takeover restores what the client carried (UnderSession), so the client's own SETs override the
-		// administrator's. A per-call session is a session too: it runs them each call. A session with none makes no
-		// connection here (a session that ran nothing holds nothing on one - spec 135).
+		// administrator's. A per-call session is a session too: it runs them each call. A session with none, on a node
+		// with no limit of its own for the operators (spec 254), makes no connection here (a session that ran nothing
+		// holds nothing on one - spec 135).
 		vector<SessionScript> scripts;
 		auto prepared = SessionScriptsOf(*state->store, handle, "flight", scripts);
-		if (prepared && !scripts.empty()) {
+		if (prepared && (!scripts.empty() || NodeHasOperatorLimit(state->db))) {
 			auto conn = moving.conn ? moving.conn : state->ConnFor(handle);
 			std::unique_lock<std::mutex> running;
 			if (!moving.hold.owns_lock()) {

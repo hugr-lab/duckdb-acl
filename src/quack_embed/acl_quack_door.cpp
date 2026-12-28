@@ -16,6 +16,7 @@
 #include "acl_pool_bytes.hpp"
 #include "acl_stream_place.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer/buffer_pool.hpp"
@@ -516,20 +517,11 @@ shared_ptr<StreamPool::Stream> LoadLedgerOf(ClientContext &context, const shared
 } // namespace
 
 bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing) {
-	auto store = PolicyStore::Of(db);
-	if (!store) {
-		return true;
-	}
-	// the streams producing will each grow to what they hold at least, whatever they hold now: each is promised it
+	// the streams producing will each grow to what they hold at least, whatever they hold now: each is promised it.
+	// Not whether the pool has it now (spec 254): the computations' memory is the memory line's to wait for, and a
+	// batch that finds no room waits itself, but for the one its client takes next
 	auto budget = AclNodeStreamBudget(db);
-	if (budget > 0 && (producing + 1) * bytes > budget) {
-		return false;
-	}
-	if (!PoolReserve(db, bytes)) {
-		return false;
-	}
-	PoolFree(db, bytes);
-	return true;
+	return budget == 0 || (producing + 1) * bytes <= budget;
 }
 
 bool AclQuackPoolAdmit(ClientContext &context, const shared_ptr<QuackResultStream> &stream, idx_t dense_index,
@@ -761,8 +753,14 @@ struct AclQuackMemoryPlace : public ClientContextState {
 
 } // namespace
 
-AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection)
+AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection, QuackResultStream &stream)
     : deadline(StreamQueueDeadline(*connection.context->db)) {
+	// a cancel that came when no statement ran is of one that is over, and only a query's own start clears it - after
+	// this wait. A cancel of this statement fails its stream before it interrupts: none is lost
+	connection.context->ClearInterrupt();
+	if (stream.buffer.HasError()) {
+		stream.buffer.GetError().Throw();
+	}
 	auto &db = *connection.context->db;
 	store = PolicyStore::Of(db);
 	if (!store) {
@@ -790,27 +788,25 @@ AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection)
 			throw InterruptException();
 		}
 		auto budget = AclNodeStreamBudget(db);
-		auto &buffers = BufferManager::GetBufferManager(db);
 		throw InvalidInputException(
-		    "acl: node at capacity - no room for another stream for %llu s (streams hold %s of their %s, the pool %s "
-		    "of %s, %llu producing statements); try again or another node",
+		    "acl: node at capacity - no room for another stream for %llu s (streams hold %s of their %s, %llu "
+		    "producing statements); try again or another node",
 		    NumericCast<idx_t>(timeout.count()), StringUtil::BytesToHumanReadableString(store->stream_pool->Now().held),
-		    StringUtil::BytesToHumanReadableString(budget),
-		    StringUtil::BytesToHumanReadableString(buffers.GetUsedMemory()),
-		    StringUtil::BytesToHumanReadableString(buffers.GetMaxMemory()), store->stream_budget.Now().producing);
+		    StringUtil::BytesToHumanReadableString(budget), store->stream_budget.Now().producing);
 	}
 	admitted = true;
 }
 
-void AclQuackStreamSlot::Planned(ClientContext &context, const PhysicalOperator &root) {
+void AclQuackStreamSlot::Planned(ClientContext &context, PhysicalPlan &plan) {
 	if (!store) {
 		return;
 	}
 	place.reset(); // the text's statement before this one is over
 	string refusal;
+	auto ask = MemoryAskOf(context, plan.Root());
 	switch (MemoryPlace::Take(
-	    *context.db, store, MemoryAskOf(context, root), priority, deadline,
-	    [&context]() { return context.IsInterrupted(); }, place, refusal)) {
+	    *context.db, store, ask, priority, deadline, [&context]() { return context.IsInterrupted(); }, place,
+	    refusal)) {
 	case MemoryPlace::Outcome::TAKEN:
 		break;
 	case MemoryPlace::Outcome::INTERRUPTED:
@@ -818,6 +814,7 @@ void AclQuackStreamSlot::Planned(ClientContext &context, const PhysicalOperator 
 	case MemoryPlace::Outcome::REFUSED:
 		refusals->Refuse(refusal);
 	}
+	LimitReadThreads(plan, place ? place->Threads() : ask.threads, ask.threads);
 	auto known = context.registered_state->GetOrCreate<AclQuackMemoryPlace>(AclQuackMemoryPlace::KEY);
 	lock_guard<mutex> guard(known->lock);
 	known->place = place;

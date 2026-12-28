@@ -174,10 +174,26 @@ first.fetchmany(10)
 begun = time.monotonic()
 second = mars.cursor()
 second.execute(MID)
+check("it has one thread, the other its four", (report("reading"), report("promised_bytes")), ("2", "500000000"))
 got = len(second.fetchall())
 check("beside its own session's read", (got, time.monotonic() - begun < 10), (100000, True))
 check("... which goes on", len(first.fetchmany(10)), 10)
 mars.close()
+
+# --- the operators' limit that the node works out: 4 GB over 4 threads (spec 254) ---------------------------------------
+for _ in range(100):
+    if report("reading") == "0":
+        break
+    time.sleep(0.05)
+sort = "SELECT i, i + 1 AS j FROM big ORDER BY j DESC"
+for setting, promised in ("''", "0"), ("'auto'", "1000000000"):
+    tell(f"SET GLOBAL acl_operator_memory_limit = {setting}")
+    computing = odbc()
+    cursor = computing.cursor()
+    cursor.execute(sort)
+    cursor.fetchmany(10)
+    check(f"a sort of a new session, the node's limit {setting}", report("promised_bytes"), promised)
+    computing.close()
 other.close()
 
 print(f"{len(failures)} failed" if failures else "all held")
