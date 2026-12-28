@@ -407,6 +407,8 @@ struct FlightDoorState {
 		shared_ptr<MemoryPlace> place;
 		//! spec 246: ended because nobody pulled it and a statement waited for its memory
 		bool gave_way = false;
+		//! spec 259: ended because the node was short of memory
+		bool out_of_memory = false;
 
 		bool Open() const {
 			return stream || handle;
@@ -933,9 +935,6 @@ struct FlightDoorState {
 	//! Nothing here waits under the door's `lock`.
 	void JudgeForgottenReads(bool stuck) {
 		auto idle = store->FlightStreamIdleSeconds();
-		if (idle <= 0) {
-			return;
-		}
 		vector<std::pair<int64_t, shared_ptr<SessionConn>>> open;
 		{
 			std::lock_guard<std::mutex> guard(lock);
@@ -954,7 +953,12 @@ struct FlightDoorState {
 			if (!conn.stream || !conn.stream->place) {
 				continue;
 			}
-			bool forgotten = NowMillis() - conn.stream_last_pull.load() >= idle * 1000;
+			if (conn.stream->place->Ended()) {
+				conn.stream->out_of_memory = true;
+				conn.EndStreamLocked();
+				continue;
+			}
+			bool forgotten = idle > 0 && NowMillis() - conn.stream_last_pull.load() >= idle * 1000;
 			conn.stream->place->SetForgotten(forgotten);
 			if (forgotten && stuck) {
 				conn.stream->gave_way = true;
@@ -1161,6 +1165,7 @@ public:
 		bool gone = false;
 		bool superseded = false;
 		bool gave_way = false;
+		bool out_of_memory = false;
 		{
 			std::lock_guard<std::mutex> exec(conn.exec);
 			std::lock_guard<std::mutex> stream(conn.stream_lock);
@@ -1168,6 +1173,7 @@ public:
 				gone = true;
 				superseded = slot->superseded;
 				gave_way = slot->gave_way;
+				out_of_memory = slot->out_of_memory;
 			} else {
 				PullWatch::Scope watched(*pull, context, *conn.con->context); // spec 226
 				try {
@@ -1178,10 +1184,16 @@ public:
 				if (error.empty() && slot->HasError()) {
 					error = slot->GetError();
 				}
+				out_of_memory = !error.empty() && slot->place && slot->place->Ended();
 			}
 			// the idle clock: time since the last pull RETURNED - a chunk that takes long to compute is
 			// not a cursor somebody forgot
 			conn.stream_last_pull.store(FlightDoorState::NowMillis());
+		}
+		if (out_of_memory) {
+			auto message = string("Out of Memory Error: ") + NODE_SHORT_OF_MEMORY;
+			End("ended", message);
+			return StatusFromDuck("acl", message);
 		}
 		if (gone) {
 			// ended from another thread: the session's next statement (idle), or the session's end
@@ -1271,7 +1283,8 @@ private:
 		}
 		state->open_streams--;
 		bool allowed = outcome == "consumed" || outcome == "cancelled" || outcome == "superseded";
-		string code = outcome == "capped" ? "at_capacity" : (outcome == "failed" ? "source_error" : string());
+		string code = outcome == "capped" || outcome == "ended" ? "at_capacity"
+		                                                        : (outcome == "failed" ? "source_error" : string());
 		// the source's own error text carries physical names and row values (spec 069): the client
 		// gets it as any statement error, the audit keeps its class
 		auto reason = outcome == "failed" ? SourceErrorClass(message) : message;
@@ -3833,6 +3846,17 @@ public:
 					scope.Refuse(refusal.empty() ? "acl: the wait for memory ended" : refusal);
 				}
 				LimitReadThreads(*data.physical_plan, place ? place->Threads() : ask.threads, ask.threads);
+				if (place) {
+					// spec 259: the reader's next pull says why; a result nobody pulls is closed by the keeper
+					weak_ptr<ClientContext> running = context.shared_from_this();
+					place->EndBy([running]() -> shared_ptr<void> {
+						auto client = running.lock();
+						if (client) {
+							client->Interrupt();
+						}
+						return client;
+					});
+				}
 				return PhysicalResultCollector::GetResultCollector(context, data);
 			};
 			auto format = make_shared_ptr<DoorArrowFormat>(FlightBatchBytes(*conn.con->context));
@@ -3874,6 +3898,9 @@ public:
 			}
 		}
 		if (result->HasError()) {
+			if (place && place->Ended()) { // spec 259: before its first row
+				return StatusFromDuck("acl", string("Out of Memory Error: ") + NODE_SHORT_OF_MEMORY);
+			}
 			return StatusFromDuck("acl", result->GetError());
 		}
 		auto written = reservation->stmt ? reservation->stmt->GetStatementType() : result->GetStatementType();

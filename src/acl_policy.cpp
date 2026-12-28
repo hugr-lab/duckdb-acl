@@ -540,6 +540,10 @@ string PolicyStore::SessionOpenBody(const string &token, const string &door, Pri
 	if (draining_now && !MayOperateNode(principal)) {
 		return drain_refusal(principal);
 	}
+	// spec 259: nobody new on a node short of memory. One who has a session here keeps it, and an operator gets in
+	if (node_memory.closed && replacing.empty() && !MayOperateNode(principal)) {
+		return refused(principal, "at_capacity", "acl: the node is short of memory - a new session is refused");
+	}
 	// spec 251: the right to the door, before anything else is said of the node. The gateway's own call
 	// (acl_session_open) comes through none
 	if (door != "session") {
@@ -1786,6 +1790,9 @@ shared_ptr<PolicyStore> PolicyStore::Of(DatabaseInstance &db) {
 
 PolicyStoreHandle::~PolicyStoreHandle() {
 	auto locked = store.lock();
+	if (locked && locked->memory_guard) {
+		StopMemoryGuard(*locked->memory_guard); // spec 259
+	}
 	if (locked && locked->lineage_worker) {
 		StopLineageWorker(*locked->lineage_worker); // spec 107: before the audit it emits into
 	}

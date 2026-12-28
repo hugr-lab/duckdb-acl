@@ -94,7 +94,7 @@ bool AclQuackAdmit(DatabaseInstance &db, idx_t seated, string &refusal);
 //! driver turns either into the stream's error, which the client's PREPARE answers.
 class AclQuackStreamSlot {
 public:
-	AclQuackStreamSlot(Connection &connection, QuackResultStream &stream);
+	AclQuackStreamSlot(Connection &connection, const shared_ptr<QuackResultStream> &stream);
 	~AclQuackStreamSlot();
 	AclQuackStreamSlot(const AclQuackStreamSlot &) = delete;
 	AclQuackStreamSlot &operator=(const AclQuackStreamSlot &) = delete;
@@ -110,6 +110,7 @@ private:
 	int64_t priority = 0;
 	//! One wait for both lines: the client's own HTTP timeout must not pass first
 	std::chrono::steady_clock::time_point deadline;
+	shared_ptr<QuackResultStream> stream;
 	shared_ptr<MemoryPlace> place;
 	//! spec 253: a refusal leaves the client's transaction alive
 	unique_ptr<MemoryRefusalScope> refusals;

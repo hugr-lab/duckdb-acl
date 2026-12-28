@@ -216,7 +216,8 @@ What the door serves, every RPC authenticated per call from the `authorization: 
   for it; a session the operator kills, or one that expires, takes its stream with it at once
   - `acl: the session ended` - while a pull itself counts as the session's activity, however long it computes), *capped*
   (`acl_max_result_rows`, default 0 = unlimited: exactly N rows go out, then the stream ends in
-  `acl: the result exceeds acl_max_result_rows (N)` - the mirror of `acl_max_ingest_rows`) or
+  `acl: the result exceeds acl_max_result_rows (N)` - the mirror of `acl_max_ingest_rows`),
+  *ended* (the node was short of memory: `Out of Memory Error: the node is short of memory ...`) or
   *failed* (a source error mid-stream reaches the client as an error, never as a short result; the
   audit keeps only the error's class). Whatever ends a stream also closes the query, so its
   operators' state (a sort's runs, a hash table) is released then, not at the session's next
@@ -502,8 +503,8 @@ The embedded server's settings (registered with the door; UBIGINT unless noted):
 | `acl_quack_fetch_producer_buffer_bytes` | 268435456 | any | server-side fetch-ahead cap |
 | `acl_quack_fetch_window` | 8 | GLOBAL | batches with rows a client may have in flight when its result starts (0 = no window) |
 | `acl_quack_fetch_window_max` | 0 | GLOBAL | the most the window grows to while the client keeps reading (0 = no cap) |
-| `acl_node_memory_reserve` | 0.15 | GLOBAL | the share of the container's memory limit kept free: past the rest the load report admits no new session or stream, outside 0..0.9 refused (spec 236) |
-| `acl_node_admit_memory` | 0.95 | GLOBAL | the share of `memory_limit` (working memory) or of `max_temp_directory_size` past which the load report admits no new session or stream; `0` = never, outside 0..1 refused (spec 175) |
+| `acl_node_memory_reserve` | 0.15 | GLOBAL | the share of the container's memory limit kept free: past the rest the node seats no new session and frees memory (spec 259), and the load report admits no new session or stream; outside 0..0.9 refused (spec 236) |
+| `acl_node_admit_memory` | 0.95 | GLOBAL | the share of `memory_limit` (working memory) or of `max_temp_directory_size` past which the load report admits no new session or stream; `0` = never, and the node does nothing about its container's memory; outside 0..1 refused (spec 175) |
 | `acl_node_stream_budget` | 0 | GLOBAL | bytes the node's quack streams may hold together in the buffer pool (0 = half the memory limit) |
 | `acl_stream_queue_timeout` | 25 | GLOBAL | seconds a statement waits for room for its stream and for memory, then is refused (0 = at once) |
 | `acl_quack_client_depth` | 64 | GLOBAL | workers one quack client reserves (its read-ahead); the door seats `acl_quack_server_max_connections` / this many clients and refuses the next at connect (0 = no seat accounting) |
@@ -577,8 +578,10 @@ and whether a new session or quack client would be admitted. Since spec 175 it a
   `critical`. Past `acl_node_admit_memory` (GLOBAL, default 0.95; 0 = never) of the working memory's limit or of
   the spill's, or once the container's memory reaches its reserve, the node is critical: `admit.new_session`, `admit.new_quack_client` and `admit.new_stream` are false,
   so a front seats a new client on another node while the running queries keep what is left. An in-memory table
-  (a session's temp table, staging) is working memory: it leaves RAM only for the spill. The report only says it -
-  a client that connects to the node directly is still seated;
+  (a session's temp table, staging) is working memory: it leaves RAM only for the spill. For the pool and the spill the
+  report only says it - a client that connects to the node directly is still seated. For the container's memory the
+  node acts itself ([a node short of memory](#a-node-short-of-memory)): `limit_set` is `memory_limit` as it was set,
+  while a lower one is in force (`null` otherwise), and `stuck` says that the node gave way and got no memory back;
 - `cpu.wait_percent`: the share of the last minute in which a thread of the node's container was ready to run and had no
   CPU (the kernel's `some avg60` of `cpu.pressure`); `null` outside a container, with cgroup v1, or on a kernel without
   pressure accounting. The CPU's use says little, as DuckDB takes every thread it is given: one big query fills all cores
@@ -733,6 +736,33 @@ session opens: a later change of `memory_limit` reaches new sessions only.
 **A result nobody takes.** A client that has taken no row for `acl_flight_stream_idle` seconds keeps its result while
 nobody needs the memory. When another statement waits for it, the result is ended, at both doors, and its client is told
 so. Writes and bulk loads of the Flight door do not wait here.
+
+### A node short of memory
+
+`memory_limit` bounds duckdb's buffer pool. A process holds more than that: what extensions keep (the list of a
+PostgreSQL source's tables, a lake's snapshots), connections, and pages that were freed but not yet returned to the
+system. In a container the kernel counts all of it. A node close to the container's limit does not fail - it stops
+answering. So a node in a container with a memory limit watches what the container holds and acts before that:
+
+| The container holds | What the node does |
+| --- | --- |
+| what would leave no room if the pool filled up to `memory_limit` | lowers `memory_limit`, to a quarter of what was set at the lowest, and raises it again after ten seconds of room. Statements spill earlier, or fail with `Out of Memory` |
+| more than the limit less the reserve (`acl_node_memory_reserve`, 15 %) | refuses new sessions at every door (`at_capacity`; one that holds the node's own rights gets in) and returns freed memory to the system, at most every five seconds |
+| more than the limit less half the reserve | ends statements, one each half second: the one that asked for most first, a write last. The client reads `Out of Memory Error: the node is short of memory`; its session and temp tables stay, an open transaction is lost |
+
+`memory.stuck` in the load report says that the node gave way and the container still holds the memory: something beside
+the queries keeps it, and a restart returns it. `acl.memory.gave_way` and `acl.memory.statements_ended` count what
+happened. Both should stay at zero in ordinary work: if they grow, give the pool less or the container more.
+`SET GLOBAL acl_node_admit_memory = 0` turns all of it off.
+
+For a node with little memory to spare:
+
+- **Leave room beside the pool**: a `memory_limit` of about two thirds of the container's. Sources with tens of thousands
+  of tables need more room.
+- **`SET GLOBAL allocator_background_threads = true`** (duckdb's setting, off by default) returns freed memory within
+  seconds instead of half a minute, all the time. In our measurements it cost no speed; try it on your own load.
+- **Limit what one statement takes** with `acl_operator_memory_limit`, so that the line for memory knows what it asks for
+  (see [how the pool is divided](#how-the-pool-is-divided)).
 
 ## Resource groups
 

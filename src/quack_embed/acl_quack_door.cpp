@@ -753,13 +753,13 @@ struct AclQuackMemoryPlace : public ClientContextState {
 
 } // namespace
 
-AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection, QuackResultStream &stream)
-    : deadline(StreamQueueDeadline(*connection.context->db)) {
+AclQuackStreamSlot::AclQuackStreamSlot(Connection &connection, const shared_ptr<QuackResultStream> &stream_p)
+    : deadline(StreamQueueDeadline(*connection.context->db)), stream(stream_p) {
 	// a cancel that came when no statement ran is of one that is over, and only a query's own start clears it - after
 	// this wait. A cancel of this statement fails its stream before it interrupts: none is lost
 	connection.context->ClearInterrupt();
-	if (stream.buffer.HasError()) {
-		stream.buffer.GetError().Throw();
+	if (stream->buffer.HasError()) {
+		stream->buffer.GetError().Throw();
 	}
 	auto &db = *connection.context->db;
 	store = PolicyStore::Of(db);
@@ -815,6 +815,20 @@ void AclQuackStreamSlot::Planned(ClientContext &context, PhysicalPlan &plan) {
 		refusals->Refuse(refusal);
 	}
 	LimitReadThreads(plan, place ? place->Threads() : ask.threads, ask.threads);
+	if (place) {
+		// spec 259: the error first, which is what the client reads; it wakes a producer that waits for the client
+		weak_ptr<ClientContext> running = context.shared_from_this();
+		auto held = stream;
+		place->EndBy([running, held]() -> shared_ptr<void> {
+			held->buffer.SetError(ErrorData(ExceptionType::OUT_OF_MEMORY, NODE_SHORT_OF_MEMORY));
+			auto client = running.lock();
+			if (client) {
+				AclQuackPoolClosed(*client, held);
+				client->Interrupt();
+			}
+			return client;
+		});
+	}
 	auto known = context.registered_state->GetOrCreate<AclQuackMemoryPlace>(AclQuackMemoryPlace::KEY);
 	lock_guard<mutex> guard(known->lock);
 	known->place = place;

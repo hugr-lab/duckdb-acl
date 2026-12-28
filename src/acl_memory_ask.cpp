@@ -88,6 +88,31 @@ bool Computes(const PhysicalOperator &op) {
 	return false;
 }
 
+//! Changes data. An extension's own operator may (DuckLake's insert is one)
+bool Writes(const PhysicalOperator &op) {
+	switch (op.type) {
+	case PhysicalOperatorType::INSERT:
+	case PhysicalOperatorType::BATCH_INSERT:
+	case PhysicalOperatorType::DELETE_OPERATOR:
+	case PhysicalOperatorType::UPDATE:
+	case PhysicalOperatorType::MERGE_INTO:
+	case PhysicalOperatorType::CREATE_TABLE_AS:
+	case PhysicalOperatorType::BATCH_CREATE_TABLE_AS:
+	case PhysicalOperatorType::COPY_TO_FILE:
+	case PhysicalOperatorType::BATCH_COPY_TO_FILE:
+	case PhysicalOperatorType::EXTENSION:
+		return true;
+	default:
+		break;
+	}
+	for (auto &child : op.GetChildren()) {
+		if (Writes(child.get())) {
+			return true;
+		}
+	}
+	return false;
+}
+
 //! Passes the rows on; its pipeline runs with at most `threads`
 class PhysicalThreadLimit : public PhysicalOperator {
 public:
@@ -194,6 +219,7 @@ MemoryAsk MemoryAskOf(ClientContext &context, const PhysicalOperator &root) {
 	if (limit.IsValid() && Computes(root)) {
 		ask.compute = MinValue(limit.GetIndex(), pool);
 	}
+	ask.writes = Writes(root);
 	return ask;
 }
 

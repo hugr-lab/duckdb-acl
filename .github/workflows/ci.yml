@@ -341,6 +341,13 @@ jobs:
           make test-tds 2>&1 | tee tds.log
           scripts/ci/assert_ran.sh tds.log 0 0
 
+      # spec 259: 900 MiB beside the pool, then more than the smallest pool leaves room for
+      - name: A node short of memory
+        run: |
+          test/e2e/memory/run.sh 2>&1 | tee memory.log
+          ACL_MEMORY_BESIDE=1250 test/e2e/memory/run.sh 2>&1 | tee -a memory.log
+          scripts/ci/assert_ran.sh memory.log 0 0
+
   # Representative second platform; PRs stay on the Linux job to keep them fast. macos-15, which the
   # distribution matrix builds osx_arm64 on too: macos-14 runners are going away
   build-test-osx:
