@@ -13,6 +13,7 @@
 #include "acl_node_label.hpp"
 #include "acl_rewriter.hpp"
 
+#include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/main/database.hpp"
@@ -253,6 +254,7 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	// for the kernel, which ends the node at the container's limit whatever duckdb's own numbers say
 	auto container = ReadContainerMemory();
 	auto container_reserve = container.Reserve(DoubleSettingOf(db, "acl_node_memory_reserve", 0.15));
+	auto cpu_wait = ReadContainerCpuWait(); // spec 258
 	bool memory_critical = (memory_limited && past(memory_working, memory_limit)) ||
 	                       (admit_memory > 0 && container.Past(cache, container_reserve)) ||
 	                       (temp_limited && past(temp_used, temp_max.GetIndex()));
@@ -364,8 +366,9 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	       ",\"extension\":" + std::to_string(extension) + ",\"object_cache\":" + std::to_string(object_cache) +
 	       ",\"temp_used\":" + std::to_string(temp_used) +
 	       ",\"temp_limit\":" + (temp_limited ? std::to_string(temp_max.GetIndex()) : string("null")) +
-	       ",\"critical\":" + (memory_critical ? "true" : "false") + "},\"quack\":" + quack + ",\"tds\":" + tds +
-	       ",\"streams\":" + streams + ",\"certificates\":[" + certificates + "]" +
+	       ",\"critical\":" + (memory_critical ? "true" : "false") + "},\"cpu\":{\"wait_percent\":" +
+	       (cpu_wait.IsValid() ? std::to_string(cpu_wait.GetIndex()) : string("null")) + "},\"quack\":" + quack +
+	       ",\"tds\":" + tds + ",\"streams\":" + streams + ",\"certificates\":[" + certificates + "]" +
 	       ",\"admit\":{\"new_session\":" + (session_room ? "true" : "false") +
 	       ",\"new_quack_client\":" + (session_room && quack_room ? "true" : "false") +
 	       ",\"new_stream\":" + (stream_room ? "true" : "false") + "}}";
@@ -402,6 +405,26 @@ ContainerMemory ReadContainerMemory(const string &root) {
 		return ContainerMemory();
 	}
 	return out;
+}
+
+optional_idx ReadContainerCpuWait(const string &root) {
+	// some avg10=0.00 avg60=12.34 avg300=1.00 total=123 - a kernel without pressure accounting has no file, or refuses
+	// the read
+	std::ifstream file(root + "/cpu.pressure");
+	string kind, field;
+	const string wanted = "avg60=";
+	if (!(file >> kind) || kind != "some") {
+		return optional_idx();
+	}
+	while (file >> field && field != "full") {
+		double percent;
+		if (StringUtil::StartsWith(field, wanted) &&
+		    TryCast::Operation<string_t, double>(string_t(field.substr(wanted.size())), percent) && percent >= 0 &&
+		    percent <= 100) {
+			return optional_idx(LossyNumericCast<idx_t>(percent + 0.5));
+		}
+	}
+	return optional_idx();
 }
 
 void RegisterAclNodeLoad(ExtensionLoader &loader, shared_ptr<PolicyStore> store) {

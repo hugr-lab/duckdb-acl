@@ -1,6 +1,6 @@
-// The container's memory in the load report (spec 236): what ReadContainerMemory reads of the cgroup's files, v2 and
-// v1, and that no container, no limit and no file are "none" - never a share of zero.
-// Build + run via `GEN=ninja make test-cpp`.
+// The container's memory and its wait for a CPU (spec 258) in the load report (spec 236): what ReadContainerMemory
+// reads of the cgroup's files, v2 and v1, and that no container, no limit and no file are "none" - never a share of
+// zero. Build + run via `GEN=ninja make test-cpp`.
 
 #include "acl_test_util.hpp"
 
@@ -11,6 +11,7 @@
 #include <fstream>
 
 using namespace acl_test;
+using duckdb::acl::ReadContainerCpuWait;
 using duckdb::acl::ReadContainerMemory;
 
 static void Write(const std::filesystem::path &path, const std::string &text) {
@@ -58,6 +59,20 @@ int main(int argc, char *argv[]) {
 		Check(!node.Past(1ULL << 30, reserve), "in it by the cache alone");
 		Check(!node.Past(0, node.Reserve(0)), "no reserve: the limit itself");
 		Check(!duckdb::acl::ContainerMemory().Past(0, 0), "no container");
+
+		auto wait = [&](const std::string &text) {
+			Write(root / "cpu" / "cpu.pressure", text);
+			auto percent = ReadContainerCpuWait((root / "cpu").string());
+			return percent.IsValid() ? int64_t(percent.GetIndex()) : int64_t(-1);
+		};
+		const std::string full = "full avg10=9.00 avg60=77.00 avg300=9.00 total=9\n";
+		Check(wait("some avg10=1.00 avg60=54.60 avg300=2.00 total=933\n" + full) == 55, "the minute's, of any thread");
+		Check(wait("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" + full) == 0, "nothing waited");
+		Check(wait("some avg10=99.00 avg60=100.00 avg300=9.00 total=9\n" + full) == 100, "all of it");
+		Check(wait("") == -1 && wait("some avg10=1.00\n" + full) == -1 && wait("some avg60=x\n") == -1 &&
+		          wait(full) == -1,
+		      "what is no such line is none");
+		Check(!ReadContainerCpuWait((root / "nothing").string()).IsValid(), "no file");
 		std::filesystem::remove_all(root);
 	});
 }

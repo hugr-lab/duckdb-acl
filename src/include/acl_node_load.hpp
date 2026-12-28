@@ -45,6 +45,9 @@ struct ContainerMemory {
 	}
 };
 ContainerMemory ReadContainerMemory(const string &root = "/sys/fs/cgroup");
+//! spec 258: the share of the last minute, percent, in which a thread of the container was ready to run and had no CPU
+//! (the kernel's `some avg60` of cpu.pressure, cgroup v2); invalid where there is none
+optional_idx ReadContainerCpuWait(const string &root = "/sys/fs/cgroup");
 
 //! Whether the pull surfaces exist at all (`acl_metrics_endpoint`).
 bool NodeLoadServed(DatabaseInstance &db);
