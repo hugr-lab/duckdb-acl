@@ -2434,15 +2434,30 @@ struct ObjectFacts {
 
 } // namespace
 
+CatalogBackend::ListedObjects::ListedObjects(const vector<vector<Value>> &listed) {
+	bool by_name = listed.size() <= BY_NAME_MAX;
+	optional_ptr<const string> last; // the rows come a catalog at a time
+	for (auto &row : listed) {
+		auto &vcat = StringValue::Get(row[0]);
+		if (by_name) {
+			objects.emplace(vcat, StringValue::Get(row[1]));
+		}
+		if (!last || *last != vcat) {
+			held.insert(vcat);
+			last = vcat;
+		}
+	}
+	if (!by_name) {
+		catalogs = held;
+	}
+}
+
 shared_ptr<const CatalogBackend::ListingFactRows>
 CatalogBackend::ListingFacts(const string &kind, const vector<ListingFactRead> &reads,
                              const std::set<std::pair<string, string>> &objects, std::set<string> catalogs) {
 	for (auto &object : objects) {
 		catalogs.insert(object.first);
 	}
-	// past about a thousand names the list costs more than the rest of the catalog (measured on 18,000 relations:
-	// 1,000 names 16 ms against 15 for all of them, 18,000 names 92; their columns 32 against 75, and 200)
-	static constexpr idx_t BY_NAME_MAX = 1000;
 	auto read_rows = [&](const ListingFactRead &read, const string &where) {
 		return Query("SELECT " + read.columns + " FROM " + Tbl(read.table) + " WHERE " + where + read.beside);
 	};

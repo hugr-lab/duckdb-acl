@@ -161,6 +161,8 @@ a live alias schema; a declared column by the spec 039 read-by-name rule; none f
 columns), in the duckdb_* surfaces, never information_schema (hidden `acl_tags`, EXCLUDEd). A grant's projection keeps
 the column's comment and tags. No SQL sets a tag: tests make them through the catalog API (`test_acl_physical_tags.cpp`)
 or DuckLake's metadata.
+`SchemasFor` (spec 260) reads each distinct type text once and writes the objects' schemas in tasks (`DescribeTask`,
+`COLUMNS_A_TASK`); the columns listing must come ordered by object. Test: run.sh's 40 wide tables.
 
 **Spec 242 — a description is no listing** (`PolicyStore::DescribeObject`, `acl_metadata_listing.cpp`): what an object
 is said to be - its row, its columns' snapshot, its source's comments and tags - is read by its key

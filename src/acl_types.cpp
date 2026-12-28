@@ -10,6 +10,7 @@
 
 #include "acl_result_rows.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/string_map_set.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
@@ -58,51 +59,61 @@ void KeyFoldFunc(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+string ExposedTypeText(ClientContext &context, const string &spelled, bool strip_alias, bool enums_to_varchar) {
+	try {
+		auto type = TransformStringToLogicalType(spelled, context);
+		auto exposed = ExposedType(type, strip_alias, enums_to_varchar).ToString();
+		return exposed != type.ToString() ? exposed : spelled;
+	} catch (std::exception &ex) {
+		// a spelling that does not bind is answered as it is; an interrupt is not swallowed
+		ErrorData error(ex);
+		if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::FATAL ||
+		    error.Type() == ExceptionType::INTERNAL) {
+			throw;
+		}
+		return spelled;
+	}
+}
+
 //! acl_exposed_type(type_text, strip_alias, enums_to_varchar): the text a listing shows. A text that
 //! does not bind (an extension unloaded since) is answered as it is - the read was cast from the facts
 //! written with the object, never from this.
 void ExposedTypeFunc(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
-	// a listing repeats few types over many rows: each spelling is bound once per chunk
-	unordered_map<string, string> answered;
-	for (idx_t row = 0; row < args.size(); row++) {
-		auto text = args.data[0].GetValue(row);
-		if (text.IsNull()) {
-			result.SetValue(row, Value());
+	auto count = args.size();
+	UnifiedVectorFormat texts, strips, enums;
+	args.data[0].ToUnifiedFormat(texts);
+	args.data[1].ToUnifiedFormat(strips);
+	args.data[2].ToUnifiedFormat(enums);
+	auto flag = [](const UnifiedVectorFormat &format, idx_t row) {
+		auto at = format.sel->get_index(row);
+		return format.validity.RowIsValid(at) && UnifiedVectorFormat::GetData<bool>(format)[at];
+	};
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto answers = FlatVector::GetDataMutable<string_t>(result);
+	// a listing repeats few types over many rows: each spelling is bound - and written - once per chunk (spec 260)
+	string_map_t<string_t> answered[4];
+	for (idx_t row = 0; row < count; row++) {
+		auto at = texts.sel->get_index(row);
+		if (!texts.validity.RowIsValid(at)) {
+			FlatVector::SetNull(result, row, true);
 			continue;
 		}
-		auto strip = args.data[1].GetValue(row);
-		auto enums = args.data[2].GetValue(row);
-		bool strip_alias = !strip.IsNull() && strip.GetValue<bool>();
-		bool enums_to_varchar = !enums.IsNull() && enums.GetValue<bool>();
-		auto spelled = text.ToString();
-		if (!strip_alias && !enums_to_varchar) {
-			result.SetValue(row, Value(spelled));
-			continue;
+		auto text = UnifiedVectorFormat::GetData<string_t>(texts)[at];
+		bool strip_alias = flag(strips, row);
+		bool enums_to_varchar = flag(enums, row);
+		auto &known = answered[(strip_alias ? 1 : 0) + (enums_to_varchar ? 2 : 0)];
+		auto found = known.find(text);
+		if (found == known.end()) {
+			auto answer = strip_alias || enums_to_varchar
+			                  ? ExposedTypeText(context, text.GetString(), strip_alias, enums_to_varchar)
+			                  : text.GetString();
+			found = known.emplace(text, StringVector::AddString(result, answer)).first;
 		}
-		auto key = spelled + "\x1f" + string(strip_alias ? "b" : "k") + (enums_to_varchar ? "v" : "k");
-		auto known = answered.find(key);
-		if (known != answered.end()) {
-			result.SetValue(row, Value(known->second));
-			continue;
-		}
-		string answer = spelled;
-		try {
-			auto type = TransformStringToLogicalType(spelled, context);
-			auto exposed = ExposedType(type, strip_alias, enums_to_varchar);
-			if (exposed.ToString() != type.ToString()) {
-				answer = exposed.ToString();
-			}
-		} catch (std::exception &ex) {
-			// a spelling that does not bind is answered as it is; an interrupt is not swallowed
-			ErrorData error(ex);
-			if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::FATAL ||
-			    error.Type() == ExceptionType::INTERNAL) {
-				throw;
-			}
-		}
-		answered[key] = answer;
-		result.SetValue(row, Value(answer));
+		answers[row] = found->second;
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
 

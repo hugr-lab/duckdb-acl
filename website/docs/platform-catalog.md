@@ -139,13 +139,13 @@ Policy views (the `policy` bundle; marked *c* - also a catalog admin, narrowed):
 | View | Columns |
 | --- | --- |
 | `catalogs` *c* | catalog, comment |
-| `relations` *c* | catalog, name, form, phys, view_sql, rls, rls_checked BOOLEAN, origin, comment, alias_types, enum_types, created_by |
+| `relations` *c* | catalog, name, form, phys, view_sql, rls, rls_checked BOOLEAN, origin, comment, alias_types, enum_types, created_by, schema |
 | `relation_columns` *c* | catalog, relation, pos BIGINT, name, expr, nullable BOOLEAN |
 | `write_values` *c* | catalog, relation, verb (`insert` / `update`), pos BIGINT, column, expr - what a write sets by itself (spec 172) |
 | `schemas` *c* | catalog, path, phys_path, origin, comment, created_by |
-| `functions` *c* | catalog, name, kind, form, target, template, params VARCHAR[] (each `name [TYPE]`, read as the probes read the list; a stored list that does not read is one item, its text), comment, created_by |
+| `functions` *c* | catalog, name, kind, form, target, template, params VARCHAR[] (each `name [TYPE]`, read as the probes read the list; a stored list that does not read is one item, its text), comment, created_by, schema |
 | `function_columns` *c* | catalog, function, kind, pos BIGINT, name, type, comment, nullable BOOLEAN |
-| `references` *c* | catalog, name, from_object, to_object, to_kind, expression, cardinality, optional BOOLEAN, join_method, comment, created_by |
+| `references` *c* | catalog, name, from_object, to_object, to_kind, expression, cardinality, optional BOOLEAN, join_method, comment, created_by, schema |
 | `reference_columns` *c* | catalog, reference, pos BIGINT, side, column, param |
 | `keys` *c* | catalog, object, kind, pos BIGINT, column |
 | `roles` *c* | role, comment, session_script, session_on_error (spec 181; NULL to a catalog admin) |
@@ -177,6 +177,10 @@ Policy views (the `policy` bundle; marked *c* - also a catalog admin, narrowed):
 redefinition and a rename keep it. It is a fact, never a right. What the check (`source_not_granted`) judges is the
 current definition's writer: the roles the source gate bound when it was written (an administrator below `policy`),
 dropped when another writer redefines the object.
+
+`schema` (of `relations`, `functions`, `references`): the path of the schema an object lies in, `main` when its name has
+none; a reference's is its from side's. Read a big catalog a schema at a time:
+`SELECT * FROM platform.relations WHERE catalog = 'sales' AND schema = 'raw.eu'`.
 
 `source_cache_resets` (spec 215): the script that resets each physical catalog's metadata cache, per level (spec
 214) - one row per (database, level), for every source the answering node has attached (never the policy store, a

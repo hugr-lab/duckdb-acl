@@ -165,8 +165,15 @@ shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(
 	if (scope.catalogs.empty()) {
 		return make_shared_ptr<ListingKeys>();
 	}
-	// the scope as a key: each list and each value length-prefixed (a value may hold any byte)
-	string sig;
+	// the scope and the roles as a key: each list and each value length-prefixed (a value may hold any byte). Spec 260:
+	// the roles, as what they see is what is read - each with its generation, so a grant's write builds the keys again
+	auto sorted_roles = roles;
+	std::sort(sorted_roles.begin(), sorted_roles.end());
+	sorted_roles.erase(std::unique(sorted_roles.begin(), sorted_roles.end()), sorted_roles.end());
+	// `narrowed` is of the key too: the roles' own catalogs, which the scope now names, are no narrowing of what the
+	// query asks, and a listing that asks for them by name reads by object where one that asks for nothing reads whole
+	bool narrowed = !asked.Empty();
+	auto sig = RoleSetSig(sorted_roles) + (narrowed ? "\x1fn" : "\x1fw");
 	for (auto list : {&scope.catalogs, &scope.schemas, &scope.tables}) {
 		sig += std::to_string(list->size()) + "[";
 		for (auto &value : *list) {
@@ -174,55 +181,20 @@ shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(
 		}
 		sig += "]";
 	}
-	// spec 213 C / 220: a targeted object or catalog write keeps the epoch and moves the objects' generation - the
-	// keys are the relations' and aliases' (a role's write never changes them), so that generation is in the key
-	// - spec 249: of the asked catalogs when the query names them, so a write in another leaves the keys
+	// spec 213 C / 220: a targeted object or catalog write keeps the epoch and moves the objects' generation, so that
+	// generation is in the key - spec 249: of the asked catalogs when the query names them, so a write in another
+	// leaves the keys
 	std::set<string> asked_catalogs;
 	for (auto &catalog : scope.catalogs) {
 		asked_catalogs.insert(KeyFold(NamePath::QuotePart(catalog)));
 	}
-	sig += "\x1f" + (asked_catalogs.empty() ? std::to_string(ObjectsGeneration()) : CatalogsSig(asked_catalogs));
+	sig += "\x1f" + CatalogsSig(asked_catalogs);
 	uint64_t epoch;
 	auto cache_key = CacheKey(sig, epoch);
 	if (auto kept = Kept<ListingKeys>("acl_listing_keys", cache_key)) {
 		return kept;
 	}
 	auto keys = make_shared_ptr<ListingKeys>();
-	// spec 119 §2: what the query asks about narrows which physical sources are read - the keys of the
-	// shown names (a catalog / a table is one part; a schema as shown, a key when it is a path)
-	auto in_list = [&](const vector<string> &values, const string &expr, bool schema) {
-		vector<string> keys;
-		for (auto &value : values) {
-			keys.push_back(Lit(StringUtil::Lower(schema ? NamePath::FromDisplay(value) : NamePath::QuotePart(value))));
-		}
-		return " AND " + KeyFoldSql(expr) + " IN (" + StringUtil::Join(keys, ", ") + ")";
-	};
-	// the relations' scope over their columns as `qualifier` names them (spec 196: built for each query, never
-	// rewritten after - a literal may hold a column's name)
-	auto relation_scope_of = [&](const string &qualifier) {
-		string out;
-		auto vcat = qualifier + "\"vcat\"";
-		auto vname = qualifier + "\"vname\"";
-		if (!scope.catalogs.empty()) {
-			out += in_list(scope.catalogs, vcat, false);
-		}
-		if (!scope.schemas.empty()) {
-			out += in_list(scope.schemas, "coalesce(nullif(" + KeyParentSql(vname) + ", ''), 'main')", true);
-		}
-		if (!scope.tables.empty()) {
-			out += in_list(scope.tables, KeyLeafSql(vname), false);
-		}
-		return out;
-	};
-	auto relation_scope = relation_scope_of("");
-	string alias_scope;
-	if (!scope.catalogs.empty()) {
-		alias_scope += in_list(scope.catalogs, "\"vcat\"", false);
-	}
-	if (!scope.schemas.empty()) {
-		alias_scope += in_list(scope.schemas, "\"path\"", true);
-	}
-	bool narrowed = !asked.Empty(); // the roles' own catalogs are no narrowing of what the query asks
 	std::set<string> seen;
 	std::set<string> alias_seen;
 	auto add_key = [&](const vector<string> &parts, bool alias) {
@@ -234,74 +206,131 @@ shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(
 			keys->aliases.push_back(key);
 		}
 	};
-	// spec 224 C: a scope that names its relations (a table's columns, a page) finds them in the names index and their
-	// physical objects in their chunks; any other scope is the store's query over every relation
-	vector<string> phys_values, declared_values;
-	if (!NamedRelationKeys(scope, phys_values, declared_values)) {
-		phys_values.clear();
-		declared_values.clear();
-		CountLoad("listing_keys");
-		auto rows =
-		    Query("SELECT DISTINCT \"phys\" FROM " + Tbl("relations") + " WHERE \"phys\" IS NOT NULL" + relation_scope);
-		ResultRows phys_rows(*rows);
-		for (idx_t i = 0; i < phys_rows.Count(); i++) {
-			phys_values.push_back(phys_rows.GetValue(0, i).ToString());
-		}
-		auto declared_rows =
-		    Query("SELECT DISTINCT r.\"phys\" FROM " + Tbl("relations") + " r JOIN " + Tbl("relation_columns") +
-		          " dc ON dc.\"vcat\" = r.\"vcat\" AND dc.\"vname\" = r.\"vname\" WHERE r.\"form\" IN ('alias',"
-		          " 'subquery') AND r.\"phys\" IS NOT NULL" +
-		          relation_scope_of("r."));
-		ResultRows declared_phys_rows(*declared_rows);
-		for (idx_t i = 0; i < declared_phys_rows.Count(); i++) {
-			declared_values.push_back(declared_phys_rows.GetValue(0, i).ToString());
-		}
-	}
-	// a relation: its physical object when the query narrows (a handful of rows), else its schema
-	// spec 224 A: a physical schema that more than LISTING_OBJECT_KEYS_MAX relations of the scope read is read as a
-	// schema (one Scan) - one lookup a relation costs about three times a scanned entry; fewer are read by object (a
-	// virtual schema of 300 over a physical schema of 200,000 reads 300)
+	// the physical schemas, each with the seen relations' objects in it and how many relations of the catalogs name it
+	struct PhysicalSchema {
+		vector<vector<string>> seen;
+		idx_t named = 0;
+	};
 	vector<string> schema_order;
-	std::unordered_map<string, vector<vector<string>>> by_schema;
-	for (auto &phys : phys_values) {
+	std::unordered_map<string, PhysicalSchema> by_schema;
+	auto add_relation = [&](const string &phys, bool is_seen) {
 		NamePath path;
 		string error;
 		if (!NamePath::TryFromKey(phys, path, error) || path.Parts().size() < 2) {
-			continue;
+			return;
 		}
 		auto parts = path.Parts();
 		if (parts.size() == 2) {
 			parts.insert(parts.begin() + 1, "main"); // <db>.<table>: the database's main
 		}
-		if (!narrowed) {
-			add_key({parts[0], parts[1]}, false);
-			continue;
-		}
 		auto schema_key = StringUtil::Lower(NamePath({parts[0], parts[1]}).ToKey());
-		auto &group = by_schema[schema_key];
-		if (group.empty()) {
+		auto found = by_schema.find(schema_key);
+		if (found == by_schema.end()) {
+			found = by_schema.emplace(schema_key, PhysicalSchema()).first;
 			schema_order.push_back(schema_key);
 		}
-		group.push_back(std::move(parts));
+		found->second.named++;
+		if (is_seen) {
+			found->second.seen.push_back(std::move(parts));
+		}
+	};
+	// spec 224 C: a scope that names its relations (a table's columns, a page) finds them in the names index and their
+	// physical objects in their chunks. Any other takes them from the listing's own facts of the objects the roles see
+	// (spec 260): the store is asked once for both, by name or by catalog - the keys had a query of their own over
+	// every relation of the policy, whose folded names no store's index serves, and a role that saw ten tables of
+	// 18,000 read the columns of them all
+	bool whole = false; // the rows hold every relation of the catalogs, else of the seen ones alone
+	idx_t seen_count = 0, named_count = 0;
+	vector<string> phys_values;
+	if (NamedRelationKeys(scope, phys_values, keys->declared)) {
+		for (auto &phys : phys_values) {
+			add_relation(phys, true);
+		}
+	} else {
+		phys_values.clear();
+		keys->declared.clear();
+		auto listed = ListingObjectRows(roles, asked, -1, false); // held while it is walked
+		ListedObjects names(*listed);
+		seen_count = listed->size();
+		if (seen_count > 0) {
+			CountLoad("listing_keys");
+			auto facts = ListingFacts(LISTING_RELATIONS, RelationFactReads(), names.objects, names.catalogs);
+			auto &relations = *facts->parts[0];
+			whole = names.objects.empty();
+			named_count = relations.Count();
+			auto name_of = [](const string &vcat, const string &vname) {
+				return std::to_string(vcat.size()) + ":" + vcat + vname;
+			};
+			bool all_seen = !whole || named_count == seen_count;
+			std::unordered_set<string> seen_names, declared_names;
+			if (!all_seen) {
+				for (auto &row : *listed) {
+					seen_names.insert(name_of(StringValue::Get(row[0]), StringValue::Get(row[1])));
+				}
+			}
+			for (auto &chunk : facts->parts[2]->Chunks({0, 1})) { // relation_columns: the declared lists
+				for (idx_t row = 0; row < chunk.size(); row++) {
+					declared_names.insert(
+					    name_of(chunk.data[0].GetValue(row).ToString(), chunk.data[1].GetValue(row).ToString()));
+				}
+			}
+			std::set<string> declared_seen;
+			for (auto &chunk : relations.Chunks({0, 1, 2, 3})) { // vcat, vname, form, phys
+				for (idx_t row = 0; row < chunk.size(); row++) {
+					auto phys = chunk.data[3].GetValue(row);
+					if (phys.IsNull()) {
+						continue;
+					}
+					string name;
+					if (!all_seen || !declared_names.empty()) {
+						name = name_of(chunk.data[0].GetValue(row).ToString(), chunk.data[1].GetValue(row).ToString());
+					}
+					bool is_seen = all_seen || seen_names.count(name) > 0;
+					auto &object = StringValue::Get(phys);
+					add_relation(object, is_seen);
+					if (!is_seen || declared_names.empty() || !declared_names.count(name)) {
+						continue;
+					}
+					auto form = chunk.data[2].GetValue(row).ToString();
+					if ((form == "alias" || form == "subquery") && declared_seen.insert(object).second) {
+						keys->declared.push_back(object);
+					}
+				}
+			}
+			if (!whole && !narrowed) {
+				auto counted = Query("SELECT count(*) FROM " + Tbl("relations") + " WHERE \"vcat\" IN (" +
+				                     LitList(vector<string>(names.held.begin(), names.held.end())) + ")");
+				named_count = counted->Collection().GetValue(0, 0).GetValue<idx_t>();
+			}
+		}
 	}
+	// a relation: its physical object, or - where the roles see most of what the catalogs name of a physical schema -
+	// that schema, read once (spec 260). One lookup a relation costs about three times a scanned entry (spec 224 A).
+	// Of a listing narrowed to a thousand relations or fewer (`whole` false) each is looked up: how much more its
+	// schemas hold is not known, and nobody asked for it
+	static constexpr idx_t LOOKUP_COST = 3;
+	bool most_seen = seen_count * LOOKUP_COST > named_count;
 	for (auto &schema_key : schema_order) {
-		auto &group = by_schema[schema_key];
-		if (group.size() > LISTING_OBJECT_KEYS_MAX) {
-			add_key({group[0][0], group[0][1]}, false);
+		auto &schema = by_schema[schema_key];
+		if (schema.seen.empty()) {
 			continue;
 		}
-		for (auto &parts : group) {
+		bool most = whole ? schema.seen.size() * LOOKUP_COST > schema.named : !narrowed && most_seen;
+		bool scanned = most || schema.seen.size() > LISTING_OBJECT_KEYS_MAX;
+		if (scanned) {
+			add_key({schema.seen[0][0], schema.seen[0][1]}, false);
+			continue;
+		}
+		for (auto &parts : schema.seen) {
 			add_key(parts, false);
 		}
 	}
-	// a schema alias: its physical schema - or, when the query names tables, those tables of it
-	auto aliases_rows = Query("SELECT DISTINCT \"phys_path\" FROM " + Tbl("schemas") +
-	                          " WHERE \"phys_path\" IS NOT NULL AND \"phys_path\" <> ''" + alias_scope);
-	ResultRows alias_rows(*aliases_rows);
-	for (idx_t i = 0; i < alias_rows.Count(); i++) {
+	// a schema alias the roles see: its physical schema - or, when the query names tables, those tables of it
+	for (auto &row : ListingAliasRows(roles, asked, -1)) { // acl_principal_aliases' rows
 		NamePath path;
 		string error;
-		if (!NamePath::TryFromKey(alias_rows.GetValue(0, i).ToString(), path, error) || path.Parts().size() != 2) {
+		if (!row[8].GetValue<bool>() || row[3].IsNull() || !NamePath::TryFromKey(row[3].ToString(), path, error) ||
+		    path.Parts().size() != 2) {
 			continue;
 		}
 		if (scope.tables.empty()) {
@@ -312,12 +341,8 @@ shared_ptr<const CatalogBackend::ListingKeys> CatalogBackend::ListingSourceKeys(
 			add_key({path.Parts()[0], path.Parts()[1], table}, true);
 		}
 	}
-	keys->declared = std::move(declared_values);
 	shared_ptr<const ListingKeys> answer = keys;
 	CacheTags tags;
-	if (asked_catalogs.empty()) {
-		tags.AnyObject();
-	}
 	for (auto &catalog_fold : asked_catalogs) {
 		tags.Catalog(catalog_fold).Objects(catalog_fold);
 	}

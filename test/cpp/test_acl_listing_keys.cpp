@@ -69,6 +69,31 @@ int main() {
 			      "one key, the table's: " + (keys->sources.empty() ? string() : keys->sources[0]));
 		});
 
+		Scenario("a role that sees few relations: their objects are read, not the schema's (spec 260)", [&]() {
+			acl::ListingScope unscoped;
+			auto all = store->catalog->ListingSourceKeys(principal.roles, unscoped);
+			Check(all->sources.size() == 1 && all->sources[0] == "phys.main",
+			      "a role that sees them all reads the schema (" + std::to_string(all->sources.size()) +
+			          " keys: " + (all->sources.empty() ? string() : all->sources[0]) + ")");
+			Exec(con, "ACL ADMIN CREATE ROLE few");
+			Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE few WITH () MAIN");
+			acl::Principal seldom;
+			seldom.roles = {"few"};
+			for (auto name : {"t1003", "t1150"}) {
+				Exec(con, string("ACL ADMIN GRANT TABLE c.") + name + " TO ROLE few WITH (select)");
+			}
+			auto rows = Count(con, "ACL ROLE \"few\" SELECT string_agg(table_name, ',' ORDER BY table_name) FROM "
+			                       "information_schema.columns");
+			Check(rows == "t1003,t1150", "the listing is the two tables': " + rows);
+			auto keys = store->catalog->ListingSourceKeys(seldom.roles, unscoped);
+			Check(keys->sources.size() == 2, "two keys: " + std::to_string(keys->sources.size()));
+			// a grant's write is a new key: what the role sees now is what is read
+			Exec(con, "ACL ADMIN GRANT TABLE c.t1200 TO ROLE few WITH (select)");
+			rows = Count(con, "ACL ROLE \"few\" SELECT count(*) FROM information_schema.columns");
+			Check(rows == "3", "the table granted since is listed with its column: " + rows);
+			Check(store->catalog->ListingSourceKeys(seldom.roles, unscoped)->sources.size() == 3, "three keys");
+		});
+
 		Scenario("a scope naming 20,000 relations reads them by two lists, never by a pair each (spec 241)", [&]() {
 			// as a bulk load writes them: rows of the store, the version bumped
 			Exec(con, "ACL ADMIN CREATE VIRTUAL CATALOG big");

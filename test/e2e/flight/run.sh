@@ -178,6 +178,45 @@ got="$(ask "@tables_schema")"
 echo "$got" | grep -q "\['id:int64', 'name:string'\]" || fail "the promised schema is wrong: $got"
 case "$got" in *ssn*) fail "a column the role cannot read was in the promised schema: $got";; esac
 
+# --- spec 260: many wide objects - their schemas are written by several tasks, each across the listing's chunks ------
+# 40 tables of 700 columns and one of a single column between them, whose types alternate; what comes back is exactly
+# what each has, in its order
+python3 - >&3 <<'PY'
+types = ["INTEGER", "VARCHAR", "DOUBLE"]
+print("SET GLOBAL acl_allow_anonymous_admin = true;")
+for t in range(40):
+    width = 1 if t == 20 else 700
+    columns = ", ".join(f"c{i} {types[(i + t) % 3]}{' NOT NULL' if i % 7 == 0 else ''}" for i in range(width))
+    print(f"CREATE TABLE memory.main.wide{t:02d} ({columns});")
+    print(f"ACL ADMIN CREATE VIRTUAL TABLE c.wide{t:02d} AS memory.main.wide{t:02d};")
+print("SELECT 'wide' || 'made' AS s;")
+PY
+waited=0
+until grep -q "widemade" "$TMP/server.log" 2>/dev/null; do
+	sleep 0.1
+	waited=$((waited + 1))
+	[ "$waited" -lt 300 ] || fail "the wide tables were not made: $(tail -20 "$TMP/server.log")"
+done
+ask "@tables_schema:wide%" >"$TMP/wide.txt"
+python3 - "$TMP/wide.txt" <<'PY' || fail "include_schema of many wide tables: $(cut -c1-400 "$TMP/wide.txt")"
+import ast, sys
+got = ast.literal_eval(open(sys.argv[1]).read())
+types = ["int32", "string", "double"]
+want = [[f"c{i}:{types[(i + t) % 3]}" + (" NOT NULL" if i % 7 == 0 else "") for i in range(1 if t == 20 else 700)] for t in range(40)]
+assert got["table_name"] == [f"wide{t:02d}" for t in range(40)], got["table_name"]
+for t in range(40):
+    assert got["table_schema"][t] == want[t], (t, got["table_schema"][t][:5], want[t][:5])
+PY
+for t in $(seq -w 0 39); do
+	echo "ACL ADMIN DROP VIRTUAL TABLE c.wide$t; DROP TABLE memory.main.wide$t;" >&3
+done
+echo "SET GLOBAL acl_allow_anonymous_admin = false; SELECT 'wide' || 'gone' AS s;" >&3
+until grep -q "widegone" "$TMP/server.log" 2>/dev/null; do
+	sleep 0.1
+	waited=$((waited + 1))
+	[ "$waited" -lt 600 ] || fail "the wide tables were not dropped: $(tail -20 "$TMP/server.log")"
+done
+
 # --- spec 143: descriptions in the Arrow schema ---------------------------------------------------------------
 # include_schema: each column's comment as Flight SQL's REMARKS - an alias relation's virtual comment over its
 # source's, the source's where it has none - and the object's own comment on the schema

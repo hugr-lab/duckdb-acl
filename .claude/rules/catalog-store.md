@@ -279,7 +279,9 @@ roles hold, `GrantDecisions` asked in growing steps to the first yes; hugr-node'
 
 **Spec 249 — PostgreSQL's indexes**: `CatalogBackend::IndexForScanner` (creating the schema, `Migrate` at any version)
 makes `<table>_c`, each primary key in the collation "C" that postgres_scanner's filters name, by `postgres_execute` -
-there alone: a read never differs by the kind of database. Test `integration/acl_catalog_postgres.test`.
+there alone: a read's SQL never differs by the kind of database. Its connection does (spec 260, `ReadByIndex`):
+`pg_use_ctid_scan` off, or a table past 1,000 pages is read by ranges of pages and no index (measured; no test
+holds it). Test `integration/acl_catalog_postgres.test`.
 
 **Spec 234 — a policy load**: `LOAD POLICY '<json>' | FROM (<query>)`, `CHECK POLICY LOAD …`
 (`acl_policy_load.cpp`; table functions `acl_load_policy` / `acl_check_policy_load`). `DocumentReader` turns an entry

@@ -24,6 +24,7 @@
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/parallel/task_executor.hpp"
 
 #include <arrow/array/builder_binary.h>
 #include <arrow/array/builder_nested.h>
@@ -431,109 +432,236 @@ WithOrigins(const std::shared_ptr<arrow::Schema> &schema, const vector<ResultOri
 	return out;
 }
 
-arrow::Result<vector<string>> SchemasFor(ClientContext &context, QueryResult &tables, QueryResult &columns,
-                                         const std::map<std::tuple<string, string, string>, Value> &tags_of) {
-	ResultRows table_rows(tables);
-	ResultRows column_rows(columns);
-	using ObjectKey = std::tuple<string, string, string>;
-	auto key_of = [](ResultRows &rows, idx_t row) {
-		return std::make_tuple(rows.GetValue(0, row).ToString(), rows.GetValue(1, row).ToString(),
-		                       rows.GetValue(2, row).ToString());
-	};
-	// (catalog, schema, name) -> the row range in `columns`, which the statement returned in order
-	std::map<ObjectKey, vector<idx_t>> by_object;
-	for (idx_t row = 0; row < columns.RowCount(); row++) {
-		by_object[key_of(column_rows, row)].push_back(row);
+namespace {
+
+//! Rows of the listings' leading (catalog, schema, name) as one key: no name holds a zero byte
+string ObjectKeyOf(const string &catalog, const string &schema, const string &name) {
+	string key;
+	key.reserve(catalog.size() + schema.size() + name.size() + 2);
+	key.append(catalog).append(1, '\0').append(schema).append(1, '\0').append(name);
+	return key;
+}
+
+//! A field of `type`, its metadata naming the type as the listing writes it (WithTypeNames' rule)
+std::shared_ptr<arrow::Field> WithTypeName(const std::shared_ptr<arrow::Field> &field, const LogicalType &type,
+                                           const string &text) {
+	auto builder = arrow::flight::sql::ColumnMetadata::Builder();
+	builder.TypeName(text);
+	if (type.id() == LogicalTypeId::DECIMAL) {
+		builder.Precision(int32_t(DecimalType::GetWidth(type)));
+		builder.Scale(int32_t(DecimalType::GetScale(type)));
+	}
+	// merged, never replaced: duckdb's converter may already carry an extension type's metadata
+	return field->WithMergedMetadata(builder.Build().metadata_map());
+}
+
+//! A name or a type of the columns listing (flat); a NULL as its text was read before
+string_t TextAt(const Vector &column, idx_t row) {
+	return FlatVector::Validity(column).RowIsValid(row) ? FlatVector::GetData<string_t>(column)[row] : string_t("NULL");
+}
+
+//! The columns listing's row (flat) as a field: `of_type` - its type's, shared - under its name
+std::shared_ptr<arrow::Field> FieldAt(const DataChunk &chunk, idx_t row, const arrow::Field &of_type) {
+	auto field = of_type.WithName(TextAt(chunk.data[3], row).GetString());
+	// duckdb_columns' is_nullable: a boolean, true where nothing is declared; duckdb's converter marks every
+	// field nullable, a declared NOT NULL is the door's to carry into the promise (spec 048)
+	auto &nullable = chunk.data[5];
+	if (FlatVector::Validity(nullable).RowIsValid(row) && !FlatVector::GetData<bool>(nullable)[row]) {
+		field = field->WithNullable(false);
+	}
+	// spec 143: a column's comment as Flight SQL's REMARKS (JDBC getColumns reads it), its tags
+	auto has_comment = FlatVector::Validity(chunk.data[6]).RowIsValid(row);
+	auto has_tags = FlatVector::Validity(chunk.data[7]).RowIsValid(row) &&
+	                FlatVector::GetData<list_entry_t>(chunk.data[7])[row].length > 0;
+	if (has_comment || has_tags) {
+		auto metadata = DescribedMetadata(flight::sql::ColumnMetadata::kRemarks,
+		                                  has_comment ? chunk.data[6].GetValue(row) : Value(),
+		                                  has_tags ? chunk.data[7].GetValue(row) : Value());
+		if (metadata->size() > 0) {
+			field = field->WithMergedMetadata(metadata);
+		}
+	}
+	return field;
+}
+
+class DescribeTask : public BaseExecutorTask {
+public:
+	DescribeTask(TaskExecutor &executor, std::function<void()> run_p)
+	    : BaseExecutorTask(executor), run(std::move(run_p)) {
+	}
+	void ExecuteTask() override {
+		run();
+	}
+	string TaskType() const override {
+		return "AclDescribeTask";
 	}
 
+private:
+	std::function<void()> run;
+};
+
+} // namespace
+
+arrow::Result<vector<string>> SchemasFor(ClientContext &context, QueryResult &tables, QueryResult &columns,
+                                         const std::map<std::tuple<string, string, string>, Value> &tags_of) {
+	// spec 260: a catalog of 350,000 columns has a few dozen types, so what costs - reading a type's text and duckdb's
+	// own Arrow form of it - is done once a type; a column is then that field under its name
+	std::unordered_map<string, std::shared_ptr<arrow::Field>> fields;
+	for (auto &chunk : columns.Collection().Chunks({4})) {
+		UnifiedVectorFormat texts;
+		chunk.data[0].ToUnifiedFormat(texts);
+		auto data = UnifiedVectorFormat::GetData<string_t>(texts);
+		for (idx_t row = 0; row < chunk.size(); row++) {
+			auto at = texts.sel->get_index(row);
+			fields.emplace(texts.validity.RowIsValid(at) ? data[at].GetString() : "NULL", nullptr);
+		}
+	}
+	struct Exported {
+		string text;
+		LogicalType type;
+		unique_ptr<ArrowSchemaWrapper> schema;
+	};
+	vector<Exported> exported;
+	auto properties = context.GetClientProperties();
 	// Two passes, and the split is deliberate. Parsing a type name resolves it against the catalog -
 	// a user-defined type is a catalog entry - so it needs a transaction, and one transaction covers
-	// every table: the schemas a client is handed then describe one consistent view rather than a
-	// per-table sample; duckdb's own Arrow schema is made there too (a GEOMETRY's coordinate system is looked up in the
-	// catalog). The Arrow half runs *outside* it, where a failure can be returned as a Status.
+	// every type: the schemas a client is handed then describe one consistent view; duckdb's own Arrow
+	// schema is made there too (a GEOMETRY's coordinate system is looked up in the catalog). The Arrow half
+	// runs *outside* it, where a failure can be returned as a Status.
 	// An earlier cut did both inside and reached for ValueOrDie(), which on failure aborts the whole
 	// process - one client's sidebar taking the instance down. Nothing here is worth that.
-	struct ParsedTableSchema {
-		vector<string> names;
-		vector<LogicalType> types;
-		vector<bool> non_nullable;
-		vector<string> texts;         // the listing's own type text (spec 115)
-		vector<Value> comments, tags; // per column (spec 143)
-		Value comment, object_tags;   // the object's
-		unique_ptr<ArrowSchemaWrapper> exported;
-	};
-	vector<ParsedTableSchema> parsed;
-	std::unordered_map<string, LogicalType> types;
-	auto properties = context.GetClientProperties();
 	context.RunFunctionInTransaction([&]() {
-		for (idx_t row = 0; row < tables.RowCount(); row++) {
-			auto key = key_of(table_rows, row);
-			ParsedTableSchema entry;
-			// the described tables listing: the object's comment after the protocol's four columns
-			entry.comment = table_rows.GetValue(4, row);
-			auto object_tags = tags_of.find(key);
-			if (object_tags != tags_of.end()) {
-				entry.object_tags = object_tags->second;
-			}
-			// A table with no rows in the columns listing gets an empty schema, and that is the honest
-			// answer rather than a gap to paper over: it is exactly what information_schema.columns
-			// says about it, so the two Flight answers agree with each other and with SQL. The case
-			// itself - an object a role can list but not read - is a listing-level matter, tracked as
-			// such (spec 038's follow-up), and fixing it there fixes it here.
-			auto found = by_object.find(key);
-			if (found != by_object.end()) {
-				for (auto column_row : found->second) {
-					entry.names.push_back(column_rows.GetValue(3, column_row).ToString());
-					entry.texts.push_back(column_rows.GetValue(4, column_row).ToString());
-					// each text is parsed once: a catalog of 200,000 columns has a few types
-					auto known = types.find(entry.texts.back());
-					if (known == types.end()) {
-						auto type = TransformStringToLogicalType(entry.texts.back(), context);
-						known = types.emplace(entry.texts.back(), std::move(type)).first;
-					}
-					entry.types.push_back(known->second);
-					// duckdb_columns' is_nullable: a boolean, true where nothing is declared
-					auto nullable = column_rows.GetValue(5, column_row);
-					entry.non_nullable.push_back(!nullable.IsNull() && !BooleanValue::Get(nullable));
-					entry.comments.push_back(column_rows.GetValue(6, column_row));
-					entry.tags.push_back(column_rows.GetValue(7, column_row));
-				}
-			}
-			entry.exported = make_uniq<ArrowSchemaWrapper>();
-			ArrowConverter::ToArrowSchema(&entry.exported->arrow_schema, entry.types, entry.names, properties);
-			parsed.push_back(std::move(entry));
+		for (auto &field : fields) {
+			Exported entry;
+			entry.text = field.first;
+			entry.type = TransformStringToLogicalType(entry.text, context);
+			entry.schema = make_uniq<ArrowSchemaWrapper>();
+			ArrowConverter::ToArrowSchema(&entry.schema->arrow_schema, {entry.type}, {"column"}, properties);
+			exported.push_back(std::move(entry));
 		}
 	});
+	for (auto &entry : exported) {
+		ARROW_ASSIGN_OR_RAISE(auto imported, arrow::ImportSchema(&entry.schema->arrow_schema));
+		fields[entry.text] = WithTypeName(imported->field(0), entry.type, entry.text);
+	}
 
-	vector<string> serialized;
-	for (auto &entry : parsed) {
-		ARROW_ASSIGN_OR_RAISE(auto imported, arrow::ImportSchema(&entry.exported->arrow_schema));
-		ARROW_ASSIGN_OR_RAISE(auto schema, WithTypeNames(imported, entry.types, entry.texts));
-		// spec 143: a column's comment as Flight SQL's REMARKS (JDBC getColumns reads it), its tags; the object's
-		// comment and tags on the schema - Flight SQL has no key of its own for a table's
-		for (idx_t field = 0; field < entry.comments.size(); field++) {
-			auto described =
-			    DescribedMetadata(flight::sql::ColumnMetadata::kRemarks, entry.comments[field], entry.tags[field]);
-			if (described->size() > 0) {
-				auto i = NumericCast<int>(field);
-				ARROW_ASSIGN_OR_RAISE(schema, schema->SetField(i, schema->field(i)->WithMergedMetadata(described)));
+	ResultRows table_rows(tables);
+	std::unordered_map<string, idx_t> row_of;
+	for (idx_t row = 0; row < table_rows.Count(); row++) {
+		row_of.emplace(ObjectKeyOf(table_rows.GetValue(0, row).ToString(), table_rows.GetValue(1, row).ToString(),
+		                           table_rows.GetValue(2, row).ToString()),
+		               row);
+	}
+	// the statement answers an object's columns one after the other, in their order: where each object's begin
+	struct Described {
+		idx_t row; // the object's, in the tables listing
+		idx_t chunk;
+		idx_t at;
+		idx_t count;
+	};
+	vector<Described> objects;
+	vector<bool> described(table_rows.Count(), false);
+	{
+		string catalog, schema_name, name;
+		bool any = false, wanted = false;
+		idx_t chunk_at = 0;
+		for (auto &chunk : columns.Collection().Chunks({0, 1, 2})) {
+			chunk.Flatten();
+			for (idx_t row = 0; row < chunk.size(); row++) {
+				if (!any || TextAt(chunk.data[2], row) != string_t(name) ||
+				    TextAt(chunk.data[1], row) != string_t(schema_name) ||
+				    TextAt(chunk.data[0], row) != string_t(catalog)) {
+					any = true;
+					catalog = TextAt(chunk.data[0], row).GetString();
+					schema_name = TextAt(chunk.data[1], row).GetString();
+					name = TextAt(chunk.data[2], row).GetString();
+					// an object the tables listing does not have (the table_types filter): nobody asked for it
+					auto found = row_of.find(ObjectKeyOf(catalog, schema_name, name));
+					wanted = found != row_of.end();
+					if (wanted) {
+						described[found->second] = true;
+						objects.push_back({found->second, chunk_at, row, 0});
+					}
+				}
+				if (wanted) {
+					objects.back().count++;
+				}
 			}
+			chunk_at++;
 		}
-		auto object = DescribedMetadata("duckdb:comment", entry.comment, entry.object_tags);
-		if (object->size() > 0) {
-			schema = schema->WithMetadata(schema->metadata() ? schema->metadata()->Merge(*object) : object);
+	}
+	// An object with no rows in the columns listing gets an empty schema, and that is the honest answer rather than a
+	// gap to paper over: it is what information_schema.columns says about it, so the Flight answers agree with SQL
+	for (idx_t row = 0; row < described.size(); row++) {
+		if (!described[row]) {
+			objects.push_back({row, 0, 0, 0});
 		}
-		// duckdb's converter marks every field nullable (it has nowhere to learn otherwise);
-		// a declared NOT NULL is the door's to carry into the promise (spec 048)
-		for (idx_t field = 0; field < entry.non_nullable.size(); field++) {
-			if (entry.non_nullable[field]) {
-				ARROW_ASSIGN_OR_RAISE(schema,
-				                      schema->SetField(NumericCast<int>(field),
-				                                       schema->field(NumericCast<int>(field))->WithNullable(false)));
+	}
+
+	// each object's schema is written apart from the others': by the node's threads, a batch of them at a time
+	vector<string> serialized(table_rows.Count());
+	auto describe = [&](idx_t from, idx_t until) -> arrow::Status {
+		DataChunk chunk;
+		optional_idx fetched;
+		for (idx_t i = from; i < until; i++) {
+			auto &object = objects[i];
+			arrow::FieldVector of;
+			of.reserve(object.count);
+			auto chunk_at = object.chunk;
+			auto row = object.at;
+			for (idx_t column = 0; column < object.count; column++, row++) {
+				if (fetched.IsValid() && fetched.GetIndex() == chunk_at && row >= chunk.size()) {
+					chunk_at++;
+					row = 0;
+				}
+				if (!fetched.IsValid() || fetched.GetIndex() != chunk_at) {
+					if (chunk.ColumnCount() == 0) {
+						columns.Collection().InitializeScanChunk(chunk);
+					}
+					chunk.Reset();
+					columns.Collection().FetchChunk(chunk_at, chunk);
+					chunk.Flatten();
+					fetched = chunk_at;
+				}
+				of.push_back(FieldAt(chunk, row, *fields.at(TextAt(chunk.data[4], row).GetString())));
 			}
+			// spec 143: the object's comment (the described tables listing: after the protocol's four columns) and tags
+			// on the schema - Flight SQL has no key of its own for a table's
+			auto tags = tags_of.find(std::make_tuple(table_rows.GetValue(0, object.row).ToString(),
+			                                         table_rows.GetValue(1, object.row).ToString(),
+			                                         table_rows.GetValue(2, object.row).ToString()));
+			auto described_by = DescribedMetadata("duckdb:comment", table_rows.GetValue(4, object.row),
+			                                      tags == tags_of.end() ? Value() : tags->second);
+			arrow::Schema schema(std::move(of), described_by->size() > 0 ? described_by : nullptr);
+			ARROW_ASSIGN_OR_RAISE(auto buffer, arrow::ipc::SerializeSchema(schema));
+			serialized[object.row] = buffer->ToString();
 		}
-		ARROW_ASSIGN_OR_RAISE(auto buffer, arrow::ipc::SerializeSchema(*schema));
-		serialized.push_back(buffer->ToString());
+		return arrow::Status::OK();
+	};
+	static constexpr idx_t COLUMNS_A_TASK = 16384;
+	vector<std::pair<idx_t, idx_t>> batches;
+	idx_t held = 0;
+	for (idx_t i = 0; i < objects.size(); i++) {
+		if (batches.empty() || held >= COLUMNS_A_TASK) {
+			batches.emplace_back(i, i);
+			held = 0;
+		}
+		batches.back().second = i + 1;
+		held += objects[i].count + 1;
+	}
+	if (batches.size() < 2) {
+		ARROW_RETURN_NOT_OK(describe(0, objects.size()));
+		return serialized;
+	}
+	vector<arrow::Status> answers(batches.size());
+	TaskExecutor executor(context);
+	for (idx_t i = 0; i < batches.size(); i++) {
+		executor.ScheduleTask(make_uniq<DescribeTask>(
+		    executor, [&, i]() { answers[i] = describe(batches[i].first, batches[i].second); }));
+	}
+	executor.WorkOnTasks();
+	for (auto &answer : answers) {
+		ARROW_RETURN_NOT_OK(answer);
 	}
 	return serialized;
 }
