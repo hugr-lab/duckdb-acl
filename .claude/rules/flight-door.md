@@ -64,7 +64,9 @@ SELECT, so a write is never undone by a client that stops reading - runs to comp
 opened on the handle. **Spec 256**: `SubmitStream` submits with it, so the query's workers convert, a batch of about
 `acl_flight_batch_bytes` (2 MiB, session-scoped, never a client's) each as the appender counts them - duckdb's
 `ArrowFormat` counts rows, and a batch is outside the pool; `NextPiece` keeps a message under `FLIGHT_MESSAGE_BYTES`
-(3 MiB); a result that does not stream is converted by the reader. The Arrow schema is made inside a transaction
+(3 MiB); a result that does not stream is converted by the reader. A read of no rows can end before its stream is
+opened: duckdb then asks the format for a collection (`CreateCollection`), which must not throw - an
+`InternalException` there invalidates the database. The Arrow schema is made inside a transaction
 (`SchemaFor`, `SchemasFor`): duckdb looks a `GEOMETRY`'s coordinate system up in the catalog; stream.sh checks
 geoarrow and the other extensions. The stream lives in a slot (`FlightDoorState::ResultStream`) the reader and the
 session connection share: every pull takes `SessionConn::exec` + `stream_lock` and releases them, so the session's

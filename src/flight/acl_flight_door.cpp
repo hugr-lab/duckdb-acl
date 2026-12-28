@@ -180,9 +180,11 @@ public:
 		appender.reset();
 		return std::move(unit);
 	}
-	unique_ptr<RetainedResultCollection> CreateCollection(ClientContext &, ResultFormatGlobalState &,
+	//! duckdb asks for one, and leaves it empty, when a read with no rows ends before the door opened its stream:
+	//! nothing had to wait for the consumer's choice
+	unique_ptr<RetainedResultCollection> CreateCollection(ClientContext &, ResultFormatGlobalState &gstate,
 	                                                      const ResultFormatContext &) override {
-		throw InternalException("acl: a read submitted to be streamed is not kept");
+		return make_uniq<DefaultRetainedCollection<DoorArrowFormat>>(*this, gstate);
 	}
 	static unique_ptr<ArrowArrayWrapper> UnpackUnit(unique_ptr<ResultUnit> unit) {
 		return unit ? std::move(unit->Cast<Unit>().array) : nullptr;
