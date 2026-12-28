@@ -15,7 +15,7 @@ behind them. Each statement is rewritten before DuckDB binds it:
 - the result is ordinary SQL, which DuckDB then plans and runs.
 
 Real clients connect directly through two doors: the built-in **Arrow Flight SQL** server (ADBC,
-JDBC/DBeaver, Power BI) and the embedded **quack** server (another DuckDB).
+JDBC/DBeaver, Fabric notebooks) and the embedded **quack** server (another DuckDB).
 
 ```sql
 INSTALL acl FROM community;   -- DuckDB v2.0.1: Linux, macOS arm64, Windows
@@ -46,7 +46,7 @@ LOAD acl;
   - [Serving clients](serving.md): the Flight SQL and quack doors, what each does with its sessions, capacity,
     drain, and troubleshooting.
   - [DBeaver / JDBC](clients/dbeaver.md), [ADBC (Python)](clients/adbc.md), [DuckDB + quack](clients/quack.md),
-    [Power BI / Fabric](clients/powerbi-fabric.md).
+    [Microsoft Fabric](clients/powerbi-fabric.md).
 - Operations:
   - [Deployment](deployment.md): one node, a node from one file, several nodes behind a front, a session that moves.
   - [Observability](observability.md): the audit, the metrics, and the execution profile.

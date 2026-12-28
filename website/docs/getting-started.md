@@ -112,7 +112,7 @@ session once and binds the client's connection to it, so the client's statements
 ```sql
 SET GLOBAL acl_allow_anonymous_admin = false;   -- a door refuses to open while it is on
 
--- Arrow Flight SQL: ADBC, JDBC (DBeaver), Power BI
+-- Arrow Flight SQL: ADBC, JDBC (DBeaver), Fabric notebooks
 SELECT acl_flight_serve('grpc+tls://0.0.0.0:31337', 'cert.pem', 'key.pem');
 
 -- quack: another DuckDB attaches this one. A role that names no doors has Flight alone, unless the node says more
@@ -121,7 +121,7 @@ SELECT acl_quack_serve('quack:0.0.0.0:9494', 'a-server-token', 'cert.pem', 'key.
 ```
 
 Then connect a client: [DuckDB + quack](clients/quack.md), [DBeaver](clients/dbeaver.md),
-[ADBC](clients/adbc.md), or [Power BI / Fabric](clients/powerbi-fabric.md).
+[ADBC](clients/adbc.md), or [Microsoft Fabric](clients/powerbi-fabric.md).
 
 ## Next
 

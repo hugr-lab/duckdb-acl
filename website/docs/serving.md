@@ -41,7 +41,7 @@ Two doors ship in the extension (built by default on every non-WASM target):
 
 | door | protocol | clients | build switch |
 | --- | --- | --- | --- |
-| Flight SQL (`acl_flight_serve`) | Arrow Flight SQL over gRPC, TLS native | ADBC, JDBC/DBeaver, Power BI/Fabric | `ACL_NO_FLIGHT=1` leaves it out; the function is then absent |
+| Flight SQL (`acl_flight_serve`) | Arrow Flight SQL over gRPC, TLS native | ADBC, JDBC/DBeaver, Fabric notebooks | `ACL_NO_FLIGHT=1` leaves it out; the function is then absent |
 | quack (`acl_quack_serve`) | DuckDB's own client/server protocol, quack's server compiled into acl | a duckdb process with `ATTACH ... (TYPE quack)` | `ACL_NO_QUACK_EMBED=1` leaves it out; the function then refuses by name |
 
 A build without the Flight door has no `acl_flight_serve` at all; the e2e scripts test for it with
@@ -297,7 +297,7 @@ exception under any RPC is turned into a named status; `Unexpected error in RPC 
 appears (spec 046).
 
 Clients: [DBeaver / JDBC](clients/dbeaver.md), [ADBC (python)](clients/adbc.md),
-[Power BI / Fabric](clients/powerbi-fabric.md). The cookie middleware
+[Microsoft Fabric](clients/powerbi-fabric.md). The cookie middleware
 (`DatabaseOptions.WITH_COOKIE_MIDDLEWARE` in ADBC) is what makes a connection one session.
 
 ### What a tool reads

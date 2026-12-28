@@ -438,7 +438,7 @@ function proves it is never bound twice).
   already committed. A role whose grant no longer resolves (spec 038's mask over a vanished column)
   gets no tags; the other roles and objects still do. `acl_lineage_flush()` waits for the tasks.
 - **The scratch database loads no extension but `core_functions`, `json`, `icu`** (one thread,
-  64 MB): never acl itself.
+  64 MB): never acl itself. (Spec 261: it loads none, and has the node's functions.)
 - **A PREPARE is no run.** The hook marks it; a prepared physical statement is bound again by each
   execution (`always_require_rebind`, as duckdb does for one that reads a database), and SQL `EXECUTE`
   is captured through its rebound child.

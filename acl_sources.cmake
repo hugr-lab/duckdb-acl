@@ -64,6 +64,7 @@ set(EXTENSION_SOURCES
     ${ACL_ROOT}/src/acl_versions.cpp
     ${ACL_ROOT}/src/acl_lineage_walker.cpp
     ${ACL_ROOT}/src/acl_lineage.cpp
+    ${ACL_ROOT}/src/acl_lineage_functions.cpp
     ${ACL_ROOT}/src/acl_lineage_runtime.cpp
     ${ACL_ROOT}/src/acl_metadata_listing.cpp
     ${ACL_ROOT}/src/acl_principal_functions.cpp
