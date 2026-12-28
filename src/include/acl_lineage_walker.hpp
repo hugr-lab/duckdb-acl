@@ -20,12 +20,14 @@
 #pragma once
 
 #include "duckdb/common/common.hpp"
+#include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/types.hpp"
 
 #include <functional>
 
 namespace duckdb {
 
+class DatabaseInstance;
 class LogicalOperator;
 class LogicalGet;
 
@@ -42,6 +44,12 @@ struct LineageDatasetKey {
 	}
 };
 
+//! A function a value went through (spec 262): its name in the catalog, and the extension it comes from ('' = duckdb's)
+struct LineageFunction {
+	string name;
+	string extension;
+};
+
 //! One source of a target field (or of the whole target).
 struct LineageContribution {
 	idx_t dataset = DConstants::INVALID_INDEX; // into LineageWalk::datasets
@@ -49,6 +57,11 @@ struct LineageContribution {
 	string type;                               // DIRECT / INDIRECT
 	string subtype;                            // IDENTITY / TRANSFORMATION / AGGREGATION / JOIN / ...
 	bool masking = false;
+	//! spec 262: what made the value of a DIRECT source, or the window function of a WINDOW one - the innermost first,
+	//! each once. Two paths from one field are one source with the functions of both.
+	vector<LineageFunction> functions;
+	void AddFunction(const LineageFunction &function);
+	//! The same edge, whatever functions it went through
 	bool operator==(const LineageContribution &other) const {
 		return dataset == other.dataset && field == other.field && type == other.type && subtype == other.subtype &&
 		       masking == other.masking;
@@ -87,6 +100,8 @@ struct LineageWalkOptions {
 	//! otherwise the walker names them from the expressions' aliases or `col<i>`.
 	vector<string> output_names;
 	idx_t max_edges = 4096;
+	//! The instance the plan was bound in: its system catalog says which extension a function comes from
+	optional_ptr<DatabaseInstance> db;
 };
 
 //! Walk a bound plan; never throws for an operator it does not know (it marks the walk approximate).

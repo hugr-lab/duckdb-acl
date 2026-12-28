@@ -142,7 +142,7 @@ int main() {
 			Exec(con, sql);
 		}
 		// one of each set the scratch binds against, and duckdb's own
-		auto run = [&](const string &what, const string &expression, const string &field) {
+		auto run = [&](const string &what, const string &expression, const string &field, const string &functions) {
 			Scenario("a write of " + expression + " keeps its source", [&]() {
 				auto before = Text(con, "SELECT coalesce(max(seq), 0) FROM acl_lineage_events()");
 				Exec(con, "ACL ROLE \"etl\" INSERT INTO totals SELECT " + expression + " FROM orders");
@@ -153,18 +153,27 @@ int main() {
 				auto payload = Text(con, "SELECT payload" + from);
 				Check(payload.find("\"c.main.orders\"") != string::npos, what + ": the run names what it read");
 				Check(payload.find("\"" + field + "\"") != string::npos, what + ": ... and the field: " + payload);
+				auto named = Text(con, "SELECT json_extract_string(payload, '$.edges[0].functions')" + from);
+				Check(named == functions, what + ": ... and what made it: " + named);
 			});
 		};
-		run("duckdb's own", "max(amount)", "amount");
-		run("core_functions", "sum(amount)", "amount");
-		run("json", "json_extract(note, '$.a')", "note");
-		run("icu", "strftime(made AT TIME ZONE 'Europe/Berlin', '%Y')", "made");
-		run("a decimal's sum", "sum(amount::DECIMAL(9, 2)) + avg(amount) - median(amount)", "amount");
-		run("a json column", "json_extract_string(note::JSON, '$.a') || 'x'", "note");
-		run("a collation of icu's", "max(note COLLATE de)", "note");
-		run("another extension's scalar", "stats_shift(amount)", "amount");
-		run("another extension's aggregate", "round(stats_total(amount), 1)", "amount");
-		run("another extension's window", "stats_total(amount) OVER (PARTITION BY note)", "amount");
+		run("duckdb's own", "max(amount)", "amount", R"([{"name":"max"}])");
+		run("core_functions", "sum(amount)", "amount", R"([{"name":"sum"}])");
+		run("json", "json_extract(note, '$.a')", "note", R"([{"name":"json_extract","extension":"json"}])");
+		run("icu", "strftime(made AT TIME ZONE 'Europe/Berlin', '%Y')", "made",
+		    R"([{"name":"timezone"},{"name":"strftime"}])");
+		run("a decimal's sum", "sum(amount::DECIMAL(9, 2)) + avg(amount) - median(amount)", "amount",
+		    R"([{"name":"sum"},{"name":"avg"},{"name":"+"},{"name":"median"},{"name":"-"}])");
+		run("a json column", "json_extract_string(note::JSON, '$.a') || 'x'", "note",
+		    R"([{"name":"json_extract_string","extension":"json"},{"name":"||"}])");
+		run("a collation of icu's", "max(note COLLATE de)", "note",
+		    R"([{"name":"arg_max"},{"name":"collate_de","extension":"icu"}])");
+		run("another extension's scalar", "stats_shift(amount)", "amount",
+		    R"([{"name":"stats_shift","extension":"stats"}])");
+		run("another extension's aggregate", "round(stats_total(amount), 1)", "amount",
+		    R"([{"name":"stats_total","extension":"stats"},{"name":"round"}])");
+		run("another extension's window", "stats_total(amount) OVER (PARTITION BY note)", "amount",
+		    R"([{"name":"stats_total","extension":"stats"}])");
 
 		Scenario("a table function of an extension: what was read is named, without its fields", [&]() {
 			auto statement = "INSERT INTO totals SELECT sum(amount + n) FROM orders, stats_rows(1)";

@@ -158,7 +158,9 @@ has no `core_functions`, `json`, `icu`). duckdb's own come as they are, any othe
 only: none of its code runs there), the never set and table functions not at all (a table function's bind opens the
 source). A statement that does not bind is `approximate` with the tables the role read as inputs. Test
 `test_acl_lineage_loadable.cpp` LOADs the built artifact into a duckdb without acl: what depends on the loadable's own
-duckdb is only seen there.
+duckdb is only seen there. **Spec 262**: a DIRECT edge (and a WINDOW one) carries `functions` {name, extension} - what
+made the value, innermost first, each once (`LineageContribution::AddFunction`, `LineageWalkOptions::db`); never on a
+mask, a filter or another key (it may be the policy's), never the engine's `__` names. ACLA 6 (ext-common spec 026).
 
 **Spec 129 — a catalog's definition lineage on demand** (the node side of acl-clients spec 005, OpenMetadata takes no
 `DatasetEvent`): `acl_lineage_definitions([catalog])` (acl_lineage.cpp) - one row per definition edge of every virtual

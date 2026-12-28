@@ -1,10 +1,13 @@
 // spec 107: the edges of a bound logical plan - see acl_lineage_walker.hpp.
 #include "acl_lineage_walker.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/function/window_function.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -32,6 +35,15 @@ idx_t LineageWalk::DatasetIndex(const LineageDatasetKey &key) {
 	return datasets.size() - 1;
 }
 
+void LineageContribution::AddFunction(const LineageFunction &function) {
+	for (auto &known : functions) {
+		if (known.name == function.name && known.extension == function.extension) {
+			return;
+		}
+	}
+	functions.push_back(function);
+}
+
 namespace {
 
 constexpr const char *DIRECT = "DIRECT";
@@ -46,6 +58,9 @@ struct BindingLineage {
 void AddUnique(vector<LineageContribution> &into, const LineageContribution &item) {
 	for (auto &existing : into) {
 		if (existing == item) {
+			for (auto &function : item.functions) {
+				existing.AddFunction(function);
+			}
 			return;
 		}
 	}
@@ -79,6 +94,7 @@ vector<LineageContribution> AsIndirect(const BindingLineage &lineage, const stri
 			item.type = INDIRECT;
 			item.subtype = subtype;
 			item.masking = false;
+			item.functions.clear(); // a key's, not the value's: a filter may be a policy's
 			AddUnique(out, item);
 		}
 	}
@@ -255,6 +271,16 @@ private:
 		walk.outputs.push_back(std::move(output));
 	}
 
+	//! The function by its name in the catalog, for the sources of the value it makes
+	LineageFunction Named(const QualifiedName &function, CatalogType type);
+	static void Through(BindingLineage &lineage, const LineageFunction &function) {
+		if (StringUtil::StartsWith(function.name, "__")) {
+			return; // the engine's own spelling (a cast is `__cast`), nothing a statement calls
+		}
+		for (auto &item : lineage.direct) {
+			item.AddFunction(function);
+		}
+	}
 	BindingLineage Resolve(Expression &expr);
 	BindingLineage ResolveFunction(BoundFunctionExpression &function);
 	void VisitGet(LogicalGet &get);
@@ -266,6 +292,24 @@ private:
 	LogicalType TableColumnType(TableCatalogEntry &table, idx_t physical);
 };
 
+LineageFunction Walker::Named(const QualifiedName &function, CatalogType type) {
+	LineageFunction out;
+	out.name = LowerName(function.Name().GetIdentifierName());
+	if (!options.db) {
+		return out;
+	}
+	auto instance = options.db;
+	auto &db = *instance;
+	auto transaction = CatalogTransaction::GetSystemTransaction(db);
+	auto schema_name = function.Schema().empty() ? Identifier::DefaultSchema() : function.Schema();
+	auto schema = Catalog::GetSystemCatalog(db).GetSchema(transaction, schema_name, OnEntryNotFound::RETURN_NULL);
+	auto entry = schema ? schema->GetEntry(transaction, type, function.Name()) : nullptr;
+	if (entry && entry->extension_name != "core_functions") {
+		out.extension = entry->extension_name.GetIdentifierName();
+	}
+	return out;
+}
+
 BindingLineage Walker::ResolveFunction(BoundFunctionExpression &function) {
 	auto name = LowerName(function.Function().GetName().GetIdentifierName());
 	if (IsStructExtract(name)) {
@@ -276,7 +320,9 @@ BindingLineage Walker::ResolveFunction(BoundFunctionExpression &function) {
 				ExtendFields(lineage, "." + key);
 				return lineage;
 			}
-			return Transformed(std::move(lineage));
+			lineage = Transformed(std::move(lineage));
+			Through(lineage, Named(function.Function().GetQualifiedName(), CatalogType::SCALAR_FUNCTION_ENTRY));
+			return lineage;
 		}
 	}
 	if (IsListElement(name) && function.GetChildren().size() == 2 &&
@@ -319,6 +365,7 @@ BindingLineage Walker::ResolveFunction(BoundFunctionExpression &function) {
 		}
 		Merge(lineage, Resolve(*child));
 	}
+	Through(lineage, Named(function.Function().GetQualifiedName(), CatalogType::SCALAR_FUNCTION_ENTRY));
 	return Transformed(std::move(lineage));
 }
 
@@ -356,6 +403,7 @@ BindingLineage Walker::Resolve(Expression &expr) {
 		for (auto &item : lineage.direct) {
 			item.subtype = "AGGREGATION";
 		}
+		Through(lineage, Named(aggregate.Function().GetQualifiedName(), CatalogType::AGGREGATE_FUNCTION_ENTRY));
 		if (aggregate.GetFilter()) {
 			for (auto &item : AsIndirect(Resolve(*aggregate.GetFilter()), "FILTER")) {
 				AddUnique(lineage.indirect, item);
@@ -372,6 +420,13 @@ BindingLineage Walker::Resolve(Expression &expr) {
 		for (auto &item : lineage.direct) {
 			item.subtype = "AGGREGATION";
 		}
+		LineageFunction function;
+		if (window.AggregateFunction()) {
+			function = Named(window.AggregateFunction()->GetQualifiedName(), CatalogType::AGGREGATE_FUNCTION_ENTRY);
+		} else if (window.WindowFunction()) {
+			function = Named(window.WindowFunction()->GetQualifiedName(), CatalogType::WINDOW_FUNCTION_ENTRY);
+		}
+		Through(lineage, function);
 		BindingLineage keys;
 		for (auto &partition : window.Partitions()) {
 			Merge(keys, Resolve(*partition));
@@ -380,6 +435,9 @@ BindingLineage Walker::Resolve(Expression &expr) {
 			Merge(keys, Resolve(*order.expression));
 		}
 		for (auto &item : AsIndirect(keys, "WINDOW")) {
+			if (!function.name.empty()) {
+				item.AddFunction(function);
+			}
 			AddUnique(lineage.indirect, item);
 		}
 		if (window.Filter()) {

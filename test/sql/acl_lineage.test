@@ -254,6 +254,40 @@ id	id	false
 ssn	ssn	true
 total	amount	false
 
+# spec 262: an edge names what made the value - and never what a mask is made with
+query TT
+SELECT e->>'target_field', e->>'functions'
+FROM (SELECT unnest(from_json(payload->'edges', '["JSON"]')) AS e FROM acl_lineage_events()
+      WHERE seq = (SELECT max(seq) FROM acl_lineage_events()))
+WHERE e->>'type' = 'DIRECT' ORDER BY 1, 2;
+----
+id	NULL
+ssn	NULL
+total	[{"name":"*"}]
+
+# ... nor on the keys of a window a mask is written with
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.src_window AS phys.main.orders COLUMNS (id, min(ssn) OVER (PARTITION BY id) AS ssn, row_number() OVER (ORDER BY id) AS n);
+
+statement ok
+SELECT acl_lineage_flush();
+
+query TTT
+SELECT e->>'target_field', e->>'subtype', e->>'functions'
+FROM (SELECT unnest(from_json(payload->'edges', '["JSON"]')) AS e FROM acl_lineage_events()
+      WHERE seq = (SELECT max(seq) FROM acl_lineage_events()))
+WHERE e->>'target_field' <> 'id' ORDER BY 1, 2;
+----
+n	WINDOW	[{"name":"row_number"}]
+ssn	AGGREGATION	NULL
+ssn	WINDOW	NULL
+
+statement ok
+ACL ADMIN DROP VIRTUAL TABLE c.src_window;
+
+statement ok
+SELECT acl_lineage_flush();
+
 statement ok
 ACL ADMIN CREATE ROLE w;
 
