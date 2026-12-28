@@ -442,6 +442,20 @@ echo "$got" | grep -q "'rows': 1}" || fail "a statement that reads no table wait
 got="$(client consume "SELECT i % 7 AS k, count(*) AS n FROM (SELECT i FROM big LIMIT 1000000) GROUP BY ALL")"
 echo "$got" | grep -q "'rows': 7}" || fail "a computation waited for a read: $got"
 echo "  pass a read waits for the memory promised to another and is told why; a computation runs beside it"
+# spec 254: the node's limit for the operators reaches a session of no script (4 GB over 4 threads)
+script_of ""
+echo "SET GLOBAL acl_allow_anonymous_admin=true;" >&3
+echo "ACL ADMIN GRANT FUNCTION current_setting TO ROLE analyst;" >&3
+echo "SET GLOBAL acl_allow_anonymous_admin=false;" >&3
+limited="SELECT 1 AS ok WHERE current_setting('operator_memory_limit') = format_bytes(1000000000)"
+got="$(client consume "$limited")"
+echo "$got" | grep -q "'rows': 0}" || fail "a session has an operator_memory_limit nobody set: $got"
+echo "SET GLOBAL acl_operator_memory_limit = 'auto';" >&3
+got="$(client consume "$limited")"
+echo "$got" | grep -q "'rows': 1}" || fail "acl_operator_memory_limit = 'auto' did not reach the session: $got"
+echo "RESET GLOBAL acl_operator_memory_limit;" >&3
+script_of "SET acl_read_max_percent = 10"
+echo "  pass the node's limit for the operators is a new session's"
 
 # ... a read nobody pulls gives way to one that waits, and its client is told
 echo "SET GLOBAL acl_stream_queue_timeout = 25;" >&3

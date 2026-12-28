@@ -25,7 +25,7 @@ class ExtensionLoader;
 class Connection;
 class DatabaseInstance;
 class QueryResult;
-class PhysicalOperator;
+class PhysicalPlan;
 class MemoryStream;
 class ClientContext;
 class InterruptState;
@@ -89,19 +89,20 @@ bool AclQuackAdmit(DatabaseInstance &db, idx_t seated, string &refusal);
 //! spec 080: a statement's place in the line of producing quack statements, for as long as it produces -
 //! taken in the server's statement driver before Query() (waiting by priority then arrival up to
 //! `acl_stream_queue_timeout`), released when production ends. Since spec 187 it is admitted when nothing
-//! else produces, or when its first batch fits in the streams' budget and in the pool (AclQuackStreamRoom).
+//! else produces, or when what it holds at least fits in the streams' budget beside the others' (AclQuackStreamRoom).
 //! Throws the refusal when the wait runs out, and an interrupt when the client went away meanwhile; the
 //! driver turns either into the stream's error, which the client's PREPARE answers.
 class AclQuackStreamSlot {
 public:
-	explicit AclQuackStreamSlot(Connection &connection);
+	AclQuackStreamSlot(Connection &connection, QuackResultStream &stream);
 	~AclQuackStreamSlot();
 	AclQuackStreamSlot(const AclQuackStreamSlot &) = delete;
 	AclQuackStreamSlot &operator=(const AclQuackStreamSlot &) = delete;
 
 	//! spec 247: a statement of the text is planned and has not started (a sync.py patch in the driver's collector
-	//! hook): waits here for the memory its plan asks. Throws as the constructor does
-	void Planned(ClientContext &context, const PhysicalOperator &root);
+	//! hook): waits here for the memory its plan asks, and limits its read to the threads there is memory for (spec
+	//! 254). Throws as the constructor does
+	void Planned(ClientContext &context, PhysicalPlan &plan);
 
 private:
 	shared_ptr<PolicyStore> store;
@@ -146,7 +147,7 @@ shared_ptr<const ResourceLimits> AclQuackLimitsOf(ClientContext &context);
 idx_t AclQuackStreamAdmitBytes(DatabaseInstance &db, const ResourceLimits *limits = nullptr);
 idx_t AclNodeStreamBudget(DatabaseInstance &db);
 //! spec 187: whether one more stream fits beside `producing` ones - each promised `bytes` (what it holds at least)
-//! within the budget, and the pool gives them now (evicting what it can; given straight back). Never throws.
+//! within the budget. Never throws.
 bool AclQuackStreamRoom(DatabaseInstance &db, idx_t bytes, idx_t producing);
 class AclQuackPoolGrowth;
 //! spec 187: batch `dense_index` of `stream`, sealed into `payload`, takes its bytes (its capacity) from duckdb's

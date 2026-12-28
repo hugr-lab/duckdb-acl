@@ -238,6 +238,47 @@ int main(int argc, char *argv[]) {
 		});
 
 		Exec(con, "DETACH first");
+		Scenario("spec 254: the operators' limit - the node's for a session of no script, a script's own over it", [&] {
+			Exec(con, "SET memory_limit = '4GB'");
+			Exec(con, "SET threads = 4");
+			auto opened = [&](const char *name) {
+				auto error = Attach(con, name);
+				if (!error.empty()) {
+					return error;
+				}
+				auto limit = Read(con, name, "coalesce(current_setting(''operator_memory_limit''), ''none'')");
+				Exec(con, std::string("DETACH ") + name);
+				return limit;
+			};
+			auto script = [&](const std::string &sql) {
+				Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
+				Exec(con, "ACL ADMIN ALTER RESOURCE GROUP north SET SESSION SCRIPT '" + sql + "'");
+				Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+			};
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
+			Exec(con, "ACL ADMIN GRANT FUNCTION current_setting TO ROLE analyst");
+			Exec(con, "ACL ADMIN ALTER ROLE analyst DROP SESSION SCRIPT");
+			Exec(con, "ACL ADMIN ALTER RESOURCE GROUP north FOR ROLE analyst DROP SESSION SCRIPT");
+			Exec(con, "ACL ADMIN ALTER RESOURCE GROUP north DROP SESSION SCRIPT");
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+			auto seen = opened("lim_off");
+			Check(seen == "none", "off by default: " + seen);
+			Exec(con, "SET GLOBAL acl_operator_memory_limit = 'auto'");
+			seen = opened("lim_node");
+			auto part = One(con, "SELECT format_bytes(1000000000)");
+			Check(seen == part, "auto: the pool divided by the threads: " + seen + ", expected " + part);
+			script("SET acl_operator_memory_limit = ''512MiB''");
+			seen = opened("lim_group");
+			Check(seen == "512.0 MiB", "the group's size over the node's: " + seen);
+			script("SET acl_operator_memory_limit = ''''");
+			seen = opened("lim_none");
+			Check(seen == "none", "a group without one: " + seen);
+			script("SET operator_memory_limit = ''256MiB''; SET acl_operator_memory_limit = ''auto''");
+			seen = opened("lim_outright");
+			Check(seen == "256.0 MiB", "one set outright stays: " + seen);
+			Exec(con, "RESET GLOBAL acl_operator_memory_limit");
+		});
+
 		Exec(con, std::string("SELECT acl_quack_stop('") + DOOR + "')");
 	});
 }
