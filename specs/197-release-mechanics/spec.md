@@ -42,8 +42,9 @@ failed the first tag, so this fixes it, adds a way to rehearse it without a tag,
   `acl-0_duckdb_cpp_init`. With the new name `LOAD` and `INSTALL '<file>'` (which stores it as
   `acl.duckdb_extension`) work on a stock duckdb v2.0.1 started with `-unsigned` - checked on the rehearsal's
   osx_arm64 file, a principal's read included.
-- **The release page says how to install.** The signed way is community-extensions (`INSTALL acl FROM
-  community`), built from the same commit. A file from the page is unsigned: a duckdb of the version it
+- **The release page says how to install.** The signed way is our extension repository
+  (extensions.hugr-lab.com): `INSTALL acl FROM hugr VERSION '<tag>'`, which works for a release candidate too -
+  community-extensions has accepted releases only. A file from the page is unsigned: a duckdb of the version it
   names, started with `-unsigned`.
 - **Docs.** README and the site's index show the install. Getting started's first step is *Install and
   load*: community, the GitHub release's files with the checksum and attestation check, or a build from
