@@ -48,3 +48,15 @@ Nothing of the gate changes. mssql's `*_query` / `*_execute` functions stay in t
 ## Alternatives considered
 
 - **`tsql_send_buffer_size = '1KB'`**: works without the fix, and makes every client's answers slower.
+
+## Addendum, 2026-12-28: duckdb-tsql 4991cb1
+
+duckdb-tsql with its PR 62 and PR 63. PR 62: a client with MARS that leaves the packet's size to the server - every linked server does -
+gets 16192 instead of 4096. It lets four packets be on their way, so over a network the size is its speed (theirs, with 1 ms
+added to a round trip: three to four times the rows a second). The largest packet of TDS 7.x is 16192 now, not 16383, which
+Microsoft's drivers fail to encrypt. PR 63: a process that exits with a door open and a client connected no longer crashes (the
+door's threads wrote through a static OpenSSL object that was destroyed already). The contract is version 8 still, and nothing
+here changes with either.
+
+Run on macOS: the SQL suite, test-cpp (69), test-tds; the jobs for 55 s against SQL Server 2022, on
+24a9b38 (without PR 63): 972 of 972 right.

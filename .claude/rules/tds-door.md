@@ -13,7 +13,7 @@ may do and when its session ends is acl's. A fault in the protocol, the dialect 
 re-pinned here.
 
 **Spec 250 — the TDS door** (duckdb-tsql's main, contract 8; one packet in a TLS record, which SQL Server 2022 needs,
-spec 257):
+and packets of 16192 for a linked server, the most in TDS 7.x: spec 257):
 `acl_sources.cmake` compiles tsql's own source list in with `TSQL_EMBEDDED` (`ACL_TSQL_ENABLED`; without it: `ACL_NO_TSQL=1`, `ACL_NO_FLIGHT`, WASM). `RefuseBesideTsql` refuses an instance that
 has tsql loaded by itself; `RegisterAclTdsDoor` loads it with `AclTdsPlatform`, the contract of
 `third_party/tsql/src/include/tds_platform.hpp`. `acl_tds_serve(uri, cert, key)` (paths, never PEM; TLS always) /
