@@ -58,6 +58,12 @@ transaction`), as duckdb looks the system up in the catalog to write the field's
 outside a transaction. `SchemaFor` and `SchemasFor` make it inside one; `spatial` need not be loaded for a system duckdb
 knows itself (`OGC:CRS84`).
 
+**A read of no rows** (addendum, 2026-12-28). duckdb's result sink asks the format for a retained collection when a read
+ends with no rows before the door opened its stream: no producer had to wait for the consumer's choice, so the result is
+still undecided. The format refused that with an `InternalException`, which duckdb takes for a broken database: every
+later statement of the instance failed until its restart. It gives `DefaultRetainedCollection` of its own now, which
+stays empty there; the stream opens on the finished result and ends at once.
+
 ## Enforcement & security
 
 Nothing is decided here: the statement is already rewritten when it is submitted.
@@ -69,6 +75,8 @@ Nothing is decided here: the statement is already rewritten when it is submitted
 - ... and a column's Arrow extension (geoarrow with its coordinate system, uuid, json, bool8, opaque) is the same in
   GetTables, in the promised schema and in the stream; fails on the build before.
 - `test/sql/acl_client_settings.test`: the setting is not a client's.
+- ... and 3000 reads of no rows from 8 sessions answer their columns and no error, and the server reads on; the build
+  before fails within some hundred of them.
 - A digest of `test_all_types()` read over Flight is the same as before the change (58 columns).
 
 ## Alternatives considered

@@ -6,6 +6,8 @@ client that pulls a result the way a driver does, and stops the way a client sto
                                            error that ended it, with the rows received before)
   stream_client.py <uri> supersede <sql>   read one batch, keep the stream open, run `SELECT 1` on the
                                            same session (a cookie), print how long that waited
+  stream_client.py <uri> empty <sql>       spec 256: a read of no rows, 3000 times from 8 sessions: its columns, no rows and
+                                           no error each time
   stream_client.py <uri> extensions <table> spec 256: the Arrow extension of each column, as GetTables promises it, as
                                            the statement does and as the stream carries it
   stream_client.py <uri> transaction <sql> spec 253: <sql> inside a transaction, then its next statement and COMMIT
@@ -26,6 +28,7 @@ Every mode prints one dict on the last line; a refusal prints {"error": "..."}.
 import os
 import signal
 import sys
+import threading
 import time
 
 import pyarrow as pa
@@ -138,6 +141,26 @@ def main():
                 sizes.append(len(numbers))
                 bytes_.append(chunk.data.nbytes)
             print({"rows": rows, "batches": len(sizes), "ordered": ordered, "largest": max(bytes_)})
+        elif mode == "empty":
+            # it ends before the door opens its stream, or after: which one is a race, so many of them
+            answers, reads = set(), iter(range(3000))
+
+            def read_empties():
+                try:
+                    own = flight.FlightClient(uri, middleware=[CookieJarFactory({})])
+                    for _ in reads:
+                        info = own.get_flight_info(flight.FlightDescriptor.for_command(statement_query(arg)), options)
+                        table = own.do_get(info.endpoints[0].ticket, options).read_all()
+                        answers.add((tuple(table.schema.names), table.num_rows))
+                except Exception as ex:  # noqa: BLE001 - the assertion is about the text
+                    answers.add(str(ex)[:300])
+
+            threads = [threading.Thread(target=read_empties) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            print({"answers": sorted(answers, key=str), "left": len(list(reads))})
         elif mode == "extensions":
             def named(schema):
                 answer = {}
@@ -220,7 +243,6 @@ def main():
             waited_ms = int((time.monotonic() - started) * 1000)
             print({"held": held, "ok": probe.get("ok"), "waited_ms": waited_ms})
         elif mode == "compute":
-            import threading
             open_stream("SELECT 1 AS warm").read_all()
             reader = open_stream(arg)
             if not os.environ.get("ACL_STREAM_PAUSE"):
@@ -283,7 +305,6 @@ def main():
         elif mode == "stall":
             # spec 174: a load whose client stops sending - one batch, then nothing, the call left open. The
             # session (warmed: the cookie comes with the first answer) must still run its next statement
-            import threading
             open_stream("SELECT 1 AS warm").read_all()
             payload = field(1, varint((1 << 3) | 0) + varint(2) + varint((2 << 3) | 0) + varint(2)) + text(2, arg)
             descriptor = flight.FlightDescriptor.for_command(command("CommandStatementIngest", payload))

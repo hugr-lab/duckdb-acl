@@ -130,6 +130,13 @@ profile="$(server_says "SELECT door, statement, verdict, rows_out, decision_seq 
 [ "$profile" = "flight,select,ok,5,true" ] || fail "the consumed stream's profile: $profile"
 echo "  pass the stream's profile is linked and counts its rows ($profile)"
 
+# --- a read of no rows, over before the door opened its stream (spec 256) ---------------------------
+got="$(client empty "SELECT i, i + 1 AS j FROM mid WHERE 1 = 0")"
+[ "$got" = "{'answers': [(('i', 'j'), 0)], 'left': 0}" ] || fail "3000 reads of no rows: $got"
+got="$(client consume "SELECT * FROM mid LIMIT 5")"
+[ "$got" = "{'rows': 5}" ] || fail "a read after the reads of no rows: $got"
+echo "  pass 3000 reads of no rows from 8 sessions, and the server reads on"
+
 # --- a column's Arrow extension: geoarrow with its coordinate system, and duckdb's own (spec 256) ----
 extended() { # <the columns the stream names>
 	local got
