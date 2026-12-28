@@ -45,6 +45,13 @@ it four times a second. Below, the limit is the container's, and the reserve is 
    Its client gets `Out of Memory: the node is short of memory`. The session, its temp tables and an open transaction stay
    (spec 253). A write is ended last.
 
+- **When it does not help.** Giving way may return nothing: DuckLake's schema cache counts in the pool but lies in glibc's heap.
+  In a run of dbt on a node of 2 GiB that cache shrank from 846 to 618 MiB and the container's memory from 1767 to 1690.
+  So each step is judged by the container's memory 3 s later. If it fell by less than a quarter of what was given up, the
+  limit goes no lower. If two statements in a row ended without the memory falling, no more are ended: they are not what
+  holds it. The node then only admits nobody new and says so in the load report (`memory.stuck`), and the sessions there
+  go on. What returns the memory in that state is a new start, once its sessions have ended or by the last resort (hugr-node
+  spec 082, hugr-platform spec 039). Sessions are not moved.
 - **Without a container's limit** nothing of this runs: a laptop, macOS, Windows.
 - **Settings**: the reserve is there already. `acl_node_admit_memory` = 0 turns this off together with the report's
   verdict. No other setting.
@@ -94,6 +101,9 @@ No right changes. A client learns that the node is short of memory, not whose st
   statement ends first.
 - An e2e in a container of 2 GiB: more readers and sorts than fit. Statements fail with `Out of Memory`, a `SELECT 1` on an
   open session answers within 2 s all along, the container is never at its limit, and all is served again afterwards.
+- The same container with DuckLake over PostgreSQL, `data_inlining_row_limit` = 0: eight writers of `CREATE OR REPLACE TABLE`
+  beside a reader, until the pool gives way without the memory falling. The limit stops going down, nobody's statement is ended
+  for nothing, a `SELECT 1` answers.
 - The load run's morning rush on one node.
 
 ## Open
