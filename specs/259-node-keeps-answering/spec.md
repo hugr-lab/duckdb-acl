@@ -1,6 +1,6 @@
 # Spec 259: a node short of memory refuses work and keeps answering
 
-- **Status**: draft
+- **Status**: accepted (2026-12-28), not implemented
 - **Date**: 2026-12-28
 - **Builds on**: 236 (the container's memory in the load report), 247 and 254 (the line for memory), 253 (a refusal keeps
   the transaction)
@@ -52,13 +52,37 @@ it four times a second. Below, the limit is the container's, and the reserve is 
   the pool gave way and how many statements were ended; an audit event `stream_refused` / `at_capacity` for each of those.
 - An operator's `SET GLOBAL memory_limit` is the value the limit returns to.
 
-## First: what the rest is
+## What the rest is
 
-4.2 GiB beside the pool is a fact, what it is made of is not known. Before the code, the rush is repeated locally in a
-container with a limit, and the memory is attributed: freed pages the allocator keeps, the listings of a large catalog,
-the policy's load, the results on their way to clients. What turns out to be a door's or a listing's own memory is moved
-into the pool, as specs 187 and 244 did. If most of it is freed pages, step 1 also has to make the allocator return them:
-duckdb does so when its limit is set.
+Measured on 2026-12-28 with the released node (v0.6.22, linux arm64) in a container of 10 GiB: the big catalog of the load
+run in a local PostgreSQL (14,000 tables, 350,000 columns), its policy without the object grants, no Iceberg, SQL Server
+or TDS. A preloaded library read glibc's and every jemalloc's own counters once a second and sampled live memory by the place
+that asked for it. The node did not hang here: the most beside the pool was 2.5 GiB, not 4.2.
+
+| beside the pool | how much | whose |
+| --- | --- | --- |
+| freed pages duckdb's jemalloc has not returned | 1.3 GiB under listings, 2.2 GiB after six large quack reads, for half a minute | duckdb: an idle thread returns nothing by itself |
+| glibc, live | 0.6 GiB here; its arenas hold 1.0 to 1.4 GiB on the run's nodes | 376 of 581 MiB postgres_scanner's list of tables, 162 of them the server's raw answer; about 65 MiB acl's |
+| glibc, freed | 0.1 to 0.7 GiB | the same |
+| the extensions' own jemalloc (ducklake, postgres_scanner, httpfs) | under 60 MiB | each carries a copy; acl's is off (spec 246) |
+
+- **No leak seen.** After the readers stop, live memory goes back to one copy of the list of tables, and to 11 MiB once that is
+  cleared. On the run's two quiet nodes the rest stayed at 1.2 to 1.5 GiB for 80 minutes.
+- **Listings and quack's batches are in the pool**: 94 % of jemalloc's live memory under ten whole listings came through the
+  buffer manager; six reads of 30 million rows left 72 MiB in glibc.
+- **`allocator_background_threads = true`** (duckdb's own setting, off by default) returned the freed pages in 3 s instead
+  of 27, and took the rest under listings from about 1.6 to 1.1 GiB. Its cost in speed is not measured.
+- **postgres_scanner** keeps the whole database's list for every attachment, outside `memory_limit`. When it is cleared while
+  others read, old copies live as long as their transactions: eight readers and two clears a second took plain duckdb to
+  2.3 to 2.5 GiB, with 0 in the pool. acl clears it when a principal's DDL changes a table (spec 214), so dbt over a large
+  PostgreSQL does this. The load run's users nodes had no such clear, so this is not what stopped the node.
+- **DuckLake** adds a copy of its schema per snapshot (glibc 25 to 215 MiB in a minute of `CREATE OR REPLACE TABLE`) and, with
+  inlining on, one empty table in PostgreSQL per `CREATE TABLE`.
+
+Not explained: the remaining 1.7 GiB of the run's 4.2. The two numbers there were read seconds apart, and the pool moves by a
+gigabyte in one, so part of it may be the reading. What only the run had (Iceberg, SQL Server, TDS, object grants) is not measured.
+
+So step 0, before the three above: the node turns `allocator_background_threads` on, once its price is measured.
 
 ## Security
 
