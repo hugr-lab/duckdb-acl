@@ -132,8 +132,9 @@ the store that waited for memory), `acl.streams.queue_passed{ask,line,outcome}` 
 (statements that passed the doors' memory line - `at_once`, `admitted` after a wait, `refused`, `interrupted` - and the
 time they waited), `acl.listing.sources_unreadable{class}` (a
 source schema a listing could not read, by the exception's class - spec 136), `acl.jwks.refreshes/age`,
-`acl.audit.events/dropped/sink_errors/queue_fill/ring_fill/held_bytes`, `acl.container.cpu_wait_percent` (in a container
-whose kernel says it: the share of the last minute a thread waited for a CPU), `acl.registries.held_bytes` (what the
+`acl.audit.events/dropped/sink_errors/queue_fill/ring_fill/held_bytes`, `acl.memory.gave_way` and
+`acl.memory.statements_ended` ([a node short of memory](serving.md#a-node-short-of-memory); in a container with a memory
+limit), `acl.container.cpu_wait_percent` (in a container whose kernel says it: the share of the last minute a thread waited for a CPU), `acl.registries.held_bytes` (what the
 node's principal texts and write guards keep in the buffer pool, spec 190), `acl.node.draining/uptime/info`.
 Attribute values come from bounded sets only - never a role, a subject or an object name.
 `acl.door.observe{door,surface,result}` (reads of the load report and the metrics, spec 097).

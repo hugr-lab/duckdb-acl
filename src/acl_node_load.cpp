@@ -237,6 +237,7 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 		}
 	}
 	auto memory_limit = buffers.GetMaxMemory();
+	auto memory_set = store.node_memory.pool_set.load(); // spec 259: a lower limit is in force for now
 	auto temp_used = buffers.GetUsedSwap();
 	auto temp_max = buffers.GetMaxSwap();
 	// duckdb keeps "no limit" as the largest index less one (memory_limit / max_temp_directory_size = -1, a disk it
@@ -366,6 +367,8 @@ string NodeLoadJson(DatabaseInstance &db, PolicyStore &store, const string &besi
 	       ",\"extension\":" + std::to_string(extension) + ",\"object_cache\":" + std::to_string(object_cache) +
 	       ",\"temp_used\":" + std::to_string(temp_used) +
 	       ",\"temp_limit\":" + (temp_limited ? std::to_string(temp_max.GetIndex()) : string("null")) +
+	       ",\"limit_set\":" + (memory_set > 0 ? std::to_string(memory_set) : string("null")) +
+	       ",\"stuck\":" + (store.node_memory.stuck ? "true" : "false") +
 	       ",\"critical\":" + (memory_critical ? "true" : "false") + "},\"cpu\":{\"wait_percent\":" +
 	       (cpu_wait.IsValid() ? std::to_string(cpu_wait.GetIndex()) : string("null")) + "},\"quack\":" + quack +
 	       ",\"tds\":" + tds + ",\"streams\":" + streams + ",\"certificates\":[" + certificates + "]" +

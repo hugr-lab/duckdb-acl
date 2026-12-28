@@ -35,6 +35,8 @@ struct MemoryAsk {
 	idx_t threads = 1;
 	//! its session's operator_memory_limit, when its plan computes (0 = it does not, or the session has none)
 	idx_t compute = 0;
+	//! its plan changes data: ended last when the node is short of memory (spec 259)
+	bool writes = false;
 	//! The reads' limit as this statement's session has it (percentages): its threads after the first take at most this
 	//! part of what is left for reads ...
 	idx_t free_percent = 100;

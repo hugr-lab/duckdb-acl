@@ -42,6 +42,19 @@ less duckdb's cache. Tests: `acl_listing_memory.test`,
 of cgroup v2's `cpu.pressure`, null without), `platform.node_load.cpu_wait_percent`, gauge
 `acl.container.cpu_wait_percent` - what the platform's scaler grows a group by; admits nothing by itself.
 
+**Spec 259 - a node short of memory**: in a container with a limit a thread (`MemoryGuardThread`, `acl_memory_guard.cpp`;
+`PolicyStore::memory_guard`, null elsewhere, stopped by `~PolicyStoreHandle`) looks ten times a second; the arithmetic is
+`MemoryGuard` (`acl_memory_guard.hpp`, header-only). The pool's limit goes down to what fits beside the rest, >= 256 MiB a
+step, >= a quarter of the operator's (`options.maximum_memory`, which `BufferManager::SetMemoryLimit` does not touch), back
+after 10 s of room. Past limit - reserve: `node_memory.closed` (`SessionOpenBody` refuses `at_capacity`; not `replacing`,
+not `MayOperateNode`), and the same limit set again each 5 s, which makes duckdb's allocator return freed pages. Past
+limit - reserve / 2: `MemoryPlaces::EndOne` - what `MemoryPlace::EndBy` was given, run under the registry's lock, so it
+must neither wait nor drop the place; largest ask, youngest, writes (`MemoryAsk::writes`) last. Judged by the container:
+< a quarter of what the pool gave back = the limit goes no lower before the line; past it (another may have grown) it does,
+and after two statements ended for nothing the next end one each 3 s (`stuck`). `acl_node_admit_memory` = 0 is off.
+Load report: `memory.limit_set`, `memory.stuck`; gauges `acl.memory.gave_way`, `.statements_ended`. Tests:
+`test/cpp/test_acl_memory_guard.cpp`, `test/e2e/memory/run.sh` (a container of 2 GiB; `ACL_MEMORY_CONTROL=1` without it).
+
 **Spec 187 - the streams in duckdb's pool**: a quack batch's bytes are the buffer pool's (tag `EXTENSION`) - accounted
 while built (`AclQuackPoolGrowth`), reserved before it is published (`AclQuackPoolAdmit`, `StreamPool` in
 `acl_stream_pool.hpp`: `ReserveMemory`, or forced for its stream's head), given back when its memory goes

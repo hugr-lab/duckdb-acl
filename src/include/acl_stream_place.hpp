@@ -61,12 +61,20 @@ public:
 	}
 	//! Whether its client stopped taking its rows
 	void SetForgotten(bool forgotten);
+	//! spec 259: how the statement is ended when the node is short of memory (MemoryPlaces::Statement::end)
+	void EndBy(std::function<shared_ptr<void>()> end);
+	//! ... and that it was
+	bool Ended() const {
+		return ended;
+	}
 
 private:
 	shared_ptr<PolicyStore> store;
 	const MemoryAsk ask;
 	mutex lock;
 	bool forgotten = false;
+	uint64_t number = 0;
+	std::atomic<bool> ended {false};
 };
 
 //! `acl_stream_queue_timeout`'s default, seconds: the quack client's own HTTP timeout is duckdb's http_timeout (30 s),

@@ -48,6 +48,9 @@ struct TdsRuns {
 	vector<shared_ptr<tsql::door::TdsDoorControl>> doors;
 	//! What looks for a door's renewed certificate, from its start to its stop
 	unordered_map<const tsql::door::TdsDoorControl *, unique_ptr<DoorCertificateWatcher>> certificates;
+	//! A client that reads by then hears why its answer ends; another one is disconnected, and only that gives the
+	//! memory back: the door's thread waits in a write to it
+	static constexpr std::chrono::milliseconds PATIENCE {1000};
 	std::atomic<int64_t> looked {0};
 	std::atomic<int64_t> judged {0};
 
@@ -253,6 +256,12 @@ private:
 			place = MemoryPlace::Join(db, held, ask);
 		}
 		LimitReadThreads(plan, place ? place->Threads() : ask.threads, ask.threads); // spec 254
+		if (place) {
+			place->EndBy([ticket]() -> shared_ptr<void> { // spec 259
+				ticket->YieldPlace(TdsRuns::PATIENCE);
+				return nullptr;
+			});
+		}
 		lock_guard<mutex> guard(runs->lock);
 		auto entry = runs->runs.find(&context);
 		if (entry != runs->runs.end()) {
@@ -546,9 +555,6 @@ int64_t NowMillis() {
 void TdsRuns::JudgeForgotten(DatabaseInstance &db, PolicyStore &store) {
 	static constexpr int64_t LOOK_MS = 200;
 	static constexpr int64_t JUDGE_MS = 2000; // nobody waits: only what counts as demand changes
-	//! A client that reads by then hears why its answer ends; another one is disconnected, and only that gives the
-	//! memory back: the door's thread waits in a write to it. It has read nothing for much longer already
-	static constexpr auto PATIENCE = std::chrono::milliseconds(1000);
 	auto now = NowMillis();
 	auto last = looked.load();
 	if (now - last < LOOK_MS || !looked.compare_exchange_strong(last, now)) {

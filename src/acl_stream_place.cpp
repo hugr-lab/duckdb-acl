@@ -113,7 +113,21 @@ MemoryPlace::MemoryPlace(shared_ptr<PolicyStore> store_p, const MemoryAsk &ask_p
 }
 
 MemoryPlace::~MemoryPlace() {
+	if (number > 0) {
+		store->memory_places.Remove(number);
+	}
 	store->memory_line.Release(ask);
+}
+
+void MemoryPlace::EndBy(std::function<shared_ptr<void>()> end) {
+	MemoryPlaces::Statement statement;
+	statement.asked = ask.Total();
+	statement.writes = ask.writes;
+	statement.end = [this, end]() {
+		ended = true;
+		return end();
+	};
+	number = store->memory_places.Add(std::move(statement));
 }
 
 void MemoryPlace::SetForgotten(bool now) {

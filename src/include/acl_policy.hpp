@@ -15,6 +15,7 @@
 #include "acl_principal.hpp"
 #include "acl_session_hooks.hpp"
 #include "acl_user_call.hpp"
+#include "acl_memory_guard.hpp"
 #include "acl_memory_line.hpp"
 #include "acl_stream_budget.hpp"
 #include "acl_trace.hpp"
@@ -719,6 +720,10 @@ struct PolicyStore {
 	StreamBudget stream_budget;
 	//! spec 247: the line the statements of both doors wait in for memory
 	MemoryLine memory_line;
+	//! spec 259: what the node does short of memory - what the guard says, the statements it may end, its thread
+	NodeMemoryState node_memory;
+	MemoryPlaces memory_places;
+	shared_ptr<MemoryGuardThread> memory_guard;
 	//! spec 250: the statements the TDS doors run, and the doors (acl_tds_door.hpp). Null in a build without them
 	shared_ptr<TdsRuns> tds_runs;
 	//! spec 187: the bytes the node's quack streams hold in duckdb's pool; shared with every batch that

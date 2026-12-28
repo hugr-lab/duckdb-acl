@@ -677,6 +677,7 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	store->audit = pipeline;
 	store->instance = db.shared_from_this();
 	store->lineage_worker = acl::StartLineageWorker(store, pipeline, db); // spec 107
+	store->memory_guard = acl::StartMemoryGuard(store, db);               // spec 259
 	acl::RegisterLineageOptimizer(db, store);    // spec 107: physical statements, from the bound plan
 	acl::RegisterWriteGuardOptimizer(db, store); // spec 157: a write binds the role's read first
 	if (!contract_mismatch.empty()) {
@@ -761,6 +762,21 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 		hooks->Gauges().Register("acl.streams.released", {}, "{result}",
 		                         "unread results released because their client went silent (spec 230)",
 		                         streams("released"));
+		if (store->memory_guard) {
+			auto memory = [weak_store](std::atomic<int64_t> acl::NodeMemoryState::*what) {
+				return [weak_store, what]() -> int64_t {
+					auto locked = weak_store.lock();
+					return locked ? (locked->node_memory.*what).load() : int64_t(0);
+				};
+			};
+			hooks->Gauges().Register("acl.memory.gave_way", {}, "{time}",
+			                         "how often the pool's limit went down because the container was short of memory "
+			                         "(spec 259)",
+			                         memory(&acl::NodeMemoryState::gave_way));
+			hooks->Gauges().Register("acl.memory.statements_ended", {}, "{statement}",
+			                         "statements ended because the container was short of memory (spec 259)",
+			                         memory(&acl::NodeMemoryState::ended));
+		}
 		if (acl::ReadContainerCpuWait().IsValid()) {
 			hooks->Gauges().Register(
 			    "acl.container.cpu_wait_percent", {}, "%",
