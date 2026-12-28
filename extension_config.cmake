@@ -76,13 +76,14 @@ endif()
 
 # SQL Server scanner (hugr-lab/mssql-extension) for the integration scenarios. A separate opt-in;
 # its openssl/simdutf dependencies arrive through the merged vcpkg manifest. The pin is a commit on
-# that repo's main that builds on our duckdb (v2.0.1, spec 185) - since spec 186 1a47de8, whose openssl override is
-# 3.6.0, duckdb-azure's: v2.0.1's merge_vcpkg_deps.py refuses two overrides that differ, and hugr-node links azure
-# beside this. Re-pin when it moves and the scenarios need something newer.
+# that repo's main that builds on our duckdb (v2.0.1, spec 185) - since spec 257 c13cfce, which needs its submodule
+# duckdb-ext-common. Its openssl override is 3.6.0, duckdb-azure's (spec 186): v2.0.1's merge_vcpkg_deps.py refuses two
+# overrides that differ, and hugr-node links azure beside this. Re-pin when it moves and the scenarios need something newer.
 if(DEFINED ENV{ACL_INTEGRATION_MSSQL} AND NOT MINGW AND NOT ${WASM_ENABLED})
     duckdb_extension_load(mssql
         GIT_URL https://github.com/hugr-lab/mssql-extension
-        GIT_TAG 1a47de8c3ea9ab332f26c6f89271cf3250c52dc3
+        GIT_TAG c13cfce28df08e0413173493c92663c138fe752c
+        SUBMODULES duckdb-ext-common
     )
 endif()
 
