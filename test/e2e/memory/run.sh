@@ -105,7 +105,12 @@ gave_way="$(ask 1 "SELECT max(value)::BIGINT FROM acl_metrics() WHERE name = 'ac
 echo "the pool gave way: $gave_way times"
 [ "${gave_way:-0}" -gt 0 ] || fail "the pool never gave way: the load proves nothing"
 echo "statements ended: $(ask 2 "SELECT max(value) FROM acl_metrics() WHERE name = 'acl.memory.statements_ended'")"
-sleep 14 # ten seconds of room bring the limit back
-report="$(ask 3 "acl_node_load()->>'\$.memory'")"
-echo "$report" | grep -q '"limit_set":null' || fail "memory_limit did not come back: $report"
+# ten seconds of room bring the limit back - by the least room of those seconds, so a slow machine takes two or three goes
+came_back=""
+for n in $(seq 3 11); do
+	sleep 5
+	report="$(ask "$n" "acl_node_load()->>'\$.memory'")"
+	echo "$report" | grep -q '"limit_set":null' && came_back=1 && break
+done
+[ -n "$came_back" ] || fail "memory_limit did not come back in 45 s: $report"
 echo "PASS: a node short of memory kept answering"
