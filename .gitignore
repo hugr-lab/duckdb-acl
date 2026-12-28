@@ -33,3 +33,7 @@ website/build-ionos/
 website/versioned_docs/
 website/versioned_sidebars/
 website/versions.json
+
+# what a local run leaves: a server's output, wrangler's cache
+/server.log
+.wrangler/
