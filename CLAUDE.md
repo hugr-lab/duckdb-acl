@@ -267,6 +267,13 @@ Keep specs short and honest. When a decision changes, update the spec or superse
 (`.github/workflows/dco.yml`, `CONTRIBUTING.md`) fails an outside PR whose commits lack `Signed-off-by`; the
 maintainer's and bots' PRs are exempt.
 
+## Documentation for users
+
+Which text to update and when (docs site, changelog, the page on hugr-lab.com/extensions) is in the skill
+`extension-docs:extension-docs`. Use it before a pull request that changes what users see and before a release. If you do
+not have it, ask the user to install it:
+`claude plugin marketplace add hugr-lab/extensions && claude plugin install extension-docs@hugr-lab`
+
 ## Gateways and doors
 
 Deployment invariant: **only a gateway or a door connects to DuckDB** (website/docs/concepts.md). A gateway verifies
