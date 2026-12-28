@@ -50,9 +50,12 @@
 #include <arrow/device.h>     // default_cpu_memory_manager: made before the exit handler (spec 084)
 #include <arrow/ipc/writer.h> // SerializeRecordBatch: the writer's statics, made before the exit handler too
 
+#include "duckdb/common/arrow/arrow_appender.hpp"
 #include "duckdb/common/arrow/arrow_converter.hpp"
+#include "duckdb/common/arrow/arrow_format.hpp"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
 #include "duckdb/function/table/arrow.hpp"
+#include "duckdb/function/table/arrow/arrow_duck_schema.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
@@ -124,6 +127,78 @@ bool StreamsAtDoor(StatementType written, PreparedStatement &stmt) {
 	auto &properties = stmt.GetStatementProperties();
 	return properties.return_type == StatementReturnType::QUERY_RESULT && properties.IsReadOnly();
 }
+
+//! spec 256: acl_flight_batch_bytes
+idx_t FlightBatchBytes(ClientContext &context) {
+	Value value;
+	if (!context.TryGetCurrentSetting("acl_flight_batch_bytes", value) || value.IsNull()) {
+		return FLIGHT_BATCH_BYTES_DEFAULT;
+	}
+	return NumericCast<idx_t>(value.GetValue<int64_t>());
+}
+
+//! spec 256: the format a streamed read is submitted with: the workers that read the rows make them into Arrow.
+//! duckdb's ArrowFormat, but a batch ends by its bytes, as the appender counts them: rows say nothing of what each
+//! worker holds outside the pool, and a chunk's own size is less than its rows' where a column is one value or a
+//! dictionary
+class DoorArrowFormat : public ArrowFormat {
+public:
+	static constexpr const char *NAME = "acl_arrow";
+
+	explicit DoorArrowFormat(idx_t batch_bytes_p) : ArrowFormat(1), batch_bytes(batch_bytes_p) {
+	}
+	const char *Name() const override {
+		return NAME;
+	}
+	unique_ptr<ResultFormatLocalState> InitLocal(ResultFormatGlobalState &) override {
+		return make_uniq<Local>();
+	}
+	void AppendToUnit(ResultFormatGlobalState &gstate, ResultFormatLocalState &lstate, DataChunk &chunk) override {
+		if (chunk.size() == 0) {
+			return;
+		}
+		auto &arrow = gstate.Cast<ArrowFormatGlobalState>();
+		auto &local = lstate.Cast<Local>();
+		if (!local.appender) {
+			local.appender =
+			    make_uniq<ArrowAppender>(arrow.Types(), chunk.size(), arrow.Properties(), arrow.ExtensionTypes());
+		}
+		local.appender->Append(chunk, 0, chunk.size(), chunk.size());
+	}
+	bool IsUnitFinished(ResultFormatLocalState &lstate) override {
+		auto &appender = lstate.Cast<Local>().appender;
+		return appender && appender->ByteSize() >= batch_bytes;
+	}
+	unique_ptr<ResultUnit> FinishUnit(ResultFormatGlobalState &, ResultFormatLocalState &lstate) override {
+		auto &appender = lstate.Cast<Local>().appender;
+		if (!appender) {
+			return nullptr;
+		}
+		// before Finalize: it hands the buffers to the array, and nothing may throw between the two
+		auto unit = make_uniq<Unit>(appender->RowCount(), appender->ByteSize());
+		unit->array->arrow_array = appender->Finalize();
+		appender.reset();
+		return std::move(unit);
+	}
+	unique_ptr<RetainedResultCollection> CreateCollection(ClientContext &, ResultFormatGlobalState &,
+	                                                      const ResultFormatContext &) override {
+		throw InternalException("acl: a read submitted to be streamed is not kept");
+	}
+	static unique_ptr<ArrowArrayWrapper> UnpackUnit(unique_ptr<ResultUnit> unit) {
+		return unit ? std::move(unit->Cast<Unit>().array) : nullptr;
+	}
+
+private:
+	struct Local : public ResultFormatLocalState {
+		unique_ptr<ArrowAppender> appender;
+	};
+	struct Unit : public ResultUnit {
+		Unit(idx_t rows, idx_t bytes) : ResultUnit(rows, bytes), array(make_uniq<ArrowArrayWrapper>()) {
+		}
+		unique_ptr<ArrowArrayWrapper> array;
+	};
+	const idx_t batch_bytes;
+};
 
 //! The header a client's JWT arrives in. `authorization: Bearer <jwt>` is what every Flight SQL driver
 //! sends when it is given a token, so this is the driver's setting rather than our invention.
@@ -319,7 +394,8 @@ struct FlightDoorState {
 	//! reading - a stream abandoned before its end is rolled back, so a statement that writes never
 	//! streams here; StreamsAtDoor).
 	struct ResultStream {
-		unique_ptr<QueryResultStream<>> stream;
+		//! spec 256: a streamed read's rows, made into Arrow arrays by the query's own tasks
+		unique_ptr<QueryResultStream<DoorArrowFormat>> stream;
 		unique_ptr<QueryResult> handle;
 		bool superseded = false;
 		//! spec 223: the session whose statement made it - a pool's record of a user when the pool acted for one, so a
@@ -338,13 +414,24 @@ struct FlightDoorState {
 		//! spec 117's management call among them) - read from the handle, never opened as a stream
 		void Take(unique_ptr<QueryResult> result, StatementType written, bool retained = false) {
 			if (!retained && StreamsAtDoor(written, *result) && result->HasBufferedData()) {
-				stream = make_uniq<QueryResultStream<>>(std::move(result));
+				stream = make_uniq<QueryResultStream<DoorArrowFormat>>(std::move(result));
 			} else {
 				handle = std::move(result);
 			}
 		}
-		unique_ptr<DataChunk> Fetch() {
-			return stream ? stream->Fetch() : handle->Fetch();
+		//! The next rows as an Arrow array; null at the end
+		unique_ptr<ArrowArrayWrapper> Fetch(ClientContext &context, const ClientProperties &properties) {
+			if (stream) {
+				return stream->Fetch();
+			}
+			auto chunk = handle->Fetch();
+			if (!chunk || chunk->size() == 0) {
+				return nullptr;
+			}
+			auto array = make_uniq<ArrowArrayWrapper>();
+			ArrowConverter::ToArrowArray(*chunk, &array->arrow_array, properties,
+			                             ArrowTypeExtensionData::GetExtensionTypes(context, chunk->GetTypes()));
+			return array;
 		}
 		bool HasError() const {
 			return stream ? stream->HasError() : handle->HasError();
@@ -1044,7 +1131,7 @@ public:
 		if (ended) {
 			return arrow::Status::OK();
 		}
-		if (cap_reached) {
+		if (cap_reached && !rest) {
 			// the rows up to the cap went out with the previous batch; this pull is the refusal
 			auto message = CapMessage();
 			End("capped", message);
@@ -1062,7 +1149,12 @@ public:
 			return arrow::Status::Cancelled("acl: the session ended");
 		}
 		auto &conn = *reservation->conn;
-		unique_ptr<DataChunk> chunk;
+		if (rest) {
+			conn.stream_last_pull.store(FlightDoorState::NowMillis());
+			*batch = NextPiece();
+			return arrow::Status::OK();
+		}
+		unique_ptr<ArrowArrayWrapper> array;
 		string error;
 		bool gone = false;
 		bool superseded = false;
@@ -1077,7 +1169,7 @@ public:
 			} else {
 				PullWatch::Scope watched(*pull, context, *conn.con->context); // spec 226
 				try {
-					chunk = slot->Fetch();
+					array = slot->Fetch(*conn.con->context, properties);
 				} catch (std::exception &ex) {
 					error = ErrorData(ex).RawMessage(); // an interrupt surfaces here or below
 				}
@@ -1114,41 +1206,47 @@ public:
 			End("failed", error);
 			return StatusFromDuck("acl", error); // a partial result is an error, never a short one
 		}
-		if (!chunk || chunk->size() == 0) {
+		if (!array) {
 			End("consumed");
 			return arrow::Status::OK();
 		}
+		auto imported = arrow::ImportRecordBatch(&array->arrow_array, schema_);
+		if (!imported.ok()) {
+			End("failed", imported.status().ToString());
+			return imported.status();
+		}
+		auto taken = *imported;
 		// the cap: exactly N rows go out, then the refusal - the batch that crosses the line is cut at it
-		if (cap > 0 && rows + NumericCast<int64_t>(chunk->size()) >= cap) {
+		if (cap > 0 && rows + taken->num_rows() >= cap) {
 			auto keep = cap - rows;
 			if (keep <= 0) {
 				auto message = CapMessage();
 				End("capped", message);
 				return arrow::Status::Invalid(message);
 			}
-			chunk->SetCardinalityUnsafe(NumericCast<idx_t>(keep)); // the logical count only, as ToArrowArray reads it
+			taken = taken->Slice(0, keep);
 			cap_reached = true;
 		}
-		rows += NumericCast<int64_t>(chunk->size());
-		try {
-			ArrowArray array;
-			ArrowConverter::ToArrowArray(*chunk, &array, properties, {});
-			auto imported = arrow::ImportRecordBatch(&array, schema_);
-			if (!imported.ok()) {
-				End("failed", imported.status().ToString());
-				return imported.status();
-			}
-			*batch = *imported;
-		} catch (std::exception &ex) {
-			// a chunk Arrow cannot carry: the stream fails with a name, not gRPC's "Unexpected error"
-			auto message = ErrorData(ex).RawMessage();
-			End("failed", message);
-			return StatusFromDuck("acl", message);
-		}
+		rest = std::move(taken);
+		*batch = NextPiece();
 		return arrow::Status::OK();
 	}
 
 private:
+	//! What goes out next of the batch in `rest`: all of it, or as many rows as a client that keeps gRPC's own limit of
+	//! a message can take
+	std::shared_ptr<arrow::RecordBatch> NextPiece() {
+		auto bytes = arrow::util::ReferencedBufferSize(*rest);
+		auto count = rest->num_rows();
+		auto fit = count;
+		if (bytes.ok() && *bytes > FLIGHT_MESSAGE_BYTES) {
+			fit = MaxValue<int64_t>(idx_t(double(count) * double(FLIGHT_MESSAGE_BYTES) / double(*bytes)), 1);
+		}
+		auto piece = fit < count ? rest->Slice(0, fit) : rest;
+		rest = fit < count ? rest->Slice(fit) : nullptr;
+		rows += piece->num_rows();
+		return piece;
+	}
 	//! Once. Interrupts and closes a query still running for nobody, drops the result off the
 	//! connection, and records the stream with what went out.
 	void End(string outcome, const string &message = string()) {
@@ -1203,7 +1301,9 @@ private:
 	string handle;
 	bool durable;
 	int64_t cap;
-	int64_t rows = 0;
+	int64_t rows = 0; // that went out
+	//! rows taken from the query that have not gone out yet
+	std::shared_ptr<arrow::RecordBatch> rest;
 	bool cap_reached = false;
 	bool ended = false;
 
@@ -3733,7 +3833,8 @@ public:
 				LimitReadThreads(*data.physical_plan, place ? place->Threads() : ask.threads, ask.threads);
 				return PhysicalResultCollector::GetResultCollector(context, data);
 			};
-			result = stmt.Submit(values);
+			auto format = make_shared_ptr<DoorArrowFormat>(FlightBatchBytes(*conn.con->context));
+			result = stmt.Submit(values, QueryParameters(std::move(format)));
 		}
 		switch (outcome) {
 		case MemoryPlace::Outcome::TAKEN:
@@ -4835,7 +4936,17 @@ private:
 			plain.push_back(name.GetIdentifierName());
 		}
 		ArrowSchema schema;
-		ArrowConverter::ToArrowSchema(&schema, types, plain, properties);
+		// a GEOMETRY's coordinate system goes into the field's geoarrow metadata, and is looked up in the catalog: in
+		// the statement's transaction where one runs
+		auto &context = *properties.client_context;
+		auto convert = [&]() {
+			ArrowConverter::ToArrowSchema(&schema, types, plain, properties);
+		};
+		if (context.transaction.HasActiveTransaction()) {
+			convert();
+		} else {
+			context.RunFunctionInTransaction(convert);
+		}
 		ARROW_ASSIGN_OR_RAISE(auto imported, arrow::ImportSchema(&schema));
 		return WithTypeNames(imported, types, {}); // spec 115: the type a tool shows
 	}

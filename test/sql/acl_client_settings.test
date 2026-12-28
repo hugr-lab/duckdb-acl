@@ -70,7 +70,7 @@ ACL ROLE "r" PRAGMA operator_memory_limit = '1GB';
 <REGEX>:.*not permitted under ACL.*
 
 # spec 247: nor what its reads ask in the line for memory - the node's, a role's or a group's script to say
-foreach setting acl_read_buffers_per_thread acl_read_free_percent acl_read_max_percent acl_read_warmup acl_operator_memory_limit
+foreach setting acl_read_buffers_per_thread acl_read_free_percent acl_read_max_percent acl_read_warmup acl_operator_memory_limit acl_flight_batch_bytes
 
 statement error
 ACL ROLE "r" SET {setting} = '1';

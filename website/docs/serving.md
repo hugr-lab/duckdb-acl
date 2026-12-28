@@ -204,9 +204,10 @@ What the door serves, every RPC authenticated per call from the `authorization: 
   `acl.` option is refused by name. ADBC's Flight SQL driver sends no `options`; Java's
   `FlightSqlClient.executeIngest` does.
 - **Results stream, and a client that stops is heard** (spec 070). `DoGet` executes the statement
-  lazily and converts one duckdb chunk into one Arrow batch as the client pulls it - nothing beyond
-  the chunk in flight is held, whatever the result's size, and the first batch of a 200M-row scan is
-  on the wire in tens of milliseconds. The stream's end interrupts the query the way duckdb's own
+  lazily: the threads that read the rows put them into Arrow batches of about `acl_flight_batch_bytes` (2 MiB; spec 256),
+  a few of them wait for the client and then the threads do, whatever the result's size, and the first batch of a
+  200M-row scan is on the wire in tens of milliseconds. A long query that finds few rows sends them when a batch is full or
+  the thread has read its part. The stream's end interrupts the query the way duckdb's own
   `LIMIT` stops a pipeline: *consumed* (the last chunk), *cancelled* (the client closed the reader,
   cancelled the call, applied its own LIMIT or died - gRPC tears the call down and the door
   interrupts what still runs, a query still computing its first row included), *superseded* (the session's next statement found the stream unpulled
@@ -789,6 +790,7 @@ report success and change nothing); the session, token and key settings are
 | `acl_max_ingest_rows` | 0 | rows one Flight ingest may stream; `0` = unlimited |
 | `acl_flight_ingest_idle` | 300 | seconds a Flight ingest may wait for its next batch before the load rolls back and the session is free; `0` = no limit (spec 174) |
 | `acl_flight_max_message_bytes` | 67108864 | the largest message (one batch) a Flight door receives; a bigger one is refused by gRPC; `0` = no limit; read when the door is served (spec 188) |
+| `acl_flight_batch_bytes` | 2097152 | bytes of rows in one Arrow batch of a streamed read; more is faster for big reads, and each thread of the read holds that much. The node's, or a role's or a group's session script's (spec 256) |
 | `acl_metadata_max_rows` | 1000000 | rows a metadata surface (information_schema, duckdb_*, SHOW, the Flight catalog RPCs, quack's catalog load) answers a principal; above it the statement is refused, never cut; `0` = unlimited; a session may lower it for itself, never raise it (spec 119) |
 | `acl_max_result_rows` | 0 | rows one Flight statement may hand out: exactly that many go out, then the stream ends in a refusal; `0` = unlimited (spec 070) |
 | `acl_door_certificate_refresh` | 60 | seconds between a door's re-reads of its certificate and key when they were given as local files; a renewed pair that checks serves the new connections; `0` = read once, at serve. GLOBAL (spec 140) |
@@ -932,7 +934,7 @@ A setting that bounds what a statement may cost is never on the list: `operator_
 budget - is the node's, set by a session script (management-sql.md, Session scripts) or the operator, and a principal
 may neither raise it, lower it, nor `RESET` what a script set. The same goes for what its reads ask
 (`acl_read_buffers_per_thread`, `acl_read_free_percent`, `acl_read_max_percent`, `acl_read_warmup`) and for
-`acl_operator_memory_limit`.
+`acl_operator_memory_limit` and `acl_flight_batch_bytes`.
 
 The gateway path may never set one: a gateway shares connections between principals, and a
 per-statement `SET` is exactly how one principal's time zone becomes the next principal's wrong

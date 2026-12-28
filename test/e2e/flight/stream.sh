@@ -45,6 +45,9 @@ trap cleanup EXIT INT TERM
 	# something - a full materialization would take seconds and gigabytes, a stream answers at once
 	echo "SET GLOBAL acl_allow_anonymous_admin=true;"
 	echo "ACL ADMIN CREATE VIRTUAL VIEW c.big AS SELECT i, i::VARCHAR AS s FROM range(200000000) t(i);"
+	# spec 256: columns whose Arrow type is an extension - a GEOMETRY with a coordinate system among them
+	echo "CREATE TABLE memory.main.extended AS SELECT 'POINT(1 2)'::GEOMETRY AS g, 'POINT(1 2)'::GEOMETRY('OGC:CRS84') AS g_crs, ['POINT(1 2)'::GEOMETRY] AS g_list, md5(i::VARCHAR)::UUID AS u, to_json(i) AS j, i % 2 = 0 AS b, i::HUGEINT AS h FROM range(5000) t(i);"
+	echo "ACL ADMIN CREATE VIRTUAL TABLE c.extended AS memory.main.extended;"
 	echo "ACL ADMIN CREATE VIRTUAL VIEW c.mid AS SELECT i FROM range(2000000) t(i);"
 	echo "SET GLOBAL acl_allow_anonymous_admin=false;"
 	# spec 123: a write's RETURNING the client stops reading (the stage schema is the analyst's home)
@@ -126,6 +129,40 @@ echo "  pass a full read is consumed ($ended)"
 profile="$(server_says "SELECT door, statement, verdict, rows_out, decision_seq > 0 FROM acl_audit_events() WHERE kind = 'profile' ORDER BY seq DESC LIMIT 1")"
 [ "$profile" = "flight,select,ok,5,true" ] || fail "the consumed stream's profile: $profile"
 echo "  pass the stream's profile is linked and counts its rows ($profile)"
+
+# --- a column's Arrow extension: geoarrow with its coordinate system, and duckdb's own (spec 256) ----
+extended() { # <the columns the stream names>
+	local got
+	got="$(client extensions extended)"
+	echo "$got" | grep -qF "{'same': True, 'rows': 5000, 'wkb': 21, 'columns': $1}" || fail "the Arrow extensions: $got"
+}
+extended "{'g': 'geoarrow.wkb', 'g_crs': 'geoarrow.wkb+crs', 'g_list': '', 'u': '', 'j': '', 'b': '', 'h': ''}"
+echo "SET GLOBAL arrow_lossless_conversion = true;" >&3
+server_says "SELECT 1" >/dev/null # the setting is in force: the process reads its commands in order
+extended "{'g': 'geoarrow.wkb', 'g_crs': 'geoarrow.wkb+crs', 'g_list': '', 'u': 'arrow.uuid', 'j': 'arrow.json', 'b': 'arrow.bool8', 'h': 'arrow.opaque'}"
+echo "RESET GLOBAL arrow_lossless_conversion;" >&3
+server_says "SELECT 1" >/dev/null
+echo "  pass geoarrow with its coordinate system, uuid, json, bool8 and opaque, listed, promised and read alike"
+
+# --- the workers make the rows into Arrow, batches of acl_flight_batch_bytes (spec 256) ----------
+batches_of() { echo "$1" | sed -n "s/.*'batches': \([0-9]*\).*/\1/p"; }
+got="$(client batches "SELECT i, i + 1 AS j FROM mid")"
+echo "$got" | grep -q "'rows': 2000000, .*'ordered': True" || fail "the rows of a read in batches: $got"
+[ "$(batches_of "$got")" -lt 100 ] || fail "2000000 rows of 16 bytes are some twenty batches of 2 MiB: $got"
+wide="$(client batches "SELECT i, repeat('x', 10000) AS w FROM mid WHERE i < 5000")"
+echo "$wide" | grep -q "'rows': 5000, .*'ordered': True" || fail "wide rows: $wide"
+largest="$(echo "$wide" | sed -n "s/.*'largest': \([0-9]*\).*/\1/p")"
+[ "$largest" -lt 4194304 ] || fail "a message of rows of 10 KB is past gRPC's 4 MiB: $wide"
+# one value for all the rows is small in duckdb and written out in Arrow: a batch ends by the latter
+same="$(client batches "SELECT i, repeat('x', 100) AS s FROM mid")"
+largest="$(echo "$same" | sed -n "s/.*'largest': \([0-9]*\).*/\1/p")"
+[ "$largest" -lt 2500000 ] || fail "a batch of one value written out is past acl_flight_batch_bytes: $same"
+echo "SET GLOBAL acl_flight_batch_bytes = 1;" >&3
+server_says "SELECT 1" >/dev/null
+small="$(client batches "SELECT i, i + 1 AS j FROM mid")"
+[ "$(batches_of "$small")" -gt 900 ] || fail "with batches of one byte every chunk is a batch: $small"
+echo "RESET GLOBAL acl_flight_batch_bytes;" >&3
+echo "  pass batches of 2 MiB in order, wide rows under 4 MiB a message ($got; $wide)"
 
 # --- a forgotten cursor is superseded by the session's next statement ---------------------------
 # spec 074 slice 3 rides on this: while the session's second statement waits for the idle stream
