@@ -1,5 +1,6 @@
 """client.py <port> <container> [control]: more than fits, and a session that asks for little all along (spec 259)."""
 import collections
+import json
 import os
 import re
 import subprocess
@@ -17,10 +18,34 @@ SECONDS = 45
 BESIDE = int(os.environ.get("ACL_MEMORY_BESIDE", "900"))
 SORT = "SELECT * FROM big ORDER BY t, h DESC"
 READ = "SELECT * FROM big"
+SLOW = 1.0  # an answer of the open session past this is told about: what the node and its machine did meanwhile
+# In the container, five times a second: the time, its memory and running totals, as SAMPLE names them. Twice a second
+# the node's operator asks for the load report: its answer says whether the node itself went on, without a door
+SAMPLE = ("anon_mib", "cpu_ms", "throttled_ms", "waits_cpu_ms", "waits_memory_ms", "waits_disk_ms", "steal_ticks")
+SAMPLER = r"""
+total() {
+	local rest=; [ -r $1.pressure ] && read -r rest <$1.pressure
+	rest=${rest##*total=}; echo -n " $((${rest:-0} / 1000))"
+}
+cd /sys/fs/cgroup; n=0; until=$((SECONDS + 55))
+while [ $SECONDS -lt $until ]; do
+	now=$EPOCHREALTIME; usage=0; throttled=0
+	while read -r key value; do [ $key = anon ] && break; done <memory.stat
+	while read -r key us; do
+		case $key in usage_usec) usage=$us;; throttled_usec) throttled=$us;; esac
+	done <cpu.stat
+	read -r _ _ _ _ _ _ _ _ steal _ </proc/stat
+	echo -n "$now $((value >> 20)) $((usage / 1000)) $((throttled / 1000))"
+	total cpu; total memory; total io; echo " $steal" || exit
+	[ $((n++ % 3)) != 0 ] || echo "SELECT 'state $now ' || epoch(now()) || ' ' || acl_node_load();" >>/tmp/ask
+	sleep 0.2
+done
+"""
 
 end = time.time() + SECONDS
 lock = threading.Lock()
-answers, refusals, probes, anon = collections.Counter(), collections.Counter(), [], []
+answers, refusals, probes, samples = collections.Counter(), collections.Counter(), [], []
+beats = []  # this process, each 50 ms: a gap is the machine's, not the node's
 
 
 def connect():
@@ -49,12 +74,15 @@ def note(kind, error):
 
 
 def ask(connection, sql, pause=0.0):
+    """The time its first answer came"""
     with connection.cursor() as cursor:
         cursor.execute(sql)
+        asked = time.time()
         for _ in cursor.fetch_record_batch():
             time.sleep(pause)
             if time.time() > end:
-                return
+                break
+    return asked
 
 
 def load(sql, pause):
@@ -94,41 +122,87 @@ def beside():
 
 
 def container():
-    read = "while cat /sys/fs/cgroup/memory.stat | grep '^anon '; do sleep 0.2; done"
-    with subprocess.Popen(["docker", "exec", CONTAINER, "bash", "-c", read], stdout=subprocess.PIPE, text=True) as of:
+    command = ["docker", "exec", CONTAINER, "bash", "-c", SAMPLER]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as of:
         for line in of.stdout:
-            anon.append(int(line.split()[1]) >> 20)
+            at, *values = line.split()
+            samples.append((float(at), dict(zip(SAMPLE, map(int, values)))))
             if time.time() > end + 5:
                 of.kill()
+
+
+def beat():
+    while time.time() < end + 5:
+        beats.append(time.time())
+        time.sleep(0.05)
+
+
+def longest_gap(times, since, until):
+    times = [t for t in times if since <= t <= until]
+    return max((b - a for a, b in zip(times, times[1:])), default=until - since)
+
+
+def tell(began, asked, answered):
+    """One slow answer: whose pause it was"""
+    since, until = began - 1, answered + 1
+    print(f"slow: SELECT 1 took {answered - began:.2f} s at {time.strftime('%H:%M:%S', time.gmtime(began))} UTC, "
+          f"{began - end + SECONDS:.1f} s into the load: {asked - began:.2f} s to its first answer, "
+          f"{answered - asked:.2f} s to its rows")
+    print(f"  longest gap of this client (beats each 0.05 s): {longest_gap(beats, since, until):.2f} s")
+    inside = longest_gap([at for at, _ in samples], since, until)
+    print(f"  longest gap in the container (samples each 0.2 s): {inside:.2f} s")
+    before = None
+    for at, sample in samples:
+        if since <= at <= until and before:
+            grown = {k: v - before[k] for k, v in sample.items() if k != "anon_mib"}
+            grown = ", ".join(f"{k} +{v}" for k, v in grown.items() if v)
+            print(f"  {at - began:+.2f} s: anon {sample['anon_mib']} MiB; {grown}")
+        before = sample
+    log = subprocess.run(["docker", "logs", CONTAINER], capture_output=True, text=True, check=False).stdout
+    reports = [line for line in log.splitlines() if line.startswith("state ")]
+    print(f"  the node's operator was answered {len(reports)} times in all (what it asks is read within a second)")
+    for line in reports:
+        try:
+            _, at, ran, report = line.split(" ", 3)
+            report = json.loads(report)
+        except ValueError:  # the log's last line may be half written
+            continue
+        if since <= float(at) <= until or since <= float(ran) <= until:
+            print(f"  the operator asked {float(at) - began:+.2f} s, the node ran it {float(ran) - began:+.2f} s:",
+                  json.dumps({k: report.get(k) for k in ("memory", "streams", "cpu")}))
 
 
 probe = connect()
 ask(probe, "SELECT 1")
 threads = [threading.Thread(target=load, args=a, daemon=True) for a in [(SORT, 0.0)] * 6 + [(READ, 0.02)] * 6]
-threads += [threading.Thread(target=t, daemon=True) for t in (newcomers, container, beside)]
+threads += [threading.Thread(target=t, daemon=True) for t in (newcomers, container, beside, beat)]
 for thread in threads:
     thread.start()
 failed = []
 while time.time() < end:
-    began = time.time()
+    began = asked = time.time()
     try:
-        ask(probe, "SELECT 1")
+        asked = ask(probe, "SELECT 1")
     except Exception as error:
         failed.append(str(error)[:200])
         if len(failed) > 3:
             break
-    probes.append(time.time() - began)
+    probes.append((time.time() - began, began, asked))
     time.sleep(0.25)
 for thread in threads:
     thread.join(20)
 
-probes.sort()
+slow = [p for p in probes if p[0] > SLOW]
+probes = sorted(p[0] for p in probes)
+anon = [s[1]["anon_mib"] for s in samples]
 print(f"SELECT 1 of an open session: {len(probes)} asked, {len(failed)} failed, p50 {probes[len(probes) // 2]:.3f} s, "
       f"p95 {probes[int(len(probes) * 0.95)]:.3f} s, longest {probes[-1]:.2f} s")
 print(f"the container held at most {max(anon, default=0)} of 2048 MiB")
 print("answered:", dict(answers))
 print("refused:", dict(refusals))
 print(*failed, sep="\n")
+for took, began, asked in slow[:3]:
+    tell(began, asked, began + took)
 if CONTROL:
     sys.exit(0)
 wrong = [
