@@ -421,6 +421,8 @@ constexpr int64_t LISTING_CONNECTIONS = 8;
 
 //! spec 249: acl_policy_memory_wait's default
 static constexpr int64_t POLICY_MEMORY_WAIT_MS = 5000;
+//! spec 263: acl_policy_write_wait's default
+static constexpr int64_t POLICY_WRITE_WAIT_MS = 30000;
 
 struct CatalogBackend {
 	CatalogBackend(DatabaseInstance &db_p, string db_name_p, string schema_p)
@@ -1486,7 +1488,8 @@ struct CatalogBackend {
 	//! whole-row rewrite of an older build drops what a newer step added
 	void RequireWritableSchema(Connection &con);
 	//! spec 219: begin a write transaction on `con` holding the version row - bumped (answers the version it made) or
-	//! taken as it stands (answers it); a conflict there is tried again, WRITE_ATTEMPTS times, after a jittered pause
+	//! taken as it stands (answers it); a conflict there is tried again after a jittered pause, for up to
+	//! acl_policy_write_wait from the first one (spec 263)
 	int64_t BeginWrite(Connection &con, const char *version_key, bool bump);
 	//! spec 219: a write the store refused - counted and audited (on_write_failed), then StoreFailed
 	[[noreturn]] void FailWrite(const char *stage, const string &what, const ErrorData &error);

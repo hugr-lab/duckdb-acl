@@ -1,8 +1,8 @@
 # name: test/sql/acl_policy_write_conflicts.test
 # description: spec 219 - a policy-store write takes its version row first, so a writer on another node waits on it
 #   instead of losing at its end; a conflict there (another node's commit - here acl_debug_policy_write_conflicts stands
-#   in for it) is tried again, up to 8 times; a write the store refused is counted and audited (its stage and class,
-#   never the store's text). The real conflict, two writers on one PostgreSQL catalog: integration/acl_catalog_postgres.test
+#   in for it) is tried again, for up to acl_policy_write_wait (spec 263); a write the store
+#   refused is counted and audited (its stage and class, never the store's text). The real conflict, two writers on one PostgreSQL catalog: integration/acl_catalog_postgres.test
 # group: [acl]
 
 require acl
@@ -79,10 +79,34 @@ SELECT stored_version() - getvariable('before'), metric('acl.policy.write_retrie
 ----
 0	9
 
-# --- past every try: refused, nothing written, counted and audited without the store's text --------------------------
+# --- spec 263: more conflicts than the eight tries there were - tried by time, the write lands ------------------------
+
+query I
+SELECT current_setting('acl_policy_write_wait');
+----
+30000
 
 statement ok
-SET GLOBAL acl_debug_policy_write_conflicts = 8;
+SET GLOBAL acl_debug_policy_write_conflicts = 10;
+
+statement ok
+SET VARIABLE before = stored_version();
+
+statement ok
+ACL ADMIN CREATE ROLE r10;
+
+query II
+SELECT stored_version() - getvariable('before'), metric('acl.policy.write_retries', '%"policy_version"%');
+----
+1	19
+
+# --- past the time: refused, nothing written, counted and audited without the store's text ---------------------------
+
+statement ok
+SET GLOBAL acl_policy_write_wait = 100;
+
+statement ok
+SET GLOBAL acl_debug_policy_write_conflicts = 1000000;
 
 statement ok
 SET VARIABLE before = stored_version();
@@ -122,6 +146,21 @@ SELECT count(*) FROM acl_audit_events() WHERE detail = 'write_failed' AND (reaso
 0
 
 # --- back to none: writes land again ----------------------------------------------------------------------------------
+
+statement ok
+SET GLOBAL acl_debug_policy_write_conflicts = 1;
+
+# no waiting asked: the first conflict refuses
+statement ok
+SET GLOBAL acl_policy_write_wait = 0;
+
+statement error
+ACL ADMIN CREATE ROLE r2;
+----
+could not serialize access due to concurrent update
+
+statement ok
+RESET GLOBAL acl_policy_write_wait;
 
 statement ok
 SET GLOBAL acl_debug_policy_write_conflicts = 0;

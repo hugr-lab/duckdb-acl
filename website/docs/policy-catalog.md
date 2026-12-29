@@ -401,7 +401,8 @@ Nodes are identical and share nothing but the catalog:
 - Two nodes writing at once are ordered by the version row: each write is one transaction that takes it first (its
   bump), so a write from another node waits for it, then reads what it committed (spec 219). Under PostgreSQL's
   REPEATABLE READ - postgres_scanner's default - the one that waited is refused once; nothing of it ran yet, so it is
-  tried again, up to 8 times. A write the store still refuses is counted (`acl.policy.write_failures`) and audited
+  tried again, for up to `acl_policy_write_wait` (30 seconds) from the first conflict; the node's other policy writes
+  wait with it. A write the store still refuses is counted (`acl.policy.write_failures`) and audited
   (`policy` event `write_failed`, its stage and the error's class). A long write - probes before it is written -
   holds the others meanwhile.
 
