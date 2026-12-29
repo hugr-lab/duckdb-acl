@@ -1669,6 +1669,7 @@ bool PolicyStore::RelationDefinitionWalk(const string &vcat, const string &vname
 				if (source.type == "DIRECT") {
 					source.masking = true;
 				}
+				source.functions.clear(); // spec 262: which function hides it is the policy's to know
 			}
 		}
 	}

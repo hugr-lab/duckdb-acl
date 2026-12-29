@@ -25,6 +25,7 @@ LineageWalk Walk(duckdb::Connection &con, const std::string &sql, duckdb::idx_t 
 	LineageWalk walk;
 	LineageWalkOptions options;
 	options.max_edges = max_edges;
+	options.db = con.context->db.get();
 	options.classify = [](duckdb::LogicalGet &get, duckdb::acl::LineageDatasetKey &out) {
 		auto table = get.GetTable();
 		if (!table) {
@@ -46,6 +47,28 @@ LineageWalk Walk(duckdb::Connection &con, const std::string &sql, duckdb::idx_t 
 		walk = WalkLineage(*planner.plan, options);
 	});
 	return walk;
+}
+
+//! "dataset.field=function,extension.function" for every source of `output` that names a function, sorted
+std::string Functions(const LineageWalk &walk, const std::string &output) {
+	std::vector<std::string> items;
+	for (auto &out : walk.outputs) {
+		if (out.name != output) {
+			continue;
+		}
+		for (auto &source : out.sources) {
+			std::string names;
+			for (auto &function : source.functions) {
+				names += (names.empty() ? "" : ",") + (function.extension.empty() ? "" : function.extension + ".") +
+				         function.name;
+			}
+			if (!names.empty()) {
+				items.push_back(walk.datasets[source.dataset].name + "." + source.field + "=" + names);
+			}
+		}
+	}
+	std::sort(items.begin(), items.end());
+	return duckdb::StringUtil::Join(duckdb::vector<duckdb::string>(items.begin(), items.end()), "; ");
 }
 
 //! "dataset.field:TYPE/SUBTYPE" for every source of `output`, sorted - or "<none>" when the output is absent.
@@ -150,6 +173,33 @@ int main() {
 			    Walk(con, "WITH c AS MATERIALIZED (SELECT y FROM t1) SELECT y FROM c UNION ALL SELECT y FROM t3");
 			Expect(Sources(walk, "y"), "t1.y:DIRECT/IDENTITY, t3.y:DIRECT/IDENTITY", "y");
 			Check(!walk.approximate, "exact");
+		});
+
+		Scenario("spec 262: the functions a value went through, the innermost first, each once", [&] {
+			auto walk = Walk(con, "SELECT round(sum(v) / count(v), 1) AS mean_v, x, x::VARCHAR AS cast_x, "
+			                      "upper(y) || lower(y) || upper(y) AS both FROM t1 GROUP BY x, y");
+			Expect(Functions(walk, "mean_v"), "t1.v=sum,count,/,round", "one edge, the functions of both paths");
+			Expect(Functions(walk, "x"), "", "a column as it is");
+			Expect(Functions(walk, "cast_x"), "", "a cast is no function");
+			Expect(Functions(walk, "both"), "t1.y=upper,lower,||", "each named once");
+		});
+
+		Scenario("spec 262: an extension's function says whose it is; a window function is on its keys", [&] {
+			auto walk = Walk(con, "SELECT json_extract(y, '$.a') AS j, row_number() OVER (ORDER BY id) AS n, "
+			                      "sum(v) OVER (PARTITION BY g) AS w FROM t1");
+			Expect(Functions(walk, "j"), "t1.y=json.json_extract", "json's");
+			Expect(Functions(walk, "n"), "t1.id=row_number", "row_number has keys alone");
+			Expect(Functions(walk, "w"), "t1.g=sum; t1.v=sum", "an aggregate as a window");
+		});
+
+		Scenario("spec 262: a filter, a join and a condition name no function: it may be a policy's", [&] {
+			auto walk =
+			    Walk(con, "INSERT INTO t2 SELECT CASE WHEN lower(a.y) = 'k' THEN a.x END, b.y FROM t1 a JOIN t3 b "
+			              "ON upper(a.y) = upper(b.y) WHERE length(a.y) > 3");
+			for (auto &source : walk.whole_target) {
+				Check(source.functions.empty(), "no function on " + source.subtype);
+			}
+			Expect(Functions(walk, "a"), "", "nor on the condition of a CASE");
 		});
 
 		Scenario("no value is ever an edge: a constant has no source", [&] {

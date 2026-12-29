@@ -810,6 +810,7 @@ void LineageWorker::Process(LineageJob &job, LineageOutcome outcome) {
 		}
 		LineageWalkOptions options;
 		options.max_edges = settings.max_edges;
+		options.db = scratch_db.instance.get();
 		options.classify = [&](LogicalGet &get, LineageDatasetKey &key) {
 			auto table = get.GetTable();
 			if (!table) {
@@ -1067,9 +1068,10 @@ bool Bookkeeping(PolicyStore &store, const string &catalog) {
 	return (store.catalog && StringUtil::CIEquals(catalog, store.catalog->db_name)) || store.IsWorkingCopy(catalog);
 }
 
-LineageWalkOptions PhysicalOptions(idx_t max_edges) {
+LineageWalkOptions PhysicalOptions(DatabaseInstance &db, idx_t max_edges) {
 	LineageWalkOptions options;
 	options.max_edges = max_edges;
+	options.db = db;
 	options.classify = [](LogicalGet &get, LineageDatasetKey &key) {
 		auto table = get.GetTable();
 		if (!table) {
@@ -1187,7 +1189,7 @@ void CapturePhysical(OptimizerExtensionInput &input, unique_ptr<LogicalOperator>
 		captured->principal = principal;
 		captured->door = door;
 		if (auto write = WriteOperator(*plan)) {
-			captured->walk = WalkLineage(*plan, PhysicalOptions(settings.max_edges));
+			captured->walk = WalkLineage(*plan, PhysicalOptions(*input.context.db, settings.max_edges));
 			if (!captured->walk.has_target || Bookkeeping(*store, captured->walk.target.catalog)) {
 				return;
 			}
@@ -1233,7 +1235,7 @@ void CapturePhysical(OptimizerExtensionInput &input, unique_ptr<LogicalOperator>
 					search.Set(CatalogSearchEntry(view_catalog, view_schema), CatalogSetPathType::SET_SCHEMA);
 					Planner planner(input.context);
 					planner.CreatePlan(view.query->Copy());
-					auto options = PhysicalOptions(settings.max_edges);
+					auto options = PhysicalOptions(*input.context.db, settings.max_edges);
 					for (auto &name : planner.names) {
 						options.output_names.push_back(name.GetIdentifierName());
 					}

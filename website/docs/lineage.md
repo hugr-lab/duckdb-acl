@@ -141,6 +141,13 @@ Each target field lists its sources. A source carries OpenLineage's transformati
 | an object's mask | `masking: true` |
 | an object's RLS predicate | `INDIRECT/FILTER` from the columns it reads - never its text |
 
+An edge that carries a value also names the functions the value went through, the innermost first and each once:
+`round(sum(amount))` is `sum`, `round`. A function of an extension comes with the extension's name (`emeans_agg` of
+`emeans`), so the graph shows what an extension did to the data. A window's keys name the window function. A mask, a
+filter, a join or a condition names no function: it may be the policy's. A cast is not named, and a macro shows as the
+functions it is made of. In the payload that is `"functions": [{"name": "sum"}, {"name": "emeans_agg", "extension":
+"emeans"}]` on the edge; `acl_otel` sends it as the transformation's `description`.
+
 A grant's own predicate and masks are per role, so they are the role's tags (below), not edges.
 
 A field path names a field of a struct column an edge reads through: `address.city`, `items[].price` (an

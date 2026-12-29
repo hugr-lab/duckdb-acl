@@ -433,6 +433,9 @@ shared_ptr<AuditLineage> LineageFromWalk(const LineageWalk &walk, const LineageS
 		edge.type = source.type;
 		edge.subtype = source.subtype;
 		edge.masking = source.masking;
+		for (auto &function : source.functions) {
+			edge.functions.push_back({function.name, function.extension});
+		}
 		lineage->edges.push_back(std::move(edge));
 	};
 	for (auto &output : walk.outputs) {
@@ -461,6 +464,19 @@ string JsonFields(const vector<AuditLineageField> &fields) {
 		out += "}";
 	}
 	return out + "]";
+}
+
+//! spec 262: `,"functions":[{"name":"sum"},{"name":"emeans_agg","extension":"emeans"}]`, or nothing
+string JsonFunctions(const vector<AuditLineageFunction> &functions) {
+	string out;
+	for (auto &function : functions) {
+		out += string(out.empty() ? ",\"functions\":[" : ",") + "{\"name\":" + JsonQuote(function.name);
+		if (!function.extension.empty()) {
+			out += ",\"extension\":" + JsonQuote(function.extension);
+		}
+		out += "}";
+	}
+	return out.empty() ? out : out + "]";
 }
 
 string JsonRunRef(const AuditLineageRunRef &ref) {
@@ -529,7 +545,8 @@ string AuditLineageJson(const AuditLineage &lineage) {
 		out += string(i ? "," : "") + "{\"target\":" + std::to_string(edge.target) +
 		       ",\"target_field\":" + JsonQuote(edge.target_field) + ",\"source\":" + std::to_string(edge.source) +
 		       ",\"source_field\":" + JsonQuote(edge.source_field) + ",\"type\":" + JsonQuote(edge.type) +
-		       ",\"subtype\":" + JsonQuote(edge.subtype) + ",\"masking\":" + (edge.masking ? "true" : "false") + "}";
+		       ",\"subtype\":" + JsonQuote(edge.subtype) + ",\"masking\":" + (edge.masking ? "true" : "false") +
+		       JsonFunctions(edge.functions) + "}";
 	}
 	out += "]";
 	if (!lineage.sql.empty()) {
@@ -573,6 +590,7 @@ bool WalkDefinition(DatabaseInstance &db, const string &sql, idx_t max_edges, Li
 		Connection con(db);
 		LineageWalkOptions options;
 		options.max_edges = max_edges;
+		options.db = db;
 		options.classify = [](LogicalGet &get, LineageDatasetKey &key) {
 			auto table = get.GetTable();
 			if (!table) {
