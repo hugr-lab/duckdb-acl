@@ -9,6 +9,7 @@
 // Needs an ACL_QUACK=1 build for the client leg (the quack loadable does the ATTACH); skips it
 // gracefully otherwise. httpfs is loaded so the server has a writable crypto module for its RNG.
 
+#include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
 #include "duckdb/storage/block_allocator.hpp"
 
@@ -264,6 +265,7 @@ int main(int argc, char *argv[]) {
 				Exec(con, "SET GLOBAL acl_quack_debug_statement_delay_ms = 3000");
 				std::string error;
 				int64_t rows = -1;
+				std::atomic<bool> over {false};
 				std::thread reader([&] {
 					Connection reading(db);
 					auto result = reading.Query("SELECT count(*)::BIGINT FROM (SELECT i + 0 AS j FROM " + alias +
@@ -273,16 +275,25 @@ int main(int argc, char *argv[]) {
 					} else {
 						rows = result->Collection().GetValue(0, 0).GetValue<int64_t>();
 					}
+					over = true;
 				});
-				// two seat sweeps while the statement waits, each past the 1 s silence
-				for (auto at_ms : {1500, 2200}) {
-					std::this_thread::sleep_for(std::chrono::milliseconds(at_ms == 1500 ? 1500 : 700));
-					Connection sweeping(db);
-					sweeping.Query("ATTACH 'quack:localhost:31975' AS sweep_" + std::to_string(at_ms) +
-					               " (TYPE quack, TOKEN '" + std::string(TOKEN) + "')");
-					sweeping.Query("DETACH sweep_" + std::to_string(at_ms));
+				// a seat sweep again and again while the statement waits, whichever are past the 1 s silence; the
+				// statements of an ATTACH wait as well, so each has a thread of its own
+				std::vector<std::thread> sweeps;
+				while (!over) {
+					sweeps.emplace_back([&, alias, number = sweeps.size()] {
+						Connection sweeping(db);
+						auto name = alias + "_sweep_" + std::to_string(number);
+						sweeping.Query("ATTACH 'quack:localhost:31975' AS " + name + " (TYPE quack, TOKEN '" +
+						               std::string(TOKEN) + "')");
+						sweeping.Query("DETACH " + name);
+					});
+					std::this_thread::sleep_for(std::chrono::milliseconds(400));
 				}
 				reader.join();
+				for (auto &sweep : sweeps) {
+					sweep.join();
+				}
 				Exec(con, "SET GLOBAL acl_quack_debug_statement_delay_ms = 0");
 				Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = false");
 				con.Query("DETACH " + alias);

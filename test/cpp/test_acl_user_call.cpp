@@ -7,7 +7,9 @@
 // it directly on the session's own connection. Spec 212: what the call's connection carries from the session's, and a
 // user context script run there before the call. Spec 228: a bucket a user may list and not read - every file opened by
 // a mask is asked of the server, whatever the listing said of it and whatever another reader left in the node's caches.
+#include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "acl_connection.hpp"
 
 #include "duckdb.hpp"
@@ -184,6 +186,13 @@ const char *const TOKEN =
     "SvyEYCLBlzdSczLOn7Su7k9rSIsMVvmbamtp_IhgyF1_ct0e1hm03Q2Vrm509omfcDvs9W8AyV9aPHUWui8bC-7hzw__gyiiZsRH"
     "8PEqZr3JqSPL5FdHp54d7YdGkgMZAR-TkB68NhjvcEmIaNG4Dr2ncL78Brj21nwtTIo3HbeNmhKzUbEp0uwH_-XkV2kxkKQXc2Ty"
     "sjble9-G50jiFYfciBfmh6rGkct3o-XcVwdC3YV1A";
+
+std::atomic<bool> call_begun {false};
+
+void CallBegun(DataChunk &args, ExpressionState &, Vector &result) {
+	call_begun = true;
+	result.Reference(args.data[0]);
+}
 
 } // namespace
 
@@ -562,25 +571,27 @@ int main() {
 		});
 
 		Scenario("a session that ends interrupts its running call", [&] {
-			// a long call: three billion rows hashed inside the call, nothing matching
-			std::string text = "SELECT range AS id FROM range(300000000) WHERE md5(CAST(range AS VARCHAR)) = 'x'";
+			// a call that says when it has begun, and has far more to do than the kill needs
+			ExtensionLoader(*db.instance, "test")
+			    .RegisterFunction(ScalarFunction("test_begun", {LogicalType::BIGINT}, LogicalType::BIGINT, CallBegun));
+			std::string text = "SELECT range AS id FROM range(3000000000) WHERE md5(CAST(system.main.test_begun(range) "
+			                   "AS VARCHAR)) = 'x'";
+			Exec(setup, "ACL ADMIN GRANT FUNCTION test_begun SCALAR TO ROLE analyst AS USER");
 			Exec(setup, "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.long_f() RETURNS TABLE (id BIGINT) AS SELECT * FROM "
 			            "acl_user_call('" +
 			                StringUtil::Replace(text, "'", "''") + "')");
+			std::atomic<bool> over {false};
 			std::string killed;
 			std::thread kill([&] {
-				std::this_thread::sleep_for(std::chrono::milliseconds(400));
+				Eventually([&] { return call_begun || over; });
 				Connection admin(db);
 				killed = One(admin, "SELECT acl_session_kill(json_extract_string(acl_sessions(), '$[0].id'))");
 			});
-			auto started = std::chrono::steady_clock::now();
 			auto answer = under("SELECT count(*) FROM c.long_f()");
-			auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
-			              .count();
+			over = true;
 			kill.join();
-			Check(Has(answer, "ERROR") && !Has(answer, "Binder Error") && ms < 5000,
-			      "the call ended with the session: " + std::to_string(ms) + " ms, " + answer.substr(0, 160) +
-			          " (killed: " + killed + ")");
+			Check(call_begun && Has(answer, "ERROR") && !Has(answer, "Binder Error"),
+			      "the call ended with the session: " + answer.substr(0, 160) + " (killed: " + killed + ")");
 			Check(connections() == baseline, "after the session ended");
 		});
 

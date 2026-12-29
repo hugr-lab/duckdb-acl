@@ -19,7 +19,7 @@ inline int failures = 0;
 
 //! Record one check; returns ok so a scenario can short-circuit without ending the program
 inline bool Check(bool ok, const std::string &what) {
-	std::cout << (ok ? "  ok:   " : "  FAIL: ") << what << "\n";
+	std::cout << (ok ? "  ok:   " : "  FAIL: ") << what << std::endl; // flushed: a test that hangs shows where
 	if (!ok) {
 		failures++;
 	}

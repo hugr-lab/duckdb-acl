@@ -142,6 +142,8 @@ as the connection opens, and again after a statement that cleared it), a bound o
   comments. Run `clang-format` (the repo `.clang-format`) before committing.
 - Names: files `snake_case`, types `PascalCase`, functions `PascalCase`, variables `snake_case`.
 - Prefer sqllogictest (`test/sql/*.test`) over C++ tests. Every feature lands with tests.
+- A C++ test waits for a state, never for a time: `Eventually` and `TestClock` (`test/cpp/acl_test_clock.hpp`). A pause
+  that "should be enough" fails on a slow runner.
 
 ## Key concepts
 

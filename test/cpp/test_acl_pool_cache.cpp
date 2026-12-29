@@ -10,6 +10,7 @@
 #include "acl_policy_catalog.hpp"
 #include "acl_policy_chunks.hpp"
 #include "acl_pool_cache.hpp"
+#include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/storage/object_cache.hpp"
@@ -180,9 +181,11 @@ int main() {
 			acl::PoolCachePut<int>(own, "acl_test_idle", "unread", make_shared_ptr<const int>(2), 64);
 			registry->Sweep(own, 0, []() { return int64_t(0); }); // a sweep with no TTL deletes nothing
 			Check(acl::PoolCacheGet<int>(own, "acl_test_idle", "unread") != nullptr, "no TTL: kept");
-			std::this_thread::sleep_for(std::chrono::milliseconds(60));
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			// the TTL is what passed since the read, however long that took: the one read is younger, the other older
+			auto read_at = acl::SteadyMs();
 			acl::PoolCacheGet<int>(own, "acl_test_idle", "read"); // read: young again
-			auto deleted = registry->Sweep(own, 0, []() { return int64_t(40); });
+			auto deleted = registry->Sweep(own, 0, [&]() { return acl::SteadyMs() - read_at + 1; });
 			Check(deleted >= 1, "the sweep deleted what nobody read for the TTL: " + std::to_string(deleted));
 			Check(acl::PoolCacheGet<int>(own, "acl_test_idle", "unread") == nullptr, "the unread one is gone");
 			Check(acl::PoolCacheGet<int>(own, "acl_test_idle", "read") != nullptr, "the read one stays");

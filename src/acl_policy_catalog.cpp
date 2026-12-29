@@ -467,7 +467,7 @@ void CatalogBackend::Refresh(bool at_once, const std::function<void()> &landed) 
 	auto settle = std::chrono::milliseconds(notices ? SettingInt64("acl_policy_settle", POLICY_SETTLE_MS) : 0);
 	{
 		lock_guard<mutex> guard(lock);
-		auto now = std::chrono::steady_clock::now();
+		auto now = clock();
 		auto interval = std::chrono::milliseconds(CheckIntervalMs());
 		if (checked_once && !at_once) {
 			if (notices) {
@@ -848,7 +848,7 @@ void CatalogBackend::Told(int64_t version_told) {
 	if (version_told >= 0 && version_told <= notified) {
 		return;
 	}
-	auto now = std::chrono::steady_clock::now();
+	auto now = clock();
 	if (!Behind()) {
 		notified_first = now;
 	}
@@ -4406,7 +4406,7 @@ int64_t PolicyStore::PolicyStalenessSeconds() {
 	if (!catalog->checked_once) {
 		return -1;
 	}
-	auto since = std::chrono::steady_clock::now() - catalog->last_check;
+	auto since = catalog->clock() - catalog->last_check;
 	return std::chrono::duration_cast<std::chrono::seconds>(since).count();
 }
 

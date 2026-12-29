@@ -521,6 +521,8 @@ struct CatalogBackend {
 	struct PolicyChange;
 	//! spec 232: called once a later version is adopted, outside `lock` - NodeTraits::policy_adopted
 	std::function<void(const vector<PolicyChange> &changes, bool everything)> on_adopted;
+	//! what the checks and the notices are timed with; a test moves its own
+	std::function<std::chrono::steady_clock::time_point()> clock {std::chrono::steady_clock::now};
 	std::chrono::steady_clock::time_point last_check;
 	bool checked_once = false;
 	//! spec 096: writes this node committed - a cache of what the catalog says is stale past one

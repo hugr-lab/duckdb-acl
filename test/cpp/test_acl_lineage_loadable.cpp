@@ -180,6 +180,7 @@ int main() {
 			table_binds = 0;
 			Exec(con, string("ACL ADMIN ACL NATIVE ") + statement);
 			auto binds = table_binds.exchange(0);
+			Exec(con, "SELECT acl_lineage_flush()"); // its own run is not to come after `before`
 			auto before = Text(con, "SELECT coalesce(max(seq), 0) FROM acl_lineage_events()");
 			Exec(con, string("ACL ROLE \"etl\" ") + statement);
 			Exec(con, "SELECT acl_lineage_flush()");
