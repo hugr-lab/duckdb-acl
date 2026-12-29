@@ -806,6 +806,9 @@ struct CatalogBackend {
 
 	//! Run one read query on a fresh connection; throws on error
 	unique_ptr<QueryResult> Query(const string &sql);
+	//! spec 260: the store's own indexes choose how its connection `con` reads (PostgreSQL's scanner else reads by
+	//! pages)
+	void ReadByIndex(Connection &con);
 
 	//! Run a read-modify-write as ONE transaction on ONE connection: `body` receives a query callback
 	//! (its reads see the same snapshot the writes commit into) and the statement sink. Without this,
@@ -1125,6 +1128,21 @@ struct CatalogBackend {
 	struct ListingFactRows {
 		vector<unique_ptr<ColumnDataCollection>> parts; // of each read
 	};
+	//! what ListingFacts is asked for the objects `listed` (ListingObjectRows): their names, or - past BY_NAME_MAX -
+	//! their catalogs alone
+	struct ListedObjects {
+		explicit ListedObjects(const vector<vector<Value>> &listed);
+		std::set<std::pair<string, string>> objects;
+		std::set<string> catalogs;
+		std::set<string> held; // the objects' catalogs, whichever is asked
+	};
+	//! the relations' facts every listing reads first (acl_platform_sources.cpp: ListingFactsParts): one read, whoever
+	//! asks before the others - relations (vcat, vname, form, phys, ...), relation_types, relation_columns
+	static constexpr const char *LISTING_RELATIONS = "relations";
+	static vector<ListingFactRead> RelationFactReads();
+	//! past about a thousand names the list costs more than the rest of the catalog (measured on 18,000 relations:
+	//! 1,000 names 16 ms against 15 for all of them, 18,000 names 92; their columns 32 against 75, and 200)
+	static constexpr idx_t BY_NAME_MAX = 1000;
 	//! The rows of `objects` (vcat, vname as stored), each object's kept by itself (`acl_object_facts`): the store is
 	//! asked for those nothing keeps, by name. Past BY_NAME_MAX objects - and of `catalogs`, asked for whole - the
 	//! catalogs' rows, kept together (`acl_listing_facts`)

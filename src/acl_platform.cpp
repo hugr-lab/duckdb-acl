@@ -220,7 +220,8 @@ vector<PlatformView> BuildViews() {
 	      {"comment", V},
 	      {"alias_types", V},
 	      {"enum_types", V},
-	      {"created_by", V}},
+	      {"created_by", V},
+	      {"schema", V}},
 	     "the virtual tables and views of each catalog"},
 	    {"relation_columns",
 	     PV::CATALOG,
@@ -244,7 +245,8 @@ vector<PlatformView> BuildViews() {
 	      {"template", V},
 	      {"params", LV},
 	      {"comment", V},
-	      {"created_by", V}},
+	      {"created_by", V},
+	      {"schema", V}},
 	     "the virtual table and scalar functions"},
 	    {"function_columns",
 	     PV::CATALOG,
@@ -269,8 +271,9 @@ vector<PlatformView> BuildViews() {
 	      {"optional", B},
 	      {"join_method", V},
 	      {"comment", V},
-	      {"created_by", V}},
-	     "the declared join paths (spec 022)"},
+	      {"created_by", V},
+	      {"schema", V}},
+	     "the declared join paths (spec 022); schema is the from side's"},
 	    {"reference_columns",
 	     PV::CATALOG,
 	     {{"catalog", V}, {"reference", V}, {"pos", I}, {"side", V}, {"column", V}, {"param", V}},
@@ -3145,6 +3148,12 @@ string CatalogGrantColumnsSql() {
 	return "CASE WHEN coalesce(trim(\"columns\"), '') = '' THEN []::VARCHAR[] ELSE [\"columns\"] END";
 }
 
+//! spec 260: the schema an object's key lies in, as `platform.schemas` writes a path ("main": the root's objects) -
+//! what an administrator's tree filters by, a schema at a time
+string SchemaColumnSql(const string &key) {
+	return "coalesce(nullif(" + KeyParentSql(key) + ", ''), 'main') AS \"schema\"";
+}
+
 //! The body of a view read from the policy catalog's tables; empty when the view does not read them
 string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool scoped, const std::set<string> &cats,
                  bool scripts_shown) {
@@ -3159,8 +3168,8 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 	}
 	if (view == "relations") {
 		return "SELECT \"vcat\" AS \"catalog\", \"vname\" AS \"name\", \"form\", \"phys\", \"view_sql\", \"rls\","
-		       " \"rls_checked\", \"origin\", \"comment\", \"alias_types\", \"enum_types\", \"created_by\" FROM " +
-		       table("relations") + where("\"vcat\"");
+		       " \"rls_checked\", \"origin\", \"comment\", \"alias_types\", \"enum_types\", \"created_by\", " +
+		       SchemaColumnSql("\"vname\"") + " FROM " + table("relations") + where("\"vcat\"");
 	}
 	if (view == "relation_columns") {
 		return "SELECT \"vcat\" AS \"catalog\", \"vname\" AS \"relation\", \"pos\", \"name\", \"expr\", \"nullable\" "
@@ -3179,8 +3188,8 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 	}
 	if (view == "functions") {
 		return "SELECT \"vcat\" AS \"catalog\", \"vname\" AS \"name\", \"kind\", \"form\", \"target\", \"template\","
-		       " acl_platform_params(\"params\") AS \"params\", \"comment\", \"created_by\" FROM " +
-		       table("functions") + where("\"vcat\"");
+		       " acl_platform_params(\"params\") AS \"params\", \"comment\", \"created_by\", " +
+		       SchemaColumnSql("\"vname\"") + " FROM " + table("functions") + where("\"vcat\"");
 	}
 	if (view == "function_columns") {
 		return "SELECT \"vcat\" AS \"catalog\", \"vname\" AS \"function\", \"kind\", \"pos\", \"name\", \"type\","
@@ -3191,8 +3200,8 @@ string TableBody(acl_detail::CatalogBackend &catalog, const string &view, bool s
 	if (view == "references") {
 		return "SELECT \"vcat\" AS \"catalog\", \"name\", \"from_vname\" AS \"from_object\", \"to_vname\" AS "
 		       "\"to_object\", \"to_kind\", \"expr\" AS \"expression\", \"cardinality\", \"optional\", "
-		       "\"join_method\", \"comment\", \"created_by\" FROM " +
-		       table("references") + where("\"vcat\"");
+		       "\"join_method\", \"comment\", \"created_by\", " +
+		       SchemaColumnSql("\"from_vname\"") + " FROM " + table("references") + where("\"vcat\"");
 	}
 	if (view == "reference_columns") {
 		return "SELECT \"vcat\" AS \"catalog\", \"name\" AS \"reference\", \"pos\", \"side\", \"column\", \"param\" "

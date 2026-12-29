@@ -332,9 +332,11 @@ inline string KeyPrefixSql(const string &key, const string &path) {
 }
 //! The last part of a key, as written in the key (quoted when it holds `.` or `"`). A quoted part has
 //! an even number of quotes and the tail of one cut at an inner `.` an odd one, so the only `.` this
-//! anchors at is a part boundary.
+//! anchors at is a part boundary. Without a quote every `.` is one, and no expression runs (spec 260: a listing's rows
+//! are hundreds of thousands)
 inline string KeyLeafSql(const string &key) {
-	return "regexp_extract(" + key + ", '(?:^|[.])(\"(?:[^\"]|\"\")*\"|[^.\"]*)$', 1)";
+	return "(CASE WHEN contains(" + key + ", '\"') THEN regexp_extract(" + key +
+	       ", '(?:^|[.])(\"(?:[^\"]|\"\")*\"|[^.\"]*)$', 1) ELSE split_part(" + key + ", '.', -1) END)";
 }
 //! Everything before the last part ('' for a one-part key)
 inline string KeyParentSql(const string &key) {
@@ -351,10 +353,11 @@ inline string KeyUnquoteSql(const string &part) {
 	return "(CASE WHEN starts_with(" + part + ", '\"') THEN replace(substr(" + part + ", 2, length(" + part +
 	       ") - 2), '\"\"', '\"') ELSE " + part + " END)";
 }
-//! A schema key as a listing shows it (NamePath::Display): one part unquoted unless it holds a `.`
+//! A schema key as a listing shows it (NamePath::Display): one part unquoted unless it holds a `.`; a key without a
+//! quote as it is
 inline string KeyDisplaySql(const string &key) {
-	return "(CASE WHEN " + KeyNestedSql(key) + " OR contains(" + KeyUnquoteSql(key) + ", '.') THEN " + key + " ELSE " +
-	       KeyUnquoteSql(key) + " END)";
+	return "(CASE WHEN NOT contains(" + key + ", '\"') THEN " + key + " WHEN " + KeyNestedSql(key) + " OR contains(" +
+	       KeyUnquoteSql(key) + ", '.') THEN " + key + " ELSE " + KeyUnquoteSql(key) + " END)";
 }
 //! The inverse (NamePath::FromDisplay): a shown schema back to its key
 inline string KeyFromDisplaySql(const string &shown) {
@@ -363,7 +366,8 @@ inline string KeyFromDisplaySql(const string &shown) {
 }
 //! The parts of a key as written in it (quoted where a part holds `.` or `"`), in order: a list
 inline string KeyTokensSql(const string &key) {
-	return "regexp_extract_all(" + key + ", '\"(?:[^\"]|\"\")*\"|[^.\"]+')";
+	return "(CASE WHEN contains(" + key + ", '\"') OR " + key + " = '' THEN regexp_extract_all(" + key +
+	       ", '\"(?:[^\"]|\"\")*\"|[^.\"]+') ELSE string_split(" + key + ", '.') END)";
 }
 //! The raw parts of a key, in order: a list (`phys."Raw Data".t` -> [phys, Raw Data, t])
 inline string KeyPartsSql(const string &key) {

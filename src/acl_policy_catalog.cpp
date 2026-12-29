@@ -103,6 +103,17 @@ thread_local int64_t read_depth = 0;
 
 } // namespace
 
+//! spec 260: the scanner of PostgreSQL reads a table of more than a thousand pages in ranges of ctid, side by side -
+//! and a range is a scan of its pages, whatever else the query asks: ten relations by name read all 200,000. The policy
+//! is asked for rows by their keys, so its own connections read a table in one statement, the store's index choosing;
+//! the setting stays the connection's - a user's scan of a source is read as before
+void CatalogBackend::ReadByIndex(Connection &con) {
+	auto attached = DatabaseManager::Get(*con.context).GetDatabase(Identifier(db_name));
+	if (attached && StringUtil::CIEquals(attached->GetCatalog().GetCatalogType(), "postgres")) {
+		con.Query("SET SESSION pg_use_ctid_scan = false"); // a scanner without it reads as it does
+	}
+}
+
 unique_ptr<QueryResult> CatalogBackend::Query(const string &sql) {
 	if (snapshot_owner == this) {
 		auto result = snapshot_connection->Query(sql);
@@ -115,6 +126,7 @@ unique_ptr<QueryResult> CatalogBackend::Query(const string &sql) {
 	WaitForMemory([&]() {
 		auto instance = Db();
 		Connection con(*instance);
+		ReadByIndex(con);
 		auto result = con.Query(sql);
 		if (result->HasError()) {
 			StoreFailed("query failed: ", result->GetErrorObject());
@@ -185,6 +197,7 @@ void CatalogBackend::ReadTogether(const std::function<void()> &body) {
 	}
 	auto instance = Db();
 	Connection con(*instance);
+	ReadByIndex(con);
 	auto begin = con.Query("BEGIN TRANSACTION");
 	if (begin->HasError()) {
 		StoreFailed("", begin->GetErrorObject());
