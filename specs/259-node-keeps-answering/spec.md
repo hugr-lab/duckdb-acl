@@ -117,7 +117,8 @@ No right changes. A client learns that the node is short of memory, not whose st
   Flight and quack, and memory taken beside the pool. With 900 MiB of it the pool gives way and that is enough; with
   1250 MiB new sessions are refused and statements may end. A `SELECT 1` of an open session answers within 2 s all
   along, the kernel ends nothing, `memory_limit` comes back. Without the guard the kernel ends the node in the same
-  test.
+  test. An answer past 1 s is told about: the gaps of the client and the container, memory, cpu, waits, the load report
+  (2026-12-29: one of 2.06 s in CI, 0.58 s the longest of 36 loads before it, and no way to tell whose it was).
 
 ## Open
 

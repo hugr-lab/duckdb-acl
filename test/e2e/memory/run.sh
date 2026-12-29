@@ -7,6 +7,10 @@
 # the kernel ends nothing; in the second case new sessions are refused. Afterwards memory_limit is what was set.
 #
 # ACL_MEMORY_CONTROL=1 turns the guard off (acl_node_admit_memory = 0) and only prints what happens then.
+# An answer that took more than a second is told about, passed or not (client.py, tell): a gap of the client too is the
+# machine's, one of the container alone the container's; with neither the node kept it waiting, and what its operator was
+# answered meanwhile says whether all of the node stood or the door's session only.
+#
 # Skips (exit 0, saying why) without docker, the client, or a Linux build. On another system: ACL_MEMORY_BUILD=<volume
 # or path docker mounts> and ACL_MEMORY_BUILD_DIR=<the build's directory in it>.
 set -euo pipefail
@@ -30,7 +34,7 @@ command -v openssl >/dev/null 2>&1 || { echo "SKIP: openssl is not installed"; e
 TMP="$(mktemp -d)"
 cleanup() {
 	local rc=$?
-	[ $rc = 0 ] || docker logs --tail 30 "$NAME" 2>&1 || true
+	[ $rc = 0 ] || docker logs "$NAME" 2>&1 | grep -v '^state ' | tail -30 || true
 	docker rm -f "$NAME-quack" "$NAME" >/dev/null 2>&1 || true
 	rm -rf "$TMP"
 	exit $rc
