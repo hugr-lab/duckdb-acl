@@ -47,10 +47,13 @@ it ten times a second. Below, the limit is the container's, and the reserve is `
    transaction is lost, as with any statement of duckdb's that runs out of memory. A write is ended last. Only a
    statement that stands in the line for memory can be ended: a write over Flight and a statement that asks for nothing
    do not. Over TDS the client reads the door's own text for a place taken back.
-4. **Freed memory goes back.** Past the limit less the reserve, and at most every 5 s, the node has duckdb's allocator
-   return the pages it keeps (the pool's limit set again to what it is). With room nothing of this runs, so it costs
-   nothing. `allocator_background_threads` stays off: it is an operator's choice, and the docs recommend it for a node
-   with little memory to spare.
+4. **Freed memory goes back.** Past the limit less the reserve, and as long as `memory_limit` is lowered, at most every
+   5 s, the node has duckdb's allocator return the pages it keeps (the pool's limit set again to what it is). An idle
+   allocator returns nothing by itself, and its pages count as beside the pool: the first version asked only past the
+   limit less the reserve, and a node whose load had ended kept 837 MiB of freed pages and a limit of 861 of 1400 MiB
+   (found by CI on 2026-12-29; 2 of 12 local runs did the same). With room and the limit as set nothing of this runs,
+   so it costs nothing. `allocator_background_threads` stays off: it is an operator's choice, and the docs recommend it
+   for a node with little memory to spare.
 
 - **When it does not help.** Giving way may return nothing: DuckLake's schema cache counts in the pool but lies in
   glibc's heap. In a run of dbt on a node of 2 GiB that cache shrank from 846 to 618 MiB and the container's memory from
@@ -108,6 +111,8 @@ No right changes. A client learns that the node is short of memory, not whose st
 ## Tests
 
 - `test/cpp/test_acl_memory_guard.cpp`: the arithmetic of the steps, the way back, which statement ends first.
+- `test/e2e/memory/idle.sh`: a table and memory beside the pool lower the limit, both go, nothing runs any more: the
+  limit comes back. It does not without step 4's second case.
 - `test/e2e/memory/run.sh`: a container of 2 GiB with a pool of 1400 MiB, more sorts and slow readers than fit, over
   Flight and quack, and memory taken beside the pool. With 900 MiB of it the pool gives way and that is enough; with
   1250 MiB new sessions are refused and statements may end. A `SELECT 1` of an open session answers within 2 s all

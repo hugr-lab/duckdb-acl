@@ -47,13 +47,15 @@ of cgroup v2's `cpu.pressure`, null without), `platform.node_load.cpu_wait_perce
 `MemoryGuard` (`acl_memory_guard.hpp`, header-only). The pool's limit goes down to what fits beside the rest, >= 256 MiB a
 step, >= a quarter of the operator's (`options.maximum_memory`, which `BufferManager::SetMemoryLimit` does not touch), back
 after 10 s of room. Past limit - reserve: `node_memory.closed` (`SessionOpenBody` refuses `at_capacity`; not `replacing`,
-not `MayOperateNode`), and the same limit set again each 5 s, which makes duckdb's allocator return freed pages. Past
+not `MayOperateNode`). Past it, and as long as the limit is lowered, the same limit is set again each 5 s, which makes
+duckdb's allocator return freed pages: an idle one returns none, and they would count as beside the pool. Past
 limit - reserve / 2: `MemoryPlaces::EndOne` - what `MemoryPlace::EndBy` was given, run under the registry's lock, so it
 must neither wait nor drop the place; largest ask, youngest, writes (`MemoryAsk::writes`) last. Judged by the container:
 < a quarter of what the pool gave back = the limit goes no lower before the line; past it (another may have grown) it does,
 and after two statements ended for nothing the next end one each 3 s (`stuck`). `acl_node_admit_memory` = 0 is off.
 Load report: `memory.limit_set`, `memory.stuck`; gauges `acl.memory.gave_way`, `.statements_ended`. Tests:
-`test/cpp/test_acl_memory_guard.cpp`, `test/e2e/memory/run.sh` (a container of 2 GiB; `ACL_MEMORY_CONTROL=1` without it).
+`test/cpp/test_acl_memory_guard.cpp`, `test/e2e/memory/run.sh` (a container of 2 GiB; `ACL_MEMORY_CONTROL=1` without it),
+`idle.sh` (the limit comes back on a node that does nothing).
 
 **Spec 187 - the streams in duckdb's pool**: a quack batch's bytes are the buffer pool's (tag `EXTENSION`) - accounted
 while built (`AclQuackPoolGrowth`), reserved before it is published (`AclQuackPoolAdmit`, `StreamPool` in

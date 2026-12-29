@@ -74,7 +74,10 @@ int main(int argc, char *argv[]) {
 			Check(guard.Look(Node(8800, 6000, 5000), at).give_back, "past the line");
 			Check(!guard.Look(Node(8800, 6000, 5000), at + milliseconds(4900)).give_back, "not at each look");
 			Check(guard.Look(Node(8800, 6000, 5000), at + milliseconds(5000)).give_back, "again after five seconds");
-			Check(!guard.Look(Node(8000, 6000, 5000), at + milliseconds(20000)).give_back, "never with room");
+			Check(!guard.Look(Node(8000, 6000, 6656), at + milliseconds(20000)).give_back, "never with room");
+			// ... and while the limit is lowered: what an idle allocator keeps would hold it down
+			Check(guard.Look(Node(8000, 6000, 5000), at + milliseconds(30000)).give_back, "with a lowered limit too");
+			Check(!guard.Look(Node(8000, 6000, 5000), at + milliseconds(34900)).give_back, "no more often");
 		}
 		{
 			// back up after ten seconds of room, by what had room all along

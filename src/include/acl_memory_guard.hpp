@@ -73,7 +73,10 @@ public:
 		if (now.used < line) {
 			ends = 0;
 			ends_useless = false;
-		} else if (at >= give_back_at) {
+		}
+		// an idle node's allocator returns nothing by itself: what the pool freed stays the container's, counts as
+		// beside the pool, and keeps a lowered limit down
+		if ((now.used >= line || now.pool_limit < now.pool_set) && at >= give_back_at) {
 			step.give_back = true;
 			give_back_at = at + GIVE_BACK_EVERY;
 		}
