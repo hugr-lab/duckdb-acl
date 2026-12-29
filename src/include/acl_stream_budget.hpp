@@ -24,6 +24,8 @@ namespace acl {
 
 class StreamBudget {
 public:
+	using Clock = std::chrono::steady_clock;
+
 	//! Wait until this statement heads the line and `room(producing)` says it fits beside the statements producing - or
 	//! nothing else produces: a statement must run eventually - or `timeout` passes. The line is ordered by priority,
 	//! then arrival (spec 085: a resource group's `queue_priority`); a waiting statement gains one level per `age_step`
@@ -45,12 +47,14 @@ public:
 
 	//! How long a waiting statement takes to gain one priority level (spec 085); a test shortens it
 	std::chrono::milliseconds age_step {5000};
+	//! What the waits and the aging are measured with; a test moves its own
+	std::function<Clock::time_point()> clock {Clock::now};
 
 private:
 	struct Waiter {
 		uint64_t ticket;
 		int64_t priority;
-		std::chrono::steady_clock::time_point arrived;
+		Clock::time_point arrived;
 	};
 	mutable mutex lock;
 	std::condition_variable cv;
@@ -59,12 +63,12 @@ private:
 	uint64_t next_ticket = 0;
 	vector<Waiter> waiting;
 	//! The ticket served next: the highest priority after aging, the earliest arrival among equals
-	uint64_t HeadLocked(std::chrono::steady_clock::time_point now) const;
+	uint64_t HeadLocked(Clock::time_point now) const;
 	void LeaveLocked(uint64_t ticket);
 };
 
 // header-only, so the invariant test compiles it on its own (test/cpp/test_acl_stream_budget.cpp)
-inline uint64_t StreamBudget::HeadLocked(std::chrono::steady_clock::time_point now) const {
+inline uint64_t StreamBudget::HeadLocked(Clock::time_point now) const {
 	uint64_t head = 0;
 	int64_t best = 0;
 	bool any = false;
@@ -95,11 +99,11 @@ inline bool StreamBudget::Acquire(const std::function<bool(idx_t producing)> &ro
 	was_interrupted = false;
 	std::unique_lock<std::mutex> guard(lock);
 	auto ticket = next_ticket++;
-	auto arrived = std::chrono::steady_clock::now();
+	auto arrived = clock();
 	waiting.push_back(Waiter {ticket, priority, arrived});
 	auto deadline = arrived + timeout;
 	auto fits = [&]() {
-		return HeadLocked(std::chrono::steady_clock::now()) == ticket && (producing == 0 || !room || room(producing));
+		return HeadLocked(clock()) == ticket && (producing == 0 || !room || room(producing));
 	};
 	// judged once per look: the room is what the producing statements hold, and one admitted just before may count
 	// its bytes after this look - a second look refused a statement that had fitted, its wait not over
@@ -113,7 +117,7 @@ inline bool StreamBudget::Acquire(const std::function<bool(idx_t producing)> &ro
 			was_interrupted = true;
 			break;
 		}
-		if (std::chrono::steady_clock::now() >= deadline) {
+		if (clock() >= deadline) {
 			break;
 		}
 		cv.wait_for(guard, std::chrono::milliseconds(100));

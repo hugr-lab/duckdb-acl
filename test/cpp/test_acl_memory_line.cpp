@@ -1,5 +1,6 @@
 // specs 247 and 248: the line statements wait in for memory - reads for each other, within a limit that moves with the
 // free memory, computations for the operator_memory_limit of other computations only
+#include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
 
 #include "acl_memory_ask.hpp"
@@ -38,6 +39,10 @@ MemoryAsk Compute(idx_t bytes) {
 }
 
 struct Node {
+	//! moved by the scenario alone: a wait lasts until what ends it, however slow the machine is
+	TestClock clock;
+	//! at each look of a statement that waits
+	std::function<void()> on_wait;
 	MemoryLine line;
 	MemoryRoom room;
 	idx_t free_percent;
@@ -50,6 +55,7 @@ struct Node {
 	explicit Node(idx_t limit, idx_t free_percent = 25, idx_t max_percent = 25)
 	    : free_percent(free_percent), max_percent(max_percent) {
 		room.limit = limit;
+		line.clock = clock.Source();
 	}
 	bool Take(MemoryAsk ask, ms wait = ms(0), int64_t priority = 0) {
 		bool interrupted = false;
@@ -57,8 +63,14 @@ struct Node {
 		ask.max_percent = max_percent;
 		ask.warmup = warmup;
 		if (!line.Acquire(
-		        ask, [this] { return room; }, std::chrono::steady_clock::now() + wait, nullptr, interrupted,
-		        priority)) {
+		        ask, [this] { return room; }, clock.Now() + wait,
+		        [this] {
+			        if (on_wait) {
+				        on_wait();
+			        }
+			        return false;
+		        },
+		        interrupted, priority)) {
 			return false;
 		}
 		std::lock_guard<std::mutex> guard(lock);
@@ -83,6 +95,10 @@ struct Node {
 	}
 	MemoryLine::Snapshot Now() {
 		return line.Now(room);
+	}
+	//! Until so many wait
+	bool Queued(idx_t count) {
+		return Eventually([&] { return Now().queued == count; });
 	}
 	bool Stuck() {
 		return line.Stuck([this] { return room; });
@@ -175,8 +191,11 @@ int main() {
 			Check(node.Take(Read(381)) && node.Take(Read(381)) && node.Take(Read(381)), "three start at once");
 			node.room.working = 270;
 			Check(!node.Take(Read(381)), "a fourth would pass the share as they asked");
+			node.on_wait = [&node] {
+				node.clock.Advance(ms(50));
+			};
 			Check(node.Take(Read(381), ms(2000)), "and starts once they count for what they hold");
-			std::this_thread::sleep_for(ms(150));
+			node.clock.Advance(ms(150));
 			Check(node.Now().read_bytes == 270 && node.Now().reading == 4, "270, all four together");
 			node.room.working = 4000;
 			Check(node.Now().read_bytes == 4 * 381, "never more than they asked, whoever holds the rest");
@@ -212,7 +231,7 @@ int main() {
 			node.room.working = 1000;
 			Check(node.Take(Read(1000)), "the first");
 			node.line.demand_window = ms(1);
-			std::this_thread::sleep_for(ms(50));
+			node.clock.Advance(ms(50));
 			Check(node.Now().demand_percent == 100, "and is a demand of 100, four times its room as it asks");
 			Check(!node.Take(Read(10)), "not a second");
 		});
@@ -264,8 +283,7 @@ int main() {
 			Check(node.Take(Read(250)), "the reads' share is taken");
 			std::atomic<bool> ran {false};
 			std::thread reader([&] { ran = node.Take(Read(250), ms(1500)); });
-			std::this_thread::sleep_for(ms(200));
-			Check(node.Stuck(), "a read waits");
+			Check(Eventually([&] { return node.Stuck(); }), "a read waits");
 			Check(node.Take(Compute(300)), "a computation passes it at once");
 			node.End(Read(250));
 			reader.join();
@@ -276,13 +294,14 @@ int main() {
 			Node node(1000, 100, 25);
 			Check(node.Take(Read(250)), "the small share is taken");
 			std::thread small([&] { node.Take(Read(250), ms(600)); });
-			std::this_thread::sleep_for(ms(200));
+			Check(node.Queued(1), "another waits for it");
 			MemoryAsk large = Read(250);
 			large.max_percent = 60;
 			bool interrupted = false;
 			Check(node.line.Acquire(
-			          large, [&] { return node.room; }, std::chrono::steady_clock::now(), nullptr, interrupted),
+			          large, [&] { return node.room; }, node.clock.Now(), nullptr, interrupted),
 			      "it passes the one that waits");
+			node.clock.Advance(ms(600));
 			small.join();
 		});
 
@@ -296,15 +315,14 @@ int main() {
 					node.End(Read(250));
 				}
 			});
-			std::this_thread::sleep_for(ms(150));
+			Check(node.Queued(1), "the first waits");
 			std::thread second([&] {
 				if (node.Take(Read(250), ms(3000), 5)) {
 					high = ++order;
-					std::this_thread::sleep_for(ms(50));
 					node.End(Read(250));
 				}
 			});
-			std::this_thread::sleep_for(ms(150));
+			Check(node.Queued(2), "the second behind it");
 			node.End(Read(250));
 			first.join();
 			second.join();
@@ -316,17 +334,19 @@ int main() {
 			node.line.demand_window = ms(1);
 			Check(node.Now().demand_percent == 0, "an idle node asks nothing");
 			Check(node.Take(Read(250)), "a read");
-			std::this_thread::sleep_for(ms(50));
+			node.clock.Advance(ms(50));
 			Check(node.Now().demand_percent == 100, "its client takes the rows: the whole share");
 			node.line.SetForgotten(node.running[0], true);
-			std::this_thread::sleep_for(ms(50));
+			node.clock.Advance(ms(50));
 			Check(node.Now().demand_percent == 0 && node.Now().read_bytes == 250, "forgotten: held, and no demand");
 			std::thread waiter([&] { node.Take(Read(200), ms(400)); });
-			std::this_thread::sleep_for(ms(150));
+			Check(node.Queued(1), "another waits");
+			node.clock.Advance(ms(150));
 			Check(node.Now().demand_percent == 80, "one that waits is");
+			node.clock.Advance(ms(250));
 			waiter.join();
 			node.End(Read(250));
-			std::this_thread::sleep_for(ms(50));
+			node.clock.Advance(ms(50));
 			Check(node.Now().demand_percent == 0 && node.Now().reading == 0, "all given back");
 		});
 
@@ -336,11 +356,11 @@ int main() {
 			node.warmup = ms(200);
 			Check(node.Take(Read(250)), "a read");
 			node.room.working = 50;
-			std::this_thread::sleep_for(ms(50));
+			node.clock.Advance(ms(50));
 			Check(node.Now().demand_percent == 100, "it starts: the share");
-			std::this_thread::sleep_for(ms(250));
+			node.clock.Advance(ms(250));
 			node.Now();
-			std::this_thread::sleep_for(ms(50));
+			node.clock.Advance(ms(50));
 			Check(node.Now().demand_percent == 20, "a fifth of it: " + std::to_string(node.Now().demand_percent));
 		});
 

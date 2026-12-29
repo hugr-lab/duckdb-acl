@@ -85,7 +85,7 @@ public:
 		ask.percent = PercentOf(ask, now.limit);
 		ask.ticket = next_ticket++;
 		SettleDemandLocked();
-		waiting.push_back(Waiter {priority, Clock::now(), ask});
+		waiting.push_back(Waiter {priority, clock(), ask});
 		bool admitted = false;
 		while (true) {
 			if (HeadLocked(ask) == ask.ticket && FitsLocked(ask, now)) {
@@ -96,7 +96,7 @@ public:
 				was_interrupted = true;
 				break;
 			}
-			if (Clock::now() >= deadline) {
+			if (clock() >= deadline) {
 				refused++;
 				break;
 			}
@@ -189,7 +189,7 @@ public:
 		lock_guard<mutex> guard(lock);
 		working = room.working;
 		SettleDemandLocked();
-		auto counted = CountLocked(Clock::now(), working);
+		auto counted = CountLocked(clock(), working);
 		Snapshot now;
 		now.reading = counted.reads;
 		now.read_bytes = counted.ReadBytes();
@@ -204,6 +204,8 @@ public:
 	std::chrono::milliseconds age_step {5000};
 	//! The time constant of `demand`; a test shortens it
 	std::chrono::milliseconds demand_window {30000};
+	//! What the waits, the aging, the warm-up and the demand are measured with; a test moves its own
+	std::function<Clock::time_point()> clock {Clock::now};
 
 private:
 	//! How often a waiting statement looks again: memory freed elsewhere wakes nobody
@@ -257,7 +259,7 @@ private:
 		if (room.limit == 0) {
 			return true;
 		}
-		auto counted = CountLocked(Clock::now(), room.working);
+		auto counted = CountLocked(clock(), room.working);
 		auto promised = counted.compute + counted.ReadBytes();
 		// the first of its kind always runs: a statement must run eventually
 		if (ask.compute > 0 && counted.computing > 0 && promised + ask.compute > room.limit) {
@@ -287,7 +289,7 @@ private:
 		ask.threads = ThreadsLocked(ask, threads, now);
 		ask.read *= ask.threads;
 		ask.percent = PercentOf(ask, now.limit);
-		running.push_back(Running {ask, Clock::now(), false});
+		running.push_back(Running {ask, clock(), false});
 	}
 
 	//! The threads of a read that starts: all it can use on a node with nothing else to do. Beside others it leaves
@@ -296,7 +298,7 @@ private:
 		if (room.limit == 0 || ask.read == 0) {
 			return wanted;
 		}
-		auto counted = CountLocked(Clock::now(), room.working);
+		auto counted = CountLocked(clock(), room.working);
 		if (counted.reads == 0 && counted.computing == 0 && ask.compute == 0) {
 			return wanted;
 		}
@@ -331,7 +333,7 @@ private:
 	//! The ticket served next in the order of `ask`: the highest priority after aging, the earliest arrival among
 	//! equals
 	uint64_t HeadLocked(const MemoryAsk &ask) const {
-		auto now = Clock::now();
+		auto now = clock();
 		auto step = MaxValue<int64_t>(age_step.count(), 1);
 		uint64_t head = NumericLimits<uint64_t>::Maximum();
 		int64_t best = 0;
@@ -373,7 +375,7 @@ private:
 	}
 	//! Before anything asked changes
 	void SettleDemandLocked() {
-		auto now = Clock::now();
+		auto now = clock();
 		demand = DemandLocked(now);
 		demand_at = now;
 	}

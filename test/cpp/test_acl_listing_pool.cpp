@@ -4,6 +4,7 @@
 
 #include "acl_policy.hpp"
 #include "acl_policy_catalog.hpp"
+#include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "duckdb/main/database.hpp"
@@ -53,6 +54,16 @@ void Policy(Connection &con) {
 		Exec(con, "ACL ADMIN GRANT TABLE c." + name + " TO ROLE r" + name + " CAPS '{\"select\": true}'");
 	}
 }
+
+//! A run on the connection that has it goes no further than its beginning until it is interrupted
+struct UntilInterrupted : ClientContextState {
+	std::atomic<bool> begun {false}, interrupted {false};
+
+	void QueryBegin(ClientContext &context) override {
+		begun = true;
+		interrupted = acl_test::Eventually([&]() { return context.IsInterrupted(); });
+	}
+};
 
 } // namespace
 
@@ -189,40 +200,29 @@ int main() {
 			DuckDB db(nullptr);
 			Connection con(db);
 			Policy(con);
-			string columns;
-			for (int i = 0; i < 2000; i++) {
-				columns += (i ? ", c" : "c") + std::to_string(i) + " INTEGER";
-			}
-			Exec(con, "ACL ADMIN CREATE ROLE wide");
-			for (int i = 0; i < 150; i++) {
-				auto name = "w" + std::to_string(i);
-				Exec(con, "CREATE TABLE phys.main." + name + " (" + columns + ")");
-				Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE c." + name + " AS phys.main." + name);
-			}
-			Exec(con, "ACL ADMIN GRANT CATALOG c TO ROLE wide WITH (select) MAIN");
 			Connection client(db);
-			const string listing = "ACL ROLE \"wide\" SELECT count(*) FROM information_schema.columns";
-			Check(Column(client, listing) == std::to_string(150 * 2000 + 4), "whole");
-			auto start = std::chrono::steady_clock::now();
-			Column(client, listing);
-			auto takes = std::chrono::steady_clock::now() - start;
-			bool reached = false;
-			// the moment is looked for: too early and the run has not begun, too late and it is over
-			for (int part = 1; part < 10 && !reached; part++) {
-				Column(client, listing);
-				shared_ptr<ClientContext> run; // of the connection kept: the next run is there
-				for (auto &context : ConnectionManager::Get(*db.instance).GetConnectionList()) {
-					if (context->registered_state->Get<ClientContextState>("acl_listing_run")) {
-						run = context;
-					}
+			const string listing = "ACL ROLE \"rt0\"" + tables;
+			Check(Column(client, listing) == "t0", "whole");
+			// the connection kept: the next run is there
+			shared_ptr<ClientContext> run;
+			for (auto &context : ConnectionManager::Get(*db.instance).GetConnectionList()) {
+				if (context->registered_state->Get<ClientContextState>("acl_listing_run")) {
+					run = context;
 				}
-				string answer;
-				std::thread listed([&]() { answer = Column(client, listing); });
-				std::this_thread::sleep_for(takes * part / 10);
-				client.Interrupt();
-				listed.join();
-				reached = answer.rfind("ERROR", 0) == 0 && run && run->IsInterrupted();
 			}
+			if (!Check(run != nullptr, "its connection is kept")) {
+				return;
+			}
+			auto gate = make_shared_ptr<UntilInterrupted>();
+			run->registered_state->Insert("test_gate", gate);
+			string answer;
+			std::thread listed([&]() { answer = Column(client, listing); });
+			auto begun = acl_test::Eventually([&]() { return gate->begun.load(); });
+			client.Interrupt();
+			listed.join();
+			run->registered_state->Remove("test_gate");
+			run.reset();
+			auto reached = begun && gate->interrupted && answer.rfind("ERROR", 0) == 0;
 			Check(reached, "the run a client waited for is interrupted with it");
 			Check(Column(client, "ACL ROLE \"rt0\"" + tables) == "t0", "the next listing is right");
 		});

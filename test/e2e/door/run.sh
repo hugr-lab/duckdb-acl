@@ -325,11 +325,15 @@ run_leg() {
 		# the bootstrap seeds two acme rows and one globex row, so each client's own total differs
 		case "$who" in acme) seeded=2 ;; globex) seeded=1 ;; esac
 		before="$(grep "^seen_before," "$TMP/$name.$who.out" | cut -d, -f2)"
+		if [ "$who" = globex ] && [ "$before" = "$((seeded + VICTIM_ROWS))" ]; then
+			# the victim is globex too, and was done before this client looked: then its load is there for good
+			seeded=$before
+		fi
 		[ "$before" = "$seeded" ] || fail "$name: client $who saw $before rows before its load, expected $seeded"
 		after="$(grep "^seen_after," "$TMP/$name.$who.out" | cut -d, -f2)"
 		expected=$((ROWS + seeded))
 		# globex may also see the victim's whole load (its own tenant, all or nothing) - or none of it
-		if [ "$who" = globex ]; then
+		if [ "$who" = globex ] && [ "$seeded" = 1 ]; then
 			[ "$after" = "$expected" ] || [ "$after" = "$((expected + VICTIM_ROWS))" ] ||
 				fail "$name: client $who sees $after rows after its load, expected $expected or $((expected + VICTIM_ROWS))"
 		else
