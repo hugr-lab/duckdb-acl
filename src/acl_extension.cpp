@@ -168,6 +168,12 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "statement is refused (0 = refused at once) (spec 249)",
 	                          LogicalType::BIGINT, Value::BIGINT(acl::acl_detail::POLICY_MEMORY_WAIT_MS), nullptr,
 	                          SetScope::GLOBAL);
+	// spec 263: a write that lost its version row to another node's commit
+	config.AddExtensionOption(
+	    "acl_policy_write_wait",
+	    "acl: milliseconds a policy write that met another node's commit is tried again before it "
+	    "is refused (0 = refused at once) (spec 263)",
+	    LogicalType::BIGINT, Value::BIGINT(acl::acl_detail::POLICY_WRITE_WAIT_MS), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("acl_listing_connections",
 	                          "acl: how many connections with a prepared metadata listing are kept between statements, "
 	                          "2 to 6 MiB each (0 = every listing is planned by its statement) (spec 249)",

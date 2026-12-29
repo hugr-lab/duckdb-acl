@@ -237,7 +237,8 @@ every store write by taking its version row - the bump for `WriteWithReads` / `W
 (`RequireWritableSchema` after it), so a writer on another node waits on the row and the write's reads see its commit; a
 conflict there (`IsWriteConflict`: PostgreSQL's "could not serialize access" - postgres_scanner is REPEATABLE READ by
 default - and deadlock, SQL Server's update conflict / deadlock victim, MySQL's deadlock, duckdb's conflict) is tried
-again in a new transaction, `WRITE_ATTEMPTS` 8, `WritePause` 10-400 ms jittered. A no-op policy write answers `version -
+again in a new transaction, `WritePause` 10-400 ms jittered, for up to `acl_policy_write_wait` (30000 ms GLOBAL, 0 =
+refused at once; spec 263) from the first conflict, `write_lock` held. A no-op policy write answers `version -
 1`; spec 154's undo reads the store's version as the row less one. `FailWrite(stage, what, error)` (`begin` / `version`
 / `read` / `write` / `commit`) calls `on_write_failed` → `PolicyStore::AuditWriteFailed`:
 `acl.policy.write_failures{stage, class, conflict}` + a `policy` event `write_failed` (DENIED, `write_conflict` |

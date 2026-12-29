@@ -76,9 +76,6 @@ bool IsWriteConflict(const ErrorData &error) {
 	return false;
 }
 
-//! spec 219: how many times a write tries to take its version row
-constexpr idx_t WRITE_ATTEMPTS = 8;
-
 //! spec 219: the pause before the next try - doubling from 10 ms to 400 ms, jittered ±50 % so two nodes that met once
 //! do not meet again
 std::chrono::milliseconds WritePause(idx_t attempt) {
@@ -342,6 +339,10 @@ int64_t CatalogBackend::BeginWrite(Connection &con, const char *version_key, boo
 	            (bump ? string("CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR)") : string("\"value\"")) +
 	            " WHERE \"key\" = " + Lit(version_key);
 	auto debug_conflicts = SettingInt64("acl_debug_policy_write_conflicts", 0);
+	// spec 263: by time, not by tries - under steady writes from other nodes the tries of one write are lost in a
+	// second. Counted from its first conflict: how long the other's transaction held the row before is not this write's
+	auto limit = std::chrono::milliseconds(SettingInt64("acl_policy_write_wait", acl_detail::POLICY_WRITE_WAIT_MS));
+	std::chrono::steady_clock::time_point first_conflict;
 	for (idx_t attempt = 1;; attempt++) {
 		auto begin = con.Query("BEGIN");
 		if (begin->HasError()) {
@@ -368,13 +369,21 @@ int64_t CatalogBackend::BeginWrite(Connection &con, const char *version_key, boo
 			error = taken->GetErrorObject();
 		}
 		con.Query("ROLLBACK");
-		if (!IsWriteConflict(error) || attempt >= WRITE_ATTEMPTS) {
+		if (!IsWriteConflict(error)) {
+			FailWrite("version", "version bump failed: ", error);
+		}
+		auto now = std::chrono::steady_clock::now();
+		if (attempt == 1) {
+			first_conflict = now;
+		}
+		auto pause = WritePause(attempt);
+		if (now - first_conflict + pause > limit) {
 			FailWrite("version", "version bump failed: ", error);
 		}
 		if (on_write_retry) {
 			on_write_retry(version_key);
 		}
-		std::this_thread::sleep_for(WritePause(attempt));
+		std::this_thread::sleep_for(pause);
 	}
 }
 

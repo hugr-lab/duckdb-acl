@@ -35,7 +35,7 @@ class (spec 211), the cause was in PostgreSQL's log alone.
   as it stands. A writer on another node then waits on the row instead of losing at its end, and everything the write
   reads after it sees what that writer committed. `RequireWritableSchema` runs after it, inside the transaction.
 - **A conflict there is tried again**: under REPEATABLE READ the writer that waited is still refused once the other
-  commits - but nothing of this write ran yet, so a new transaction takes the row again, up to 8 tries, after a pause
+  commits - but nothing of this write ran yet, so a new transaction takes the row again, up to 8 tries (by time since spec 263), after a pause
   doubling from 10 to 400 ms, jittered ±50 %. A conflict is read in the store's text (`IsWriteConflict`: PostgreSQL's
   serialization failure and deadlock, SQL Server's snapshot update conflict and deadlock victim, MySQL's deadlock,
   duckdb's own conflict - postgres_scanner throws PostgreSQL's text, no SQLSTATE). Past the tries, or any other error,
