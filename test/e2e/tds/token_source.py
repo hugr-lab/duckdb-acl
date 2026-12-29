@@ -94,7 +94,8 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10) as pl
         if len(sys.argv) < 3:
             sys.exit(0)
         with open(sys.argv[2], encoding="ascii") as file:
-            token = file.read().strip().encode("utf-16-le")
+            # Microsoft's driver sends the zero that ends its text, and counts it
+            token = (file.read().strip() + "\0").encode("utf-16-le")
         send(sock, FEDAUTH_TOKEN, struct.pack("<II", len(token) + 4, len(token)) + token)
         body = receive(sock)
         if body[0] == ERROR:
