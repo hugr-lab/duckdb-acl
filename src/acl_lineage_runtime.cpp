@@ -14,6 +14,7 @@
 // thread, after the statement's own execution ended: the statement never waits on lineage.
 #include "acl_lineage.hpp"
 #include "acl_attach_lineage.hpp"
+#include "acl_lineage_functions.hpp"
 
 #include "acl_audit_pipeline.hpp"
 #include "acl_policy.hpp"
@@ -47,7 +48,6 @@
 #include "duckdb/planner/operator/logical_prepare.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/main/config.hpp"
-#include "duckdb/main/extension_helper.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -714,12 +714,14 @@ void LineageWorker::Process(LineageJob &job, LineageOutcome outcome) {
 		return found != mirrored.end() ? found->second : VirtualKey(catalog, schema, name);
 	};
 	bool reads_nothing = false;
+	vector<LineageDatasetKey> read; // spec 261: named by a run whose statement does not bind here
 	if (root) {
 		RelationCollector collector;
 		collector.Node(*root);
 		if (job.declared_read && ReadsOnlyMetadata(collector)) {
 			return; // a catalog refresh under a declared parent is no step of the job
 		}
+		auto reads = collector.relations.size(); // what follows them is the INSERT's target
 		if (statement->type == StatementType::INSERT_STATEMENT) {
 			auto &insert = statement->Cast<InsertStatement>();
 			if (insert.node && !insert.node->table_ref) {
@@ -743,22 +745,17 @@ void LineageWorker::Process(LineageJob &job, LineageOutcome outcome) {
 		// filtered read look like a probe (spec 112 §5 judges the statement's own constants, not the data)
 		config.options.disabled_optimizers.insert(OptimizerType::STATISTICS_PROPAGATION);
 		DuckDB scratch_db(nullptr, &config);
-		for (auto extension : {"core_functions", "json", "icu"}) {
-			try {
-				ExtensionHelper::LoadExtension(scratch_db, extension);
-			} catch (std::exception &) {
-				// not linked into this build: its functions do not bind, the walk says approximate
-			}
-		}
+		CopyFunctionsForLineage(*locked_db, *scratch_db.instance);
 		Connection scratch(scratch_db);
 		case_insensitive_set_t attached;
 		// the session's USE is the scratch's default too (spec 114), so its short names bind as they did
 		string default_catalog = NamePath::Unquote(job.use_catalog); // a raw name here: the scratch's catalog
 		bool all_resolved = true;
-		for (auto &relation : collector.relations) {
+		for (idx_t i = 0; i < collector.relations.size(); i++) {
+			auto &relation = collector.relations[i];
 			Mirror mirror;
-			if (!Resolve(*locked_store, *locked_db, job.principal, relation, mirror) &&
-			    !ResolveTarget(*locked_store, *locked_db, job.principal, relation, mirror)) {
+			bool readable = Resolve(*locked_store, *locked_db, job.principal, relation, mirror);
+			if (!readable && !ResolveTarget(*locked_store, *locked_db, job.principal, relation, mirror)) {
 				all_resolved = false; // a CTAS target, a name the role cannot read: no mirror, maybe no bind
 				continue;
 			}
@@ -770,6 +767,9 @@ void LineageWorker::Process(LineageJob &job, LineageOutcome outcome) {
 			auto key = VirtualKeyOf(mirror.vcat, vname.Size() > 1 && StringUtil::CIEquals(vname.Head(), "main")
 			                                         ? vname.Rest().ToKey()
 			                                         : mirror.vname);
+			if (readable && i < reads) {
+				read.push_back(key);
+			}
 			for (auto &placement : ScratchPlacements(relation, vcat)) {
 				MirrorInto(scratch, attached, mirror, placement);
 				mirrored[NamePath(placement).Fold()] = key;
@@ -840,8 +840,10 @@ void LineageWorker::Process(LineageJob &job, LineageOutcome outcome) {
 				}
 			});
 		} catch (std::exception &) {
+			walk = LineageWalk();
 			walked = false;
 		}
+		auto bound = walked;
 		if (walked && walk.has_target) {
 			walk.target = Canonical(walk.target.catalog, walk.target.schema, walk.target.name);
 		}
@@ -903,6 +905,11 @@ void LineageWorker::Process(LineageJob &job, LineageOutcome outcome) {
 				}
 				walk.approximate = true;
 				walked = true;
+			}
+		}
+		if (!bound && (walked || job.declared_read)) {
+			for (auto &key : read) {
+				walk.DatasetIndex(key); // no edge, but the run says what it read
 			}
 		}
 		if (!all_resolved) {
@@ -983,8 +990,7 @@ void LineageWorker::Process(LineageJob &job, LineageOutcome outcome) {
 		return; // a probe (`WHERE 1=0`, `LIMIT 0`): it reads no row, so it is no step either
 	}
 	if (!walked) {
-		walk = LineageWalk();
-		walk.approximate = true;
+		walk.approximate = true; // no target; a declared read that did not bind has what it read
 	}
 	if (job.declared_read) {
 		// a read under a declared parent: what it read, no target and no edges
@@ -992,8 +998,7 @@ void LineageWorker::Process(LineageJob &job, LineageOutcome outcome) {
 		walk.outputs.clear();
 		walk.whole_target.clear();
 		if (walk.datasets.empty()) {
-			// spec 112 §5: a read that names no dataset is no step - nothing known to have been read (a scratch bind
-			// that failed left the probe's empty plan unjudged: the linux distribution build emitted such a run)
+			// spec 112 §5: a read that names no dataset is no step - nothing known to have been read
 			return;
 		}
 	}

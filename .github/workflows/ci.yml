@@ -346,6 +346,7 @@ jobs:
         run: |
           test/e2e/memory/run.sh 2>&1 | tee memory.log
           ACL_MEMORY_BESIDE=1250 test/e2e/memory/run.sh 2>&1 | tee -a memory.log
+          test/e2e/memory/idle.sh 2>&1 | tee -a memory.log
           scripts/ci/assert_ran.sh memory.log 0 0
 
   # Representative second platform; PRs stay on the Linux job to keep them fast. macos-15, which the

@@ -41,7 +41,7 @@ Two doors ship in the extension (built by default on every non-WASM target):
 
 | door | protocol | clients | build switch |
 | --- | --- | --- | --- |
-| Flight SQL (`acl_flight_serve`) | Arrow Flight SQL over gRPC, TLS native | ADBC, JDBC/DBeaver, Power BI/Fabric | `ACL_NO_FLIGHT=1` leaves it out; the function is then absent |
+| Flight SQL (`acl_flight_serve`) | Arrow Flight SQL over gRPC, TLS native | ADBC, JDBC/DBeaver, Fabric notebooks | `ACL_NO_FLIGHT=1` leaves it out; the function is then absent |
 | quack (`acl_quack_serve`) | DuckDB's own client/server protocol, quack's server compiled into acl | a duckdb process with `ATTACH ... (TYPE quack)` | `ACL_NO_QUACK_EMBED=1` leaves it out; the function then refuses by name |
 
 A build without the Flight door has no `acl_flight_serve` at all; the e2e scripts test for it with
@@ -297,7 +297,7 @@ exception under any RPC is turned into a named status; `Unexpected error in RPC 
 appears (spec 046).
 
 Clients: [DBeaver / JDBC](clients/dbeaver.md), [ADBC (python)](clients/adbc.md),
-[Power BI / Fabric](clients/powerbi-fabric.md). The cookie middleware
+[Microsoft Fabric](clients/powerbi-fabric.md). The cookie middleware
 (`DatabaseOptions.WITH_COOKIE_MIDDLEWARE` in ADBC) is what makes a connection one session.
 
 ### What a tool reads
@@ -746,7 +746,7 @@ answering. So a node in a container with a memory limit watches what the contain
 
 | The container holds | What the node does |
 | --- | --- |
-| what would leave no room if the pool filled up to `memory_limit` | lowers `memory_limit`, to a quarter of what was set at the lowest, and raises it again after ten seconds of room. Statements spill earlier, or fail with `Out of Memory` |
+| what would leave no room if the pool filled up to `memory_limit` | lowers `memory_limit`, to a quarter of what was set at the lowest, returns freed memory to the system every five seconds while it is lowered, and raises it again after ten seconds of room. Statements spill earlier, or fail with `Out of Memory` |
 | more than the limit less the reserve (`acl_node_memory_reserve`, 15 %) | refuses new sessions at every door (`at_capacity`; one that holds the node's own rights gets in) and returns freed memory to the system, at most every five seconds |
 | more than the limit less half the reserve | ends statements, one each half second: the one that asked for most first, a write last. The client reads `Out of Memory Error: the node is short of memory`; its session and temp tables stay, an open transaction is lost |
 

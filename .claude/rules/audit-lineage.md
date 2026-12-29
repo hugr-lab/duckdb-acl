@@ -128,7 +128,7 @@ it), grants (per-role tags `acl.role.<r>` = caps / `visible` / `masked` per fiel
 (`NAMESPACE`). Runtime: writes (and a read under a declared parent) - the override copies the statement before the
 rewrite onto the profile note, QueryEnd hands each execution to `LineageWorker`, which mirrors what the principal reads
 into a scratch DuckDB (empty tables of the exposed shapes under canonical names) and binds the statement there under the
-names as written - names stay virtual (the scratch loads no extension but the built-in function sets). Physical
+names as written - names stay virtual (the scratch has the node's functions, spec 261). Physical
 statements (`ACL NATIVE`, operator SQL) from a pre-optimize hook; a PREPARE is no run (a prepared physical write is
 rebound per execution). The walker (`acl_lineage_walker.{hpp,cpp}`) maps bindings to source fields with OpenLineage's
 transformations and spec 102 paths. Context: `LINEAGE PARENT/ROOT/JOB` prefix marker,
@@ -150,6 +150,15 @@ transaction (`AclProfileState` TransactionCommit/Rollback → `RUN_ABORT`, `Line
 `Connection::Prepare` is no run (`LineagePrepareScope`), a write is never Submitted for its schema, Flight ingest
 carries `LINEAGE` markers (the note survives its BEGIN), a declared read of only metadata or of no rows is no run,
 fields carry types (`LineageFieldOf`). acl-otel spec 020 renders `ABORT`.
+
+**Spec 261 — lineage binds against the node's own functions**: `CopyFunctionsForLineage` (acl_lineage_functions.cpp)
+registers in the scratch what the node's system catalog has and it lacks - scalar / aggregate / window functions,
+macros, types, collations, extensions' settings at their defaults; never by loading by name (a loadable acl's own duckdb
+has no `core_functions`, `json`, `icu`). duckdb's own come as they are, any other extension's as a stand-in (signature
+only: none of its code runs there), the never set and table functions not at all (a table function's bind opens the
+source). A statement that does not bind is `approximate` with the tables the role read as inputs. Test
+`test_acl_lineage_loadable.cpp` LOADs the built artifact into a duckdb without acl: what depends on the loadable's own
+duckdb is only seen there.
 
 **Spec 129 — a catalog's definition lineage on demand** (the node side of acl-clients spec 005, OpenMetadata takes no
 `DatasetEvent`): `acl_lineage_definitions([catalog])` (acl_lineage.cpp) - one row per definition edge of every virtual

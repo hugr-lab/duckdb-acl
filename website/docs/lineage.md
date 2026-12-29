@@ -62,7 +62,8 @@ Not yet emitted:
 
 Approximate for now:
 
-- a runtime call of a virtual table function;
+- a statement that reads a table function of an extension, or a virtual one: the run names the tables it
+  read, without fields;
 - a CTE write with a parameter in its result (no target either);
 - a statement read under a nested `USE` (spec 114: the worker cannot `USE` a nested schema, so the run
   has no inputs).
@@ -304,6 +305,6 @@ source. Tables and views; a table function's lineage is its `DATASET` event's.
 - **Never in a payload:** a value, a literal, a claim, a token, a session handle, a mask's or a
   predicate's text, and the statement's text unless `acl_lineage_sql = 'normalized'`.
 - **A runtime run is computed off the statement's path.** The worker mirrors what the principal
-  reads (names and types) into an empty, scratch DuckDB without external access and with no
-  extension of the node's loaded but the built-in function sets. It binds the statement there and
-  never executes it.
+  reads (names and types) into an empty, scratch DuckDB without external access. It binds the
+  statement there and never executes it. No extension is loaded there: a function of an extension is
+  known by its name and argument types only, and none of its code runs.
