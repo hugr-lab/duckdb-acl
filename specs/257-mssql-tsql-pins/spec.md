@@ -60,3 +60,18 @@ here changes with either.
 
 Run on macOS: the SQL suite, test-cpp (69), test-tds; the jobs for 55 s against SQL Server 2022, on
 24a9b38 (without PR 63): 972 of 972 right.
+
+## Addendum, 2026-12-29: duckdb-tsql 6d74672
+
+duckdb-tsql with its PR 66. A driver of Microsoft that fetches its token from Entra itself (`FLOWS (tds)`: a linked server of
+SQL Server 2025, ODBC) ends it with a zero and counts it; the door passed it on, and acl refused what was no JWT (18456). A token
+the client brings had none and was accepted. The contract is version 8 still. The rest of that range is its documentation.
+
+`test/e2e/tds/token_source.py` sends the zero as the driver does. With the real Entra it was run by duckdb-tsql's side, on
+acl 5ba0545 with this fix: an application signs in by ODBC and by a linked server; a token for Azure SQL or Graph, a damaged one
+and a role without the door are refused. The managed identity of an Azure machine signs in by a linked server of SQL Server
+2025 too, with a client of its own in the policy (the page `clients/sql-server.md`); another application's token for the same
+audience is refused by `AZP`. Both ran with `TrustServerCertificate=Yes`, as the door's certificate was
+self-signed; the page leaves it out, and with a trusted certificate Entra has not been run.
+
+Run on macOS: the SQL suite, test-cpp (71), test-tds; with 4991cb1 the changed test fails at the driver without a token.
