@@ -41,10 +41,63 @@ the role `''` (see [Functions](../functions.md)).
 - **A login and a password** are those of a [native user](../authentication.md). A password is never passed on to an
   identity provider.
 - **An access token** (`SQL_COPT_SS_ACCESS_TOKEN`, `accessToken`, `AccessToken`) of any issuer of the policy, issued
-  for the policy's own audience. A token for Azure SQL is refused.
+  for an audience of the policy. A token for Azure SQL is refused unless a client of the policy names its audience, which
+  only [a managed identity](#entra-id) needs.
 
 `Database` names a catalog the principal holds; without one it is the main catalog. `dbo` is the catalog's schema
 `main`, unless it has a schema `dbo`.
+
+### Entra ID
+
+A linked server of SQL Server 2025 signs in through Entra as an application or as the managed identity of its machine. The
+two bring different tokens, and the policy has a client for each.
+
+**An application** asks the door where to get its token: the one client of the policy with `FLOWS (tds)` answers. The
+application's registration has the URI `api://<app id>`, `requestedAccessTokenVersion` 2 and an app role, which the caller
+is assigned:
+
+```sql
+ACL ADMIN CREATE ISSUER entra URL 'https://login.microsoftonline.com/<tenant>/v2.0';
+ACL ADMIN CREATE CLIENT sqlserver ISSUER entra AUDIENCES ('<app id>') ROLES FROM ('roles')
+    CLIENT ID '<app id>' FLOWS (tds);
+ACL ADMIN MAP CLAIM '<app role>' FROM CLIENT sqlserver TO ROLE reader;
+```
+
+In SQL Server the mapping holds the application's id and secret:
+
+```sql
+EXEC sp_addlinkedserver @server = 'acl', @srvproduct = '', @provider = 'MSOLEDBSQL', @datasrc = 'node.example,1433',
+    @provstr = 'Authentication=ActiveDirectoryServicePrincipal;Encrypt=Mandatory;User ID=<client id>';
+EXEC sp_droplinkedsrvlogin 'acl', NULL;
+EXEC sp_addlinkedsrvlogin 'acl', 'false', '<login of SQL Server>', '<client id>', '<secret>';
+```
+
+**A managed identity**: SQL Server asks the door nothing and brings a token for Azure SQL, from the older issuer of Entra
+and without the application's roles. The client names that audience and the identity, and gives the role itself:
+
+```sql
+ACL ADMIN CREATE ISSUER entra_v1 URL 'https://sts.windows.net/<tenant>/';
+ACL ADMIN CREATE CLIENT vm ISSUER entra_v1 AUDIENCES ('https://database.windows.net/')
+    AZP ('<client id of the identity>') ROLES CONSTANT ('reader');
+```
+
+```sql
+EXEC sp_addlinkedserver @server = 'acl', @srvproduct = '', @provider = 'MSOLEDBSQL', @datasrc = 'node.example,1433',
+    @provstr = 'Authentication=ActiveDirectoryMSI;Encrypt=Mandatory';
+EXEC sp_addlinkedsrvlogin 'acl', 'false', NULL, NULL, NULL;
+```
+
+On an Azure machine Entra has to be enabled for SQL Server first (`az sql vm enable-azure-ad-auth`, for which the identity
+holds the role Directory Readers in Entra); the service is restarted after it. Without it SQL Server answers with error 37563.
+
+- **Always with `AZP`.** Everybody in the tenant who may use Azure SQL can get a token for this audience; without `AZP`
+  each of them would be `reader`.
+- The token is not the node's own: a database of Azure SQL where this identity has rights would accept it too. Give the
+  identity none there.
+- The mapping above has no login of SQL Server: everybody who may use the linked server comes as the identity.
+
+In both cases SQL Server has to trust the door's certificate, the role holds the door (`ACL ADMIN ALTER ROLE reader SET
+DOORS (tds)`), and `EXEC (...) AT` needs `rpc out`, as below.
 
 ## A linked server
 

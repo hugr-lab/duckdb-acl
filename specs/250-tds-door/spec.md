@@ -46,8 +46,9 @@ set. An operator who calls `tsql_serve` directly gets the same platform, and it 
 - **Entra**: `TokenSource` tells a driver without a token where to get one. A `CLIENT` of the policy says it serves this
   door by a new flow, `FLOWS (tds)`: the authority is its issuer's URL without `/v2.0`, the resource its first `api://`
   audience, else its `CLIENT ID`. Several such clients: a driver is sent to none, it has to
-  bring its token (picking one by the login's domain is step 6). No secret is involved. An Entra token for Azure SQL (`https://database.windows.net/`) is
-  refused.
+  bring its token (picking one by the login's domain is step 6). No secret is involved. An Entra token for Azure SQL
+  (`https://database.windows.net/`) is refused unless a client names that audience. A linked server with a managed identity
+  brings no other one: its client has `AZP` with the identity and `ROLES CONSTANT` (2026-12-29, run by duckdb-tsql's side).
 - `exp` is judged at the sign-in (`acl_session_token_binding = 'connect'`); with `every_use` the session ends at `exp`.
 
 ### Session and connections
