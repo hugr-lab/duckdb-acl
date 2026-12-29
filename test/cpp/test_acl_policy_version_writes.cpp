@@ -4,14 +4,15 @@
 // again)"; it now lists at the version the node holds when it runs. sqllogictest cannot prepare under ACL (PREPARE is
 // no principal's statement), so this is C++. Build + run via `make test-cpp`.
 
+#include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
 
 #include "acl_policy.hpp"
+#include "acl_policy_catalog.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <mutex>
-#include <thread>
 
 using namespace duckdb;
 using namespace acl_test;
@@ -153,6 +154,8 @@ int main(int argc, char *argv[]) {
 
 		Scenario("acl_policy_notices: no poll - a notice applies, the versions told within an interval at once", [&]() {
 			auto store = acl::PolicyStore::Of(*db.instance);
+			TestClock clock; // the intervals pass when the scenario says so
+			store->catalog->clock = clock.Source();
 			auto bump = [&]() {
 				Exec(con, "UPDATE store.acl.meta SET \"value\" = CAST(CAST(\"value\" AS BIGINT) + 1 AS VARCHAR) WHERE "
 				          "\"key\" = 'policy_version'");
@@ -180,18 +183,17 @@ int main(int argc, char *argv[]) {
 			bump();
 			store->PolicyNotice(at + 2);
 			statement();
-			auto within = store->PolicyVersion();
-			std::this_thread::sleep_for(std::chrono::milliseconds(450));
+			Check(store->PolicyVersion() == at, "within the interval of the last check nothing is read");
+			clock.Advance(std::chrono::milliseconds(400));
 			statement();
-			Check(store->PolicyVersion() == at + 2, "past the interval one apply takes every version told (" +
-			                                            std::to_string(within) + " then " +
-			                                            std::to_string(store->PolicyVersion()) + ")");
+			Check(store->PolicyVersion() == at + 2, "past the interval one apply takes every version told: " +
+			                                            std::to_string(store->PolicyVersion() - at));
 			store->PolicyNotice(-1); // "something changed": read at the next due check, nothing to apply
-			std::this_thread::sleep_for(std::chrono::milliseconds(450));
+			clock.Advance(std::chrono::milliseconds(400));
 			statement();
 			Check(store->PolicyVersion() == at + 2, "a notice with nothing new changes nothing");
 			bump(); // not told: the notice before was answered, it is no poll from then on
-			std::this_thread::sleep_for(std::chrono::milliseconds(450));
+			clock.Advance(std::chrono::milliseconds(400));
 			statement();
 			Check(store->PolicyVersion() == at + 2, "... and is answered once");
 			Exec(con, "SET GLOBAL acl_policy_settle = 0");
@@ -201,28 +203,34 @@ int main(int argc, char *argv[]) {
 			// spec 249: a series of writes is adopted once it is quiet - never later than the interval after its first
 			Exec(con, "SET GLOBAL acl_version_check_interval = 1000");
 			Exec(con, "SET GLOBAL acl_policy_settle = 300");
-			std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+			clock.Advance(std::chrono::milliseconds(1000));
 			auto quiet = store->PolicyVersion();
 			bump();
 			store->PolicyNotice(quiet + 1);
 			statement();
 			Check(store->PolicyVersion() == quiet, "just told: a series may go on");
-			std::this_thread::sleep_for(std::chrono::milliseconds(350));
+			clock.Advance(std::chrono::milliseconds(299));
+			statement();
+			Check(store->PolicyVersion() == quiet, "not quiet for long enough");
+			clock.Advance(std::chrono::milliseconds(1));
 			statement();
 			Check(store->PolicyVersion() == quiet + 1, "quiet for acl_policy_settle: applied");
-			std::this_thread::sleep_for(std::chrono::milliseconds(1050));
-			auto start = std::chrono::steady_clock::now();
+			clock.Advance(std::chrono::milliseconds(1000));
 			int64_t told = quiet + 1;
-			while (store->PolicyVersion() == quiet + 1 &&
-			       std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+			int waited = 0;
+			while (store->PolicyVersion() == quiet + 1 && waited < 5000) {
 				bump();
 				store->PolicyNotice(++told);
 				statement();
-				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+				if (store->PolicyVersion() == quiet + 1) {
+					clock.Advance(std::chrono::milliseconds(50));
+					waited += 50;
+				}
 			}
-			auto took = std::chrono::steady_clock::now() - start;
-			Check(took >= std::chrono::milliseconds(900) && took < std::chrono::seconds(4),
-			      "a series that never pauses is applied an interval after its first write");
+			Check(waited == 1000,
+			      "a series that never pauses is applied an interval after its first write: " + std::to_string(waited));
+			store->catalog->clock = std::chrono::steady_clock::now;
+			store->catalog->checked_once = false; // by the node's own clock from here
 			Exec(con, "RESET GLOBAL acl_policy_settle");
 			Exec(con, "SET GLOBAL acl_policy_notices = false");
 			Exec(con, "SET GLOBAL acl_version_check_interval = 1000");

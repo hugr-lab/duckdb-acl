@@ -10,6 +10,7 @@
 // Build + run via `GEN=ninja make test-cpp`.
 
 #include "acl_audit.hpp"
+#include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
 
 #include <chrono>
@@ -49,11 +50,12 @@ struct RecordingSink : acl::AuditSink {
 	}
 };
 
-//! A sink that misbehaves: sleeps on every event. The decision path must not notice.
+//! A sink that misbehaves: it is stuck in its first event until it is let go. The decision path must not notice.
 struct SlowSink : acl::AuditSink {
+	std::atomic<bool> go {false};
 	std::atomic<int> seen {0};
 	void OnEvent(const acl::AuditEvent &) override {
-		std::this_thread::sleep_for(std::chrono::milliseconds(150));
+		Eventually([&] { return go.load(); });
 		seen++;
 	}
 };
@@ -207,7 +209,6 @@ int main(int argc, char *argv[]) {
 		Scenario("a blocking sink costs the audit thread, never the decision", [&]() {
 			auto slow = make_shared_ptr<SlowSink>();
 			hooks->AddSink(slow);
-			auto started = std::chrono::steady_clock::now();
 			int opened = 0;
 			for (int i = 0; i < 10; i++) {
 				auto handle = OpenSession(con, TOKEN);
@@ -216,15 +217,12 @@ int main(int argc, char *argv[]) {
 					Exec(con, "SELECT acl_session_close('" + handle + "')");
 				}
 			}
-			auto elapsed =
-			    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
 			Check(opened == 10, "ten sessions opened and closed");
-			// twenty events x 150 ms of sink time = 3 s if the caller waited; it does not
-			Check(elapsed.count() < 1000, "the twenty decisions took " + std::to_string(elapsed.count()) +
-			                                  " ms while the sink would have taken 3000");
-			hooks->RemoveSink(slow);
+			Check(slow->seen == 0, "while the sink is stuck in the first event of the twenty");
+			slow->go = true;
 			FlushAudit(con);
-			Check(slow->seen.load() > 0, "the slow sink was fed in the meantime: " + std::to_string(slow->seen.load()));
+			hooks->RemoveSink(slow);
+			Check(slow->seen.load() > 0, "the slow sink was fed after that: " + std::to_string(slow->seen.load()));
 		});
 
 		Scenario("a throwing sink is counted and skipped; the next sink still gets the event", [&]() {

@@ -5,6 +5,7 @@
 // them finish, with every byte back in the pool afterwards.
 // Build + run via `GEN=ninja make test-cpp`.
 
+#include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
 
 #include "acl_stream_pool.hpp"
@@ -302,16 +303,21 @@ int main(int argc, char *argv[]) {
 				Check(first && first->size() > 0, "the first rows came");
 			}
 			// the readers stop here: the producers fill the budget and park
-			std::this_thread::sleep_for(std::chrono::seconds(2));
-			auto before = number("parked");
-			std::this_thread::sleep_for(std::chrono::seconds(1));
-			auto after = number("parked");
+			Check(Eventually([&] { return number("parked") > 0; }), "the producers park");
+			// filling the budget takes as long as it takes; once full, a second passes with hardly a try
+			int64_t before = 0, after = 0;
+			bool quiet = Eventually([&] {
+				before = number("parked");
+				std::this_thread::sleep_for(std::chrono::seconds(1));
+				after = number("parked");
+				return after - before < 1000;
+			});
 			// a producer parks again only when a batch left: some thousands here, tens of thousands when they wake each
 			// other
 			Check(before > 0 && before < 15000,
 			      "the producers parked, each try for room made: " + std::to_string(before));
-			Check(after - before < 1000, "and wait without retrying: " + std::to_string(before) + " -> " +
-			                                 std::to_string(after) + " in a second");
+			Check(quiet, "and wait without retrying: " + std::to_string(before) + " -> " + std::to_string(after) +
+			                 " in a second");
 			for (auto &reader : readers) {
 				reader->Interrupt();
 			}
@@ -320,10 +326,7 @@ int main(int argc, char *argv[]) {
 			}
 			streams.clear();
 			int64_t held = -1;
-			for (int i = 0; i < 100 && held != 0; i++) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(100));
-				held = number("held_bytes");
-			}
+			Eventually([&] { return (held = number("held_bytes")) == 0; });
 			Check(held == 0, "the abandoned stream gave its bytes back: " + std::to_string(held));
 		});
 		Scenario("the door: a silent client's unread result is released, a slow one's is not (spec 230)", [&] {
@@ -345,13 +348,13 @@ int main(int argc, char *argv[]) {
 			Check(held() > 0, "a client that only reads slowly keeps its result: " + std::to_string(held()));
 			// the client is gone: nothing of it arrives, and nobody else comes to the door
 			Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = true");
-			std::this_thread::sleep_for(std::chrono::seconds(2));
-			Check(held() > 0, "not before the client's own timeout, whatever the bound: " + std::to_string(held()));
+			auto silent_at = std::chrono::steady_clock::now();
 			int64_t left = -1;
-			for (int i = 0; i < 150 && left != 0; i++) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(100));
-				left = held();
-			}
+			Eventually([&] { return (left = held()) == 0; });
+			// 6 s after its last heartbeat, which came within the 2 s before
+			auto silent = std::chrono::duration<double>(std::chrono::steady_clock::now() - silent_at).count();
+			Check(silent > 2,
+			      "not before the client's own timeout, whatever the bound: " + std::to_string(silent) + " s");
 			Check(left == 0, "a silent client's result is released: " + std::to_string(left));
 			auto counted = con.Query("SELECT value::BIGINT FROM acl_metrics() WHERE name = 'acl.streams.released'");
 			if (CheckOk(*counted, "acl_metrics answers")) {

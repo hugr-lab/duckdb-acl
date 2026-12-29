@@ -2,10 +2,12 @@
 // what stands: its answer is never of a policy that is gone, and the other write is never undone.
 // Build + run via `GEN=ninja make test-cpp`.
 
+#include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
 
+#include "duckdb/main/extension/extension_loader.hpp"
+
 #include <atomic>
-#include <chrono>
 #include <thread>
 
 using namespace duckdb;
@@ -23,6 +25,28 @@ string One(Connection &con, const string &sql) {
 	return result->HasError() ? "error: " + result->GetError() : result->Collection().GetValue(0, 0).ToString();
 }
 
+//! What a load judges last (Gate): its judgement stands there until the scenario lets it go
+std::atomic<bool> judging {false}, go_on {true};
+
+unique_ptr<FunctionData> BindGate(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &types,
+                                  vector<Identifier> &names) {
+	judging = true;
+	Eventually([] { return go_on.load(); });
+	types.push_back(LogicalType::INTEGER);
+	names.push_back(Identifier("n"));
+	return make_uniq<TableFunctionData>();
+}
+
+void NoRows(ClientContext &, TableFunctionInput &, DataChunk &) {
+}
+
+//! A new object each time: one that stands already is not read again
+string Gate() {
+	static int number = 0;
+	return R"({"kind":"table","catalog":"sales","name":"gate)" + std::to_string(number++) +
+	       R"(","source":"phys.main.gated"})";
+}
+
 string Document(int tables, const string &more) {
 	string out = "[" + more;
 	for (int i = 0; i < tables; i++) {
@@ -30,13 +54,14 @@ string Document(int tables, const string &more) {
 		       std::to_string(i) +
 		       R"(","source":"phys.main.orders","grants":[{"role":"analyst","caps":["select"],"columns":["id"]}]})";
 	}
-	return out + "]";
+	return out + "," + Gate() + "]";
 }
 
-//! `other` run once the load has its copy, before the load ends; answers the load's error
+//! `other` run while the load is judged on its copy; answers the load's error
 string LoadWhile(DuckDB &db, const string &document, const string &other, bool &overlapped,
                  const string &who = "ACL ADMIN") {
 	std::atomic<bool> done {false};
+	judging = go_on = false;
 	string error;
 	std::thread load([&]() {
 		Connection con(db);
@@ -45,13 +70,10 @@ string LoadWhile(DuckDB &db, const string &document, const string &other, bool &
 		done = true;
 	});
 	Connection con(db);
-	while (!done && One(con, "SELECT count(*) FROM duckdb_databases() WHERE database_name LIKE 'acl_load%'") == "0") {
-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
-	}
-	// the copy is filled within a few milliseconds of its attach; the document takes far longer to judge
-	std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	Eventually([&] { return done || judging; });
 	Run(con, other);
-	overlapped = !done;
+	overlapped = judging && !done;
+	go_on = true;
 	load.join();
 	return error;
 }
@@ -62,12 +84,15 @@ int main() {
 	return RunMain("a policy load beside other writes (spec 234)", [] {
 		DuckDB db(nullptr);
 		Connection con(db);
-		for (auto sql :
-		     {"SET GLOBAL acl_allow_anonymous_admin=true", "ATTACH ':memory:' AS phys", "ATTACH ':memory:' AS store",
-		      "CREATE TABLE phys.main.orders AS SELECT 1 AS id, 'n' AS note", "SELECT acl_use_db('store', 'acl', true)",
-		      "ACL ADMIN CREATE VIRTUAL CATALOG sales", "ACL ADMIN CREATE ROLE analyst", "ACL ADMIN CREATE ROLE other",
-		      "ACL ADMIN CREATE VIRTUAL TABLE sales.base AS phys.main.orders",
-		      "ACL ADMIN GRANT CATALOG sales TO ROLE other CAPS '{\"select\": true}'"}) {
+		ExtensionLoader loader(*db.instance, "test");
+		loader.RegisterFunction(TableFunction("load_gate", {}, NoRows, BindGate));
+		for (auto sql : {"SET GLOBAL acl_allow_anonymous_admin=true", "ATTACH ':memory:' AS phys",
+		                 "ATTACH ':memory:' AS store", "CREATE TABLE phys.main.orders AS SELECT 1 AS id, 'n' AS note",
+		                 "CREATE VIEW phys.main.gated AS SELECT n FROM system.main.load_gate()",
+		                 "SELECT acl_use_db('store', 'acl', true)", "ACL ADMIN CREATE VIRTUAL CATALOG sales",
+		                 "ACL ADMIN CREATE ROLE analyst", "ACL ADMIN CREATE ROLE other",
+		                 "ACL ADMIN CREATE VIRTUAL TABLE sales.base AS phys.main.orders",
+		                 "ACL ADMIN GRANT CATALOG sales TO ROLE other CAPS '{\"select\": true}'"}) {
 			Run(con, sql);
 		}
 		const string version = "SELECT value::BIGINT FROM store.acl.meta WHERE key = 'policy_version'";
@@ -111,7 +136,7 @@ int main() {
 				document += string(i ? "," : "") + R"({"kind":"grant","catalog":"sales","name":"t)" +
 				            std::to_string(i) + R"(","role":"other","caps":["select"]})";
 			}
-			document += "]";
+			document += "," + Gate() + "]";
 			bool overlapped = false;
 			auto error = LoadWhile(db, document, "ACL ADMIN REVOKE ADMIN policy FROM ROLE keeper", overlapped,
 			                       "ACL ROLE \"keeper\"");
@@ -174,8 +199,14 @@ int main() {
 			     {std::make_pair(string("ACL ADMIN DROP VIRTUAL TABLE sales.t7"), string("sales.t7 to role")),
 			      std::make_pair(string("ACL ADMIN DROP VIRTUAL CATALOG sales CASCADE"), string("sales.t0 to role"))}) {
 				Run(con, "ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE sales.t7 AS phys.main.orders");
+				Run(con, "ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE sales.gated AS phys.main.gated");
+				// grants alone, the last one over the gate: a grant's expressions are bound against its source
+				auto document = grants("late");
+				document.back() = ',';
+				document += R"({"kind":"grant","catalog":"sales","name":"gated","role":"late","caps":["select"],)"
+				            R"("columns":["n"],"rls":"n > 0"}])";
 				bool overlapped = false;
-				auto error = LoadWhile(db, grants("late"), other.first, overlapped);
+				auto error = LoadWhile(db, document, other.first, overlapped);
 				Check(overlapped, "the write landed while the load was judged");
 				Check(error.find(other.second) != string::npos, "the grant is refused: " + error.substr(0, 300));
 				Check(One(con, "SELECT count(*) FROM store.acl.role_object_caps WHERE role = 'late'") == "0",

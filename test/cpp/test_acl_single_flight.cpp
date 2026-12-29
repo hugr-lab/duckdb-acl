@@ -4,21 +4,32 @@
 // answers what it answers alone; a slow load of one role's chunk holds no other role's read, while a second statement
 // of the slow role waits for that load instead of loading again.
 
+#include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
 #include <atomic>
-#include <chrono>
 #include <map>
 #include <thread>
 
 using namespace duckdb;
 using acl_test::Check;
+using acl_test::Eventually;
 using acl_test::Exec;
 using acl_test::Scenario;
 
 namespace {
+
+//! A load of the store's rows that stands until the scenario lets it go
+std::atomic<bool> loading {false}, go_on {false};
+
+void Gate(DataChunk &args, ExpressionState &, Vector &result) {
+	loading = true;
+	Eventually([] { return go_on.load(); });
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
 
 //! The rows of a query as `|`-joined lines, joined by ` ; ` (an error as `ERROR: ...`)
 string Rows(Connection &con, const string &sql) {
@@ -190,49 +201,51 @@ int main() {
 		});
 
 		Scenario("a slow load of one role holds no other role's read", [&]() {
-			// a role whose chunk is large: its load takes long; another role's chunk is another key
-			Exec(con, "INSERT INTO store.acl.role_object_caps (\"role\", \"vcat\", \"vname\", \"caps\") SELECT 'slow', "
-			          "'c', 'x' || range, '{}' FROM range(400000)");
+			// the load of role `slow` stands in the store's own table until the scenario lets it go
+			ExtensionLoader loader(*db.instance, "test");
+			ScalarFunction gate("load_gate", {LogicalType::VARCHAR}, LogicalType::BOOLEAN, Gate);
+			gate.SetVolatile();
+			loader.RegisterFunction(gate);
+			Exec(con,
+			     "INSERT INTO store.acl.role_object_caps (\"role\", \"vcat\", \"vname\", \"caps\") VALUES ('slow', "
+			     "'c', 'x', '{}')");
+			Exec(con, "CREATE TABLE store.acl.caps_kept AS FROM store.acl.role_object_caps");
+			Exec(con, "DROP TABLE store.acl.role_object_caps");
+			Exec(con, "CREATE VIEW store.acl.role_object_caps AS FROM store.acl.caps_kept WHERE \"role\" <> 'slow' OR "
+			          "system.main.load_gate(\"role\")");
 			Exec(con, "UPDATE store.acl.meta SET \"value\" = (CAST(\"value\" AS BIGINT) + 1)::VARCHAR WHERE \"key\" = "
 			          "'policy_version'");
 			Exec(con, "SET GLOBAL acl_version_check_interval = 0");
 			Rows(con, "ACL ROLE \"r3\" SELECT count(*) FROM t1"); // the version adopted, the names loaded
 			cold();
-			Rows(con, "ACL ROLE \"r3\" SELECT count(*) FROM t1"); // the names again, outside what is timed
-			using Clock = std::chrono::steady_clock;
+			Rows(con, "ACL ROLE \"r3\" SELECT count(*) FROM t1"); // the names again, outside what is counted
 			auto before = Loads(con);
-			auto start = Clock::now();
-			Clock::time_point slow_done, second_done, other_done;
+			std::atomic<bool> slow_done {false}, other_done {false};
 			string slow_answer, second_answer, other_answer;
 			std::thread slow([&]() {
 				Connection own(db);
 				slow_answer = Rows(own, "ACL ROLE \"slow\" SELECT count(*) FROM t1");
-				slow_done = Clock::now();
+				slow_done = true;
 			});
-			std::this_thread::sleep_for(std::chrono::milliseconds(30));
+			Check(Eventually([&] { return loading || slow_done; }) && !slow_done, "the slow role's load has begun");
 			std::thread second([&]() {
 				Connection own(db);
 				second_answer = Rows(own, "ACL ROLE \"slow\" SELECT count(*) FROM t2");
-				second_done = Clock::now();
 			});
 			std::thread other([&]() {
 				Connection own(db);
 				other_answer = Rows(own, "ACL ROLE \"r2\" SELECT count(*) FROM t2");
-				other_done = Clock::now();
+				other_done = true;
 			});
+			Check(Eventually([&] { return other_done.load(); }) && !slow_done,
+			      "another role's read ended while the slow load stands");
+			go_on = true;
 			slow.join();
 			second.join();
 			other.join();
 			auto loads = Since(before, Loads(con));
-			auto ms = [&](Clock::time_point at) {
-				return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(at - start).count());
-			};
 			Check(slow_answer == "2" && second_answer == "3" && other_answer == "3",
 			      "each answers its own: " + slow_answer + ", " + second_answer + ", " + other_answer);
-			Check(slow_done - start > std::chrono::milliseconds(100),
-			      "the slow role's load is slow (" + ms(slow_done) + " ms) - else this proves nothing");
-			Check(other_done < slow_done,
-			      "another role's read ended (" + ms(other_done) + " ms) before the slow load (" + ms(slow_done) + ")");
 			Check(loads["role"] == 2, "the slow role's chunk loaded once, the other role's once: " + Text(loads));
 		});
 	});

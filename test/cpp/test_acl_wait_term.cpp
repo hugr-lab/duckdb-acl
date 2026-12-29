@@ -4,6 +4,7 @@
 // The signal scenarios run in a child process (this binary, `--child <mode>`), because what is judged is the process.
 // Build + run via `GEN=ninja make test-cpp`.
 
+#include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
 
 #include <chrono>
@@ -20,6 +21,12 @@ using namespace acl_test;
 
 namespace {
 
+//! The wait is there once its handler is
+bool TermIsCaught() {
+	struct sigaction now {};
+	return sigaction(SIGTERM, nullptr, &now) == 0 && now.sa_handler != SIG_DFL;
+}
+
 void Say(const std::string &line) {
 	std::cout << line << "\n" << std::flush; // the parent reads it while the child waits
 }
@@ -33,8 +40,13 @@ int Child(const std::string &mode, const std::string &extension) {
 	if (con.Query("LOAD '" + extension + "'")->HasError()) {
 		return 2;
 	}
-	Say("ready");
+	std::thread announce([] {
+		if (Eventually(TermIsCaught)) {
+			Say("waiting");
+		}
+	});
 	auto ended = con.Query("PRAGMA acl_wait_term");
+	announce.join();
 	if (ended->HasError()) {
 		Say("error=" + ended->GetError());
 		return 3;
@@ -117,8 +129,7 @@ int main(int argc, char *argv[]) {
 	return RunMain("PRAGMA acl_wait_term (spec 199)", [&] {
 		Scenario("SIGTERM ends the wait: it answers sigterm, the rest runs, the process exits 0", [&] {
 			auto run = Spawn(argv[0], "wait", extension);
-			Check(run.ReadUntil("ready"), "the child loaded acl: " + run.seen);
-			std::this_thread::sleep_for(std::chrono::milliseconds(500)); // into the wait
+			Check(run.ReadUntil("waiting"), "the child loaded acl and waits: " + run.seen);
 			kill(run.pid, SIGTERM);
 			auto status = run.Finish();
 			Check(run.seen.find("ended=sigterm") != std::string::npos, "the wait answered sigterm: " + run.seen);
@@ -128,8 +139,7 @@ int main(int argc, char *argv[]) {
 
 		Scenario("outside the wait SIGTERM does what it did: the handler was put back", [&] {
 			auto run = Spawn(argv[0], "sleep", extension);
-			Check(run.ReadUntil("ready"), "the child loaded acl: " + run.seen);
-			std::this_thread::sleep_for(std::chrono::milliseconds(500));
+			Check(run.ReadUntil("waiting"), "the child loaded acl and waits: " + run.seen);
 			kill(run.pid, SIGTERM);
 			Check(run.ReadUntil("sleeping"), "the wait ended: " + run.seen);
 			kill(run.pid, SIGTERM);
@@ -152,7 +162,7 @@ int main(int argc, char *argv[]) {
 				auto result = waiter.Query("PRAGMA acl_wait_term");
 				error = result->HasError() ? result->GetError() : "no error";
 			});
-			std::this_thread::sleep_for(std::chrono::milliseconds(500));
+			Check(Eventually(TermIsCaught), "it waits");
 			waiter.Interrupt();
 			thread.join();
 			Check(error.find("Interrupted") != std::string::npos, "the wait was interrupted: " + error);
@@ -165,7 +175,7 @@ int main(int argc, char *argv[]) {
 				auto result = waiter.Query("PRAGMA acl_wait_term");
 				ended = result->HasError() ? result->GetError() : result->Collection().GetValue(0, 0).ToString();
 			});
-			std::this_thread::sleep_for(std::chrono::milliseconds(500));
+			Check(Eventually(TermIsCaught), "it waits");
 
 			Connection other(db);
 			Exec(other, "SET max_execution_time = 3000"); // a wait it should not get ends here, never hangs the test

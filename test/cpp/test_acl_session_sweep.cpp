@@ -7,6 +7,7 @@
 // consulted `exp`, everything below would survive forever.
 // Build + run via `GEN=ninja make test-cpp`.
 
+#include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
 
 #include <thread>
@@ -45,9 +46,7 @@ int64_t Scalar(Connection &con, const std::string &sql) {
 
 //! Two sessions, one of them used while the clock runs. Only the untouched one should go.
 void IdleGoesAndUsedStays(Connection &con) {
-	// Two seconds and 1.5s sleeps, not one second and 1.4s: the clock is whole seconds, so a margin
-	// under a second decides the outcome by where the boundary happens to fall.
-	Exec(con, "SET GLOBAL acl_session_idle_timeout=2");
+	Exec(con, "SET GLOBAL acl_session_idle_timeout=4");
 	auto idle = OpenSession(con);
 	auto kept = OpenSession(con);
 	if (!Check(!idle.empty() && !kept.empty(), "two sessions open")) {
@@ -57,11 +56,15 @@ void IdleGoesAndUsedStays(Connection &con) {
 
 	// Past the timeout, but the second is used on the way there - resolving a session is what marks it
 	// as still in use, so this is the difference between "nobody is there" and "nobody asked lately".
-	std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-	Check(!con.Query("SELECT acl_session_sql('" + kept + "', 'SELECT 1')")->HasError(), "the kept one is used");
-	std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-
-	Check(Scalar(con, "SELECT acl_session_sweep()") == 1, "the sweep takes exactly the idle one");
+	// Used right before every sweep: however slow the machine is, it is idle for no time to speak of
+	int64_t swept = 0;
+	Check(Eventually([&] {
+		      con.Query("SELECT acl_session_sql('" + kept + "', 'SELECT 1')");
+		      swept = Scalar(con, "SELECT acl_session_sweep()");
+		      return swept != 0;
+	      }) &&
+	          swept == 1,
+	      "the sweep takes exactly the idle one: " + std::to_string(swept));
 	Check(Scalar(con, "SELECT acl_session_count()") == 1, "one session left");
 	// and the survivor is the one that was used, not merely the one that was luckier
 	auto composed = con.Query("SELECT acl_session_sql('" + kept + "', 'SELECT 1')");
