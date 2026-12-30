@@ -396,7 +396,8 @@ ADD SCALAR <catalog>.<name>[(<param> <TYPE>, …)] [RETURNS <TYPE>]
 Two forms per kind. A **macro** (`AS` / `MACRO`) is a template in physical names: `acl_arg(n)` stands
 for the caller's n-th argument, `acl_claim('<name>')` for a claim; a table-function macro expands as
 a read-only subquery, a scalar macro as an expression. An **alias** (`ALIAS OF`) retargets the call
-to a physical function in place. The parameter list types the probe that derives the result schema;
+to a physical function in place; an alias of an aggregate is an aggregate, `DISTINCT`, `ORDER BY` and `FILTER` included,
+and a macro's call takes none of these. The parameter list types the probe that derives the result schema;
 a declared `RETURNS` replaces the probe. `PRIMARY KEY` is accepted on a table function only, after
 `RETURNS`, and describes the result; a scalar cannot carry one. The clause order is as written above:
 parameters, `RETURNS`, `PRIMARY KEY`, `COMMENT`, then the body or `ALIAS OF`. A table function and a
@@ -1007,8 +1008,8 @@ What a principal may call (spec 072). A function's key is `database.schema.name`
 of the principal's roles (or to all roles) or is granted by name; a deny anywhere wins; a key in no
 category is refused. The shipped categories are seeded once, when the catalog is created, and never
 touched again by the extension: `base`, `generators`, `node_facts`, `json`, `icu`, `spatial`, `inet`,
-`h3`, `hashfuncs`, `a5`, `geosilo` are every role's from the start; `readers`, `meta`, `environment`,
-`node`, `plan` are nobody's until granted. A function of a newly loaded extension, a builtin a pin
+`h3`, `hashfuncs`, `a5`, `geosilo` are every role's from the start; `readers`, `meta`, `environment` and
+`node` are nobody's until granted. A function of a newly loaded extension, a builtin a pin
 bump adds, a macro an admin creates: in no category, refused, until put somewhere -
 `SELECT * FROM acl_function_status() WHERE status = 'uncategorized'` is the screen. A principal reads
 its own side of it through `duckdb_functions()`: what it may call, and nothing else (spec 098) -
@@ -1041,8 +1042,9 @@ space; `category` alone names a category (`system.main.category` is the function
 category are written the same way. A member or an admitting grant must name a function this node has, unless the
 kind was written explicitly: that is how a fleet-shared catalog records a function of an extension
 the writing node does not carry. The never set - `acl_*`, `ducklake_*`, `quack_*`, `arrow_scan*`,
-`query`, `query_table`, `json_execute_serialized_sql`, a scanner's `*_query` / `*_execute` /
-`*_attach` - is refused where it is written: only `ACL NATIVE` runs those.
+`query`, `query_table`, `json_execute_serialized_sql`, `json_serialize_plan`, a scanner's `*_query` / `*_execute` /
+`*_attach` and [the rest of it](security.md#functions) - is refused where it is written: only
+`ACL NATIVE` runs those. A `REVOKE` or a category's `DROP` may name such a function.
 
 ```sql
 ACL ADMIN CREATE FUNCTION CATEGORY sequences COMMENT 'read and advance a sequence';

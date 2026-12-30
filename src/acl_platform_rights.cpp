@@ -19,6 +19,7 @@
 #include "acl_policy_catalog.hpp"
 #include "acl_result_rows.hpp"
 #include "acl_rewriter.hpp"
+#include "acl_statement_depth.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
@@ -138,12 +139,14 @@ void BodyTables(const string &body, bool expression, vector<vector<string>> &tab
 	Parser parser(ParserOptions::Builtin());
 	if (expression) {
 		for (auto &expr : parser.ParseExpressionList(baked)) {
+			RequireExpressionDepth(*expr, ParserOptions::Builtin());
 			BodyTablesOfExpr(*expr, tables);
 		}
 		return;
 	}
 	parser.ParseQuery(baked);
 	for (auto &statement : parser.statements) {
+		RequireStatementDepth(*statement, ParserOptions::Builtin());
 		if (statement->type == StatementType::SELECT_STATEMENT) {
 			BodyTablesOfNode(*statement->Cast<SelectStatement>().node, tables);
 		}
@@ -1320,12 +1323,14 @@ void BodyReferences(const string &body, bool expression, vector<vector<string>> 
 	ScopedReferences walk {references};
 	if (expression) {
 		for (auto &expr : parser.ParseExpressionList(baked)) {
+			RequireExpressionDepth(*expr, ParserOptions::Builtin());
 			walk.Expr(*expr, case_insensitive_set_t());
 		}
 		return;
 	}
 	parser.ParseQuery(baked);
 	for (auto &statement : parser.statements) {
+		RequireStatementDepth(*statement, ParserOptions::Builtin());
 		if (statement->type == StatementType::SELECT_STATEMENT) {
 			walk.Node(*statement->Cast<SelectStatement>().node, case_insensitive_set_t());
 		} else {
@@ -1432,6 +1437,7 @@ void QualifyParsed(ClientContext &context, const string &text, const string &par
 	parser.ParseQuery(parsed);
 	ScopedReferences walk {references, &locations};
 	for (auto &statement : parser.statements) {
+		RequireStatementDepth(*statement, ParserOptions::Builtin());
 		if (statement->type != StatementType::SELECT_STATEMENT) {
 			return;
 		}
@@ -1495,6 +1501,7 @@ string QualifyWrittenNames(const string &text, const std::function<vector<string
 	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
 		throw BinderException("acl: a view is one SELECT");
 	}
+	RequireStatementDepth(*parser.statements[0], ParserOptions::Builtin());
 	ScopedReferences walk {references, &locations};
 	walk.Node(*parser.statements[0]->Cast<SelectStatement>().node, case_insensitive_set_t());
 	vector<std::tuple<idx_t, idx_t, string>> replacements;

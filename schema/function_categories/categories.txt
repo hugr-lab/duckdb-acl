@@ -18,5 +18,4 @@ readers	grant	functions that read outside the query: files, URLs, object stores,
 meta	grant	listings and probes of the catalog and the node: duckdb_*, pragma_*, the pg-compatibility readers, stats
 environment	grant	the process's secrets, settings and variables
 node	grant	the operator's knobs: checkpoints, logging, profiling, sequences, external resources, servers
-plan	grant	functions that answer a query plan, which names physical objects
 tsql	auto	tsql's functions, to which T-SQL is translated: arithmetic, texts, dates, aggregates, the types of a wire; not its door or its translator

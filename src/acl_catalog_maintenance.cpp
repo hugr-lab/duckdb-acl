@@ -661,11 +661,11 @@ private:
 		}
 		vector<string> denied;
 		try {
-			WalkBodyCalls(text, shape, [&](const QualifiedName &name, FunctionKind) {
+			WalkBodyCalls(text, shape, [&](const QualifiedName &name, FunctionKind kind) {
 				auto &path = name.Path();
 				auto database = path.size() >= 3 ? path[0].GetIdentifierName() : string();
 				if (FunctionNeverCallable(StringUtil::Lower(name.Name().GetIdentifierName()),
-				                          StringUtil::Lower(database))) {
+				                          StringUtil::Lower(database), kind)) {
 					denied.push_back(name.Name().GetIdentifierName());
 				}
 			});

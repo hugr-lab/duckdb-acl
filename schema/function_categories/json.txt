@@ -9,7 +9,6 @@ json_contains
 json_copy_strftime_if_date
 json_copy_strftime_if_timestamp
 json_deep_merge
-json_deserialize_sql
 json_exists
 json_extract
 json_extract_path

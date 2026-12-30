@@ -237,7 +237,6 @@ histogram_exact
 hour
 if
 ilike_escape
-index_key
 instr
 is_histogram_other_bin
 isfinite

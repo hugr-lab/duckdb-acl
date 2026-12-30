@@ -200,3 +200,7 @@ traced)`; `QueryBegin` now switches every non-Flight, non-quack door - a gateway
 profiled). Audit: `session` `trace_on` / `trace_off` (DECISIONS), `acl.trace.switched{door,to}`, gauges
 `acl.trace.held_bytes|records|dropped`. Tests `acl_trace.test` (refusals, readers, limits, operator form),
 `test_acl_trace.cpp` (executions, prepared, explain's plan, observe).
+
+**Spec 267 — the lineage walk is bounded by its work**: `Afford` counts the entries read from bindings and merged, at most
+`max(max_edges, 4096) * READS_PER_EDGE`; past it `truncated` is set and nothing more is read; one binding keeps at most
+`max_edges` entries. Tests `acl_lineage_limits.test`, `test_acl_lineage_walker.cpp`.
