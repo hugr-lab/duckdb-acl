@@ -119,6 +119,23 @@ int main(int argc, char *argv[]) {
 			AnswersNothing(*con.Query(wide + "DROP TABLE vs.prepared_t"), "cleanup");
 		});
 
+		Scenario("a PREPARE writes no record, each execution does (spec 268)", [&]() {
+			auto drop = con.Prepare(wide + "DROP TABLE vs.orders");
+			CheckOk(*drop, "a DROP prepares");
+			Check(One(con, wide + "SELECT count(*) FROM vs.orders") == "1",
+			      "prepared, never run: the object keeps its record and the role its slice");
+			auto create = con.Prepare(wide + "CREATE TABLE vs.later(i INTEGER)");
+			CheckOk(*create, "a CREATE prepares");
+			Check(One(con, "SELECT count(*) FROM aclcat.acl.relations WHERE vname = 'vs.later'") == "0",
+			      "prepared, not run: nothing recorded");
+			// other statements ran since: the execution finds its records by its text
+			auto ran = create->Execute();
+			Check(!ran->HasError(), "it executes: " + (ran->HasError() ? ran->GetError() : std::string()));
+			ran.reset();
+			Check(One(con, wide + "SELECT count(*) FROM vs.later") == "0", "executed: recorded, and read by the role");
+			AnswersNothing(*con.Query(wide + "DROP TABLE vs.later"), "cleanup");
+		});
+
 		Scenario("a CREATE in a client's transaction writes its record in it (spec 200 stage 3)", [&]() {
 			// inside a client's transaction the record is written at the statement's end, in that transaction (a
 			// failure there aborts it, so its COMMIT refuses with the reason)

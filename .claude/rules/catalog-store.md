@@ -348,3 +348,12 @@ or a column the schema gains is in it with no code; a table a first administrato
 or a platform's own first policy refuses the restore. `acl_policy_backup.test`.
 `caps` are one fact however they are spelled (`SameCaps`). Rights: `acl_policy_export_rights.test`.
 The copy's database is bookkeeping to the lineage hook while the load runs (`PolicyStore::NoteWorkingCopy`).
+
+**Spec 268 — a grant lives as long as what it was written on**: `CatalogRevoke` takes `role_schemas` too.
+`CatalogDropSchemaAlias` refuses while object grants are under the path (no CASCADE, those of nested schemas that stay
+aside) or an outer live alias would take them over; CASCADE takes nested schemas and their grants;
+`CatalogRematerializeSchemaCaps` runs after. `RequireNoGrantTakenOver` is one rule for a relation's and a function's drop; a
+PRUNE keeps the rows a same-named function shares. `TakeName` leaves a grant it did not write where `AliasPhysAt` finds an
+alias. A PREPARE keeps its records by text hash (`AclProfileState::prepared_records`), each execution writes them. Role
+names compare exactly (never a `case_insensitive_map_t` keyed by role). Tests `acl_names_and_grants.test`,
+`test_acl_ddl_records.cpp`.

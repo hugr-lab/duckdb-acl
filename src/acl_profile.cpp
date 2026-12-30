@@ -750,6 +750,12 @@ public:
 		}
 		// spec 200 stage 3: the records this execution writes at its end - the note's, each time its text runs
 		statement_records = has_note ? note.records : vector<RecordCall>();
+		if (!has_note) {
+			auto kept = prepared_records.find(current); // spec 268: a prepared DDL, run after other statements
+			if (kept != prepared_records.end()) {
+				statement_records = kept->second;
+			}
+		}
 		secret_lines = SecretHeadLines(query);
 		// spec 155: a principal's statement - decided now, or a text the instance decided for a principal before (a
 		// gateway's prepared statement, a statement parsed on another connection) - has its error judged on its own
@@ -995,6 +1001,9 @@ public:
 	//! spec 200 stage 3: the catalog records the running statement writes at its end (its note's), and those its
 	//! autocommit writes after the commit
 	vector<RecordCall> statement_records;
+	//! spec 268: the records of the DDL texts this connection prepared, by the text's hash - an execution writes them
+	static constexpr idx_t PREPARED_RECORDS_MAX = 1024;
+	std::unordered_map<uint64_t, vector<RecordCall>> prepared_records;
 	//! spec 200 stage 4b: the lines of the statement's text its prefix's secret (a token, a session handle) is on
 	idx_t secret_lines = 0;
 	vector<RecordCall> commit_records;
@@ -1027,6 +1036,14 @@ public:
 		statement_records.clear();
 		if (error) {
 			return; // the statement failed: it made nothing to record
+		}
+		if (preparing || door_preparing > 0) {
+			// spec 268: a PREPARE made nothing yet - each execution of its text writes the records
+			if (prepared_records.size() >= PREPARED_RECORDS_MAX) {
+				prepared_records.clear(); // a bound on what a connection keeps: REFRESH records what an old one makes
+			}
+			prepared_records[StatementTextHash(context.GetCurrentQuery())] = std::move(records);
+			return;
 		}
 		if (context.transaction.IsAutoCommit()) {
 			// after the commit, where the store's connection sees what the statement made (TransactionCommit)

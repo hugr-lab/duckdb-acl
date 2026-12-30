@@ -1341,7 +1341,7 @@ vector<CatalogBackend::GrantRow> CatalogBackend::Grants(const vector<string> &ro
 			// spec 205: a version adopted while the callback answered cleared the cache - its rows are not the new
 			// one's
 			if (cache_epoch == asked_at) {
-				case_insensitive_set_t mine; // the roles this call keeps - another thread may have kept one meanwhile
+				std::set<string> mine; // the roles this call keeps - another thread may have kept one meanwhile
 				for (auto &role : missing) {
 					if (fn_grants_loaded.insert(role).second) {
 						fn_grants[role];
@@ -1780,8 +1780,8 @@ PolicyRows CatalogBackend::RelationRowsFromSql(const Principal &principal, const
 	           " AS caps, " + GrantPolicyExprs() +
 	           ","
 	           " CASE WHEN " +
-	           qualified_cond +
-	           " THEN 1 ELSE 2 END AS prio,"
+	           qualified_cond + " THEN 1 WHEN " + KeyEqSql("r.\"vname\"", Lit(vname)) +
+	           " THEN 2 ELSE 3 END AS prio," // spec 268: the whole name before the bare one `main.` stands for
 	           " (SELECT list(struct_pack(cname := c.\"name\", cexpr := c.\"expr\") ORDER BY c.\"pos\") FROM " +
 	           ColumnsSource(principal, names) +
 	           " c WHERE c.\"vcat\" = r.\"vcat\" AND c.\"vname\" = r.\"vname\") AS cols, " +
@@ -1802,7 +1802,8 @@ PolicyRows CatalogBackend::RelationRowsFromSql(const Principal &principal, const
 	           " FROM " +
 	           RelationsSource(principal, names) + " r JOIN grants g ON g.\"vcat\" = r.\"vcat\"" + oc_join +
 	           " WHERE (" + qualified_cond + ") OR (g.\"is_main\" = true AND (SELECT unique_main FROM main_ok) AND " +
-	           KeyEqSql("r.\"vname\"", Lit(unqualified)) +
+	           (unqualified == vname ? string() : "(" + KeyEqSql("r.\"vname\"", Lit(vname)) + " OR ") +
+	           KeyEqSql("r.\"vname\"", Lit(unqualified)) + (unqualified == vname ? "" : ")") +
 	           // by role, so a principal holding several of them merges their column lists in one
 	           // order rather than in whatever order the store returned (spec 036)
 	           ") ORDER BY prio, g.\"role\"";
@@ -2527,8 +2528,8 @@ PolicyRows CatalogBackend::AliasRowsFromSql(const Principal &principal, const st
 	string qualified_cond =
 	    head.empty() ? string("false")
 	                 : KeyEqSql("sa.\"vcat\"", Lit(head)) + " AND " + prefix_match(Lit(rest), "sa.\"alias_path\"");
-	auto path_case = "CASE WHEN " + KeyEqSql("sa.\"vcat\"", head.empty() ? Lit("") : Lit(head)) + " THEN " + Lit(rest) +
-	                 " ELSE " + Lit(vname) + " END";
+	// spec 268: the reading that matched the alias - a catalog's own name may begin a path inside it too
+	auto path_case = "CASE WHEN " + qualified_cond + " THEN " + Lit(rest) + " ELSE " + Lit(vname) + " END";
 	vector<string> names = head.empty() ? vector<string> {vname} : vector<string> {vname, rest};
 	string oc_join = HasObjectCaps() ? " LEFT JOIN " + ObjectCapsSource(principal, names) +
 	                                       " oc ON oc.\"role\" = g.\"role\" AND oc.\"vcat\" = sa.\"vcat\" AND " +
@@ -2596,6 +2597,11 @@ bool CatalogBackend::LookupSchemaAlias(const Principal &principal, const string 
 		NoteDenyReason(Reason::POLICY_ERROR);
 		throw BinderException("acl: the schema alias %s names no physical schema",
 		                      NamePath::JoinKeys(vcat, alias_path));
+	}
+	if (NamePath::KeySize(phys_path.ToString()) == 1 && NamePath::KeySize(tail) == 1) {
+		// spec 268: under an alias of a whole database a table is `<schema>.<table>` - read by its leaf alone (the
+		// database's main) it would be a second name, which no grant on the first one holds for
+		return false;
 	}
 	out.phys = NamePath::JoinKeys(phys_path.ToString(), tail);
 	// spec 112 §3: the object a live alias reaches is named like any other - where dbt writes
@@ -2995,6 +3001,9 @@ bool CatalogBackend::DdlTarget(const Principal &principal, const string &vname, 
 		out.virtual_only = !only.IsNull() && only.GetValue<bool>();
 		// the grant chooses where this role creates; without a choice the declaration decides
 		out.phys_schema = !into.IsNull() ? into.ToString() : (phys_path.IsNull() ? out.origin : phys_path.ToString());
+		if (into.IsNull() && !phys_path.IsNull() && NamePath::KeySize(out.phys_schema) == 1) {
+			continue; // spec 268: an alias of a whole database holds schemas - a table made in it has no name there
+		}
 		if (out.phys_schema.empty() && !out.virtual_only) {
 			continue; // a schema that is neither an alias nor an expansion has nowhere to create
 		}

@@ -199,3 +199,7 @@ the SQL (it is only slower: the text is the key). The pool is never held by the 
 by `ListingUser` on client connections and by the Flight door's sessions. `PolicyStore::ListingShared` says what stays planned by
 the statement: a page, the functions, a share of the platform catalog. Setting `acl_listing_connections`. Tests
 `acl_listing_prepared.test`, `test_acl_listing_pool.cpp`.
+
+**Spec 268 — `acl_object`**: the tables and columns bodies carry the name an object is stored under beside the two parts
+shown (`main.x` is stored so or bare); facts and grants join on it (`o.stored_name`, `listed_name(row)`), and every surface
+excludes it.

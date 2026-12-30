@@ -156,7 +156,7 @@ private:
 	case_insensitive_map_t<vector<Candidate>> scalars;
 	case_insensitive_map_t<vector<Candidate>> tables;
 	case_insensitive_map_t<CategoryRow> categories;
-	case_insensitive_map_t<RoleRules> rules; // role -> its rows; '' is every role's
+	std::map<string, RoleRules> rules; // role (exactly as written) -> its rows; '' is every role's
 
 	case_insensitive_map_t<vector<Candidate>> &ByKind(FunctionKind kind) {
 		return kind == FunctionKind::TABLE ? tables : scalars;

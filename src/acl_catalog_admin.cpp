@@ -793,9 +793,9 @@ void RolesIn(CatalogBackend &catalog, const ReadFn &read, const char *table, con
 
 } // namespace
 
-//! spec 170: the physical object a live schema alias reaches under `vname` (the longest alias path that holds it, its
-//! physical path and the rest of the name), '' when no alias reaches it or the object does not bind
-string AliasObjectAt(CatalogBackend &catalog, const ReadFn &read, const string &vcat, const string &vname) {
+//! The physical name a live schema alias gives `vname` (the longest alias path that holds it, its physical path and the
+//! rest of the name), '' when no alias reaches it
+string AliasPhysAt(CatalogBackend &catalog, const ReadFn &read, const string &vcat, const string &vname) {
 	auto alias = read("SELECT s.\"path\", s.\"phys_path\" FROM " + catalog.Tbl("schemas") +
 	                  " s WHERE s.\"vcat\" = " + Lit(vcat) + " AND s.\"phys_path\" IS NOT NULL AND " +
 	                  KeyPrefixSql(Lit(vname), "s.\"path\"") + " ORDER BY length(s.\"path\") DESC LIMIT 1");
@@ -804,7 +804,15 @@ string AliasObjectAt(CatalogBackend &catalog, const ReadFn &read, const string &
 	}
 	ResultRows row(*alias);
 	auto path = row.GetValue(0, 0).ToString();
-	auto phys = NamePath::JoinKeys(row.GetValue(1, 0).ToString(), vname.substr(path.size() + 1));
+	return NamePath::JoinKeys(row.GetValue(1, 0).ToString(), vname.substr(path.size() + 1));
+}
+
+//! spec 170: the physical object a live schema alias reaches under `vname`, '' when none does or it does not bind
+string AliasObjectAt(CatalogBackend &catalog, const ReadFn &read, const string &vcat, const string &vname) {
+	auto phys = AliasPhysAt(catalog, read, vcat, vname);
+	if (phys.empty()) {
+		return phys;
+	}
 	auto instance = catalog.Db();
 	ProbeConnection con(*instance);
 	return con.Query("SELECT * FROM " + NamePath::KeyToSql(phys) + " WHERE false")->HasError() ? string() : phys;
@@ -836,6 +844,18 @@ vector<string> GrantsAnAliasTakesOver(CatalogBackend &catalog, const ReadFn &rea
 		roles.push_back(rows.GetValue(0, i).ToString());
 	}
 	return roles;
+}
+
+void RequireNoGrantTakenOver(CatalogBackend &catalog, const ReadFn &read, const string &vcat, const string &vname) {
+	auto roles = GrantsAnAliasTakesOver(catalog, read, vcat, vname);
+	if (!roles.empty()) {
+		throw BinderException("acl admin: \"%s.%s\" holds object grants (role %s) that the live schema alias's "
+		                      "object of that name would take over once it goes - revoke them first "
+		                      "(REVOKE TABLE %s FROM ROLE <role>), drop it, then grant the alias's object "
+		                      "what it should read",
+		                      vcat, vname, StringUtil::Join(roles, ", "),
+		                      NamePath::KeyToGrammar(NamePath::JoinKeys(vcat, vname)));
+	}
 }
 
 //! spec 158 stage 2: where a list holding a star is written over a source that binds here, it must bind over it and
@@ -2508,11 +2528,37 @@ bool PolicyStore::CatalogRelationDeclared(const string &vcat, const string &vnam
 		                   " LIMIT 1")
 		           ->RowCount() > 0;
 	};
-	auto named = "\"vname\" = " + Lit(vname);
+	auto named = KeyEqSql("\"vname\"", Lit(vname)); // spec 268: as names compare, not as they are spelled
 	return is("relations", named + " AND coalesce(\"rls\", '') <> ''") || is("relation_columns", named) ||
 	       is("relation_write_values", named) || // spec 172: the operator's values on a write
 	       is("keys", named) || is("role_object_caps", named) ||
-	       is("references", "(\"from_vname\" = " + Lit(vname) + " OR \"to_vname\" = " + Lit(vname) + ")");
+	       is("references",
+	          "(" + KeyEqSql("\"from_vname\"", Lit(vname)) + " OR " + KeyEqSql("\"to_vname\"", Lit(vname)) + ")");
+}
+
+bool PolicyStore::CatalogRelationShaped(const string &vcat, const string &vname) {
+	auto where = " WHERE \"vcat\" = " + Lit(vcat) + " AND " + KeyEqSql("\"vname\"", Lit(vname));
+	return catalog && catalog->Query("SELECT 1 FROM " + catalog->Tbl("relations") + where +
+	                                 " AND coalesce(\"rls\", '') <> '' UNION ALL SELECT 1 FROM " +
+	                                 catalog->Tbl("relation_columns") + where + " LIMIT 1")
+	                          ->RowCount() > 0;
+}
+
+bool PolicyStore::LiveAliasHolds(const string &vcat, const string &vname, optional_ptr<ClientContext> context) {
+	if (!catalog) {
+		return false;
+	}
+	auto read = [&](const string &sql) {
+		return catalog->Query(sql);
+	};
+	if (!context || !context->transaction.HasActiveTransaction() || context->transaction.IsAutoCommit()) {
+		return !AliasObjectAt(*catalog, read, vcat, vname).empty();
+	}
+	// a client's own transaction (dbt swaps a model in one): what it renamed and dropped so far is seen in it alone
+	auto phys = AliasPhysAt(*catalog, read, vcat, vname);
+	return !phys.empty() &&
+	       Catalog::GetEntry(*context, EntryLookupInfo(CatalogType::TABLE_ENTRY, NamePath::KeyToQualified(phys)),
+	                         OnEntryNotFound::RETURN_NULL) != nullptr;
 }
 
 bool PolicyStore::CatalogRenameRelation(const string &vcat, const string &vname, const string &new_vname,
@@ -2672,7 +2718,7 @@ void PolicyStore::CatalogRematerializeSchemaCaps(const string &vcat, const strin
 			bool virtual_only;
 		};
 		vector<string> roles;
-		case_insensitive_map_t<vector<SchemaGrant>> granted;
+		std::map<string, vector<SchemaGrant>> granted; // by the role exactly: `Analyst` is not `analyst`
 		for (idx_t row = 0; row < rows->RowCount(); row++) {
 			auto role = rows_rows.GetValue(0, row).ToString();
 			auto caps = rows_rows.GetValue(2, row);
@@ -2817,6 +2863,7 @@ int64_t PolicyStore::CatalogRefreshSchemaObjects(const string &vcat, const strin
 		ResultRows stale_rows(*stale);
 		for (idx_t row = 0; row < stale->RowCount(); row++) {
 			auto vname = stale_rows.GetValue(0, row).ToString();
+			auto same_named_function = SameNamedFunction(*catalog, read, vcat, vname);
 			string parent, name;
 			NamePath::SplitLeaf(vname, parent, name);
 			if (parent != path || std::find(names.begin(), names.end(), name) != names.end()) {
@@ -2824,6 +2871,9 @@ int64_t PolicyStore::CatalogRefreshSchemaObjects(const string &vcat, const strin
 			}
 			for (auto table : {"relations", "relation_columns", "relation_types", "column_comments", "role_object_caps",
 			                   "relation_write_values"}) {
+				if (same_named_function && string(table) == "role_object_caps") {
+					continue; // spec 268: the function's too - the row cannot tell them apart
+				}
 				statements.push_back("DELETE FROM " + catalog->Tbl(table) + " WHERE \"vcat\" = " + Lit(vcat) +
 				                     " AND \"vname\" = " + Lit(vname));
 			}
@@ -3089,12 +3139,15 @@ void PolicyStore::CatalogRevoke(const string &role, const string &vcat) {
 		                   " AND \"vcat\" = " + Lit(vcat) + " LIMIT 1")
 		           ->RowCount() > 0;
 	};
-	if (!held("role_catalogs") && !held("role_object_caps")) {
+	if (!held("role_catalogs") && !held("role_object_caps") && !held("role_schemas")) {
 		ThrowNothingToRevoke(role, "grant on catalog \"" + vcat + "\"");
 	}
 	vector<string> rows = {"DELETE FROM " + catalog->Tbl("role_catalogs") + " WHERE \"role\" = " + Lit(role) +
 	                           " AND \"vcat\" = " + Lit(vcat),
 	                       "DELETE FROM " + catalog->Tbl("role_object_caps") + " WHERE \"role\" = " + Lit(role) +
+	                           " AND \"vcat\" = " + Lit(vcat),
+	                       // spec 268: its schema grants too - left, the next grant in the catalog woke them
+	                       "DELETE FROM " + catalog->Tbl("role_schemas") + " WHERE \"role\" = " + Lit(role) +
 	                           " AND \"vcat\" = " + Lit(vcat)};
 	vector<CatalogBackend::PolicyChange> changes {{vcat, role, "role"}}; // spec 220: the role's grants only
 	catalog->WriteWithReads([&](const ReadFn &, vector<string> &statements) { statements = rows; }, nullptr, &changes);
@@ -3161,16 +3214,7 @@ void PolicyStore::CatalogDropRelation(const string &vcat, const string &vname, o
 		    // a function of the same name keeps the grant, because the grant row cannot tell them apart
 		    auto same_named_function = SameNamedFunction(*catalog, read, vcat, vname);
 		    if (!record && !same_named_function) {
-			    auto roles = GrantsAnAliasTakesOver(*catalog, read, vcat, vname);
-			    if (!roles.empty()) {
-				    throw BinderException(
-				        "acl admin: \"%s.%s\" holds object grants (role %s) that the live schema alias's "
-				        "object of that name would take over once it goes - revoke them first "
-				        "(REVOKE TABLE %s FROM ROLE <role>), drop it, then grant the alias's object "
-				        "what it should read",
-				        vcat, vname, StringUtil::Join(roles, ", "),
-				        NamePath::KeyToGrammar(NamePath::JoinKeys(vcat, vname)));
-			    }
+			    RequireNoGrantTakenOver(*catalog, read, vcat, vname);
 		    }
 		    // spec 154: the same tables a record's undo reads, so neither can miss one the other has
 		    auto sources = RelationRowSources(*catalog, vcat, vname);
@@ -3247,9 +3291,12 @@ bool SameRecord(const vector<RelationRowSource> &sources, const PolicyStore::Rel
 void TakeName(CatalogBackend &catalog, const ReadFn &read, const string &vcat, const string &vname,
               const PolicyStore::RelationChange &change, vector<string> &statements) {
 	bool same_named_function = SameNamedFunction(catalog, read, vcat, vname);
+	bool aliased = !AliasPhysAt(catalog, read, vcat, vname).empty();
 	auto sources = RelationRowSources(catalog, vcat, vname);
 	for (idx_t table = 0; table < sources.size(); table++) {
-		if (!(sources[table].grants && same_named_function)) {
+		// spec 268: a grant the change found on a live alias's object is that object's, not its to take
+		bool found = aliased && !Changed(change, table) && !change.before.tables[table].rows.empty();
+		if (!(sources[table].grants && same_named_function) && !found) {
 			statements.push_back("DELETE FROM " + catalog.Tbl(sources[table].table) + sources[table].where);
 			if (Changed(change, table)) {
 				InsertRows(catalog, sources[table], change.before.tables[table], statements);
@@ -3820,9 +3867,48 @@ void PolicyStore::CatalogDropSchemaAlias(const string &vcat, const string &alias
 			                      "drop them too",
 			                      vcat, alias_path, count);
 		}
+		// spec 268: an object grant under the path outlives neither the schema nor what it was written on. Those under
+		// a nested schema that stays (no CASCADE) are that schema's; those an outer live alias would take over once
+		// this one goes are the operator's to revoke
+		auto in_catalog = " WHERE \"vcat\" = " + Lit(vcat);
+		auto granted =
+		    read("SELECT DISTINCT \"role\" FROM " + catalog->Tbl("role_object_caps") + " oc" + in_catalog + prefix +
+		         (cascade ? string()
+		                  : " AND NOT EXISTS (SELECT 1 FROM " + catalog->Tbl("schemas") +
+		                        " s WHERE s.\"vcat\" = oc.\"vcat\" AND " + KeyPrefixSql("s.\"path\"", Lit(alias_path)) +
+		                        " AND " + KeyPrefixSql("oc.\"vname\"", "s.\"path\"") + ")") +
+		         " ORDER BY 1");
+		if (granted->RowCount() > 0) {
+			vector<string> roles;
+			ResultRows role_rows(*granted);
+			for (idx_t row = 0; row < role_rows.Count(); row++) {
+				roles.push_back(role_rows.GetValue(0, row).ToString());
+			}
+			if (!AliasPhysAt(*catalog, read, vcat, alias_path).empty()) {
+				throw BinderException("acl admin: schema \"%s.%s\" holds object grants (role %s) that the live schema "
+				                      "alias above it would take over once it goes - revoke them first",
+				                      vcat, alias_path, StringUtil::Join(roles, ", "));
+			}
+			if (!cascade) {
+				throw BinderException("acl admin: schema \"%s.%s\" still holds object grants (role %s) - repeat with "
+				                      "CASCADE to drop them too",
+				                      vcat, alias_path, StringUtil::Join(roles, ", "));
+			}
+		}
 		if (cascade) {
+			// the schemas under it go with it, and their grants: left, a nested live alias would show its objects
+			// without the grants that narrowed them
+			for (auto nested :
+			     {std::make_pair("schemas", "\"path\""), std::make_pair("role_schemas", "\"schema_path\""),
+			      std::make_pair("schema_dropped", "\"path\"")}) {
+				auto below = in_catalog + " AND " + KeyPrefixSql(nested.second, Lit(alias_path));
+				if (string(nested.first) == "role_schemas") {
+					RolesIn(*catalog, read, nested.first, below, changes, vcat);
+				}
+				statements.push_back("DELETE FROM " + catalog->Tbl(nested.first) + below);
+			}
 			for (auto table : {"relations", "relation_columns", "relation_types", "object_columns", "functions", "keys",
-			                   "relation_write_values"}) {
+			                   "relation_write_values", "column_comments"}) {
 				statements.push_back("DELETE FROM " + catalog->Tbl(table) + " WHERE \"vcat\" = " + Lit(vcat) + prefix);
 			}
 			auto under = PrefixName(alias_path);
@@ -3849,6 +3935,8 @@ void PolicyStore::CatalogDropSchemaAlias(const string &vcat, const string &alias
 		}
 	};
 	catalog->WriteWithReads(write, nullptr, &changes);
+	// spec 268: a nested schema that stays inherits from what is above it now, not from the grant that went
+	CatalogRematerializeSchemaCaps(vcat, alias_path);
 }
 
 void PolicyStore::CatalogDropFunction(const string &vcat, const string &vname, const string &kind) {
@@ -3879,6 +3967,7 @@ void PolicyStore::CatalogDropFunction(const string &vcat, const string &vname, c
 			changes.push_back({vcat, vname, "function"});
 		}
 		if (others->RowCount() == 0) {
+			RequireNoGrantTakenOver(*catalog, read, vcat, vname); // spec 268: as a relation's drop
 			if (referenced->RowCount() == 0) {
 				RolesIn(*catalog, read, "role_object_caps",
 				        " WHERE \"vcat\" = " + Lit(vcat) + " AND \"vname\" = " + Lit(vname), changes, vcat);

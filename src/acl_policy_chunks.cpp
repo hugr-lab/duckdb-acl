@@ -1363,6 +1363,7 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 	}
 	AskedNames asked;
 	asked.folds.insert(KeyFold(unqualified));
+	asked.folds.insert(KeyFold(vname));
 	if (!head.empty()) {
 		asked.folds.insert(KeyFold(rest));
 	}
@@ -1383,6 +1384,7 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 	if (!head.empty()) {
 		add(rest);
 	}
+	add(vname);
 	add(unqualified);
 	if (candidates.empty()) {
 		return out;
@@ -1393,6 +1395,7 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 	}
 	auto folded_rest = KeyFold(rest);
 	auto folded_unqualified = KeyFold(unqualified);
+	auto folded_whole = KeyFold(vname);
 	vector<BuiltRow> built;
 	for (auto &candidate : candidates) {
 		auto found = objects.find(ChunkKey(candidate.first, candidate.second));
@@ -1402,7 +1405,9 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 		auto &object = found->second->row;
 		auto folded_name = KeyFold(candidate.second);
 		bool qualified = !head.empty() && KeyFold(candidate.first) == folded_head && folded_name == folded_rest;
-		bool main_name = folded_name == folded_unqualified;
+		bool whole_name = folded_name == folded_whole; // spec 268: before the bare name `main.` may stand for
+		bool main_name = whole_name || folded_name == folded_unqualified;
+		int32_t reading = qualified ? 1 : (whole_name ? 2 : 3);
 		for (idx_t r = 0; r < roles.size(); r++) {
 			auto &chunk = *chunks[r];
 			for (auto &grant : chunk.catalogs) {
@@ -1410,7 +1415,7 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 					continue;
 				}
 				for (auto oc : ObjectGrants(chunk, candidate.first, candidate.second)) {
-					BuiltRow row {qualified ? 1 : 2, r, {}};
+					BuiltRow row {reading, r, {}};
 					auto &values = row.values;
 					values.reserve(COLUMNS);
 					values.push_back(object[ObjectChunk::FORM]);
@@ -1419,7 +1424,7 @@ PolicyRows CatalogBackend::RelationRowsFromChunks(const Principal &principal, co
 					values.push_back(object[ObjectChunk::RLS]);
 					values.push_back(RowCaps(chunk, grant, oc, candidate.first, candidate.second));
 					AppendGrantPolicy(values, chunk, grant, oc);
-					values.push_back(Value::INTEGER(qualified ? 1 : 2));
+					values.push_back(Value::INTEGER(reading));
 					values.push_back(object[ObjectChunk::COLS]);
 					values.push_back(object[ObjectChunk::RLS_CHECKED]);
 					values.push_back(object[ObjectChunk::ALIAS_TYPES]);
@@ -1586,7 +1591,7 @@ PolicyRows CatalogBackend::AliasRowsFromChunks(const Principal &principal, const
 		// alias of the MAIN catalog; the object and schema grants are read on `path_case`
 		bool qualified = !head.empty() && folded_vcat == folded_head && KeyUnder(rest, alias.path);
 		bool main_under = KeyUnder(vname, alias.path);
-		auto &path_case = folded_vcat == folded_head ? rest : vname;
+		auto &path_case = qualified ? rest : vname; // spec 268: the reading that matched, not the head's look alone
 		for (idx_t r = 0; r < roles.size(); r++) {
 			auto &chunk = *chunks[r];
 			for (auto &grant : chunk.catalogs) {
