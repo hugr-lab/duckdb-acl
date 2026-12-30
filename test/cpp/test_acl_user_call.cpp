@@ -312,6 +312,11 @@ int main() {
 			    Check(user, "a lookup was made in the user's context");
 			    auto direct = under("SELECT sum(id) FROM read_parquet('" + server.Url() + "')");
 			    Check(Has(direct, "401"), "the same principal reading directly gets the server's 401: " + direct);
+			    auto text = One(con, "SELECT acl_session_sql('" + handle + "', 'SELECT * FROM read_parquet(''" +
+			                             server.Url() + "'')')");
+			    auto extra = con.Query(text)->GetErrorObject().ExtraInfo();
+			    Check(extra.size() == 1 && extra.count("status_code"),
+			          "and of the server's answer nothing else, neither its body nor its headers");
 			    bool node_side = true;
 			    for (auto &seen : TakeLookups()) {
 				    node_side = node_side && !Has(seen, "user:");

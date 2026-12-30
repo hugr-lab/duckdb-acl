@@ -204,3 +204,10 @@ profiled). Audit: `session` `trace_on` / `trace_off` (DECISIONS), `acl.trace.swi
 **Spec 267 — the lineage walk is bounded by its work**: `Afford` counts the entries read from bindings and merged, at most
 `max(max_edges, 4096) * READS_PER_EDGE`; past it `truncated` is set and nothing more is read; one binding keeps at most
 `max_edges` entries. Tests `acl_lineage_limits.test`, `test_acl_lineage_walker.cpp`.
+
+**Spec 274 — what an error says, and what a record keeps**: `ScrubPrincipalError` takes the location by its last mark and
+only when its line is the client's (`TakeLocation`), and says a source's failure (IO, HTTP, a commit, a CSV reader) in
+words that name nothing (`SourceErrorText`); a bind outside a query is judged in `OnlyDescribed`. A recorded text is
+made UTF-8 (`ValidUtf8`), acl's words are those an error begins with (`OwnRefusal`), a refused sign-in nobody verified
+counts for its door (`AdmitDenial`), a connection holds at most a lineage queue's worth of runs. Test:
+`test_acl_errors_and_records.cpp`.

@@ -92,8 +92,9 @@ void TraceRegistry::Add(TraceRecord record, int64_t max_records, int64_t max_byt
 	if (CarriesCredential(record.text)) {
 		record.text = RedactLiterals(record.text); // even for the client's own read: the registry outlives the call
 	}
+	record.text = ValidUtf8(std::move(record.text));
 	if (record.text.size() > TRACE_MAX_TEXT) {
-		record.text = record.text.substr(0, TRACE_MAX_TEXT);
+		record.text = TruncateUtf8(record.text, TRACE_MAX_TEXT);
 		record.text_truncated = true;
 	}
 	auto shared = make_shared_ptr<TraceRecord>(std::move(record));
@@ -250,10 +251,13 @@ bool CarriesCredential(const string &text) {
 		return true; // a text the tokenizer cannot read is redacted whole
 	}
 	auto word = [&](idx_t i) {
-		return i < tokens.size() && tokens[i].type != TokenType::STRING_LITERAL &&
-		               tokens[i].type != TokenType::NUMBER_LITERAL
-		           ? StringUtil::Lower(tokens[i].text)
-		           : string();
+		if (i >= tokens.size() || tokens[i].type == TokenType::STRING_LITERAL ||
+		    tokens[i].type == TokenType::NUMBER_LITERAL) {
+			return string();
+		}
+		auto text = StringUtil::Lower(tokens[i].text);
+		bool quoted = text.size() >= 2 && text.front() == '"' && text.back() == '"'; // a name in quotes is that name
+		return quoted ? text.substr(1, text.size() - 2) : text;
 	};
 	// each statement of the text, by its head
 	idx_t head = 0;
@@ -274,6 +278,9 @@ bool CarriesCredential(const string &text) {
 		if (first == "acl") {
 			// `ACL <statement>` (the management marker a client may write)
 			first = word(++at);
+			if (first == "native" || first == "admin") { // the markers before it (spec 274)
+				first = word(++at);
+			}
 		}
 		if (first == "create" || first == "alter") {
 			idx_t next = at + 1;

@@ -104,10 +104,14 @@ public:
 		return Push(std::move(item));
 	}
 
+	void CountDropped() {
+		pipeline->Hooks().Counters().Add("acl.lineage.dropped", {});
+	}
+
 	bool Push(Item item) {
 		// spec 190: a run's weight is its statement's AST (some times its text), a task's a closure over names;
 		// reserved in the pool on the pushing thread (inside the instance) - no room drops it, counted
-		item.bytes = item.job && item.job->statement ? item.job->statement->query.size() * 16 + 1024 : 1024;
+		item.bytes = item.job ? LineageJobBytes(*item.job) : 1024;
 		{
 			auto instance = db.lock();
 			if (!instance) {
@@ -123,7 +127,7 @@ public:
 				pool.Release(item.bytes);
 				return false;
 			}
-			if (queue.size() >= QUEUE_CAPACITY || queue_bytes + item.bytes > QUEUE_BYTES) {
+			if (queue.size() >= LINEAGE_QUEUE_CAPACITY || queue_bytes + item.bytes > LINEAGE_QUEUE_BYTES) {
 				pool.Release(item.bytes);
 				pipeline->Hooks().Counters().Add("acl.lineage.dropped", {});
 				return false;
@@ -226,8 +230,6 @@ private:
 	std::condition_variable drained;
 	std::deque<Item> queue;
 	//! spec 190: bounded by count and by the queued items' weights, which the pool counts (`pool`)
-	static constexpr idx_t QUEUE_CAPACITY = 1000;
-	static constexpr idx_t QUEUE_BYTES = 64 * 1024 * 1024;
 	idx_t queue_bytes = 0;
 	PoolHeld pool;
 	int64_t enqueued = 0;
@@ -1014,9 +1016,10 @@ void LineageWorker::Process(LineageJob &job, LineageOutcome outcome) {
 	auto client = job.door.empty() ? string("gateway") : job.door;
 	lineage->job_ns = settings.ns + "/client/" + client;
 	auto normalized = NormalizedText(*job.statement);
-	lineage->job_name = job.context.job.empty() ? "sql:" + Hex(std::hash<string> {}(normalized)) : job.context.job;
-	lineage->parent = ParseLineageRunRef(job.context.parent);
-	lineage->root_parent = ParseLineageRunRef(job.context.root_parent);
+	lineage->job_name =
+	    job.context.job.empty() ? "sql:" + Hex(std::hash<string> {}(normalized)) : ValidUtf8(job.context.job);
+	lineage->parent = ParseLineageRunRef(ValidUtf8(job.context.parent));
+	lineage->root_parent = ParseLineageRunRef(ValidUtf8(job.context.root_parent));
 	if (settings.sql) {
 		lineage->sql = normalized;
 		lineage->dialect = "duckdb";
@@ -1504,6 +1507,13 @@ shared_ptr<LineageJob> CaptureLineageJob(PolicyStore &store, const SQLStatement 
 	job->declared_read = read;
 	job->worker = store.lineage_worker;
 	return job;
+}
+
+void CountLineageDropped(const LineageJob &job) {
+	auto worker = job.worker.lock();
+	if (worker) {
+		worker->CountDropped();
+	}
 }
 
 void EnqueueLineageRun(const shared_ptr<LineageJob> &job, LineageOutcome outcome) {

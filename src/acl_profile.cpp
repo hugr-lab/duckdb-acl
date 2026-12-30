@@ -507,7 +507,7 @@ idx_t SecretHeadLines(const string &text) {
 //! first `lines` lines; JSON is left alone (its position is a number)
 void CutLocationOnLines(ErrorData &error, idx_t lines) {
 	auto text = error.RawMessage();
-	auto at = text.find("\n\nLINE ");
+	auto at = text.rfind("\n\nLINE "); // the last: a name or a value of the text may hold one
 	if (at == string::npos) {
 		return;
 	}
@@ -530,6 +530,93 @@ void CutLocationOnLines(ErrorData &error, idx_t lines) {
 constexpr const char *COLUMN_NOT_FOUND = "COLUMN_NOT_FOUND";
 constexpr const char *PRINCIPAL_COLUMN_NOT_FOUND = "ACL_COLUMN_NOT_FOUND";
 
+//! spec 274: the location duckdb drew under the statement ("\n\nLINE n: <a line of it>\n   ^"), taken off the error's
+//! text. A name or a value of the text may look like one: it is the last, it ends the text, and its line is the
+//! client's
+string TakeLocation(string &text, const string &query) {
+	auto at = text.rfind("\n\nLINE ");
+	if (at == string::npos) {
+		return string();
+	}
+	auto begin = text.find(": ", at);
+	auto end = begin == string::npos ? string::npos : text.find('\n', begin);
+	if (end == string::npos || text.find_first_not_of(" ^", end + 1) != string::npos) {
+		return string();
+	}
+	auto line = text.substr(begin + 2, end - begin - 2);
+	if (StringUtil::StartsWith(line, "...")) {
+		line = line.substr(3);
+	}
+	if (StringUtil::EndsWith(line, "...")) {
+		line = line.substr(0, line.size() - 3);
+	}
+	auto location = text.substr(at);
+	text = text.substr(0, at);
+	return StringUtil::Contains(query, line) ? location : string();
+}
+
+//! spec 274: what the source behind a name says when it fails - a file's path, a host, a key's columns - in words that
+//! name none of it. A path the client wrote itself is said back. False: the text is not the source's
+bool SourceErrorText(ExceptionType type, const string &query, string &text) {
+	if (!OwnRefusal(text).empty()) {
+		return false;
+	}
+	auto written = [&](const char *before, char after) {
+		auto at = text.find(before);
+		if (at == string::npos) {
+			return false;
+		}
+		at += strlen(before);
+		auto end = text.find(after, at);
+		return end != string::npos && end > at && StringUtil::Contains(query, text.substr(at, end - at));
+	};
+	switch (type) {
+	case ExceptionType::IO:
+	case ExceptionType::HTTP:
+	case ExceptionType::NETWORK:
+	case ExceptionType::CONNECTION:
+	case ExceptionType::PERMISSION:
+		if ((StringUtil::StartsWith(text, "No files found that match the pattern \"") && written("pattern \"", '"')) ||
+		    (StringUtil::StartsWith(text, "Cannot open file \"") && written("file \"", '"'))) {
+			return false;
+		}
+		text = "acl: a source of this statement failed (" + Exception::ExceptionTypeToString(type) + ")";
+		return true;
+	case ExceptionType::FATAL:
+		text = "acl: the database of this node failed - it has to be started again";
+		return true;
+	case ExceptionType::TRANSACTION: {
+		auto lowered = StringUtil::Lower(text);
+		if (StringUtil::Contains(lowered, "conflict")) {
+			text = "acl: the transaction conflicts with another one - run it again";
+		} else if (StringUtil::Contains(lowered, "constraint") || StringUtil::Contains(lowered, "duplicate key")) {
+			text = "acl: the transaction did not commit - it breaks a " + ConstraintKind(text) +
+			       "constraint of a table it writes";
+		} else if (StringUtil::StartsWith(lowered, "failed to commit")) {
+			text = "acl: the transaction did not commit - a source of it failed";
+		} else if (StringUtil::Contains(lowered, "single attached database")) {
+			text = "acl: a transaction writes to one physical database, and this statement writes to another";
+		} else if (StringUtil::Contains(text, "\"")) {
+			text = "acl: the transaction refused this statement";
+		} else {
+			return false; // "Current transaction is aborted (please ROLLBACK)"
+		}
+		return true;
+	}
+	case ExceptionType::CONVERSION:
+	case ExceptionType::INVALID_INPUT:
+		// a file reader's: the path, the line, a column the role does not see
+		if ((StringUtil::StartsWith(text, "CSV Error") && !written("file = ", '\n')) ||
+		    (StringUtil::StartsWith(text, "Error when sniffing file") && !written("file \"", '"'))) {
+			text = "acl: a file behind this statement does not read as it is declared";
+			return true;
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
 bool ScrubPrincipalError(ErrorData &error, const string &query, const PrincipalText &info, bool as_json) {
 	auto working =
 	    as_json && !error.RawMessage().empty() && error.RawMessage()[0] == '{' ? ErrorData(error.RawMessage()) : error;
@@ -550,12 +637,7 @@ bool ScrubPrincipalError(ErrorData &error, const string &query, const PrincipalT
 		marked->second = COLUMN_NOT_FOUND;
 	}
 	auto text = working.RawMessage();
-	string location;
-	auto at_location = text.find("\n\nLINE ");
-	if (at_location != string::npos) {
-		location = text.substr(at_location);
-		text = text.substr(0, at_location);
-	}
+	auto location = TakeLocation(text, query);
 	for (auto line : {"\nDid you mean", "\nCandidate bindings", "\nCandidate tables"}) {
 		for (auto at = text.find(line); at != string::npos; at = text.find(line, at)) {
 			auto end = text.find('\n', at + 1);
@@ -579,6 +661,16 @@ bool ScrubPrincipalError(ErrorData &error, const string &query, const PrincipalT
 	bool named = subtype == COLUMN_NOT_FOUND ? ClientWrote(query, name) : ObjectPart(info, name, relation_entry);
 	if (type == ExceptionType::CONSTRAINT) {
 		text = "acl: the write breaks a " + ConstraintKind(text) + "constraint of the table it writes";
+	} else if (SourceErrorText(type, query, text)) {
+		// said in words that name nothing. An HTTP error brings the answer with it, body and headers: its status alone
+		// is told, by which 401 differs from 404
+		auto status = extra.count("status_code") ? extra["status_code"] : string();
+		extra.clear();
+		if (type == ExceptionType::HTTP && status.size() == 3 &&
+		    std::all_of(status.begin(), status.end(), StringUtil::CharacterIsDigit)) {
+			text = "acl: a source of this statement failed (HTTP " + status + ")";
+			extra["status_code"] = status;
+		}
 	} else if (type == ExceptionType::CATALOG &&
 	           ((subtype == "MISSING_ENTRY" || subtype == "ENTRY_ALREADY_EXISTS") ? !named
 	                                                                              : !QuotedNamesWritten(text, info))) {
@@ -626,7 +718,8 @@ bool ScrubPrincipalError(ErrorData &error, const string &query, const PrincipalT
 //! the QueryEnd that turns duckdb's tree into the event.
 class AclProfileState : public ClientContextState {
 public:
-	explicit AclProfileState(weak_ptr<AuditPipeline> pipeline_p) : pipeline(std::move(pipeline_p)) {
+	AclProfileState(DatabaseInstance &db, weak_ptr<AuditPipeline> pipeline_p) : pipeline(std::move(pipeline_p)) {
+		held_pool.Attach(db);
 	}
 
 	weak_ptr<AuditPipeline> pipeline;
@@ -683,6 +776,7 @@ public:
 	//! spec 112 §6: the runs of a client's explicit transaction, waiting for its end - commit hands
 	//! them on as they are, rollback as RUN_ABORT. A definition (physical DDL) waits the same way.
 	vector<shared_ptr<LineageJob>> held_runs;
+	PoolHeld held_pool; // spec 274: their weight, bounded and counted as the worker's queue is
 	vector<shared_ptr<PhysicalLineage>> held_physical;
 
 	//! spec 200: a query runs on the connection - what duckdb parses now is its own (a type, a column list, a pragma's
@@ -779,6 +873,10 @@ public:
 				principal_statement = true;
 				query_info.renamed = note.renamed;
 				query_info.lazy_sources = note.lazy_sources;
+			} else {
+				// spec 274: a principal's connection, and what was known of the text is forgotten
+				auto binding = AclBinding::Get(context);
+				principal_statement = binding && !binding->Internal() && !binding->Call().native;
 			}
 		}
 		query_text = principal_statement ? query : string();
@@ -951,6 +1049,12 @@ public:
 	//! A finished run: a failure is final at once; a success inside a client's transaction waits for it
 	void SettleRun(ClientContext &context, const shared_ptr<LineageJob> &job, bool failed) {
 		if (!failed && InExplicitTransaction(context)) {
+			auto bytes = LineageJobBytes(*job);
+			if (held_runs.size() >= LINEAGE_QUEUE_CAPACITY || idx_t(held_pool.Held()) + bytes > LINEAGE_QUEUE_BYTES ||
+			    !held_pool.Reserve(*context.db, bytes)) {
+				CountLineageDropped(*job);
+				return;
+			}
 			held_runs.push_back(job);
 			return;
 		}
@@ -988,6 +1092,7 @@ public:
 	void ReleaseHeld(ClientContext &context, LineageOutcome outcome) {
 		auto runs = std::move(held_runs);
 		held_runs.clear();
+		held_pool.Release(idx_t(held_pool.Held()));
 		auto physical = std::move(held_physical);
 		held_physical.clear();
 		try {
@@ -1283,7 +1388,7 @@ private:
 };
 
 shared_ptr<AclProfileState> StateOf(ClientContext &context, weak_ptr<AuditPipeline> pipeline) {
-	return context.registered_state->GetOrCreate<AclProfileState>(STATE_KEY, std::move(pipeline));
+	return context.registered_state->GetOrCreate<AclProfileState>(STATE_KEY, *context.db, std::move(pipeline));
 }
 
 //! spec 237: a scanner takes any "column not found" for a stale cache of its own: postgres_scanner clears every
@@ -1302,10 +1407,15 @@ public:
 	}
 
 private:
-	static BoundStatement BindFailed(ClientContext &context, Binder &, OperatorExtensionInfo *, SQLStatement &) {
+	static BoundStatement BindFailed(ClientContext &context, Binder &, OperatorExtensionInfo *,
+	                                 SQLStatement &statement) {
 		auto state = context.registered_state->Get<AclProfileState>(STATE_KEY);
 		auto failure = std::current_exception();
-		if (!state || !state->principal_statement || !failure) {
+		if (!state || !failure) {
+			return BoundStatement();
+		}
+		if (!state->principal_statement) {
+			OnlyDescribed(context, *state, statement, failure);
 			return BoundStatement();
 		}
 		try {
@@ -1321,6 +1431,28 @@ private:
 			}
 		}
 		return BoundStatement();
+	}
+
+	//! spec 274: a statement bound to be described (the TDS door's sp_describe_*) begins no query, so no QueryEnd
+	//! judges its error: judged here, where a principal's text is known by its decision
+	static void OnlyDescribed(ClientContext &context, AclProfileState &state, SQLStatement &statement,
+	                          const std::exception_ptr &failure) {
+		auto binding = AclBinding::Get(context);
+		if (state.query_active || !binding || binding->Internal() || binding->Call().native) {
+			return;
+		}
+		try {
+			std::rethrow_exception(failure);
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			PrincipalText info;
+			auto store = PolicyStore::Of(DatabaseInstance::GetDatabase(context));
+			if (store) {
+				store->principal_texts.Find(StatementTextHash(statement.query), info);
+			}
+			ScrubPrincipalError(error, statement.query, info, false);
+			error.Throw();
+		}
 	}
 };
 
@@ -1814,7 +1946,8 @@ void ProfileConnectionFor(ClientContext &context, const shared_ptr<AuditPipeline
 	auto level = ProfileLevelFor(context, *pipeline, principal, door, session_override);
 	bool wanted = level == ProfileLevel::ALL || (level == ProfileLevel::SAMPLED && TraceSampled(traceparent));
 	wanted = wanted || traced; // spec 222: a traced session's statements are profiled for their records
-	auto state = context.registered_state->GetOrCreate<AclProfileState>(STATE_KEY, weak_ptr<AuditPipeline>(pipeline));
+	auto state = context.registered_state->GetOrCreate<AclProfileState>(STATE_KEY, *context.db,
+	                                                                    weak_ptr<AuditPipeline>(pipeline));
 	if (state->pipeline.expired()) {
 		// a connection opened before this module registered still profiles, through the pipeline
 		// the door reached

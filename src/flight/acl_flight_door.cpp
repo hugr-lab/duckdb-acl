@@ -1314,12 +1314,9 @@ private:
 	}
 	//! Our own refusal from the prefix on; anything else reduced to its class, as AuditIngest does.
 	static string SourceErrorClass(const string &error) {
-		auto ours = error.find("acl_rewrite:");
-		if (ours == string::npos) {
-			ours = error.find("acl:");
-		}
-		if (ours != string::npos) {
-			return error.substr(ours);
+		auto ours = OwnRefusal(error);
+		if (!ours.empty()) {
+			return ours;
 		}
 		auto colon = error.find(':');
 		auto klass = colon == string::npos ? string("error") : error.substr(0, MinValue<size_t>(colon, 64));

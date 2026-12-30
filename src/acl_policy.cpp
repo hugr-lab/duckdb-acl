@@ -9,6 +9,7 @@
 #include "acl_statement_depth.hpp"
 #include "acl_token.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "utf8proc_wrapper.hpp"
 
 #include <algorithm>
 #include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
@@ -1553,13 +1554,10 @@ void PolicyStore::AuditIngest(const string &handle, int64_t rows, const string &
 		// the door's load check - and names virtual objects only, so it is kept from the prefix on.
 		// Anything else is the physical source refusing the write, and its text carries the row it
 		// refused ("Duplicate key \"id: 7, ssn: ...\""): only the class of the error is kept.
-		auto ours = error.find("acl_rewrite:");
-		if (ours == string::npos) {
-			ours = error.find("acl:");
-		}
-		if (ours != string::npos) {
+		auto ours = OwnRefusal(error);
+		if (!ours.empty()) {
 			event.reason_code = "write_policy";
-			event.reason = error.substr(ours);
+			event.reason = ours;
 		} else {
 			event.reason_code = "source_error";
 			auto colon = error.find(':');
@@ -1881,6 +1879,33 @@ void TraceFromContext(ClientContext &context, string &correlation_id, string &tr
 	}
 	if (context.TryGetCurrentSetting("acl_traceparent", value) && !value.IsNull()) {
 		traceparent = BoundTrace(value.ToString());
+	}
+}
+
+string ValidUtf8(string text) {
+	if (!text.empty() && !Utf8Proc::IsValid(text.data(), text.size())) {
+		Utf8Proc::MakeValid(&text[0], text.size());
+	}
+	return text;
+}
+
+string OwnRefusal(const string &error) {
+	idx_t at = 0;
+	while (true) {
+		if (error.compare(at, 12, "acl_rewrite:") == 0 || error.compare(at, 4, "acl:") == 0) {
+			return error.substr(at);
+		}
+		// "Invalid Input Error: " - the name of a type, letters and spaces only
+		auto end = error.find(" Error: ", at);
+		if (end == string::npos) {
+			return string();
+		}
+		for (auto i = at; i < end; i++) {
+			if (!StringUtil::CharacterIsAlpha(error[i]) && error[i] != ' ') {
+				return string();
+			}
+		}
+		at = end + 8;
 	}
 }
 

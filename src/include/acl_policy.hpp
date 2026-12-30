@@ -87,6 +87,11 @@ string TraceMarkers(const string &correlation_id, const string &traceparent);
 string BoundTrace(const string &value);
 //! `text` cut to at most `max_bytes`, never inside a UTF-8 sequence
 string TruncateUtf8(const string &text, idx_t max_bytes);
+//! spec 274: the text with every byte that is no UTF-8 replaced - duckdb makes no value of such a text
+string ValidUtf8(string text);
+//! spec 274: acl's own words in an error's text ("" - they are not acl's): what an error says begins with them, after
+//! the names of its types; anywhere else they may be a value of a client's rows
+string OwnRefusal(const string &error);
 
 //! The exec-context seam (spec 050): the ClientContext of the connection a statement is being
 //! prepared on, stashed in a thread-local by a door that owns the Prepare call site (the Flight door
