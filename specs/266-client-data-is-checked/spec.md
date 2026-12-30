@@ -100,3 +100,10 @@ With Arrow's check of each string the Cyrillic load took a fifth longer.
 - Spec 269: the memory of a message before its data is read.
 - The check of a shredded VARIANT's lists notes a row per element, beside the pool, while it reads one vector.
 - A MAP with a key twice, or a NULL key, is stored as sent.
+
+## Addendum: what a request asks for it does not acknowledge
+
+quack ends a streamed load with one FETCH for index 1 that carries ack 1. Once the ack was bounded by what was answered,
+the server's second look at a batch not produced yet took that as an acknowledgement, and about one load in a hundred
+failed with "names a batch the client already acknowledged". The plan counts an ack only below the index asked for
+(`test_acl_quack_fetch_window.cpp`).

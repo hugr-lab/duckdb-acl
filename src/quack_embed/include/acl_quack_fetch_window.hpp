@@ -119,6 +119,9 @@ public:
 		}
 		// nothing is received that was not answered: an ack beyond that would let the client name any index (spec 266)
 		ack = MinValue(ack, decided);
+		if (index <= ack) {
+			ack = index - 1; // nor what the request itself asks for: quack ends a load with index 1, ack 1
+		}
 		if (ack > acked) {
 			acked = ack;
 			ack_hold_ms = ACK_HOLD_MS; // the client is receiving: holds are short again
