@@ -66,6 +66,13 @@ static constexpr idx_t ACL_QUACK_FETCH_WINDOW_DEFAULT = 8;
 //! The most the window grows to (0 = no cap: as far as the client reads ahead).
 static constexpr idx_t ACL_QUACK_FETCH_WINDOW_MAX_DEFAULT = 0;
 
+//! A client's index among the stream's batches, PREPARE's inline ones first (spec 266): the largest index at most,
+//! where the client's number would wrap around
+inline idx_t AclQuackDenseIndex(idx_t client_index, idx_t first) {
+	constexpr idx_t LAST = DConstants::INVALID_INDEX - 1;
+	return client_index > LAST - first ? LAST : client_index + first;
+}
+
 //! Which answer each FETCH index gets. Indices are dense and count PREPARE's inline batches too (the
 //! FETCH handler's `dense_index`). Not thread-safe: the caller holds the stream's serve_lock.
 class AclFetchWindowPlan {
@@ -110,6 +117,8 @@ public:
 		if (decided < first) {
 			decided = first;
 		}
+		// nothing is received that was not answered: an ack beyond that would let the client name any index (spec 266)
+		ack = MinValue(ack, decided);
 		if (ack > acked) {
 			acked = ack;
 			ack_hold_ms = ACK_HOLD_MS; // the client is receiving: holds are short again

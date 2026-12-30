@@ -65,8 +65,7 @@ struct QuackScanFromClientLocalState : public LocalTableFunctionState {
 	optional_idx claim;
 	idx_t current_batch_index = 0;
 	vector<unique_ptr<DataChunk>> batch_buffer;
-	acl::AclQuackLoadReader batch_reader;
-	unique_ptr<DataChunk> current_chunk; // keeps the referenced chunk alive between scan calls
+	acl::AclQuackLoadReader batch_reader; // keeps the referenced chunk alive between scan calls
 };
 
 static unique_ptr<FunctionData> QuackScanFromClientBind(ClientContext &context, TableFunctionBindInput &input,
@@ -223,9 +222,8 @@ static void QuackScanFromClient(ClientContext &context, TableFunctionInput &inpu
 	}
 
 	while (true) {
-		if (auto next = local_state.batch_reader.Next(bind_data.types)) {
-			local_state.current_chunk = std::move(next);
-			output.Reference(*local_state.current_chunk);
+		if (auto next = local_state.batch_reader.Next(context, bind_data.types)) {
+			output.Reference(*next);
 			return;
 		}
 		auto result = stream->ordered ? QuackScanOrderedBatch(context, input, local_state, stream->buffer)
