@@ -203,5 +203,7 @@ check("two_users", lambda: run("SELECT 1 AS one", a, [(b"x-acl-act-as", b.encode
 # a call without the pool's cookie is a session of one call: no pool to act from
 fresh = flight.FlightClient(uri)
 check("per_call", lambda: run("SELECT 1 AS one", a, on=fresh))
+if os.environ.get("ACL_NAMELESS"):  # spec 270: a token with no subject
+    check("nameless", lambda: run("SELECT 1 AS one", os.environ["ACL_NAMELESS"]))
 # after all of it the pool's own session is still the pool's
 check("pool_after", lambda: run("SELECT x FROM pool_tmp"))

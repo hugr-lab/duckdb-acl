@@ -603,6 +603,12 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "pool's own oldest idle record ends; 0 means unlimited. A record holds no connection "
 	                          "and no seat of acl_max_sessions",
 	                          LogicalType::BIGINT, Value::BIGINT(256), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption(
+	    "acl_max_user_calls",
+	    "acl: how many calls in a user's context (AS USER, acl_user_call) may be open on the node "
+	    "at once - each holds a connection; past it a call is refused, and the last quarter is for "
+	    "principals who hold less than a quarter; 0 means unlimited (spec 270)",
+	    LogicalType::BIGINT, Value::BIGINT(256), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("acl_max_ingest_rows",
 	                          "acl: maximum rows one Flight ingest may stream (0 = unlimited, spec 049)",
 	                          LogicalType::BIGINT, Value::BIGINT(0), nullptr, SetScope::GLOBAL);

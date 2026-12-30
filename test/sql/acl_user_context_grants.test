@@ -168,6 +168,36 @@ ACL ROLE "byuser" CREATE TABLE c.w.k (id INTEGER, s VARCHAR, CHECK (upper(s) = s
 ----
 <REGEX>:.*no part of a column's definition.*
 
+# ... nor is a virtual scalar an administrator defined with such a call (spec 270)
+statement ok
+ACL ADMIN CREATE VIRTUAL SCALAR c.up(x VARCHAR) RETURNS VARCHAR AS acl_user_call_scalar('SELECT upper($1)', acl_arg(1))
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCALAR c.up_deep(x VARCHAR) RETURNS VARCHAR AS coalesce((SELECT acl_user_call_scalar('SELECT upper($1)', acl_arg(1))), 'none')
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCALAR c.up_pivot(x VARCHAR) RETURNS INTEGER AS (SELECT max(a) FROM (SELECT 1 AS i, acl_arg(1) AS s) PIVOT (max(i) FOR acl_user_call_scalar('SELECT upper($1)', s) IN ('X' AS a)))
+
+statement error
+ACL ROLE "byuser" CREATE TABLE c.w.v (id INTEGER DEFAULT c.up_pivot('x'), s VARCHAR)
+----
+<REGEX>:.*no part of a column's definition.*
+
+statement error
+ACL ROLE "byuser" CREATE TABLE c.w.v (id INTEGER, s VARCHAR DEFAULT c.up('x'))
+----
+<REGEX>:.*makes a call in the user's context, which is no part of a column's definition.*
+
+statement error
+ACL ROLE "byuser" CREATE TABLE c.w.v (id INTEGER, s VARCHAR DEFAULT c.up_deep('x'))
+----
+<REGEX>:.*no part of a column's definition.*
+
+statement error
+ACL ROLE "byuser" CREATE TABLE c.w.v (id INTEGER, s VARCHAR, CHECK (c.up(s) = s))
+----
+<REGEX>:.*no part of a column's definition.*
+
 # the same table without it is created
 statement ok
 ACL ROLE "byuser" CREATE TABLE c.w.d (id INTEGER, s VARCHAR DEFAULT 'x')

@@ -207,6 +207,15 @@ httplib server serving one token). A Flight client without a cookie: its per-cal
 of its result (the call's scope is made as the rows are pulled; `KeepTransient` / `HoldTransient` in the door; e2e
 `c.who_calls()`).
 
+**Spec 270 — what a call in the user's context holds to**: a function granted AS USER admitted on a call's connection
+(`GateFunction`) sets `AclBinding::remote_files_only`, and `UserCallFileSystem::Judge` - every open, glob, listing and
+existence check - refuses a path of the node (the extension directory excepted); `RequireRemotePath` judges the first
+argument before (fail closed; field names are `Identifier`s). `LoadCredentialExtensions` loads httpfs / azure (once) before
+`HoldNodeSettingsOff`, `CredentialsHeld` refuses a path whose extension came later. Types are compared once per stream
+(`RequireBoundTypes`) and per scalar answer. `UserCallRegistry::Add` is before the connection: `acl_max_user_calls`
+(GLOBAL, 256), `PastOwnShare`, refused, never waited for. `StatementBegin` refuses a user context script's statement with
+no session published. `SessionActing` refuses a token without a subject. Tests `test_acl_user_call.cpp`.
+
 **Spec 228 — a file in the user's context is asked of the server**: a call's connection has its own
 `ClientData::client_file_system` (`UserCallFileSystem`: an open drops the listing's `file_size` / `etag` /
 `last_modified`, with which httpfs and azure send no request and the shared file cache answers with another reader's

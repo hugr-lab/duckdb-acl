@@ -845,6 +845,11 @@ string PolicyStore::SessionActing(const string &pool_handle, const string &token
 	if (code == "stub") {
 		user = Principal();
 	}
+	if (code.empty() && user.subject.empty()) {
+		// spec 270: a record is found by its user again - of users nobody can tell apart it would be one for all
+		code = "malformed";
+		reason = "the token names no subject";
+	}
 	user.actor = std::move(actor); // after the verification, which may replace the whole principal
 	if (!code.empty()) {
 		SessionEvent(audit.get(), user, "flight", "", -1, "refused", "act_as", "act_as: " + reason, -1);

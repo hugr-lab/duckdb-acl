@@ -18,9 +18,12 @@
 #include "acl_policy.hpp"
 #include "acl_session_scripts.hpp"
 #include "acl_session_state.hpp"
+#include "acl_share.hpp"
 
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/open_file_info.hpp"
+#include "duckdb/common/memory_mapped_file.hpp"
 #include "duckdb/common/opener_file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/partition_info.hpp"
@@ -36,6 +39,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/extension_helper.hpp"
 #include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/interrupt.hpp"
@@ -57,6 +61,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -65,11 +70,33 @@
 namespace duckdb {
 namespace acl {
 
-idx_t UserCallRegistry::Add(const string &session_id, weak_ptr<ClientContext> context) {
+idx_t UserCallRegistry::Add(const string &session_id, const string &principal, idx_t most) {
 	lock_guard<mutex> guard(lock);
+	if (most > 0) {
+		if (calls.size() >= most) {
+			return 0;
+		}
+		if (InLastQuarter(most, calls.size())) {
+			idx_t own = 0;
+			for (auto &call : calls) {
+				own += call.second.principal == principal ? 1 : 0;
+			}
+			if (PastOwnShare(most, calls.size(), own)) {
+				return 0;
+			}
+		}
+	}
 	auto id = next++;
-	calls.emplace(id, std::make_pair(session_id, std::move(context)));
+	calls[id] = {session_id, principal, weak_ptr<ClientContext>()};
 	return id;
+}
+
+void UserCallRegistry::Attach(idx_t id, weak_ptr<ClientContext> context) {
+	lock_guard<mutex> guard(lock);
+	auto call = calls.find(id);
+	if (call != calls.end()) {
+		call->second.context = std::move(context);
+	}
 }
 
 void UserCallRegistry::Remove(idx_t id) {
@@ -80,10 +107,10 @@ void UserCallRegistry::Remove(idx_t id) {
 void UserCallRegistry::InterruptSession(const string &session_id) {
 	lock_guard<mutex> guard(lock);
 	for (auto &call : calls) {
-		if (call.second.first != session_id) {
+		if (call.second.session_id != session_id) {
 			continue;
 		}
-		if (auto context = call.second.second.lock()) {
+		if (auto context = call.second.context.lock()) {
 			context->Interrupt(); // a flag, nothing else: safe under the store's lock
 		}
 	}
@@ -94,43 +121,24 @@ int64_t UserCallRegistry::Open() const {
 	return NumericCast<int64_t>(calls.size());
 }
 
+//! The settings a call holds off (HoldNodeSettingsOff) exist once their extension is loaded, and duckdb loads one at
+//! the first path it is for: loaded here instead, where the node has it
+void UserCallRegistry::LoadCredentialExtensions(DatabaseInstance &db) {
+	lock_guard<mutex> guard(load_lock); // a call that comes meanwhile waits for it, or it would hold nothing off
+	if (load_tried) {
+		return;
+	}
+	for (auto extension : {"httpfs", "azure"}) {
+		ExtensionHelper::TryAutoLoadAvailableExtension(db, extension);
+	}
+	load_tried = true;
+}
+
 namespace {
 
 const char *const CALL_NAME = "acl_user_call";
-
-//! spec 228: how a call's connection opens a file - by asking the server with the user's credentials, always. A listing
-//! gives each file its size, etag and time; an open that has them sends nothing, and the node's shared file cache then
-//! answers with the bytes another reader fetched - to a user who may list the file and not read it. The cache itself
-//! stays shared: an open the server allowed is served from it
-class UserCallFileSystem : public OpenerFileSystem {
-public:
-	explicit UserCallFileSystem(ClientContext &context_p) : context(context_p) {
-	}
-	FileSystem &GetFileSystem() const override {
-		return *DBConfig::GetConfig(context).file_system;
-	}
-	optional_ptr<FileOpener> GetOpener() const override {
-		return ClientData::Get(context).file_opener.get();
-	}
-	std::string GetName() const override {
-		return "UserCallFileSystem";
-	}
-	unique_ptr<FileHandle> OpenFileExtended(const OpenFileInfo &file, FileOpenFlags flags,
-	                                        optional_ptr<FileOpener> opener = nullptr) override {
-		if (!file.extended_info) {
-			return OpenerFileSystem::OpenFileExtended(file, flags, opener);
-		}
-		auto asked = file;
-		asked.extended_info = make_shared_ptr<ExtendedOpenFileInfo>(*file.extended_info);
-		for (auto name : {"file_size", "etag", "last_modified"}) {
-			asked.extended_info->options.erase(name);
-		}
-		return OpenerFileSystem::OpenFileExtended(asked, flags, opener);
-	}
-
-private:
-	ClientContext &context;
-};
+const char *const RESULT_CHANGED = "what the call reads changed its columns' types since the statement was planned - "
+                                   "run it again";
 
 //! What a call's connection holds at a fixed value before anything runs there (a connection's settings take no lock):
 //! - the node-wide caches that would answer without the server being asked: httpfs's metadata cache, the parquet
@@ -154,6 +162,163 @@ void HoldNodeSettingsOff(ClientContext &context) {
 		set(name, Value(""));
 	}
 }
+
+//! Whether the settings that `extension`, the one a remote path is for, falls back to are held off on the connection
+bool CredentialsHeld(ClientContext &context, const string &extension) {
+	optional_ptr<const ConfigurationOption> option;
+	auto name = extension == "azure" ? "azure_storage_connection_string" : "s3_secret_access_key";
+	auto index = DBConfig::GetConfig(context).TryGetSettingIndex(Identifier(name), option);
+	return index.IsValid() && context.config.user_settings.IsSet(index.GetIndex());
+}
+
+[[noreturn]] void RefuseNodePath(const string &path) {
+	throw InvalidInputException("%s: a call in the user's context reads remote files only - \"%s\" is a path on the "
+	                            "node",
+	                            CALL_NAME, path);
+}
+
+//! spec 228: how a call's connection opens a file - by asking the server with the user's credentials, always. A listing
+//! gives each file its size, etag and time; an open that has them sends nothing, and the node's shared file cache then
+//! answers with the bytes another reader fetched - to a user who may list the file and not read it. The cache itself
+//! stays shared: an open the server allowed is served from it
+class UserCallFileSystem : public OpenerFileSystem {
+public:
+	explicit UserCallFileSystem(ClientContext &context_p) : context(context_p) {
+	}
+	FileSystem &GetFileSystem() const override {
+		return *DBConfig::GetConfig(context).file_system;
+	}
+	optional_ptr<FileOpener> GetOpener() const override {
+		return ClientData::Get(context).file_opener.get();
+	}
+	std::string GetName() const override {
+		return "UserCallFileSystem";
+	}
+	bool FileExists(const string &filename, optional_ptr<FileOpener> opener) override {
+		Judge(filename);
+		return OpenerFileSystem::FileExists(filename, opener);
+	}
+	optional<FileMetadata> GetStatsIfExists(const OpenFileInfo &file, optional_ptr<FileOpener> opener) override {
+		Judge(file.path);
+		return OpenerFileSystem::GetStatsIfExists(file, opener);
+	}
+	bool IsPipe(const string &filename, optional_ptr<FileOpener> opener) override {
+		Judge(filename);
+		return OpenerFileSystem::IsPipe(filename, opener);
+	}
+	bool DirectoryExists(const string &directory, optional_ptr<FileOpener> opener) override {
+		Judge(directory, true);
+		return OpenerFileSystem::DirectoryExists(directory, opener);
+	}
+	bool CreateDirectoryExtended(const string &directory, const CreateDirectoryOptions &options,
+	                             optional_ptr<FileOpener> opener) override {
+		Judge(directory, true);
+		return OpenerFileSystem::CreateDirectoryExtended(directory, options, opener);
+	}
+	bool RemoveDirectoryExtended(const string &directory, const RemoveDirectoryOptions &options,
+	                             optional_ptr<FileOpener> opener) override {
+		Judge(directory);
+		return OpenerFileSystem::RemoveDirectoryExtended(directory, options, opener);
+	}
+	void MoveFile(const string &source, const string &target, optional_ptr<FileOpener> opener) override {
+		Judge(source);
+		Judge(target);
+		OpenerFileSystem::MoveFile(source, target, opener);
+	}
+	void RemoveFile(const string &filename, optional_ptr<FileOpener> opener) override {
+		Judge(filename);
+		OpenerFileSystem::RemoveFile(filename, opener);
+	}
+	bool TryRemoveFile(const string &filename, optional_ptr<FileOpener> opener) override {
+		Judge(filename);
+		return OpenerFileSystem::TryRemoveFile(filename, opener);
+	}
+	void RemoveFiles(const vector<string> &filenames, optional_ptr<FileOpener> opener) override {
+		for (auto &filename : filenames) {
+			Judge(filename);
+		}
+		OpenerFileSystem::RemoveFiles(filenames, opener);
+	}
+	bool ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
+	                       optional_ptr<FileOpener> opener) override {
+		Judge(directory);
+		return OpenerFileSystem::ListFilesExtended(directory, callback, opener);
+	}
+	unique_ptr<MultiFileList> GlobFilesExtended(const string &path, const FileGlobInput &input,
+	                                            optional_ptr<FileOpener> opener) override {
+		Judge(path);
+		return OpenerFileSystem::GlobFilesExtended(path, input, opener);
+	}
+	unique_ptr<MemoryMappedFile> MemoryMapFile(const OpenFileInfo &file, FileOpenFlags flags,
+	                                           const MMapOptions &options,
+	                                           optional_ptr<FileOpener> opener = nullptr) override {
+		Judge(file.path);
+		return OpenerFileSystem::MemoryMapFile(file, flags, options, opener);
+	}
+	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener = nullptr) override {
+		Judge(path);
+		return OpenerFileSystem::Glob(path, opener);
+	}
+
+protected:
+	unique_ptr<FileHandle> OpenFileExtended(const OpenFileInfo &file, FileOpenFlags flags,
+	                                        optional_ptr<FileOpener> opener = nullptr) override {
+		Judge(file.path);
+		if (!file.extended_info) {
+			return OpenerFileSystem::OpenFileExtended(file, flags, opener);
+		}
+		auto asked = file;
+		asked.extended_info = make_shared_ptr<ExtendedOpenFileInfo>(*file.extended_info);
+		for (auto name : {"file_size", "etag", "last_modified", "validate_external_file_cache"}) {
+			asked.extended_info->options.erase(name);
+		}
+		return OpenerFileSystem::OpenFileExtended(asked, flags, opener);
+	}
+
+private:
+	//! spec 270: what a call may touch, whatever named it - its text, a list a glob gave, a remote table's metadata
+	void Judge(const string &path, bool directory = false) {
+		string extension;
+		if (FileSystem::IsRemoteFile(path, extension)) {
+			if (!CredentialsHeld(context, extension)) {
+				// the extension comes with this very open, its fallback credentials the node's (httpfs takes them from
+				// the environment as it loads) - they are held off before a call's first statement, not under it
+				bool loaded = ExtensionHelper::TryAutoLoadExtension(*context.db, extension);
+				throw InvalidInputException("%s: the extension %s, which reads this path, %s", CALL_NAME, extension,
+				                            loaded ? "was not loaded on this node as the call began - run it again"
+				                                   : "is not loaded on this node");
+			}
+			return;
+		}
+		auto binding = AclBinding::Get(context);
+		if (!binding || !binding->remote_files_only || OfExtensions(path, directory)) {
+			return;
+		}
+		RefuseNodePath(path);
+	}
+	//! What duckdb reads as a function's extension is loaded on the way: the node's extension directory, nothing else
+	bool OfExtensions(const string &path, bool directory) {
+		if (path.find("..") != string::npos) {
+			return false;
+		}
+		for (auto &root : ExtensionHelper::GetExtensionDirectoryPath(*context.db, GetFileSystem())) {
+			if (Within(path, root) || (directory && Within(root, path))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	static bool Within(const string &path, const string &root) {
+		if (root.empty() || !StringUtil::StartsWith(path, root)) {
+			return false;
+		}
+		return path.size() == root.size() || root.back() == '/' || path[root.size()] == '/' ||
+		       path[root.size()] == '\\';
+	}
+
+	ClientContext &context;
+};
 
 //! spec 212: what a call's connection carries from the session's - the connection running the client's statement the
 //! call is a part of: its memory budget, the portable settings set on it (spec 135's list: what the client SET, and
@@ -213,32 +378,19 @@ public:
 		if (!store->SessionHandleForCall(view.session_id, handle, door, why)) {
 			throw InvalidInputException("%s: %s", CALL_NAME, why);
 		}
-		con = make_uniq<Connection>(*caller.db);
-		ClientData::Get(*con->context).client_file_system = make_uniq<UserCallFileSystem>(*con->context);
-		// spec 212: the session's state first, then the node's settings held off, the binding, the user context
-		// scripts - and the hold again, last: nothing carried and nothing a script set turns the node-wide cache or
-		// the node's credentials back on
-		CarrySessionState(caller, *con->context, !view.principal.actor.Empty());
-		HoldNodeSettingsOff(*con->context);
-		BindUserCall(*con->context, handle, door, view.statement);
-		registered = store->user_calls.Add(view.session_id, con->context);
-		string failed;
-		vector<SessionScript> scripts;
-		bool prepared = CallScriptsOf(*store, handle, door, scripts, failed);
-		if (prepared && !scripts.empty()) {
-			// the client's interrupt reaches a script as it reaches the call (a script waiting on a remote source)
-			InterruptCarrier carrier(caller, con->context);
-			prepared = RunCallScripts(*store, *con, handle, door, scripts, failed);
+		store->user_calls.LoadCredentialExtensions(*caller.db);
+		registered = store->user_calls.Add(view.session_id, PrincipalIdentity(view.principal), store->MaxUserCalls());
+		if (registered == 0) {
+			throw InvalidInputException("%s: too many calls in a user's context are open on this node "
+			                            "(acl_max_user_calls)",
+			                            CALL_NAME);
 		}
-		if (!prepared) {
+		try {
+			Open(caller, view, handle, door);
+		} catch (...) {
 			store->user_calls.Remove(registered);
-			if (failed == "session ended") {
-				throw InvalidInputException("%s: the session ended", CALL_NAME);
-			}
-			// the class only: the script's text and its error's message are the operator's (the audit has them)
-			throw InvalidInputException("%s: the call's script failed (%s)", CALL_NAME, failed);
+			throw;
 		}
-		HoldNodeSettingsOff(*con->context);
 	}
 	~UserCallScope() {
 		try {
@@ -259,6 +411,34 @@ public:
 	}
 
 private:
+	void Open(ClientContext &caller, const AclSessionView &view, const string &handle, const string &door) {
+		con = make_uniq<Connection>(*caller.db);
+		ClientData::Get(*con->context).client_file_system = make_uniq<UserCallFileSystem>(*con->context);
+		// spec 212: the session's state first, then the node's settings held off, the binding, the user context
+		// scripts - and the hold again, last: nothing carried and nothing a script set turns the node-wide cache or
+		// the node's credentials back on
+		CarrySessionState(caller, *con->context, !view.principal.actor.Empty());
+		HoldNodeSettingsOff(*con->context);
+		BindUserCall(*con->context, handle, door, view.statement);
+		store->user_calls.Attach(registered, con->context);
+		string failed;
+		vector<SessionScript> scripts;
+		bool prepared = CallScriptsOf(*store, handle, door, scripts, failed);
+		if (prepared && !scripts.empty()) {
+			// the client's interrupt reaches a script as it reaches the call (a script waiting on a remote source)
+			InterruptCarrier carrier(caller, con->context);
+			prepared = RunCallScripts(*store, *con, handle, door, scripts, failed);
+		}
+		if (!prepared) {
+			if (failed == "session ended") {
+				throw InvalidInputException("%s: the session ended", CALL_NAME);
+			}
+			// the class only: the script's text and its error's message are the operator's (the audit has them)
+			throw InvalidInputException("%s: the call's script failed (%s)", CALL_NAME, failed);
+		}
+		HoldNodeSettingsOff(*con->context);
+	}
+
 	shared_ptr<PolicyStore> store;
 	unique_ptr<Connection> con;
 	idx_t registered = 0;
@@ -278,7 +458,7 @@ bool CarriesFileMetadata(const Value &value) {
 		bool file = false;
 		bool metadata = false;
 		for (idx_t i = 0; i < fields.size(); i++) {
-			auto name = fields[i].first.GetIdentifierName();
+			auto &name = fields[i].first; // an Identifier, compared as duckdb compares it: FILENAME is the path too
 			if (name == OpenFileInfo::PATH_FIELD) {
 				file = true;
 			} else if (!children[i].IsNull() && (name == "file_size" || name == "etag" || name == "last_modified" ||
@@ -326,12 +506,11 @@ void RequireRemotePath(const Value &value) {
 		return;
 	}
 	switch (value.type().id()) {
-	case LogicalTypeId::VARCHAR: {
-		auto path = StringValue::Get(value);
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::ENUM: { // duckdb casts an ENUM to the text a path is
+		auto path = value.ToString();
 		if (!FileSystem::IsRemoteFile(path)) {
-			throw InvalidInputException("%s: a call in the user's context reads remote files only - \"%s\" is a path "
-			                            "on the node",
-			                            CALL_NAME, path);
+			RefuseNodePath(path);
 		}
 		return;
 	}
@@ -348,10 +527,15 @@ void RequireRemotePath(const Value &value) {
 	case LogicalTypeId::STRUCT: {
 		auto &fields = StructType::GetChildTypes(value.type());
 		auto &children = StructValue::GetChildren(value);
+		bool file = false;
 		for (idx_t i = 0; i < fields.size(); i++) {
-			if (fields[i].first.GetIdentifierName() == OpenFileInfo::PATH_FIELD) {
+			if (fields[i].first == OpenFileInfo::PATH_FIELD) {
+				file = true;
 				RequireRemotePath(children[i]);
 			}
+		}
+		if (!file) {
+			break;
 		}
 		return;
 	}
@@ -359,8 +543,14 @@ void RequireRemotePath(const Value &value) {
 		RequireRemotePath(VariantValue::GetValue(value));
 		return;
 	default:
-		return; // no path: nothing a file system opens
+		if (value.type().IsNumeric() || value.type().IsTemporal() || value.type().id() == LogicalTypeId::BOOLEAN) {
+			return; // no path: nothing a file system opens
+		}
+		break;
 	}
+	throw InvalidInputException("%s: a call in the user's context takes its file as text, a list of texts or a file "
+	                            "struct, not as %s",
+	                            CALL_NAME, value.type().ToString());
 }
 
 void RefuseFileMetadata(const vector<Value> &values) {
@@ -441,6 +631,7 @@ struct UserCallFeed {
 	shared_ptr<ClientContext> call; // the call connection's context: what an interrupt reaches
 	unique_ptr<QueryResultStream<>> stream;
 	optional_ptr<ClientContext> caller;
+	std::atomic<bool> types_checked {false};
 
 	//! Ends the call: a LIMIT that stopped reading, or the caller's interrupt. Never an error of its own
 	void Close() {
@@ -784,6 +975,23 @@ unique_ptr<LocalTableFunctionState> UserCallLocalInit(ExecutionContext &context,
 	feed.error.Throw();
 }
 
+//! spec 270: the execution binds the call's text again, and what it reads may have changed since the bind: a column of
+//! another type is refused, never read as the type the caller was planned with. A stream's chunks are of one type
+void RequireBoundTypes(UserCallFeed &feed, DataChunk &chunk, DataChunk &output) {
+	if (feed.types_checked.load(std::memory_order_relaxed)) {
+		return;
+	}
+	if (chunk.ColumnCount() < output.ColumnCount()) {
+		throw InvalidInputException("%s: %s", CALL_NAME, RESULT_CHANGED);
+	}
+	for (idx_t i = 0; i < output.ColumnCount(); i++) {
+		if (chunk.data[i].GetType() != output.data[i].GetType()) {
+			throw InvalidInputException("%s: %s", CALL_NAME, RESULT_CHANGED);
+		}
+	}
+	feed.types_checked.store(true, std::memory_order_relaxed);
+}
+
 void UserCallScan(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	auto &feed = *input.global_state->Cast<UserCallState>().feed;
 	auto &local = input.local_state->Cast<UserCallLocal>();
@@ -800,6 +1008,7 @@ void UserCallScan(ClientContext &context, TableFunctionInput &input, DataChunk &
 			local.current = std::move(feed.ready.front().second);
 			feed.ready.pop_front();
 			guard.unlock();
+			RequireBoundTypes(feed, *local.current, output);
 			output.Reference(*local.current);
 			return;
 		}
@@ -1019,6 +1228,9 @@ void UserCallScalarFunction(DataChunk &args, ExpressionState &state, Vector &res
 		}
 		if (offset + chunk->size() > count) {
 			break;
+		}
+		if (chunk->data[0].GetType() != result.GetType()) { // spec 270: as RequireBoundTypes
+			throw InvalidInputException("%s: %s", SCALAR_NAME, RESULT_CHANGED);
 		}
 		VectorOperations::Copy(chunk->data[0], result, chunk->size(), 0, offset);
 		offset += chunk->size();

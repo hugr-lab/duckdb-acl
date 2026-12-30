@@ -10,7 +10,9 @@
 #include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "acl_binding.hpp"
 #include "acl_connection.hpp"
+#include "acl_user_call.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
@@ -187,11 +189,60 @@ const char *const TOKEN =
     "8PEqZr3JqSPL5FdHp54d7YdGkgMZAR-TkB68NhjvcEmIaNG4Dr2ncL78Brj21nwtTIo3HbeNmhKzUbEp0uwH_-XkV2kxkKQXc2Ty"
     "sjble9-G50jiFYfciBfmh6rGkct3o-XcVwdC3YV1A";
 
+//! spec 270: the type `test_shape` answers with, decided where it is bound - as the columns of a file are
+std::atomic<bool> wide_shape {false};
+
+unique_ptr<FunctionData> ShapeBind(BindScalarFunctionInput &input) {
+	input.GetBoundFunction().SetReturnType(LogicalType::DECIMAL(wide_shape ? 38 : 4, 1));
+	return nullptr;
+}
+
+void Shape(DataChunk &args, ExpressionState &, Vector &result) {
+	for (idx_t i = 0; i < args.size(); i++) {
+		result.SetValue(i, Value::DOUBLE(1.5).DefaultCastAs(result.GetType()));
+	}
+}
+
 std::atomic<bool> call_begun {false};
 
 void CallBegun(DataChunk &args, ExpressionState &, Vector &result) {
 	call_begun = true;
 	result.Reference(args.data[0]);
+}
+
+//! spec 270: the environment of a node names credentials, which httpfs takes as it loads: a call's connection has them
+//! empty. A path whose extension the connection was made without (azure: not in this build) is refused before it is
+//! opened
+void CredentialsOfTheNode() {
+	setenv("AWS_ACCESS_KEY_ID", "node-key", 1);
+	setenv("AWS_SECRET_ACCESS_KEY", "node-secret", 1);
+	DuckDB db(nullptr);
+	Connection setup(db);
+	for (auto sql : {"LOAD core_functions", "ATTACH ':memory:' AS store", "SELECT acl_use_db('store','acl',true)",
+	                 "SET GLOBAL acl_allow_anonymous_admin=true", "ACL ADMIN CREATE VIRTUAL CATALOG c",
+	                 "ACL ADMIN CREATE ROLE analyst", "ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN",
+	                 "SELECT acl_grant_function_category('analyst', 'environment')",
+	                 "SET GLOBAL autoinstall_known_extensions = false",
+	                 "ACL ADMIN GRANT FUNCTION CATEGORY readers TO ROLE analyst AS USER",
+	                 "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.key_f() RETURNS TABLE (s VARCHAR) AS SELECT * FROM "
+	                 "acl_user_call('SELECT current_setting(''s3_access_key_id'') AS s')",
+	                 "SET GLOBAL acl_jwks_locations = 'test/idp/'",
+	                 "SELECT acl_define_issuer('test/idp/s', '{\"url\": \"test/idp/s\", \"client\": {\"audiences\": "
+	                 "[\"api://acl-test\"], \"roles_from\": [\"roles\"]}}')"}) {
+		Exec(setup, sql);
+	}
+	Connection con(db);
+	auto handle = One(con, "SELECT acl_session_open('" + std::string(TOKEN) + "')");
+	auto seen = One(con, One(con, "SELECT acl_session_sql('" + handle + "', 'SELECT s FROM c.key_f()')"));
+	Check(seen.empty(), "the call sees no key of the node's: " + seen);
+	auto node = One(setup, "SELECT current_setting('s3_access_key_id')");
+	Check(node == "node-key", "...which the node has: " + node);
+	auto late = One(
+	    con, One(con, "SELECT acl_session_sql('" + handle + "', 'SELECT * FROM read_text(''azure://box/x.txt'')')"));
+	Check(Has(late, "the extension azure") && Has(late, "is not loaded on this node"),
+	      "a path of an extension that is not there: " + late);
+	unsetenv("AWS_ACCESS_KEY_ID");
+	unsetenv("AWS_SECRET_ACCESS_KEY");
 }
 
 } // namespace
@@ -206,6 +257,7 @@ int main() {
 			std::cout << "  note: no httpfs in this build, skipped\n";
 			return;
 		}
+		Scenario("spec 270: the credentials an extension takes from the node are held off", CredentialsOfTheNode);
 		char directory[] = "/tmp/acl-user-call-XXXXXX";
 		if (!Check(mkdtemp(directory) != nullptr, "a directory of the test's own")) {
 			return;
@@ -344,6 +396,103 @@ int main() {
 			Exec(setup, "ACL ADMIN REVOKE FUNCTION upper SCALAR FROM ROLE analyst");
 			auto plain = under("SELECT sum(id) FROM read_parquet('" + server.Url() + "')");
 			Check(Has(plain, "401"), "granted plainly again: the node's secrets, the server's 401: " + plain);
+		});
+
+		Scenario("spec 270: AS USER opens no file of the node, however it is named", [&] {
+			const std::string text = std::string(directory) + "/note.txt";
+			Exec(setup, "COPY (SELECT 'of the node') TO '" + text + "' (FORMAT csv, HEADER false)");
+			// each form reads the file under a plain grant: what refuses it below is the grant's AS USER
+			const std::vector<std::string> forms {
+			    "SELECT content FROM read_text('" + text + "')",
+			    "SELECT content FROM read_text(['" + text + "'])",
+			    "SELECT content FROM read_text(CAST('" + text + "' AS ENUM('" + text + "')))",
+			    "SELECT content FROM read_text([{'filename': '" + text + "'}])",
+			    "SELECT content FROM read_text([{'FILENAME': '" + text + "'}])",
+			    "SELECT content FROM read_text([{'FileName': '" + text + "', 'x': 1}])",
+			    "SELECT content FROM c.text_f('" + text + "')",
+			    "SELECT content FROM c.text_joined('" + text.substr(1) + "')",
+			    "SELECT content FROM c.text_mask('" + std::string(directory) + "/no*')",
+			};
+			Exec(setup,
+			     "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.text_f(path VARCHAR) RETURNS TABLE (content VARCHAR) "
+			     "AS SELECT * FROM acl_user_call('SELECT content FROM read_text($1)', acl_arg(1))");
+			Exec(setup, "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.text_joined(path VARCHAR) RETURNS TABLE (content "
+			            "VARCHAR) AS SELECT * FROM acl_user_call('SELECT content FROM read_text(''/'' || $1)', "
+			            "acl_arg(1))");
+			Exec(setup, "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.text_mask(path VARCHAR) RETURNS TABLE (content "
+			            "VARCHAR) AS SELECT * FROM acl_user_call('SELECT content FROM read_text($1)', acl_arg(1))");
+			for (auto &form : forms) {
+				auto plain = under(form);
+				Check(Has(plain, "of the node"), "a plain grant reads it: " + form + ": " + plain);
+			}
+			Exec(setup, "ACL ADMIN GRANT FUNCTION CATEGORY readers TO ROLE analyst AS USER");
+			for (auto &form : forms) {
+				auto refused = under(form);
+				Check(Has(refused, "remote files only"), "AS USER refuses it: " + form + ": " + refused);
+			}
+			Check(under(via_call) == sum, "a remote file is read as before");
+			auto cached = under("SELECT count(*) FROM read_parquet([{'FILENAME': '" + server.Url() +
+			                    "', 'VALIDATE_EXTERNAL_FILE_CACHE': false}])");
+			Check(Has(cached, "its own metadata"), "a file's own metadata in capitals is refused too: " + cached);
+			Exec(setup, "ACL ADMIN GRANT FUNCTION CATEGORY readers TO ROLE analyst");
+			Check(connections() == baseline, "after the refused reads");
+		});
+
+		Scenario("spec 270: a result of other types than the statement was planned with is refused", [&] {
+			ScalarFunction shape("test_shape", {LogicalType::VARCHAR}, LogicalType::ANY, Shape, ShapeBind);
+			shape.SetVolatile();
+			ExtensionLoader(*db.instance, "test").RegisterFunction(shape);
+			Exec(setup, "ACL ADMIN GRANT FUNCTION test_shape SCALAR TO ROLE analyst");
+			Exec(setup,
+			     "ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.shape_f() RETURNS TABLE (d DECIMAL(4,1)) AS SELECT * "
+			     "FROM acl_user_call('SELECT test_shape(''x'') AS d FROM range(3)')");
+			Exec(setup, "ACL ADMIN CREATE VIRTUAL SCALAR c.shape_s(x VARCHAR) RETURNS DECIMAL AS "
+			            "acl_user_call_scalar('SELECT test_shape($1)', acl_arg(1))");
+			for (std::string query : {"SELECT d FROM c.shape_f()", "SELECT c.shape_s('x') AS d"}) {
+				wide_shape = false;
+				auto prepared = con.Prepare(One(con, "SELECT acl_session_sql('" + handle + "', '" +
+				                                         StringUtil::Replace(query, "'", "''") + "')"));
+				Check(!prepared->HasError(), "planned: " + (prepared->HasError() ? prepared->GetError() : query));
+				if (prepared->HasError()) {
+					continue;
+				}
+				auto same = prepared->Execute();
+				Check(!same->HasError() && same->Collection().GetValue(0, 0).ToString() == "1.5",
+				      "the same types: " + (same->HasError() ? same->GetError() : query));
+				same.reset();
+				wide_shape = true;
+				auto other = prepared->Execute();
+				Check(other->HasError() && Has(other->GetError(), "changed its columns' types"),
+				      "another type is refused: " +
+				          (other->HasError() ? other->GetError() : other->Collection().GetValue(0, 0).ToString()));
+			}
+			wide_shape = false;
+			Check(connections() == baseline, "after the refused results");
+		});
+
+		Scenario("spec 270: the calls open at once are bounded", [&] {
+			acl::UserCallRegistry calls;
+			std::vector<idx_t> held;
+			while (auto id = calls.Add("s", "one", 16)) {
+				held.push_back(id);
+			}
+			Check(held.size() == 12, "one principal alone holds three quarters: " + std::to_string(held.size()));
+			Check(calls.Add("t", "two", 16) != 0, "...and another still gets one");
+			calls.Remove(held.back());
+			calls.Remove(held.front());
+			Check(calls.Add("s", "one", 16) != 0, "one that ended makes room");
+			Check(calls.Add("s", "one", 0) != 0, "0 is no bound");
+
+			const std::string two = "SELECT count(*) FROM (SELECT * FROM c.files('" + server.Url() +
+			                        "') UNION ALL SELECT * FROM c.files('" + server.Url() + "'))";
+			Check(under(two) == "200000", "two calls in one statement: " + under(two));
+			Exec(setup, "SET GLOBAL acl_max_user_calls = 1");
+			Check(under(via_call) == sum, "one call at a time still runs");
+			auto refused = under(two);
+			Check(Has(refused, "acl_max_user_calls"), "two at once are refused, not waited for: " + refused);
+			Check(under(via_call) == sum, "...and what the refused statement held is given back");
+			Exec(setup, "RESET GLOBAL acl_max_user_calls");
+			Check(connections() == baseline, "after the refused statement");
 		});
 
 		Scenario("spec 212 A: the call's connection carries the session's state - a fixed list", [&] {
@@ -570,10 +719,25 @@ int main() {
 			Check(seen == "|||node", "the credentials are empty, the proxy stays: " + seen);
 		});
 
+		ExtensionLoader(*db.instance, "test")
+		    .RegisterFunction(ScalarFunction("test_begun", {LogicalType::BIGINT}, LogicalType::BIGINT, CallBegun));
+
+		Scenario("spec 270: a user context script's statement needs its session", [&] {
+			Connection call(db);
+			acl::BindUserCall(*call.context, handle, "flight");
+			acl::DoorInternalScope script(*call.context);
+			Check(One(call, "SELECT system.main.test_begun(1)") == "1", "the session lives: it runs");
+			Exec(setup,
+			     "SELECT acl_session_kill(unnest(regexp_extract_all(acl_sessions(), '\"id\":\"([^\"]+)\"', 1)))");
+			call_begun = false;
+			auto answer = One(call, "SELECT system.main.test_begun(1)");
+			Check(Has(answer, "the session ended") && !call_begun, "it ended: refused, nothing ran: " + answer);
+			handle = One(con, "SELECT acl_session_open('" + std::string(TOKEN) + "')");
+		});
+
 		Scenario("a session that ends interrupts its running call", [&] {
 			// a call that says when it has begun, and has far more to do than the kill needs
-			ExtensionLoader(*db.instance, "test")
-			    .RegisterFunction(ScalarFunction("test_begun", {LogicalType::BIGINT}, LogicalType::BIGINT, CallBegun));
+			call_begun = false;
 			std::string text = "SELECT range AS id FROM range(3000000000) WHERE md5(CAST(system.main.test_begun(range) "
 			                   "AS VARCHAR)) = 'x'";
 			Exec(setup, "ACL ADMIN GRANT FUNCTION test_begun SCALAR TO ROLE analyst AS USER");

@@ -1059,12 +1059,14 @@ ACL ADMIN GRANT FUNCTION CATEGORY readers TO ROLE analyst AS USER;  -- read with
 
 `AS USER` (spec 207) admits the call in the user's context: a principal's `read_parquet(…)` - or a file named in FROM,
 `FROM 's3://…/x.parquet'`, which is the reader duckdb reads it with - runs on a connection of acl's bound to the
-principal's session, where a secrets service acting for sessions resolves the principal's own secrets; its first
-argument must be a remote path (the node's disk is guarded by no user's secret). A scalar granted so runs per row the
-same way. Without `AS USER` a call reads with the node's secrets, as before. A role granting a key AS USER makes it the
-user's whatever another of the principal's roles grants; a deny takes no `AS USER`. A definition - a virtual view, a
-function, a mask - runs in the node's context, so its author may not call there what they hold `AS USER`: write
-`acl_user_call`.
+principal's session, where a secrets service acting for sessions resolves the principal's own secrets. Such a call
+opens remote files only (the node's disk is guarded by no user's secret), whatever names the file - an argument, or
+the metadata of a remote table; this holds for `acl_user_call` in a definition too, when what it calls is granted `AS
+USER`, so a view over a local file is joined outside the call (spec 270). A scalar granted so runs per row the same
+way. A node has at most `acl_max_user_calls` (256) such calls open at once. Without `AS USER` a call reads with the
+node's secrets, as before. A role granting a key AS USER makes it the user's whatever another of the principal's roles
+grants; a deny takes no `AS USER`. A definition - a virtual view, a function, a mask - runs in the node's context, so
+its author may not call there what they hold `AS USER`: write `acl_user_call`.
 
 The bulk form is a native statement (the operator's own connection, or `ACL NATIVE` under a passthrough
 principal): `SELECT acl_function_category_add('myext', list(function_name || CASE WHEN function_type IN
@@ -1088,6 +1090,9 @@ ACL REVOKE SECRET <name> FROM ROLE | GROUP <principal> [FROM | IN <catalog>]
 CREATE [PERSISTENT] SECRET [<name>] [IN <catalog>] (TYPE …, …)
 DROP [PERSISTENT] SECRET <name> [FROM <catalog>]
 ```
+
+A principal's `CREATE SECRET` states its values: `PROVIDER credential_chain` is refused, because the chain is resolved on
+the node and finds the node's credentials (spec 270).
 
 - **The catalog** is the one written, which must be a secrets service; otherwise the one attached.
   Several unnamed is refused with what to write. It is one name (a word, `"…"` or `'…'`); the secret's

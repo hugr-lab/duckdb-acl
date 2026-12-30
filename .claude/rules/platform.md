@@ -42,7 +42,8 @@ type `tresor`, never its own secret manager. Under the explicit `secrets` capabi
 not by `manage` either): `ACL GRANT|REVOKE SECRET n TO|FROM ROLE|GROUP p [FROM|IN c]` (rules since spec 150 3g-2a)
 compiles in `Prefixed` (ahead of the admin-scope check) to `c.main.grant_secret('n','role:p',['use'])` /
 `revoke_secret`; `CREATE [PERSISTENT] SECRET` / `DROP SECRET` are retargeted to the service (`TEMPORARY` refused,
-parameters constants only - duckdb evaluates calls there on the node). `PolicyStore::SecretService(named)` picks the
+parameters constants only - duckdb evaluates calls there on the node; spec 270: no `PROVIDER credential_chain`, which
+finds the node's credentials, `RefuseNodeCredentials`). `PolicyStore::SecretService(named)` picks the
 catalog (named, else the one attached; none/several refused with what to write) from the instance the store keeps since
 load. A direct `corp.whoami()` is the function gate's (a category the operator grants); `whoami` is never only as the
 system catalog's (quack's), and the resolver reads `x.f` as `x.main.f` when x is no schema.

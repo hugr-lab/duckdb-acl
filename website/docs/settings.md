@@ -38,6 +38,7 @@ Byte values are written as the node shows them, with the size in parentheses.
 | `acl_default_doors` | VARCHAR | `flight` | global only | — | the doors of a role that states none (`ALTER ROLE … SET DOORS`): a comma-separated list of `flight`, `quack`, `tds`; `''` = none | [Management SQL: roles](management-sql.md#roles) |
 | `acl_max_sessions` | BIGINT | `1000` | global | cluster | sessions that may live at once; at the cap a new one is refused, never an old one evicted; `0` = unlimited | [Authentication: sessions](authentication.md#sessions-and-token-binding) |
 | `acl_max_acting_records` | BIGINT | `256` | global | cluster | users one pool session may act for at once (spec 223); at the cap the pool's own oldest idle record ends; `0` = unlimited; no seat of `acl_max_sessions` | [Serving: a pool acts for its users](serving.md#a-pool-acts-for-its-users) |
+| `acl_max_user_calls` | BIGINT | `256` | global | cluster | calls in a user's context (`AS USER`, `acl_user_call`) open on the node at once, each with a connection; past it a call is refused, and the last quarter goes to principals who hold less than a quarter; `0` = unlimited | [Management SQL: function categories](management-sql.md#function-categories) |
 
 ## Tokens and keys
 
