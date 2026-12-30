@@ -1231,7 +1231,8 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 		// duckdb's own parse inside a statement that runs (a type, a column list), as duckdb read it - or a client's
 		// text read while a result is open: that one never runs, whatever was decided of the text before (spec 271)
 		auto hash = StatementTextHash(text);
-		binding->NoteUndecided(hash, hash == StatementTextHash(context.GetCurrentQuery()));
+		binding->NoteUndecided(hash);
+		DistrustGivenNote(context, hash);
 		return statement;
 	}
 	auto store = PolicyStore::Of(DatabaseInstance::GetDatabase(context));

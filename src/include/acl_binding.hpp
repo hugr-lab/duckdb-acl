@@ -92,15 +92,12 @@ public:
 	//! The connection's binding, if it has one
 	static shared_ptr<AclBinding> Get(ClientContext &context);
 
-	//! spec 200 stage 4: the texts acl decided on this connection (by StatementTextHash) - what may run on it besides
-	//! the statement whose decision is the connection's note (a prepared statement's later execution)
+	//! spec 200 stage 4: the texts acl decided on this connection (by StatementTextHash) - what may run on it
 	void NoteDecided(uint64_t text_hash);
 	bool Decided(uint64_t text_hash) const;
-	//! spec 271: this text was read again and not decided - what was decided of it before no longer lets it run.
-	//! `running`: it is the text of the statement that runs, whose note the connection keeps - `Undecided` until the
-	//! text is decided again, so the note does not let it run either
-	void NoteUndecided(uint64_t text_hash, bool running);
-	bool Undecided(uint64_t text_hash) const;
+	//! spec 271: this text was read again and not decided - what was decided of it before, for whichever user, no
+	//! longer lets it run
+	void NoteUndecided(uint64_t text_hash);
 
 	//! The grammar extension a bound connection parses with: duckdb's grammar, ours around each statement
 	static constexpr const char *GRAMMAR = "acl_bound";
@@ -112,8 +109,11 @@ private:
 	//! bounded: the oldest decided text goes first
 	static constexpr idx_t MAX_DECIDED = 4096;
 	unordered_set<uint64_t> decided;
-	std::deque<uint64_t> decided_order;
-	unique_ptr<uint64_t> undecided;
+	struct DecidedText {
+		uint64_t text;
+		uint64_t key; // in `decided`: the text and the user it was decided for
+	};
+	std::deque<DecidedText> decided_order;
 };
 
 //! spec 200 stage 4b: an ordinary connection parses with `acl` - the ACL prefix covering one statement, the management

@@ -44,34 +44,27 @@ static uint64_t DecidedKey(uint64_t text_hash, const BoundCall &call) {
 
 void AclBinding::NoteDecided(uint64_t text_hash_p) {
 	lock_guard<mutex> guard(lock);
-	if (undecided && *undecided == text_hash_p) {
-		undecided.reset();
-	}
 	auto text_hash = DecidedKey(text_hash_p, call);
 	if (!decided.insert(text_hash).second) {
 		return;
 	}
-	decided_order.push_back(text_hash);
+	decided_order.push_back({text_hash_p, text_hash});
 	if (decided_order.size() > MAX_DECIDED) {
-		decided.erase(decided_order.front());
+		decided.erase(decided_order.front().key);
 		decided_order.pop_front();
 	}
 }
 
-void AclBinding::NoteUndecided(uint64_t text_hash_p, bool running) {
+void AclBinding::NoteUndecided(uint64_t text_hash) {
 	lock_guard<mutex> guard(lock);
-	if (running) {
-		undecided = make_uniq<uint64_t>(text_hash_p);
-	}
-	auto text_hash = DecidedKey(text_hash_p, call);
-	if (decided.erase(text_hash) > 0) {
-		decided_order.erase(std::find(decided_order.begin(), decided_order.end(), text_hash));
-	}
-}
-
-bool AclBinding::Undecided(uint64_t text_hash) const {
-	lock_guard<mutex> guard(lock);
-	return undecided && *undecided == text_hash;
+	auto undecided = std::remove_if(decided_order.begin(), decided_order.end(), [&](const DecidedText &entry) {
+		if (entry.text != text_hash) {
+			return false;
+		}
+		decided.erase(entry.key);
+		return true;
+	});
+	decided_order.erase(undecided, decided_order.end());
 }
 
 bool AclBinding::Decided(uint64_t text_hash) const {
