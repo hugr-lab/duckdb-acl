@@ -31,6 +31,10 @@ public:
 		return size;
 	}
 
+	//! A sealed body is read up to what the client sent, never into the rest of the buffer (spec 266)
+	void ReadData(data_ptr_t buffer, idx_t read_size) override;
+	void ReadData(QueryContext context, data_ptr_t buffer, idx_t read_size) override;
+
 	static constexpr idx_t INITIAL_MAX = 16ULL * 1024 * 1024;
 
 private:
@@ -62,16 +66,26 @@ idx_t AclQuackLoadBytes(DataChunk &batch);
 class AclQuackLoadReader {
 public:
 	void Open(vector<unique_ptr<DataChunk>> batch);
-	//! The batch's next chunk, or null at its end - its memory is given back then. A chunk that is not of the
-	//! stream's types is an error: the scan hands it on by reference
-	unique_ptr<DataChunk> Next(const vector<LogicalType> &types);
+	//! The batch's next chunk with rows, or null at its end - its memory is given back then. The scan hands the chunk
+	//! on by reference, so it holds what duckdb may read as values of `types`, or it is an error (spec 266). It is
+	//! this reader's, and the next call writes over it
+	optional_ptr<DataChunk> Next(ClientContext &context, const vector<LogicalType> &types);
 
 private:
 	void Close();
+	//! One encoded chunk into `chunk`: its rows
+	idx_t Read(ClientContext &context, const vector<LogicalType> &types);
 
 	vector<unique_ptr<DataChunk>> held;
-	unique_ptr<MemoryStream> bytes;
+	const_data_ptr_t bytes = nullptr;
+	idx_t size = 0;
 	idx_t left = 0;
+	//! Decoded into for every chunk, in the pool's memory
+	unique_ptr<DataChunk> chunk;
+	//! The types as the client wrote them in the chunk before: the same bytes again need no decoding
+	string known_types;
+	//! Per column: its values hold text somewhere (the check looks at every byte then)
+	vector<bool> has_text;
 };
 
 } // namespace acl

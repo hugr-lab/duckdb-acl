@@ -845,10 +845,11 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		// only. The FETCH indices then move down by the count this drain consumed.
 		// A statement that waits for client data must answer before it has a row. The client can then
 		// start to send. It asks for that with inline_rows = 0.
-		idx_t max_inline_rows =
-		    prepare_request_message.InlineRows().IsValid()
-		        ? prepare_request_message.InlineRows().GetIndex()
-		        : QuackGetUBigintSetting(db, "acl_quack_prepare_inline_rows", QUACK_PREPARE_INLINE_ROWS_DEFAULT);
+		idx_t max_inline_rows = prepare_request_message.InlineRows().IsValid()
+		                            ? prepare_request_message.InlineRows().GetIndex()
+		                            : DConstants::INVALID_INDEX;
+		max_inline_rows = MinValue<idx_t>(max_inline_rows, QuackGetUBigintSetting(db, "acl_quack_prepare_inline_rows",
+		                                                                          QUACK_PREPARE_INLINE_ROWS_DEFAULT));
 		vector<unique_ptr<DataChunkWrapper>> results;
 		idx_t inline_rows = 0;
 		idx_t consumed = 0;
@@ -909,8 +910,10 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		if (!needs_more_fetch) {
 			connection.MarkQueryFinished();
 		}
-		return make_uniq<PrepareResponseMessage>(stream->types, stream->names, std::move(results), needs_more_fetch,
-		                                         prepare_request_message.QueryUUID());
+		auto bound = stream->Bound();
+		return make_uniq<PrepareResponseMessage>(bound ? stream->types : vector<LogicalType>(),
+		                                         bound ? stream->names : vector<string>(), std::move(results),
+		                                         needs_more_fetch, prepare_request_message.QueryUUID());
 	}
 
 	case MessageType::FETCH_REQUEST: {
@@ -939,8 +942,8 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 
 		// The request names its batch, so add back the batches PREPARE consumed inline. Served
 		// payloads stay until the client acks them, so a transport retry gets the SAME batch.
-		auto dense_index = fetch_request_message.BatchIndex() + stream->prepare_batches;
-		auto dense_ack = fetch_request_message.AckIndex() + stream->prepare_batches;
+		auto dense_index = acl::AclQuackDenseIndex(fetch_request_message.BatchIndex(), stream->prepare_batches);
+		auto dense_ack = acl::AclQuackDenseIndex(fetch_request_message.AckIndex(), stream->prepare_batches);
 		// acl (spec 077): past the client's window an index is answered by an empty batch
 		auto window = acl::AclQuackFetchWindowFor(*connection.duckdb_connection->context, stream, db);
 		{

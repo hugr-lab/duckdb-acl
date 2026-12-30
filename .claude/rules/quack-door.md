@@ -63,6 +63,16 @@ FETCH handler in `sync.py`, the window per stream on the session's connection. G
 quack clients (`acl_quack_server_max_connections` 1024 / a client's 64 keep-alive connections, one per FETCH in flight);
 past that quack's pool sheds connections and queries fail, with or without the window.
 
+**Spec 266 - client data is checked before use**: a load's chunks are read by `AclQuackLoadReader::Next(context, types)`
+over `AclQuackWireReader` (`acl_quack_wire.hpp`: duckdb's `Deserializer` bounded by the received bytes, one encoding per
+vector, 256 levels, lists by the session's `operator_memory_limit`) into one reused chunk of the STATEMENT's types in
+the session's `BufferAllocator`; `CheckVector` then asks every value of a type with invalid bit patterns (ENUM, BOOLEAN,
+DECIMAL, TIME*, text, BIT, BIGNUM, GEOMETRY, UNION, VARIANT whole). A type duckdb adds needs its rule there. Text is
+asked of a vector's bytes at once (`acl_value_check.hpp`: simdutf under `ACL_TSQL_ENABLED`, else duckdb's). A client's
+numbers: the ack counts no further than what was answered, `AclQuackDenseIndex` does not wrap, `inline_rows` only lowers
+`acl_quack_prepare_inline_rows`; PREPARE copies a stream's types only when `Bound()`. Tests `test_acl_quack_load.cpp`
+(`ACL_FUZZ_ROUNDS`), `test_acl_quack_fetch_window.cpp`.
+
 **Spec 079 - the node's seats**: the connect handler (a `sync.py` patch) sweeps lapsed leases, counts live connections
 and asks `AclQuackSeatClaim` (seated + clients still authenticating, under the store's `quack_seat_lock`) against
 `acl_quack_server_max_connections / acl_quack_client_depth` (64; 0 = off) - past it the connect is refused BEFORE

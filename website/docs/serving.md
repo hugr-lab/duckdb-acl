@@ -242,6 +242,11 @@ What the door serves, every RPC authenticated per call from the `authorization: 
   - **Its memory.** A received batch is the buffer pool's (tag `EXTENSION` in `duckdb_memory()`) until duckdb
     lets go of it after writing its rows. The pool evicts its caches to make room. A batch it has no room for
     is still counted, since it has already arrived, and nothing waits.
+  - **Its values.** Every column is checked against its type before a row is written: offsets, indices, UTF-8, decimals
+    and times within their range. One that does not hold fails the whole load with
+    `acl: the client's data does not hold together: column "c" is not of its type`. The same check reads the parameters
+    bound to a prepared statement, and those are counted in the buffer pool while they are kept: past the session's
+    `operator_memory_limit` they are refused.
   - **Visibility.** The gauges `acl.ingest.held_bytes` (what the loads hold now) and `acl.ingest.forced` (batches
     counted over the pool).
 - **Sessions are cookie-identified connections** (spec 050). The first call of a connection is
@@ -497,7 +502,7 @@ The embedded server's settings (registered with the door; UBIGINT unless noted):
 | `acl_quack_server_keep_alive_timeout` | 300 | GLOBAL | seconds an idle keep-alive connection is kept |
 | `acl_quack_cache_max_rows` | 100000 | GLOBAL | rows retained in the result cache (0 = unlimited) |
 | `acl_quack_result_ttl` | 3600 | GLOBAL | seconds an idle cached result is kept (0 = never) |
-| `acl_quack_prepare_inline_rows` | 24576 | any | rows returned inline in a PREPARE response |
+| `acl_quack_prepare_inline_rows` | 24576 | any | rows returned inline in a PREPARE response, at most: a client may ask for fewer |
 | `acl_quack_target_batch_bytes` | 8388608 | any | target size of one wire batch (quack's own is 32 MiB; spec 063) |
 | `acl_quack_rebalance_buffer_bytes` | 0 | any | pending bytes before producers are gated |
 | `acl_quack_fetch_producer_buffer_bytes` | 268435456 | any | server-side fetch-ahead cap |

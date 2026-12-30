@@ -5,6 +5,7 @@
 
 #include "acl_catalog_rpc.hpp"
 #include "acl_policy.hpp"
+#include "acl_pool_bytes.hpp"
 #include "acl_profile.hpp"
 #include "duckdb/main/database.hpp"
 
@@ -58,8 +59,19 @@ arrow::Result<std::shared_ptr<arrow::Schema>> WithTypeNames(const std::shared_pt
 //! The batches are exposed as an ArrowArrayStream and read through `arrow_scan` - duckdb's own
 //! conversion, the same mechanism its in-tree ADBC layer uses - so no second Arrow-to-duckdb type
 //! mapping exists in this codebase.
-arrow::Result<vector<vector<Value>>> ParamRowsFrom(DatabaseInstance &db, arrow::flight::FlightMessageReader &reader,
+//! What was bound counts in the buffer pool for as long as it is kept (spec 266), and is refused past `max_rows` or
+//! past what one operator of the session `context` may hold (`operator_memory_limit`).
+struct BoundRows {
+	vector<vector<Value>> rows;
+	PoolHeld held;
+};
+arrow::Result<shared_ptr<BoundRows>> ParamRowsFrom(ClientContext &context, arrow::flight::FlightMessageReader &reader,
                                                    idx_t max_rows);
+
+//! spec 266: a batch a client sent, before duckdb reads it: every column holds together - Arrow's own reader looks at
+//! the message alone, not at the offsets, the indices and the text in it - and what travels as bytes under a duckdb
+//! type is a value of that type. The refusal names the column and shows nothing of its data
+arrow::Status CheckClientBatch(const arrow::RecordBatch &batch);
 
 //! spec 115: GetXdbcTypeInfo - the types a principal may name (the system catalog's, spec 099), one row
 //! each, in Flight SQL's fixed schema; `data_type` narrows to one xdbc code. Static per build.

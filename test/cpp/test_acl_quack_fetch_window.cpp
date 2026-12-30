@@ -482,5 +482,17 @@ int main() {
 			}
 			Check(identity && none.EmptyBatches() == 0, "window 0: index i is batch i, never empty");
 		});
+
+		Scenario("an index and an ack are the client's words: neither moves the plan past what was answered (spec 266)",
+		         [] {
+			         AclFetchWindowPlan plan(2, 2);
+			         plan.Decide(3, 0, 0);
+			         Check(plan.Decide(1000000000, 999999999, 0).kind == Kind::TOO_FAR,
+			               "an ack beyond every answer does not carry the index with it");
+			         Check(plan.Decide(4, 0, 0).kind != Kind::GONE, "...nor acknowledges what is still to come");
+			         Check(AclQuackDenseIndex(7, 3) == 10, "an index counts from the inline batches");
+			         Check(AclQuackDenseIndex(NONE, 3) == NONE - 1 && AclQuackDenseIndex(NONE - 2, 5) == NONE - 1,
+			               "...and does not wrap around to a batch served before");
+		         });
 	});
 }

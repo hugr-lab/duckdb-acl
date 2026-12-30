@@ -610,7 +610,11 @@ struct FlightDoorState {
 		string owner; // the creating principal's identity (PrincipalIdentity)
 		int64_t last_used = 0;
 		bool single_use = false;
-		vector<vector<Value>> parameter_rows;
+		//! shared with a record made again from this one (spec 238): counted in the pool once (spec 266)
+		shared_ptr<BoundRows> parameters;
+		idx_t ParameterRows() const {
+			return parameters ? parameters->rows.size() : 0;
+		}
 		//! spec 074: the profile note the Prepare left (the decision's seq, the resolved names),
 		//! given back to the connection for each execution
 		bool has_profile = false;
@@ -1069,7 +1073,7 @@ struct FlightDoorState {
 		bare->owner = held.owner;
 		bare->last_used = held.last_used;
 		bare->single_use = held.single_use;
-		bare->parameter_rows = held.parameter_rows;
+		bare->parameters = held.parameters;
 		bare->query = held.query;
 		bare->ddl_text = held.ddl_text;
 		bare->session = held.session;
@@ -2354,6 +2358,29 @@ public:
 		std::thread thread;
 	};
 
+	//! spec 188: a received batch is the buffer pool's (tag EXTENSION) from the read until duckdb lets go of its last
+	//! array - the scan keeps it while its rows are written, zero-copy columns included. Its bytes are known only once
+	//! it arrived, so nothing waits: the pool evicts for it, and a batch it has no room for is counted all the same
+	//! (`forced`)
+	struct IngestCounted {
+		IngestCounted(const shared_ptr<DatabaseInstance> &instance, shared_ptr<PoolCount> count_p, idx_t bytes_p)
+		    : db(instance), count(std::move(count_p)), bytes(bytes_p) {
+			if (!PoolReserve(*instance, bytes)) {
+				PoolForce(*instance, bytes);
+				count->forced++;
+			}
+			count->held += NumericCast<int64_t>(bytes);
+		}
+		~IngestCounted() {
+			if (auto instance = db.lock()) {
+				PoolFree(*instance, bytes);
+			}
+			count->held -= NumericCast<int64_t>(bytes);
+		}
+		weak_ptr<DatabaseInstance> db;
+		shared_ptr<PoolCount> count;
+		idx_t bytes;
+	};
 	struct IngestStreamState {
 		flight::FlightMessageReader *reader = nullptr;
 		std::shared_ptr<arrow::Schema> schema;
@@ -2367,6 +2394,11 @@ public:
 		//! so the merge keeps each key's last row; `finished` = the scan read the stream to its end
 		bool number_rows = false;
 		bool finished = false;
+		//! spec 266: a numbered batch is handed on in parts: a client says how many rows a batch has, and rows of
+		//! nothing but NULLs cost it nothing, while their numbers are the door's own memory
+		std::shared_ptr<arrow::RecordBatch> pending;
+		int64_t pending_at = 0;
+		shared_ptr<IngestCounted> pending_counted;
 		//! spec 174: the stream read on a thread of its own, so a wait for the next batch can end - at
 		//! acl_flight_ingest_idle, or when the session is killed. Destroyed after the session's lock goes (the
 		//! state is declared before it): a client that stalled keeps its handler, never its session
@@ -2381,45 +2413,59 @@ public:
 		weak_ptr<DatabaseInstance> db;
 		shared_ptr<PoolCount> pool_count;
 	};
-	//! spec 188: a received batch is the buffer pool's (tag EXTENSION) from the read until duckdb lets go of its
-	//! array - the scan keeps it while its rows are written, zero-copy columns included. Its bytes are known only once
-	//! it arrived, so nothing waits: the pool evicts for it, and a batch it has no room for is counted all the same
-	//! (`forced`). The array's own release is wrapped - the consumer reads the same buffers and children
 	struct IngestPooledArray {
 		ArrowArray inner;
-		weak_ptr<DatabaseInstance> db;
-		shared_ptr<PoolCount> count;
-		idx_t bytes = 0;
+		shared_ptr<IngestCounted> counted;
 	};
 	static void IngestPooledRelease(struct ArrowArray *array) {
 		unique_ptr<IngestPooledArray> pooled(static_cast<IngestPooledArray *>(array->private_data));
 		if (pooled->inner.release) {
 			pooled->inner.release(&pooled->inner);
 		}
-		if (auto instance = pooled->db.lock()) {
-			PoolFree(*instance, pooled->bytes);
-		}
-		pooled->count->held -= NumericCast<int64_t>(pooled->bytes);
 		array->release = nullptr;
 	}
-	static void IngestPool(IngestStreamState &ingest, const arrow::RecordBatch &batch, struct ArrowArray *out) {
-		auto instance = ingest.db.lock();
-		auto size = arrow::util::TotalBufferSize(batch);
-		if (!instance || !ingest.pool_count || size <= 0) {
+	//! The array's own release is wrapped - the consumer reads the same buffers and children
+	static void IngestPool(shared_ptr<IngestCounted> counted, struct ArrowArray *out) {
+		if (!counted) {
 			return;
 		}
 		auto pooled = make_uniq<IngestPooledArray>();
 		pooled->inner = *out;
-		pooled->db = ingest.db;
-		pooled->count = ingest.pool_count;
-		pooled->bytes = NumericCast<idx_t>(size);
-		if (!PoolReserve(*instance, pooled->bytes)) {
-			PoolForce(*instance, pooled->bytes);
-			ingest.pool_count->forced++;
-		}
-		ingest.pool_count->held += size;
+		pooled->counted = std::move(counted);
 		out->private_data = pooled.release();
 		out->release = IngestPooledRelease;
+	}
+	//! The numbers of a part's rows: duckdb's memory, the pool's
+	struct IngestNumbers : public arrow::Buffer {
+		explicit IngestNumbers(AllocatedData data_p)
+		    : arrow::Buffer(data_p.get(), NumericCast<int64_t>(data_p.GetSize())), data(std::move(data_p)) {
+		}
+		AllocatedData data;
+	};
+	static constexpr int64_t INGEST_PART_ROWS = 122880;
+	//! The next part of the pending batch, its rows numbered
+	static arrow::Result<std::shared_ptr<arrow::RecordBatch>> IngestNumberedPart(IngestStreamState &ingest) {
+		auto rows = MinValue<int64_t>(ingest.pending->num_rows() - ingest.pending_at, INGEST_PART_ROWS);
+		auto part = ingest.pending->Slice(ingest.pending_at, rows);
+		auto instance = ingest.db.lock();
+		if (!instance) {
+			return arrow::Status::Cancelled("acl: the database is closing");
+		}
+		std::shared_ptr<arrow::Buffer> buffer;
+		try {
+			auto data = BufferAllocator::Get(*instance).Allocate(NumericCast<idx_t>(rows) * sizeof(int64_t));
+			auto numbers = reinterpret_cast<int64_t *>(data.get());
+			auto first = ingest.rows - ingest.pending->num_rows() + ingest.pending_at;
+			for (int64_t i = 0; i < rows; i++) {
+				numbers[i] = first + i;
+			}
+			buffer = std::make_shared<IngestNumbers>(std::move(data));
+		} catch (std::exception &ex) {
+			return arrow::Status::OutOfMemory("acl: ", ErrorData(ex).RawMessage());
+		}
+		ingest.pending_at += rows;
+		return part->AddColumn(part->num_columns(), arrow::field(INGEST_ROW_COLUMN, arrow::int64()),
+		                       std::make_shared<arrow::Int64Array>(rows, std::move(buffer)));
 	}
 	static constexpr const char *INGEST_ROW_COLUMN = "__acl_ingest_row";
 	static int IngestGetSchema(struct ArrowArrayStream *stream, struct ArrowSchema *out) {
@@ -2501,6 +2547,9 @@ public:
 			ingest.cancelled = true;
 			return EINVAL;
 		}
+		if (ingest.pending) {
+			return IngestNextPart(ingest, out);
+		}
 		auto chunk = IngestNextChunk(ingest);
 		if (ingest.idle || ingest.session_ended) {
 			return EINVAL;
@@ -2530,43 +2579,57 @@ public:
 			ingest.finished = true;
 			return 0;
 		}
-		auto first_row = ingest.rows;
-		ingest.rows += chunk->data->num_rows();
+		auto batch = chunk->data;
+		if (batch->num_rows() > NumericLimits<int64_t>::Maximum() - ingest.rows) {
+			ingest.error = "acl: the ingest has more rows than can be counted";
+			return EINVAL;
+		}
+		ingest.rows += batch->num_rows();
 		if (ingest.cap > 0 && ingest.rows > ingest.cap) {
 			ingest.error = "acl: the ingest exceeds acl_max_ingest_rows (" + std::to_string(ingest.cap) + ")";
 			return EINVAL;
 		}
-		auto batch = chunk->data;
-		if (ingest.number_rows) {
-			arrow::Int64Builder numbers;
-			auto status = numbers.Reserve(batch->num_rows());
-			for (int64_t i = 0; status.ok() && i < batch->num_rows(); i++) {
-				numbers.UnsafeAppend(first_row + i);
-			}
-			std::shared_ptr<arrow::Array> column;
-			if (status.ok()) {
-				status = numbers.Finish(&column);
-			}
-			if (status.ok()) {
-				auto added =
-				    batch->AddColumn(batch->num_columns(), arrow::field(INGEST_ROW_COLUMN, arrow::int64()), column);
-				status = added.status();
-				if (added.ok()) {
-					batch = *added;
-				}
-			}
-			if (!status.ok()) {
-				ingest.error = status.ToString();
-				return EINVAL;
-			}
+		auto size = arrow::util::TotalBufferSize(*batch);
+		auto instance = ingest.db.lock();
+		shared_ptr<IngestCounted> counted;
+		if (instance && ingest.pool_count && size > 0) {
+			counted = make_shared_ptr<IngestCounted>(instance, ingest.pool_count, NumericCast<idx_t>(size));
 		}
-		auto status = arrow::ExportRecordBatch(*batch, out);
+		auto status = CheckClientBatch(*batch); // spec 266
+		if (!status.ok()) {
+			ingest.error = status.message();
+			return EINVAL;
+		}
+		if (ingest.number_rows && batch->num_rows() > 0) {
+			ingest.pending = std::move(batch);
+			ingest.pending_at = 0;
+			ingest.pending_counted = std::move(counted);
+			return IngestNextPart(ingest, out);
+		}
+		return IngestExport(ingest, *batch, std::move(counted), out);
+	}
+	static int IngestExport(IngestStreamState &ingest, const arrow::RecordBatch &batch,
+	                        shared_ptr<IngestCounted> counted, struct ArrowArray *out) {
+		auto status = arrow::ExportRecordBatch(batch, out);
 		if (!status.ok()) {
 			ingest.error = status.ToString();
 			return EINVAL;
 		}
-		IngestPool(ingest, *batch, out);
+		IngestPool(std::move(counted), out);
 		return 0;
+	}
+	static int IngestNextPart(IngestStreamState &ingest, struct ArrowArray *out) {
+		auto part = IngestNumberedPart(ingest);
+		if (!part.ok()) {
+			ingest.error = part.status().message();
+			return EINVAL;
+		}
+		auto counted = ingest.pending_counted;
+		if (ingest.pending_at >= ingest.pending->num_rows()) {
+			ingest.pending.reset();
+			ingest.pending_counted.reset();
+		}
+		return IngestExport(ingest, **part, std::move(counted), out);
 	}
 	static const char *IngestLastError(struct ArrowArrayStream *stream) {
 		auto &ingest = *reinterpret_cast<IngestStreamState *>(stream->private_data);
@@ -3018,20 +3081,21 @@ public:
 		    context,
 		    [&](const string &handle) -> arrow::Result<bool> {
 			    ARROW_ASSIGN_OR_RAISE(auto owner, OwnerOf(handle));
-			    ARROW_ASSIGN_OR_RAISE(auto rows, ParamRowsFrom(state->db, *reader, FlightDoorState::MAX_PARAM_ROWS));
 			    auto reservation = state->FindReservation(command.prepared_statement_handle, owner);
 			    if (!reservation) {
 				    return arrow::Status::KeyError("acl: unknown prepared statement");
 			    }
+			    ARROW_ASSIGN_OR_RAISE(auto bound_rows, ParamRowsFrom(*state->ConnFor(handle)->con->context, *reader,
+			                                                         FlightDoorState::MAX_PARAM_ROWS));
 			    if (reservation->ddl_text) {
 				    // spec 153: nothing to bind, and a DDL's reservation is never written
-				    ARROW_RETURN_NOT_OK(RefuseDdlParameters(rows));
+				    ARROW_RETURN_NOT_OK(RefuseDdlParameters(bound_rows->rows));
 				    return true;
 			    }
 			    ARROW_ASSIGN_OR_RAISE(
 			        auto execution,
 			        LockCurrent(context, handle, owner, command.prepared_statement_handle, reservation, false));
-			    reservation->parameter_rows = std::move(rows);
+			    reservation->parameters = std::move(bound_rows);
 			    reservation->executed.reset(); // spec 111: a count kept for the old parameters is not this one's
 			    return true;
 		    },
@@ -3069,13 +3133,12 @@ public:
 				        LockCurrent(context, handle, owner, command.prepared_statement_handle, reservation, false));
 				    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, reservation->query));
 				    auto acting = ActingRun(handle, *reservation->conn);
-				    auto bound = reservation->parameter_rows.empty() ? nullptr : &reservation->parameter_rows.front();
+				    auto bound = reservation->ParameterRows() == 0 ? nullptr : &reservation->parameters->rows.front();
 				    ARROW_RETURN_NOT_OK(SchemasFromStatement(*reservation->conn->con->context, *reservation->stmt,
 				                                             bound, dataset_schema, parameter_schema));
 				    // spec 111: GetFlightInfo IS the execution of a count; the next DoGet answers it (not before
 				    // the declared parameters are bound: then it answers the schema, as before, and DoGet runs)
-				    if (reservation->parameter_rows.size() <= 1 &&
-				        (bound || reservation->stmt->GetParameterCount() == 0)) {
+				    if (reservation->ParameterRows() <= 1 && (bound || reservation->stmt->GetParameterCount() == 0)) {
 					    ARROW_RETURN_NOT_OK(ExecuteCountNow(handle, *reservation, bound));
 					    if (reservation->executed) {
 						    // its schema is its result's: before it ran, duckdb may have known a placeholder only (a
@@ -3131,15 +3194,15 @@ public:
 			        auto execution,
 			        LockCurrent(context, caller, owner, command.prepared_statement_handle, reservation, true));
 			    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, reservation->query));
-			    if (reservation->parameter_rows.size() > 1) {
+			    if (reservation->ParameterRows() > 1) {
 				    // answering from the first row alone is a silently wrong result; batches are
 				    // the update path's business
 				    return arrow::Status::Invalid("acl: a query executes one parameter row - " +
-				                                  std::to_string(reservation->parameter_rows.size()) + " are bound");
+				                                  std::to_string(reservation->ParameterRows()) + " are bound");
 			    }
 			    vector<Value> values;
-			    if (!reservation->parameter_rows.empty()) {
-				    values = reservation->parameter_rows.front();
+			    if (reservation->ParameterRows() > 0) {
+				    values = reservation->parameters->rows.front();
 			    }
 			    return StreamStatement(context, std::move(reservation), values, caller);
 		    },
@@ -3157,7 +3220,9 @@ public:
 			    if (!reservation) {
 				    return arrow::Status::KeyError("acl: unknown prepared statement");
 			    }
-			    ARROW_ASSIGN_OR_RAISE(auto rows, ParamRowsFrom(state->db, *reader, FlightDoorState::MAX_PARAM_ROWS));
+			    ARROW_ASSIGN_OR_RAISE(auto bound_rows, ParamRowsFrom(*state->ConnFor(caller)->con->context, *reader,
+			                                                         FlightDoorState::MAX_PARAM_ROWS));
+			    auto &rows = bound_rows->rows;
 			    if (reservation->ddl_text) {
 				    // spec 153: the DDL runs once, decided now, on the calling session - no parameter row to run it per
 				    ARROW_RETURN_NOT_OK(RefuseDdlParameters(rows));
@@ -3278,9 +3343,9 @@ public:
 			if (answers && held->executed) {
 				return held;
 			}
-			fresh->parameter_rows = held->parameter_rows;
+			fresh->parameters = held->parameters;
 		} else {
-			fresh->parameter_rows = held->parameter_rows; // a stripped record is never written
+			fresh->parameters = held->parameters; // a stripped record is never written
 		}
 		auto session = alive ? held->session : caller;
 		fresh->conn = alive ? held->conn : state->ConnFor(caller);

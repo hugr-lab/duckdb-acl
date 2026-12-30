@@ -216,6 +216,15 @@ back (`door` events `ingest_idle` / `ingest_session_ended`), every other scan th
 the ingest's state, declared before the session's lock, so the session is free before the read's thread is joined (that
 waits for the client). e2e `stream.sh` (`stream_client.py stall`).
 
+**Spec 266 — a client's batches are checked before duckdb reads them**: `CheckClientBatch` (`acl_flight_catalog.cpp`)
+for an ingest's batch and for bound parameters - Arrow's `ValidateFull` (on a view with integers for times and bytes for
+text, `Plain`), the text a column at once (`TextRun`, simdutf), duckdb's opaque `bit` / `bignum` / `time_tz` by the
+FIELD's metadata (vcpkg's Arrow has no `arrow.opaque` type registered), times to 24:00:00; the refusal names the column,
+never a value. Parameters are `BoundRows`: counted in the pool while kept by the reservation, each value before it is
+made (`BoundBytes`), refused past the session's `operator_memory_limit`. A numbered load (spec 173) goes on in parts of
+122,880 rows (`IngestNumberedPart`), the numbers in duckdb's memory. The check runs under the scan's lock, so its cost
+is the load's: measure with non-ASCII text. e2e `checked.sh`.
+
 **Spec 201 - a native connection**: `x-acl-statement-mode: native` on a Flight connection's calls
 (`StatementModeOfCall`; the JDBC driver's `acl.mode=native`) - judged per call by `DeclaredNative` (passthrough, else
 the call and so the connect refused); every statement its client wrote no marker before becomes `ACL NATIVE`
