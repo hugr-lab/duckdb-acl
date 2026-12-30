@@ -1628,6 +1628,11 @@ private:
 			Deny(Reason::STATEMENT_TYPE, "PROVIDER credential_chain takes the node's own credentials - write the "
 			                             "secret's values");
 		}
+		// spec 273: a client's sign-in, run where the client is - on the node it would send its requests from there
+		if (StringUtil::CIEquals(type, "quack") && StringUtil::CIEquals(name, "oidc")) {
+			Deny(Reason::STATEMENT_TYPE, "PROVIDER oidc signs in from where it runs, which is the node here - create "
+			                             "the secret in your own duckdb, or write its TOKEN");
+		}
 	}
 
 	void RewriteCreateSecret(CreateSecretInfo &info) {

@@ -119,8 +119,8 @@ public:
 	}
 
 	//! A statement that must not wait (what it would wait for waits for it) takes its place at once: counted, whether
-	//! or not it fits
-	void Join(MemoryAsk &ask, const RoomNow &room) {
+	//! or not it fits - which it answers
+	bool Join(MemoryAsk &ask, const RoomNow &room) {
 		lock_guard<mutex> guard(lock);
 		auto now = room();
 		working = now.working;
@@ -128,7 +128,9 @@ public:
 		ask.read /= threads;
 		ask.ticket = next_ticket++;
 		SettleDemandLocked();
+		auto fits = FitsLocked(ask, now);
 		RunLocked(ask, threads, now);
+		return fits;
 	}
 
 	//! A statement ended

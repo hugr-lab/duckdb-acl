@@ -770,7 +770,7 @@ int main(int argc, char *argv[]) {
 			Check(set_cookie("a=1; acl_node=other-node") == expected, "...another node's is replaced");
 
 			// the id quack mints is <label>.<random>: every message of the connection carries it (quack's
-			// own debug log names the id each request rode)
+			// own debug log names the id each request rode, by the label and a hash - spec 273)
 			Exec(con, "CALL enable_logging('Quack', level = 'debug')");
 			Exec(con, "ATTACH 'quack:localhost:31975' AS labelled (TYPE quack, TOKEN '" + std::string(TOKEN) + "')");
 			auto rows = con.Query("SELECT count(*)::BIGINT FROM labelled.main.orders");
@@ -778,8 +778,17 @@ int main(int argc, char *argv[]) {
 				Check(rows->Collection().GetValue(0, 0).GetValue<int64_t>() == 2, "...its own slice");
 			}
 			auto named = con.Query("SELECT count(*) FILTER (WHERE regexp_matches(message, "
-			                       "'quack_connection_id'': node-134\\.[0-9A-F]{32}[,}]')), count(*) FILTER "
-			                       "(WHERE message LIKE '%PREPARE_REQUEST%') FROM duckdb_logs WHERE type = 'Quack'");
+			                       "'quack_connection_id'': node-134\\.#[0-9a-f]{16}[,}]')), count(*) FILTER "
+			                       "(WHERE message LIKE '%PREPARE_REQUEST%') FROM duckdb_logs WHERE type = 'Quack' AND "
+			                       "message NOT LIKE '%client_address'': NULL%'");
+			auto told = con.Query("SELECT count(*) FROM duckdb_logs WHERE type = 'Quack' AND message NOT LIKE "
+			                      "'%client_address'': NULL%' AND (regexp_matches(message, "
+			                      "'node-134\\.[0-9A-Fa-f]{32}') OR message ILIKE '%labelled.main.orders%' OR message "
+			                      "ILIKE '%SELECT %')");
+			if (CheckOk(*told, "the log, read again")) {
+				Check(told->Collection().GetValue(0, 0).GetValue<int64_t>() == 0,
+				      "the log holds no connection's id and no statement's text (spec 273)");
+			}
 			if (CheckOk(*named, "quack's log is readable")) {
 				Check(named->Collection().GetValue(0, 0).GetValue<int64_t>() > 0 &&
 				          named->Collection().GetValue(0, 0).GetValue<int64_t>() >=
@@ -842,21 +851,33 @@ int main(int argc, char *argv[]) {
 
 		Scenario("two advertised issuers make an ISSUER-less secret ask for one", [&] {
 			auto ambiguous = con.Query("CREATE SECRET amb (TYPE quack, PROVIDER oidc, SCOPE "
-			                           "'quack:localhost:31975', CLIENT_ID 'cli', FLOW 'password', "
-			                           "USERNAME 'analyst', PASSWORD 'pw')");
+			                           "'quack:localhost:31975', CLIENT_ID 'cli', FLOW 'device')");
 			Check(ambiguous->HasError() && ambiguous->GetError().find("2 issuers") != std::string::npos,
 			      "the ambiguity is refused with a count: " + ambiguous->GetError());
+		});
+
+		Scenario("spec 273: a flow that sends a password names its issuer itself", [&] {
+			for (auto flow : {"FLOW 'password', USERNAME 'analyst', PASSWORD 'pw'",
+			                  "FLOW 'client_credentials', CLIENT_SECRET 's'", "FLOW 'device', CLIENT_SECRET 's'"}) {
+				auto told = con.Query("CREATE SECRET told (TYPE quack, PROVIDER oidc, SCOPE 'quack:localhost:31975', "
+				                      "CLIENT_ID 'cli', " +
+				                      std::string(flow) + ")");
+				Check(told->HasError() && told->GetError().find("not the door's to say") != std::string::npos,
+				      std::string(flow) + ": " + (told->HasError() ? told->GetError() : std::string("it minted")));
+			}
 		});
 
 		Scenario("with one issuer left, discovery fills ISSUER by itself", [&] {
 			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
 			Exec(con, "ACL ADMIN DROP ISSUER 'test/idp/s'");
 			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
-			auto minted = con.Query("CREATE SECRET disc (TYPE quack, PROVIDER oidc, SCOPE "
-			                        "'quack:localhost:31975', CLIENT_ID 'cli', FLOW 'password', "
-			                        "USERNAME 'analyst', PASSWORD 'pw')");
-			Check(!minted->HasError(),
-			      "the ISSUER-less secret mints via the door: " + (minted->HasError() ? minted->GetError() : ""));
+			// this IdP has no device flow: what is judged is that it was the one asked
+			auto asked = con.Query("CREATE SECRET disc (TYPE quack, PROVIDER oidc, SCOPE "
+			                       "'quack:localhost:31975', CLIENT_ID 'cli', FLOW 'device')");
+			Check(asked->HasError() && asked->GetError().find("device") != std::string::npos &&
+			          asked->GetError().find("ISSUER") == std::string::npos,
+			      "the ISSUER-less secret goes to the door's issuer: " +
+			          (asked->HasError() ? asked->GetError() : std::string("it minted")));
 		});
 
 		// LAST on this door: it breaks the policy source under it on purpose

@@ -113,7 +113,7 @@ int main() {
 			acl::ProfileNote note;
 			Check(acl::TakeConnectionProfileNote(*bound.context, note), "the door keeps the statement's note");
 			for (uint64_t other = 1; other <= 5000; other++) {
-				acl::AclBinding::Get(*bound.context)->NoteDecided(other);
+				acl::AclBinding::Get(*bound.context)->NoteDecided(other, string());
 			}
 			Check(prepared->Execute()->HasError(), "without the note a text the connection forgot is refused");
 			acl::SetConnectionProfileNote(*bound.context, note);

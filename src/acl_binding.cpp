@@ -34,17 +34,24 @@ shared_ptr<AclBinding> AclBinding::Get(ClientContext &context) {
 	return context.registered_state->Get<AclBinding>(KEY);
 }
 
+string BoundViewAs(PolicyStore &store, const AclBinding &binding) {
+	return binding.kind == AclBinding::Kind::SESSION ? store.SessionViewAsBy(binding.value) : string();
+}
+
 //! spec 223: a text decided for a user a pool acts for is decided for that user alone on the pool's connection
-static uint64_t DecidedKey(uint64_t text_hash, const BoundCall &call) {
+static uint64_t DecidedKey(uint64_t text_hash, const BoundCall &call, const string &mode) {
+	if (!mode.empty()) {
+		text_hash ^= std::hash<string>()(StringUtil::Lower(mode)) * 0xC2B2AE3D27D4EB4FULL + 0x165667B19E3779F9ULL;
+	}
 	if (call.acting_key.empty()) {
 		return text_hash;
 	}
 	return text_hash ^ (std::hash<string>()(call.acting_key) * 0x9E3779B97F4A7C15ULL + 0x7F4A7C15ULL);
 }
 
-void AclBinding::NoteDecided(uint64_t text_hash_p) {
+void AclBinding::NoteDecided(uint64_t text_hash_p, const string &mode) {
 	lock_guard<mutex> guard(lock);
-	auto text_hash = DecidedKey(text_hash_p, call);
+	auto text_hash = DecidedKey(text_hash_p, call, mode);
 	if (!decided.insert(text_hash).second) {
 		return;
 	}
@@ -67,9 +74,9 @@ void AclBinding::NoteUndecided(uint64_t text_hash) {
 	decided_order.erase(undecided, decided_order.end());
 }
 
-bool AclBinding::Decided(uint64_t text_hash) const {
+bool AclBinding::Decided(uint64_t text_hash, const string &mode) const {
 	lock_guard<mutex> guard(lock);
-	return decided.count(DecidedKey(text_hash, call)) > 0;
+	return decided.count(DecidedKey(text_hash, call, mode)) > 0;
 }
 
 namespace {

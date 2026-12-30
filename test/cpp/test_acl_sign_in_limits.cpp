@@ -111,6 +111,23 @@ int main() {
 			      "the window ends");
 		});
 
+		Scenario("spec 273: many logins tried once do not make it forget one that is refused", [&] {
+			SignInLimits limits;
+			for (int i = 0; i < SignInLimits::FAILURES; i++) {
+				fail(limits, "a", 100);
+			}
+			Check(limits.Begin("ann", "a", 101, 0) == Admission::THROTTLED, "ann is refused");
+			for (int i = 0; i < 12000; i++) {
+				auto login = "login" + std::to_string(i);
+				if (limits.Begin(login, "b" + std::to_string(i), 101, 0) == Admission::ADMITTED) {
+					limits.End(login, "b" + std::to_string(i), 101, Outcome::FAILED);
+				}
+			}
+			Check(limits.Begin("ann", "a", 102, 0) == Admission::THROTTLED, "ann is still refused");
+			Check(SignInLimits::KeyOf("Ann") == SignInLimits::KeyOf("aNN"), "a login is counted in any case");
+			Check(SignInLimits::KeyOf(std::string(100000, 'x')).size() < 64, "and what is kept of it is small");
+		});
+
 		Scenario("spec 269: many addresses are one login", [&] {
 			SignInLimits limits;
 			int admitted = 0;

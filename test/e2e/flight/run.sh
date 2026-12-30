@@ -449,7 +449,9 @@ got="$(ask "@ingest:ledger:merge:id,amount:9,1")"
 case "$got" in *"needs its declared key"*) ;; *) fail "a merge into a keyless object was not refused: $got";; esac
 
 # --- and none of them is answered without a token --------------------------------------------------
-for probe in "@catalogs" "@tables" "@imported:orders"; do
+got="$(ask "@sqlinfo")"
+echo "$got" | grep -q "duckdb-acl" || fail "the server's description did not come: $got"
+for probe in "@catalogs" "@tables" "@imported:orders" "@sqlinfo"; do
 	got="$(ask "$probe" "-")"
 	echo "$got" | grep -q "authentication failed" || fail "$probe was answered with no token: $got"
 done

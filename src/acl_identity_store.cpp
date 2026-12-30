@@ -15,6 +15,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/http/http_util.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "oidc_core.hpp"
@@ -279,7 +280,8 @@ bool PolicyStore::IssuerUrl(const IdentityIssuer &issuer, string &url) {
 		return false; // two homes: neither is trusted (fail closed)
 	}
 	url = issuer.url.empty() ? in_secret : issuer.url;
-	return !url.empty();
+	// `local` names the node's own users: a write refuses it, and a secret may change after the write
+	return !url.empty() && !StringUtil::CIEquals(url, NATIVE_ISSUER);
 }
 
 PolicyStore::ResolvedIssuer PolicyStore::ResolveIssuer(const IdentityIssuer &issuer, const string &url) {
@@ -369,7 +371,7 @@ string PolicyStore::IssuerKeys(ResolvedIssuer &issuer, const string &kid) {
 	auto location = issuer.keys_from;
 	if (location.empty()) {
 		auto discovery = DiscoveryLocation(issuer.url);
-		auto found = ParseDiscovery(CachedDocument(discovery, issuer, string(), false), issuer.url, issuer.name);
+		auto found = ParseDiscovery(*CachedDocument(discovery, issuer, string(), false), issuer.url, issuer.name);
 		location = found.jwks_uri;
 		issuer.key_source = "discovery " + location;
 		if (issuer.algs.empty()) {
@@ -393,7 +395,75 @@ string PolicyStore::IssuerKeys(ResolvedIssuer &issuer, const string &kid) {
 		NoteDenyReason(Reason::POLICY_ERROR);
 		Reject("issuer \"" + issuer.name + "\" allows no algorithm this node verifies with keys read from a location");
 	}
-	return CachedDocument(location, issuer, kid, true);
+	return *CachedDocument(location, issuer, kid, true);
+}
+
+//! spec 273: what an issuer's document may hold. A server that is not ours writes it, every token of the issuer reads
+//! it
+static constexpr idx_t MAX_ISSUER_DOCUMENT = idx_t(1) << 20;
+static constexpr uint64_t DOCUMENT_TIMEOUT_SECONDS = 10;
+
+static string TooLarge() {
+	return "the document is larger than " + StringUtil::BytesToHumanReadableString(MAX_ISSUER_DOCUMENT);
+}
+
+//! spec 273: one GET by duckdb's own client (the settings and secrets of http reach it), whole at most
+//! MAX_ISSUER_DOCUMENT. A redirect is not followed: acl_jwks_locations judged this location, not where it leads
+static bool ReadHttpDocument(Connection &con, const string &uri, string &out, string &error) {
+	string body;
+	bool too_large = false;
+	auto status = 0;
+	auto send = [&]() {
+		auto &http = HTTPUtil::Get(*con.context->db);
+		auto params = http.InitializeParameters(*con.context, uri);
+		params->follow_location = false;
+		params->timeout = MinValue(params->timeout, DOCUMENT_TIMEOUT_SECONDS);
+		params->retries = MinValue<uint64_t>(params->retries, 1);
+		HTTPHeaders headers(*con.context->db);
+		GetRequestInfo request(
+		    uri, headers, *params,
+		    [&](const HTTPResponse &) {
+			    body.clear(); // a repeated attempt begins again
+			    return true;
+		    },
+		    [&](const_data_ptr_t data, idx_t size) {
+			    if (body.size() + size > MAX_ISSUER_DOCUMENT) {
+				    too_large = true;
+				    return false;
+			    }
+			    body.append(const_char_ptr_cast(data), size);
+			    return true;
+		    });
+		request.try_request = true;
+		auto response = http.Request(request);
+		if (response->HasRequestError()) {
+			error = response->GetRequestError();
+		}
+		status = int(response->status);
+	};
+	try {
+		con.context->RunFunctionInTransaction(send);
+	} catch (std::exception &ex) {
+		error = ErrorData(ex).Message();
+	}
+	if (too_large) {
+		error = TooLarge();
+		return false;
+	}
+	if (status >= 300 && status < 400) {
+		error = "the server answered a redirect (HTTP " + std::to_string(status) +
+		        "), which is not followed - name the location it leads to";
+		return false;
+	}
+	if (!error.empty()) {
+		return false;
+	}
+	if (status != 200) {
+		error = "the server answered HTTP " + std::to_string(status);
+		return false;
+	}
+	out = std::move(body);
+	return true;
 }
 
 bool PolicyStore::ReadDocumentText(const string &uri, string &out, string &error) {
@@ -403,13 +473,10 @@ bool PolicyStore::ReadDocumentText(const string &uri, string &out, string &error
 		return false;
 	}
 	Connection con(*db);
-	// spec 101: a document is read whole. httpfs reads in ranges sized by a HEAD, and an IdP whose HEAD
-	// answers another page (Microsoft Entra ID: an HTML page of ~24.5k, the GET a ~1.7k JSON) fails that
-	// check - so the
-	// read forces one full download, on this connection only. A local location never needs it (and its
-	// SET could autoload httpfs for nothing); a remote one without httpfs fails at the read, as before.
-	if (uri.find("://") != string::npos && !StringUtil::StartsWith(StringUtil::Lower(uri), "file://")) {
-		// put on the connection, not SET: lock_configuration (a hugr_node's) refuses the statement
+	auto lowered = StringUtil::Lower(uri);
+	if (uri.find("://") != string::npos && !StringUtil::StartsWith(lowered, "file://")) {
+		// spec 101: a document of an object store is read whole, not in ranges sized by a HEAD. Put on the connection,
+		// not SET: lock_configuration (a hugr_node's) refuses the statement
 		optional_ptr<const ConfigurationOption> option;
 		auto index = DBConfig::GetConfig(*db).TryGetSettingIndex(Identifier("force_download"), option);
 		if (index.IsValid()) {
@@ -417,6 +484,9 @@ bool PolicyStore::ReadDocumentText(const string &uri, string &out, string &error
 		} else {
 			con.Query("SET SESSION force_download = true"); // httpfs is not loaded: the statement autoloads it
 		}
+	}
+	if (StringUtil::StartsWith(lowered, "http://") || StringUtil::StartsWith(lowered, "https://")) {
+		return ReadHttpDocument(con, uri, out, error);
 	}
 	auto result = con.Query("SELECT content FROM read_text(" + Value(uri).ToSQLString() + ")");
 	if (result->HasError()) {
@@ -433,6 +503,11 @@ bool PolicyStore::ReadDocumentText(const string &uri, string &out, string &error
 		return false;
 	}
 	out = value.ToString();
+	if (out.size() > MAX_ISSUER_DOCUMENT) {
+		out.clear();
+		error = TooLarge();
+		return false;
+	}
 	return true;
 }
 
@@ -504,23 +579,30 @@ bool PolicyStore::ReadClusterDocument(const string &uri, string &out, string &er
 		error = "the cluster answered HTTP " + std::to_string(response.status);
 		return false;
 	}
+	if (response.body.size() > MAX_ISSUER_DOCUMENT) {
+		error = TooLarge();
+		return false;
+	}
 	out = response.body;
 	return true;
 }
 
 //! spec 023's reading rules, keyed by location (spec 095): a TTL says when to read again, a document
 //! without the token's kid is worth one early re-read, and a failed read is survived for a bounded
-//! while. Every location is judged against acl_jwks_locations first (spec 071).
-string PolicyStore::CachedDocument(const string &location, const ResolvedIssuer &resolved, const string &kid,
-                                   bool is_jwks) {
+//! while. Every location is judged against acl_jwks_locations first (spec 071). Spec 273: tokens nobody has verified
+//! come here, so one of them reads a location at a time - the others take the copy at hand, or wait for that read -
+//! and a read that failed is not repeated at once
+shared_ptr<const string> PolicyStore::CachedDocument(const string &location, const ResolvedIssuer &resolved,
+                                                     const string &kid, bool is_jwks) {
 	auto &issuer = resolved.name;
 	// spec 225: a document is trusted as it was read - one another issuer read without the cluster's CA is never a
 	// KUBERNETES issuer's, nor the other way round
 	const string key = (resolved.kubernetes ? "kubernetes\x1f" : "") + location;
-	auto now = Now();
 	static constexpr int64_t RETRY_FLOOR_SECONDS = 10;
+	static constexpr int64_t FAILED_FLOOR_SECONDS = 2;
 	string why;
 	if (!JwksLocationAllowed(location, why)) {
+		auto now = Now();
 		bool record = false;
 		{
 			lock_guard<mutex> guard(lock);
@@ -530,7 +612,8 @@ string PolicyStore::CachedDocument(const string &location, const ResolvedIssuer 
 			record = entry.error != why || now - entry.tried_at >= RETRY_FLOOR_SECONDS;
 			entry.tried_at = now;
 			entry.error = why;
-			entry.keys_json.clear();
+			entry.refused = true;
+			entry.document.reset();
 			entry.fetched_at = 0;
 		}
 		if (record) {
@@ -541,54 +624,86 @@ string PolicyStore::CachedDocument(const string &location, const ResolvedIssuer 
 		       " - list its prefix there");
 	}
 	auto refresh = JwksRefreshInterval();
+	auto max_stale = JwksMaxStale();
 	JwksEntry entry;
+	bool reads = false;
 	{
-		lock_guard<mutex> guard(lock);
-		auto found = jwks_cache.find(key);
-		if (found != jwks_cache.end()) {
-			entry = found->second;
+		std::unique_lock<mutex> guard(lock);
+		while (true) {
+			auto found = jwks_cache.find(key);
+			entry = found != jwks_cache.end() ? found->second : JwksEntry();
+			auto now = Now();
+			bool expired = !entry.document || now - entry.fetched_at >= refresh;
+			// a key that rotated in since the last read: worth one more read, but not once per token
+			bool rotated = is_jwks && !expired && !JwksHasKid(*entry.document, kid);
+			auto floor = rotated                                ? RETRY_FLOOR_SECONDS
+			             : entry.error.empty() || entry.refused ? 0
+			                                                    : FAILED_FLOOR_SECONDS;
+			if ((!expired && !rotated) || now - entry.tried_at < floor) {
+				break;
+			}
+			if (jwks_reading.insert(key).second) {
+				reads = true;
+				break;
+			}
+			// another token reads it. A copy that would survive a failed read serves meanwhile; a new key, or nothing
+			// at hand, waits for that read
+			if (!rotated && entry.document && now - entry.fetched_at <= max_stale) {
+				break;
+			}
+			jwks_read.wait_for(guard, std::chrono::seconds(1));
 		}
 	}
 	entry.uri = location;
 	entry.issuer = issuer;
-	bool expired = entry.keys_json.empty() || now - entry.fetched_at >= refresh;
-	// a key that rotated in since the last read: worth one more read, but not once per token
-	bool rotated = is_jwks && !expired && !JwksHasKid(entry.keys_json, kid);
-	if ((expired || rotated) && now - entry.tried_at >= (rotated ? RETRY_FLOOR_SECONDS : 0)) {
+	if (reads) {
+		struct Reading {
+			PolicyStore &store;
+			const string &key;
+			~Reading() {
+				{
+					lock_guard<mutex> guard(store.lock);
+					store.jwks_reading.erase(key);
+				}
+				store.jwks_read.notify_all();
+			}
+		} reading {*this, key};
 		string document, error;
-		entry.tried_at = now;
 		bool read = resolved.kubernetes ? ReadClusterDocument(location, document, error)
 		                                : ReadDocumentText(location, document, error);
+		auto now = Now(); // the floor counts from the read's end: one that hangs is not begun again at once
+		entry.tried_at = now;
+		entry.refused = false;
 		if (read) {
-			entry.keys_json = std::move(document);
+			entry.document = make_shared_ptr<const string>(std::move(document));
 			entry.fetched_at = now;
 			entry.error.clear();
 		} else {
-			entry.error = std::move(error);
+			entry.error = error.empty() ? "it could not be read" : std::move(error);
 		}
 		AuditKeys(issuer, entry.error.empty(), entry.error);
 		lock_guard<mutex> guard(lock);
 		if (!entry.error.empty() && jwks_cache.find(key) == jwks_cache.end()) {
 			// acl_jwks_refresh dropped the entry while this read was in flight and the read failed: the
 			// copy in hand carries the old document, which the drop meant to end (spec 071 review)
-			entry.keys_json.clear();
+			entry.document.reset();
 			entry.fetched_at = 0;
 		}
 		jwks_cache[key] = entry;
 	}
-	if (entry.keys_json.empty()) {
+	if (!entry.document) {
 		NoteDenyReason(Reason::SOURCE_ERROR); // the document's source, not the principal, is what failed
 		Reject("issuer \"" + issuer + "\" could not read \"" + location + "\": " + entry.error);
 	}
 	// a document that can no longer be read is used for a bounded while and then stops being trusted
-	auto max_stale = JwksMaxStale();
-	if (!entry.error.empty() && (max_stale <= 0 || now - entry.fetched_at > max_stale)) {
+	auto age = Now() - entry.fetched_at;
+	if (!entry.error.empty() && (max_stale <= 0 || age > max_stale)) {
 		NoteDenyReason(Reason::SOURCE_ERROR);
-		Reject("issuer \"" + issuer + "\" last read \"" + location + "\" " + std::to_string(now - entry.fetched_at) +
+		Reject("issuer \"" + issuer + "\" last read \"" + location + "\" " + std::to_string(age) +
 		       " seconds ago and it is still unreadable (" + entry.error + "); acl_jwks_max_stale is " +
 		       std::to_string(max_stale));
 	}
-	return entry.keys_json;
+	return entry.document;
 }
 
 vector<PolicyStore::JwksCacheRow> PolicyStore::JwksCacheRows() {
@@ -603,8 +718,8 @@ vector<PolicyStore::JwksCacheRow> PolicyStore::JwksCacheRows() {
 		row.fetched_at = cached.second.fetched_at;
 		row.tried_at = cached.second.tried_at;
 		row.error = cached.second.error;
-		if (!cached.second.keys_json.empty()) {
-			row.keys = JwksKeyIds(cached.second.keys_json, row.kids);
+		if (cached.second.document) {
+			row.keys = JwksKeyIds(*cached.second.document, row.kids);
 		}
 		rows.push_back(std::move(row));
 	}

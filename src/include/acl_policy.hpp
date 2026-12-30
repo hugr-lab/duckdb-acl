@@ -692,6 +692,10 @@ struct PolicyStore {
 		//! taken once. spec 196: with the hash of the text it was decided in - the completed text's must match
 		string drain_stream;
 		uint64_t drain_text_hash = 0;
+		//! spec 273: a native user's session - which key of the user it was opened under (0 = another's session), and
+		//! when that was last compared with the user's key of now (JudgeNativeSession)
+		uint64_t native_key = 0;
+		int64_t native_judged_at = 0;
 		//! spec 085: what its resource groups allow, resolved at open
 		ResourceLimits limits;
 		//! spec 222: traced until (unix microseconds; 0 = not traced) - set by `SET SESSION TRACE`, only for a
@@ -831,12 +835,17 @@ struct PolicyStore {
 	struct JwksEntry {
 		string uri;    // the location
 		string issuer; // the issuer that read it last - what acl_jwks_cache() and acl_jwks_refresh() name
-		string keys_json;
-		int64_t fetched_at = 0; // seconds since epoch of the last successful read; 0 = never
-		int64_t tried_at = 0;   // last attempt, successful or not - the floor under retries
+		shared_ptr<const string> document; // null = none at hand
+		int64_t fetched_at = 0;            // seconds since epoch of the last successful read; 0 = never
+		int64_t tried_at = 0;              // last attempt, successful or not - the floor under retries
 		string error;
+		bool refused = false; // `error` is acl_jwks_locations', and nothing was read
 	};
-	case_insensitive_map_t<JwksEntry> jwks_cache;
+	//! By the location as it is written: a path's letter case tells one document from another
+	unordered_map<string, JwksEntry> jwks_cache;
+	//! spec 273: the locations being read now (one read each), and that one of them ended. Under `lock`
+	unordered_set<string> jwks_reading;
+	std::condition_variable jwks_read;
 	//! spec 072: what a principal may call in memory mode - the shipped categories and their auto
 	//! grants, edited by the legacy acl_deny_function / acl_allow_function and the category admin
 	//! functions. Immutable once built; a writer copies, edits and swaps (EditMemoryFunctions).
@@ -1765,8 +1774,18 @@ struct PolicyStore {
 	vector<string> SecretServicesAttached();
 	//! The user of `login` from where users live; false when there is none. Throws when the storage cannot answer.
 	bool ReadNativeUser(const string &login, NativeUser &out);
-	//! The same, kept 60 s in the instance's object cache (a ticket is verified on every Flight call), a miss too
+	//! The same, kept 60 s in the instance's object cache (a ticket is verified on every Flight call). A miss is kept
+	//! too, apart and a bounded number of them: whoever writes a ticket names the login (spec 273)
 	bool CachedNativeUser(const string &login, NativeUser &out);
+	//! Which key the user has (never the key), by CachedNativeUser; 0 when there is no such user
+	uint64_t NativeUserKey(const string &login);
+	//! spec 273: ends the session of a native user who was dropped or has a new password, on whatever node that was
+	//! done. Looks at most each NATIVE_JUDGED_EVERY_SECONDS, at a session in use
+	void JudgeNativeSession(const string &handle);
+	static constexpr int64_t NATIVE_JUDGED_EVERY_SECONDS = 10;
+	static constexpr idx_t NATIVE_MISSES = 1024;
+	mutex native_misses_lock;
+	unordered_map<string, int64_t> native_misses; // login -> when it was not found
 	void ForgetNativeUser(const string &login);
 	//! Writes the user's secret into `user.storage` (a replace keeps nothing of the old one but what `user` carries);
 	//! `trace` is the calling statement's (spec 204), carried onto the write's own connection
@@ -1797,6 +1816,9 @@ struct PolicyStore {
 	//! Ends this node's sessions of one principal (a native user whose password changed or who was dropped)
 	idx_t SessionKillPrincipal(const string &issuer, const string &subject);
 	SignInLimits sign_in_limits;
+	//! spec 273: the same for the passwords the Flight door passes on to an identity provider - apart, so they crowd
+	//! out none of the native users' counts
+	SignInLimits idp_sign_in_limits;
 	//! spec 193: the override's grammars (its AclParserInfo's) - a door routes a client's text on the same rules
 	shared_ptr<AclGrammarCache> grammar;
 	//! The sweep proper; the caller holds the lock and has read the settings before taking it.
@@ -1867,6 +1889,8 @@ struct PolicyStore {
 	//! spec 120.3: the session's view-as role (empty clears it); false when the session is gone
 	bool SessionViewAs(const string &id, const string &role);
 	string SessionViewAsOf(const string &id);
+	//! The same by the session's handle: one lookup
+	string SessionViewAsBy(const string &handle);
 	//! the role is one the policy defines (a catalog's roles table; any name in memory mode)
 	bool RoleDefined(const string &role);
 	//! spec 117: the door a session was opened by, by its ops id ('' = none / unknown)
@@ -2096,8 +2120,9 @@ private:
 	string IssuerKeys(ResolvedIssuer &issuer, const string &kid);
 	//! A document by location through the cache - an issuer's discovery document or a JWKS. `kid`
 	//! (JWKS only) forces one early re-read when the cached document lacks it.
-	string CachedDocument(const string &location, const ResolvedIssuer &issuer, const string &kid, bool is_jwks);
-	//! Read a document through duckdb's own filesystem: a local path out of the box, https with httpfs
+	shared_ptr<const string> CachedDocument(const string &location, const ResolvedIssuer &issuer, const string &kid,
+	                                        bool is_jwks);
+	//! Read a document through duckdb: a local path out of the box, https with httpfs. Of a bounded size, no redirect
 	bool ReadDocumentText(const string &uri, string &out, string &error);
 	//! spec 225: read a cluster's own issuer - the node's service account token in the header, TLS verified by the
 	//! cluster's CA alone, no redirect; `error` names the setting and the path, never the token

@@ -230,6 +230,16 @@ is the load's: measure with non-ASCII text. e2e `checked.sh`.
 the call after 10 s without it; `PasswordHandshakeFactory` refuses a DoPut / DoExchange without a token before the wait.
 Reservations: one principal's share (sessions.md). e2e `checked.sh` (`silent_calls`).
 
+**Spec 273 — a statement runs on a live session**: `LockLive(session, conn)` is `LockForStatement` and then
+`SessionAlive` (a session may end while its statement waits); `LockCurrent` judges the reservation's session the same way
+unless its answer is kept; the count run at GetFlightInfo validates its transaction again. `Composed` reads what the
+client SET under `conn.exec`. `BindingOf(cookie)` = `flight:<cookie>`: the doors share the store's bindings, each under
+keys of its own. `GetSqlInfo` runs `UnderSession`. No door shares its port (`GRPC_ARG_ALLOW_REUSEPORT` 0; quack's
+`set_socket_options`; `RequirePortFree`, acl_door_port.cpp: taken on any address of the host): a taken one is an IO error
+at serve - two test runs at once fail there. `CookieMiddlewareFactory`, the first middleware, holds the
+instance weakly and gives each call a strong reference: a door that outlived its database answers UNAVAILABLE. Tests
+`test/e2e/flight/run.sh`, `test_acl_flight_exit.cpp`.
+
 **Spec 201 - a native connection**: `x-acl-statement-mode: native` on a Flight connection's calls
 (`StatementModeOfCall`; the JDBC driver's `acl.mode=native`) - judged per call by `DeclaredNative` (passthrough, else
 the call and so the connect refused); every statement its client wrote no marker before becomes `ACL NATIVE`

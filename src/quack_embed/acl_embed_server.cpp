@@ -625,8 +625,7 @@ unique_ptr<QuackMessage> QuackServer::DispatchMessage(DatabaseInstance &db, Memo
 		// bail out before touching the database: the authentication query cannot run either, so a client
 		// reconnecting to an invalidated server would otherwise be told its token was rejected
 		return make_uniq<ErrorResponse>("The server database has been invalidated and the server must be "
-		                                "restarted before it can be used again. Original error: \"%s\"",
-		                                ValidChecker::Get(db).InvalidatedMessage());
+		                                "restarted before it can be used again");
 	}
 	// start deserializing the message
 	read_stream.Rewind();
@@ -636,7 +635,7 @@ unique_ptr<QuackMessage> QuackServer::DispatchMessage(DatabaseInstance &db, Memo
 	auto header = QuackMessage::DeserializeHeader(deserializer);
 	if (record) {
 		record->message_type = header.type;
-		record->connection_id = header.connection_id;
+		record->connection_id = acl::AclQuackLogId(header.connection_id);
 		record->client_query_id = header.client_query_id;
 	}
 
@@ -665,7 +664,7 @@ unique_ptr<QuackMessage> QuackServer::DispatchMessage(DatabaseInstance &db, Memo
 	                            ? acl::AclQuackReadSendData(read_stream, deserializer, header)
 	                            : QuackMessage::DeserializeMessage(deserializer, header);
 	if (record) {
-		record->query = ExtractQuery(*received_message);
+		record->query = acl::AclQuackLogText(ExtractQuery(*received_message));
 	}
 	if (connection) {
 		// Only supported, structurally valid messages for an existing session renew its lease.

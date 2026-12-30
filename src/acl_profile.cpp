@@ -1026,11 +1026,22 @@ public:
 		if (!binding || binding->Internal()) {
 			return;
 		}
-		if ((has_note && note_given) || binding->Decided(StatementTextHash(context.GetCurrentQuery()))) {
+		// spec 273: in the view-as mode it was decided in, and with the right to it still held
+		auto store = binding->kind == AclBinding::Kind::SESSION ? PolicyStore::Of(*context.db) : nullptr;
+		auto mode = store ? BoundViewAs(*store, *binding) : string();
+		if ((has_note && note_given && StringUtil::CIEquals(note.view_as, mode)) ||
+		    binding->Decided(StatementTextHash(context.GetCurrentQuery()), mode)) {
+			Principal viewer;
+			string reason;
+			if (!mode.empty() && (!store->SessionPrincipal(binding->value, viewer, reason) ||
+			                      !store->ViewAsRefusal(store->AdminRightsOf(viewer), mode).empty())) {
+				throw BinderException("acl: the view-as mode can no longer be kept - connect again");
+			}
 			return;
 		}
 		throw BinderException(
-		    "acl: this connection is bound to its principal - a statement acl did not decide is refused");
+		    "acl: this connection is bound to its principal - a statement acl did not decide is refused (one prepared "
+		    "before the session's view-as mode changed is prepared again)");
 	}
 
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {

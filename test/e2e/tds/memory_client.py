@@ -178,6 +178,18 @@ check("it has one thread, the other its four", (report("reading"), report("promi
 got = len(second.fetchall())
 check("beside its own session's read", (got, time.monotonic() - begun < 10), (100000, True))
 check("... which goes on", len(first.fetchmany(10)), 10)
+# spec 273: one statement of a session at a time goes beyond the node's room; the next one is told
+second.execute(BIG)
+second.fetchmany(10)
+check("a second one beyond the room", rows(mars, MID), lambda got: "beyond the node's room" in str(got))
+check("... and the two go on", (len(first.fetchmany(10)), len(second.fetchmany(10))), (10, 10))
+second.close()
+for _ in range(100):
+    got = rows(mars, MID)
+    if got == 100000:
+        break
+    time.sleep(0.05)
+check("once it is closed the next one runs", got, 100000)
 mars.close()
 
 # --- the operators' limit that the node works out: 4 GB over 4 threads (spec 254) ---------------------------------------

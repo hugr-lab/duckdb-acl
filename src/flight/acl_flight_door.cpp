@@ -62,6 +62,7 @@
 #include "acl_door_auth.hpp"
 #include "acl_door_certificate.hpp"
 #include "acl_door_common.hpp"
+#include "acl_door_port.hpp"
 #include "acl_node_label.hpp"
 #include "acl_node_load.hpp"
 #include "acl_session_scripts.hpp"
@@ -1602,8 +1603,9 @@ string StateCookieFromHeaders(const vector<string> &cookies) {
 //! (spec 134) the node's label cookie when the request did not carry it already.
 class CookieMiddleware : public flight::ServerMiddleware {
 public:
-	CookieMiddleware(string id_p, bool fresh_p, bool emit_p, string node_cookie_p)
-	    : id(std::move(id_p)), fresh(fresh_p), emit(emit_p), node_cookie(std::move(node_cookie_p)) {
+	CookieMiddleware(shared_ptr<DatabaseInstance> db_p, string id_p, bool fresh_p, bool emit_p, string node_cookie_p)
+	    : db(std::move(db_p)), id(std::move(id_p)), fresh(fresh_p), emit(emit_p),
+	      node_cookie(std::move(node_cookie_p)) {
 	}
 	string name() const override {
 		return COOKIE_MIDDLEWARE_KEY;
@@ -1622,6 +1624,7 @@ public:
 	}
 	void CallCompleted(const arrow::Status &) override {
 	}
+	shared_ptr<DatabaseInstance> db; // spec 273: the call's instance does not close under it
 	string id;
 	bool fresh;         // minted this call (client sent none) -> set-cookie, and this call is transient
 	bool emit;          // the minted id is handed to the client (not while the node drains, spec 066's addendum)
@@ -1631,10 +1634,15 @@ public:
 class CookieMiddlewareFactory : public flight::ServerMiddlewareFactory {
 public:
 	CookieMiddlewareFactory(DatabaseInstance &db_p, shared_ptr<PolicyStore> store_p)
-	    : db(db_p), store(std::move(store_p)) {
+	    : db(db_p.shared_from_this()), store(std::move(store_p)) {
 	}
 	arrow::Status StartCall(const flight::CallInfo &, const flight::ServerCallContext &context,
 	                        std::shared_ptr<flight::ServerMiddleware> *middleware) override {
+		// spec 273: the first of the middlewares, so before anything of the door reads the instance
+		auto instance = db.lock();
+		if (!instance) {
+			return flight::MakeFlightError(flight::FlightStatusCode::Unavailable, "acl: the database is closed");
+		}
 		auto cookies = CookieHeadersOf(context);
 		auto incoming = CookieFromHeaders(cookies);
 		bool fresh = incoming.empty();
@@ -1643,23 +1651,24 @@ public:
 		// its GetFlightInfo already ran (a write, a management statement: told "draining", retried elsewhere, done
 		// twice)
 		bool emit = !store || !store->Draining();
-		*middleware =
-		    std::make_shared<CookieMiddleware>(fresh ? MintCookieId() : incoming, fresh, emit, NodeCookie(cookies));
+		auto node_cookie = NodeCookie(*instance, cookies);
+		*middleware = std::make_shared<CookieMiddleware>(std::move(instance), fresh ? MintCookieId() : incoming, fresh,
+		                                                 emit, std::move(node_cookie));
 		return arrow::Status::OK();
 	}
 
 	//! spec 134: the label is read per call - a change applies to the next response that names it. Never
 	//! throws into gRPC: a call without the label cookie still works.
-	string NodeCookie(const vector<string> &cookies) {
+	string NodeCookie(DatabaseInstance &instance, const vector<string> &cookies) {
 		try {
-			return NodeLabelSetCookie(NodeLabel(db), cookies);
+			return NodeLabelSetCookie(NodeLabel(instance), cookies);
 		} catch (...) { // NOLINT: never into the gRPC handler
 			return string();
 		}
 	}
 
 private:
-	DatabaseInstance &db;          // the door's instance: FlightDoorState holds it the same way
+	weak_ptr<DatabaseInstance> db; // the door's instance: a door nobody stopped outlives it
 	shared_ptr<PolicyStore> store; // whether it drains (the session cookie is not handed out then)
 };
 
@@ -1813,6 +1822,21 @@ private:
 	string bearer;
 };
 
+//! The door's own configuration, said whatever the login is
+string NoPasswordClient(const SignInAccount &account) {
+	if (!account.issuer.empty() || !account.client.empty()) {
+		return "acl: no client here named by x-acl-issuer / x-acl-client runs the password flow (FLOWS (password))";
+	}
+	return "acl: no client here runs the password flow (FLOWS (password)), so the door cannot run the password grant - "
+	       "authenticate with a bearer token instead";
+}
+
+string SeveralPasswordClients(const vector<string> &names) {
+	return "acl: several clients run the password flow (" + StringUtil::Join(names, ", ") +
+	       "), so the door cannot tell whose IdP the password is for - name one with x-acl-issuer / x-acl-client, keep "
+	       "FLOWS (password) on one client, or authenticate with a bearer token";
+}
+
 //! B3: a BasicAuth Handshake becomes the OAuth password grant, run by the node against the issuer's
 //! own token endpoint, as the client_id the admin put on the issuer. The token the IdP answers is
 //! verified offline exactly like any Bearer - the node trusts its own verification, never the
@@ -1894,11 +1918,15 @@ public:
 			// never goes on to an IdP. An unknown login goes on to the IdP's password client when there is one. Spec
 			// 206: a sign-in that names a native user never goes on (an unknown login is a wrong password, in its
 			// time); one that names an IdP account is never judged here
+			vector<string> names;
+			for (auto &candidate : candidates) {
+				names.push_back(candidate.client.name);
+			}
 			PolicyStore::SignInResult native;
 			native.outcome = "unknown";
 			if (account.kind != SignInAccount::Kind::IDP) {
 				native = state->store->NativeSignIn(user, password, "flight", PeerHost(context.peer()),
-				                                    account.kind == SignInAccount::Kind::ANY && !candidates.empty());
+				                                    account.kind == SignInAccount::Kind::ANY && candidates.size() == 1);
 			}
 			if (!native.ticket.empty()) {
 				*middleware = std::make_shared<PasswordHandshakeMiddleware>(native.ticket);
@@ -1908,65 +1936,83 @@ public:
 			if (native.outcome != "unknown") {
 				// the sign-in's refusal is audited as a session's; the client hears one sentence for every cause of its
 				// own, and that the node could not judge when it could not
+				if (native.outcome == "bad_password" && account.kind == SignInAccount::Kind::ANY &&
+				    candidates.size() > 1) {
+					// said of every login alike: one the node does not know was judged as a wrong password
+					return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated,
+					                               SeveralPasswordClients(names));
+				}
 				if (native.outcome == "throttled" || native.outcome == "at_capacity") {
 					return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated, native.refusal);
 				}
 				return SessionRefused(native.outcome);
 			}
-			string refusal;
-			if (candidates.empty() && (!account.issuer.empty() || !account.client.empty())) {
-				refusal = "acl: no client here named by x-acl-issuer / x-acl-client runs the password flow "
-				          "(FLOWS (password))";
-			} else if (candidates.empty()) {
-				refusal = "acl: no client here runs the password flow (FLOWS (password)), so the door cannot run the "
-				          "password grant - authenticate with a bearer token instead";
-			} else if (candidates.size() > 1) {
-				vector<string> names;
-				for (auto &candidate : candidates) {
-					names.push_back(candidate.client.name);
-				}
-				refusal = "acl: several clients run the password flow (" + StringUtil::Join(names, ", ") +
-				          "), so the door cannot tell whose IdP the password is for - name one with x-acl-issuer / "
-				          "x-acl-client, keep FLOWS (password) on one client, or authenticate with a bearer token";
-			} else {
-				auto &candidate = candidates[0];
-				auto ep = DiscoverEndpointsCached(*state->store, candidate.url);
-				string why;
-				if (!ep.Ok()) {
-					refusal = "acl: OIDC discovery against " + candidate.url + " failed: " + ep.error;
-				} else if (!state->store->JwksLocationAllowed(ep.token_endpoint, why)) {
-					// the password and the client secret go only where the operator lets the node go
-					refusal =
-					    "acl: the token endpoint of " + candidate.url + " is not a location this node reads: " + why;
-				} else {
-					// spec 130: the grant trusts ca_cert_file beside the system's roots, as the discovery did
-					oidc::CaBundleScope trust(state->store->CaBundle());
-					auto tokens = oidc::PasswordGrant(ep, candidate.client.client_id, candidate.client.client_secret,
-					                                  user, password);
-					if (!tokens.Ok()) {
-						// the IdP's own refusal IS the gate: unsupported_grant_type means ROPC is off there
-						refusal = "acl: the IdP at " + candidate.url + " refused the password grant: " + tokens.error;
-					} else {
-						Principal principal;
-						string why;
-						auto code = state->store->JudgeToken(tokens.access_token, principal, why);
-						if (code.empty()) {
-							*middleware = std::make_shared<PasswordHandshakeMiddleware>(tokens.access_token);
-							state->store->AuditDoor("flight", "handshake", true, string(), string(), string(),
-							                        &principal);
-							return arrow::Status::OK();
-						}
-						if (code == "source_error" || code == "unavailable") {
-							state->store->AuditDoor("flight", "handshake", false, code, why);
-							return SessionRefused(code);
-						}
-						refusal = "acl: the token the IdP at " + candidate.url +
-						          " answered does not verify against this door's issuers";
-					}
-				}
+			// what the client hears before the password is judged says nothing of the login; from there on (spec 273)
+			// every refusal is the one a native user's wrong password gets, and the audit has the reason
+			if (candidates.size() != 1) {
+				auto refusal = candidates.empty() ? NoPasswordClient(account) : SeveralPasswordClients(names);
+				state->store->AuditDoor("flight", "handshake", false, "principal", refusal);
+				return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated, refusal);
 			}
-			state->store->AuditDoor("flight", "handshake", false, "principal", refusal);
-			return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated, refusal);
+			auto refuse = [&](const char *code, const string &why) {
+				state->store->AuditDoor("flight", "handshake", false, code, why);
+				return SessionRefused(code);
+			};
+			// a client that did not say whose the login is must not learn it from an IdP that does not answer
+			auto no_answer = account.kind == SignInAccount::Kind::IDP ? "source_error" : "principal";
+			auto &candidate = candidates[0];
+			auto ep = DiscoverEndpointsCached(*state->store, candidate.url);
+			string why;
+			if (!ep.Ok()) {
+				return refuse(no_answer, "acl: OIDC discovery against " + candidate.url + " failed: " + ep.error);
+			}
+			if (!state->store->JwksLocationAllowed(ep.token_endpoint, why)) {
+				// the password and the client secret go only where the operator lets the node go
+				return refuse(no_answer, "acl: the token endpoint of " + candidate.url +
+				                             " is not a location this node reads: " + why);
+			}
+			// spec 273: the IdP sees the node, not who guesses - so the node counts, as it does its own users' failures
+			auto &limits = state->store->idp_sign_in_limits;
+			auto address = PeerHost(context.peer());
+			auto login = SignInLimits::KeyOf(user);
+			auto now = FlightDoorState::NowMillis() / 1000;
+			switch (limits.Begin(login, address, now)) {
+			case SignInLimits::Admission::THROTTLED:
+				state->store->AuditDoor("flight", "handshake", false, "principal", SignInLimits::THROTTLED_TEXT);
+				return flight::MakeFlightError(flight::FlightStatusCode::Unauthenticated, SignInLimits::THROTTLED_TEXT);
+			case SignInLimits::Admission::BUSY:
+				return refuse("at_capacity", "acl: too many sign-ins of one login are under way");
+			default:
+				break;
+			}
+			SignInLimits::Attempt attempt {limits, login, address, now};
+			// spec 130: the grant trusts ca_cert_file beside the system's roots, as the discovery did
+			oidc::CaBundleScope trust(state->store->CaBundle());
+			auto tokens =
+			    oidc::PasswordGrant(ep, candidate.client.client_id, candidate.client.client_secret, user, password);
+			if (!tokens.Ok()) {
+				// the IdP's own refusal IS the gate: unsupported_grant_type means ROPC is off there. One that did not
+				// answer, or failed, judged nothing
+				auto judged = !tokens.error_code.empty() || StringUtil::StartsWith(tokens.error, "HTTP 4");
+				if (judged) {
+					attempt.outcome = SignInLimits::Outcome::FAILED;
+				}
+				return refuse(judged ? "principal" : no_answer,
+				              "acl: the IdP at " + candidate.url + " refused the password grant: " + tokens.error);
+			}
+			attempt.outcome = SignInLimits::Outcome::MATCHED;
+			Principal principal;
+			auto code = state->store->JudgeToken(tokens.access_token, principal, why);
+			if (code.empty()) {
+				*middleware = std::make_shared<PasswordHandshakeMiddleware>(tokens.access_token);
+				state->store->AuditDoor("flight", "handshake", true, string(), string(), string(), &principal);
+				return arrow::Status::OK();
+			}
+			if (code == "source_error" || code == "unavailable") {
+				return refuse(code.c_str(), why);
+			}
+			return refuse("principal", "acl: the token the IdP at " + candidate.url +
+			                               " answered does not verify against this door's issuers");
 		} catch (std::exception &ex) {
 			state->store->AuditDoor("flight", "handshake", false, "source_error", ErrorData(ex).RawMessage());
 			return SessionRefused("source_error");
@@ -2088,6 +2134,20 @@ public:
 		                              "to go on (nothing of it was committed)");
 	}
 
+	//! spec 273: the server's description is for a caller of this node, as every other answer
+	arrow::Result<std::unique_ptr<flight::FlightInfo>>
+	GetFlightInfoSqlInfo(const flight::ServerCallContext &context, const flightsql::GetSqlInfo &command,
+	                     const flight::FlightDescriptor &descriptor) override {
+		return UnderSession(context, [&](const string &) {
+			return FlightSqlServerBase::GetFlightInfoSqlInfo(context, command, descriptor);
+		});
+	}
+	arrow::Result<std::unique_ptr<flight::FlightDataStream>>
+	DoGetSqlInfo(const flight::ServerCallContext &context, const flightsql::GetSqlInfo &command) override {
+		return UnderSession(
+		    context, [&](const string &) { return FlightSqlServerBase::DoGetSqlInfo(context, command); }, true);
+	}
+
 	//! Begin a transaction on the session's own connection (spec 055): it spans the session's RPCs
 	//! because the connection does, and it is rolled back natively if the session ends first. Needs a
 	//! connection-long (cookie) session - a per-call one has nowhere to hold it.
@@ -2103,7 +2163,7 @@ public:
 				                        "session cookie (a client has one from its second call on)");
 			                    }
 			                    auto conn = state->ConnFor(handle);
-			                    auto execution = state->LockForStatement(*conn);
+			                    ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *conn));
 			                    if (conn->moved_txn && !conn->con->context->transaction.IsAutoCommit()) {
 				                    return arrow::Status::Invalid(
 				                        "acl: the transaction this session lost when it moved to another node is still "
@@ -2134,7 +2194,7 @@ public:
 		ARROW_RETURN_NOT_OK(RefuseActingSessionRpc(context, "a transaction"));
 		auto ended = UnderSession(context, [&](const string &handle) -> arrow::Result<bool> {
 			auto conn = state->ConnFor(handle);
-			auto execution = state->LockForStatement(*conn);
+			ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *conn));
 			if (conn->moved_txn && !conn->con->context->transaction.IsAutoCommit()) {
 				// spec 135: the transaction it lost when it moved - its id was the other node's; it ends here, rolled
 				// back whichever way, and a commit is told so
@@ -2185,7 +2245,7 @@ public:
 			reservation->conn = conn;
 			reservation->query = command.query; // spec 111
 			{
-				auto execution = state->LockForStatement(*reservation->conn);
+				ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *reservation->conn));
 				ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, command.query));
 				ARROW_RETURN_NOT_OK(ValidateTxnLocked(*reservation->conn, command.transaction_id));
 				TempScanScope temp_scan(reservation->conn->con->context.get());
@@ -2213,9 +2273,18 @@ public:
 			// spec 111: a count is the statement's whole answer - it runs now, its ticket already held (a
 			// full ticket map refuses above, before anything is written); a failure takes the ticket back
 			{
-				auto execution = state->LockForStatement(*held->conn);
-				ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*held->conn, held->query));
-				auto ran = ExecuteCountNow(handle, *held, nullptr);
+				auto locked = LockLive(handle, *held->conn);
+				auto ran = locked.status();
+				if (ran.ok()) {
+					ran = MovedTxnGuardLocked(*held->conn, held->query);
+				}
+				if (ran.ok()) {
+					// again: the transaction it was prepared in may have ended since (spec 273)
+					ran = ValidateTxnLocked(*held->conn, command.transaction_id);
+				}
+				if (ran.ok()) {
+					ran = ExecuteCountNow(handle, *held, nullptr);
+				}
 				if (!ran.ok()) {
 					state->CloseReservation(ticket_id, owner);
 					return ran;
@@ -2253,7 +2322,7 @@ public:
 			return arrow::Status::Invalid("acl: too many open tickets - fetch or retry later");
 		}
 		auto ran = [&]() -> arrow::Status {
-			auto execution = state->LockForStatement(*conn);
+			ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *conn));
 			ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*conn, query));
 			ARROW_RETURN_NOT_OK(ValidateTxnLocked(*conn, transaction_id));
 			ARROW_ASSIGN_OR_RAISE(held->executed, RunDdlText(handle, *conn, prefixed, traceparent));
@@ -2310,7 +2379,7 @@ public:
 			auto conn = state->ConnFor(handle);
 			string traceparent;
 			ARROW_ASSIGN_OR_RAISE(auto prefixed, Composed(context, handle, *conn, command.query, traceparent));
-			auto execution = state->LockForStatement(*conn);
+			ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *conn));
 			ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*conn, command.query));
 			ARROW_RETURN_NOT_OK(ValidateTxnLocked(*conn, command.transaction_id));
 			// spec 153: a DDL runs as text; a DDL with a catalog record answers 0 (its answer is the record's)
@@ -2879,12 +2948,12 @@ public:
 			prefixed.text = sql;
 			prefixed.call.ingest = true;
 			bool acting = ActingInto(handle, prefixed.call);
-			ARROW_RETURN_NOT_OK(LineageOfCall(context, *conn->con->context, prefixed.call.lineage_parent,
-			                                  prefixed.call.lineage_root, prefixed.call.lineage_job, acting));
 			if (!state->store->SessionUse(handle)) {
 				return SessionGone();
 			}
-			auto execution = state->LockForStatement(*conn);
+			ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *conn));
+			ARROW_RETURN_NOT_OK(LineageOfCall(context, *conn->con->context, prefixed.call.lineage_parent,
+			                                  prefixed.call.lineage_root, prefixed.call.lineage_job, acting));
 			ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*conn, string())); // a load is no ROLLBACK
 			TempScanScope temp_scan(conn->con->context.get());
 			auto &con = *conn->con;
@@ -3032,7 +3101,7 @@ public:
 				    // spec 153: a DDL keeps its text - decided at each execution, announced as an update (an
 				    // empty dataset schema, no parameters)
 				    {
-					    auto execution = state->LockForStatement(*reservation->conn);
+					    ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *reservation->conn));
 					    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, request.query));
 					    ARROW_RETURN_NOT_OK(ValidateTxnLocked(*reservation->conn, request.transaction_id));
 				    }
@@ -3050,7 +3119,7 @@ public:
 				    return result;
 			    }
 			    {
-				    auto execution = state->LockForStatement(*reservation->conn);
+				    ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *reservation->conn));
 				    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*reservation->conn, request.query));
 				    ARROW_RETURN_NOT_OK(ValidateTxnLocked(*reservation->conn, request.transaction_id));
 				    TempScanScope temp_scan(reservation->conn->con->context.get());
@@ -3064,8 +3133,11 @@ public:
 			    DescribeResult(handle, *reservation);
 			    SeatReservation(handle, prefixed, *reservation, ClientSentCookie(context));
 			    flightsql::ActionCreatePreparedStatementResult result;
-			    ARROW_RETURN_NOT_OK(SchemasFromStatement(*reservation->conn->con->context, *reservation->stmt, nullptr,
-			                                             result.dataset_schema, result.parameter_schema));
+			    {
+				    ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *reservation->conn));
+				    ARROW_RETURN_NOT_OK(SchemasFromStatement(*reservation->conn->con->context, *reservation->stmt,
+				                                             nullptr, result.dataset_schema, result.parameter_schema));
+			    }
 			    ARROW_ASSIGN_OR_RAISE(result.dataset_schema, Described(result.dataset_schema, *reservation));
 			    auto kind = KindOfClientStatement(request.query);
 			    if (kind != ClientStatementKind::MANAGEMENT && AnswersOnlyCount(*reservation, kind)) {
@@ -3211,7 +3283,7 @@ public:
 				    string traceparent;
 				    ARROW_ASSIGN_OR_RAISE(auto prefixed,
 				                          Composed(context, caller, *once->conn, once->query, traceparent));
-				    auto execution = state->LockForStatement(*once->conn);
+				    ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(caller, *once->conn));
 				    ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*once->conn, once->query));
 				    ARROW_ASSIGN_OR_RAISE(once->executed, RunDdlText(caller, *once->conn, prefixed, traceparent));
 				    vector<Value> values;
@@ -3383,7 +3455,7 @@ public:
 		ARROW_ASSIGN_OR_RAISE(auto prefixed, Composed(context, session, *fresh->conn, fresh->query, traceparent));
 		prefixed.call.native = held->native;
 		{
-			auto execution = state->LockForStatement(*fresh->conn);
+			ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(session, *fresh->conn));
 			ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(*fresh->conn, fresh->query));
 			TempScanScope temp_scan(fresh->conn->con->context.get());
 			LineagePrepareScope preparing(*fresh->conn->con->context);
@@ -3424,11 +3496,25 @@ public:
 			}
 			reservation = std::move(current);
 			auto execution = state->LockForStatement(*reservation->conn);
-			if (!reservation->conn->retired || (answers && reservation->executed)) {
+			if (answers && reservation->executed) {
+				return execution; // it ran: its answer is what is left
+			}
+			auto &session = reservation->session.empty() ? caller : reservation->session;
+			if (!reservation->conn->retired && state->store->SessionAlive(session)) {
 				return execution;
 			}
 		}
 		return arrow::Status::Invalid("acl: the session ended while the statement waited - run it again");
+	}
+
+	//! spec 273: the lock a statement of `session` runs under - and the session is still one: it may have been ended
+	//! while the statement waited for the connection
+	arrow::Result<std::unique_lock<std::mutex>> LockLive(const string &session, FlightDoorState::SessionConn &conn) {
+		auto execution = state->LockForStatement(conn);
+		if (conn.retired || !state->store->SessionAlive(session)) {
+			return SessionGone();
+		}
+		return execution;
 	}
 
 	//! The caller's fingerprint, from the live session this call already opened.
@@ -3713,7 +3799,7 @@ public:
 	                                                      const string &query) {
 		string traceparent;
 		ARROW_ASSIGN_OR_RAISE(auto prefixed, Composed(context, caller, conn, query, traceparent));
-		auto execution = state->LockForStatement(conn);
+		ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(caller, conn));
 		ARROW_RETURN_NOT_OK(MovedTxnGuardLocked(conn, query));
 		return RunDdlText(caller, conn, prefixed, traceparent);
 	}
@@ -3746,10 +3832,17 @@ public:
 		ClientCall result;
 		result.text = query;
 		bool acting = ActingInto(handle, result.call);
+		std::unique_lock<std::mutex> settings; // spec 273: what the client SET is read as no SET of it is running
+		if (!acting) {
+			settings = std::unique_lock<std::mutex>(conn.exec);
+		}
 		TraceOfCall(context, *conn.con->context, result.call.correlation_id, traceparent, acting);
 		result.call.traceparent = traceparent;
 		ARROW_RETURN_NOT_OK(LineageOfCall(context, *conn.con->context, result.call.lineage_parent,
 		                                  result.call.lineage_root, result.call.lineage_job, acting));
+		if (settings.owns_lock()) {
+			settings.unlock();
+		}
 		ARROW_RETURN_NOT_OK(StatementModeOfCall(context, result.call.native));
 		if (!state->store->SessionUse(handle)) {
 			return SessionGone();
@@ -4082,7 +4175,7 @@ public:
 			    // the same rewriter with the executing context set, so the session's temp tables
 			    // appear in GetTables exactly as they do in SHOW TABLES
 			    auto conn = state->ConnFor(handle);
-			    auto execution = state->LockForStatement(*conn);
+			    ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *conn));
 			    TempScanScope temp_scan(conn->con->context.get());
 			    auto mode_call = CallMode(context);
 			    ActingInto(handle, mode_call);
@@ -4271,7 +4364,7 @@ private:
 		return CatalogStream(context, schema,
 		                     [&](const string &handle) -> arrow::Result<std::shared_ptr<arrow::RecordBatch>> {
 			                     auto conn = state->ConnFor(handle);
-			                     auto execution = state->LockForStatement(*conn);
+			                     ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *conn));
 			                     TempScanScope temp_scan(conn->con->context.get());
 			                     auto mode_call = CallMode(context);
 			                     ActingInto(handle, mode_call);
@@ -4757,6 +4850,12 @@ private:
 		return call;
 	}
 
+	//! What a session is bound to by a client's cookie: the doors share the store's bindings, each under keys of its
+	//! own (spec 273)
+	static string BindingOf(const string &cookie) {
+		return "flight:" + cookie;
+	}
+
 	//! The caller's session (spec 050): the client's connection, identified by the cookie our
 	//! middleware set. A call that returns the cookie reuses the connection's session - which is what
 	//! lets a session own resources across calls - and only a session of the SAME principal; a call
@@ -4775,7 +4874,7 @@ private:
 		string replacing; // the connection's session a swap ends - once, and only if, the new one opens
 		if (!transient) {
 			string handle;
-			if (state->store->SessionHandleFor(cookie, handle)) {
+			if (state->store->SessionHandleFor(BindingOf(cookie), handle)) {
 				Principal caller;
 				// under 'connect' the existing session's bearer may be stale; everything else about
 				// it must still verify, and the fingerprint match below still gates (spec 059)
@@ -4815,7 +4914,7 @@ private:
 			return arrow::Status::Invalid("acl: this connection views the catalog as a role - another principal's "
 			                              "token needs a connection of its own");
 		}
-		if (!transient && DeclaredRole(context).empty() && state->store->SessionViewAsEnded(cookie)) {
+		if (!transient && DeclaredRole(context).empty() && state->store->SessionViewAsEnded(BindingOf(cookie))) {
 			state->store->AuditSessionRefused("flight", "view_as", "a view-as connection's session is gone");
 			return arrow::Status::Invalid("acl: this connection's session viewed the catalog as a role and is gone - "
 			                              "connect again");
@@ -4924,7 +5023,7 @@ private:
 			return arrow::Status::UnknownError("acl: the session could not be prepared");
 		}
 		if (!transient) {
-			state->store->SessionBind(cookie, handle); // ends the session it replaces, if any
+			state->store->SessionBind(BindingOf(cookie), handle); // ends the session it replaces, if any
 		}
 		opening.Release(); // bound (or the call's own, for a per-call one): UnderSession owns its end from here
 		if (!replacing.empty()) {
@@ -4950,7 +5049,7 @@ private:
 				                              "door's session cookie (a client has one from its second call on)");
 			}
 			auto conn = state->ConnFor(handle);
-			auto execution = state->LockForStatement(*conn);
+			ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *conn));
 			flight::SetSessionOptionsResult result;
 			for (auto &option : request.session_options) {
 				if (!ClientSettingAllowed(option.first)) {
@@ -4986,7 +5085,7 @@ private:
 				return result; // a per-call session holds nothing
 			}
 			auto conn = state->ConnFor(handle);
-			auto execution = state->LockForStatement(*conn);
+			ARROW_ASSIGN_OR_RAISE(auto execution, LockLive(handle, *conn));
 			for (const char *name : {"TimeZone", "Calendar"}) {
 				auto value = DoorQuery(*conn->con, string("SELECT current_setting('") + name + "')");
 				if (!value->HasError() && value->RowCount() == 1 && !value->Collection().GetValue(0, 0).IsNull()) {
@@ -5007,7 +5106,7 @@ private:
 			auto cookie = CookieOf(context);
 			if (!token.empty() && !cookie.empty()) {
 				string handle;
-				if (state->store->SessionHandleFor(cookie, handle)) {
+				if (state->store->SessionHandleFor(BindingOf(cookie), handle)) {
 					Principal current, caller;
 					string reason;
 					if (state->store->SessionPrincipal(handle, current, reason) &&
@@ -5463,6 +5562,8 @@ void AclFlightServeFunc(DataChunk &args, ExpressionState &state, Vector &result)
 			return [max_message, first_messages, then](void *raw) {
 				auto &builder = *static_cast<grpc::ServerBuilder *>(raw);
 				builder.SetMaxReceiveMessageSize(max_message);
+				// spec 273: a port another process listens on is refused, not shared with it
+				builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
 				std::vector<std::unique_ptr<grpc::experimental::ServerInterceptorFactoryInterface>> interceptors;
 				interceptors.push_back(std::make_unique<FlightFirstMessageFactory>(first_messages));
 				builder.experimental().SetInterceptorCreators(std::move(interceptors));
@@ -5479,6 +5580,12 @@ void AclFlightServeFunc(DataChunk &args, ExpressionState &state, Vector &result)
 		// spec 064: a BasicAuth Handshake becomes the IdP-gated password grant; TLS-only by refusal
 		options.middleware.emplace_back(string("acl-password-handshake"),
 		                                std::make_shared<PasswordHandshakeFactory>(door.state, has_tls));
+		try {
+			RequirePortFree(host, port, "acl_flight_serve");
+		} catch (...) {
+			RemoveAnchor(anchor);
+			throw;
+		}
 		auto init = door.server->Init(options);
 		// spec 140: the anchor's path goes either way - after Init its listener holds the socket, and no
 		// path is left to connect to

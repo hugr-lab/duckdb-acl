@@ -24,14 +24,14 @@ sees, a statement acl did not decide never runs on a bound connection, and a tok
 **The model.** `CatalogBackend` counts how often the model was dropped (`function_model_drops`). `FunctionModel` keeps
 what it read only when nothing was dropped since it began; else it answers its own statement and keeps nothing.
 
-**A bound connection** runs a text it decided itself (`AclBinding::Decided`, asked by `AclProfileState::StatementBegin`),
-and a text read while a result is open takes back what was decided of it, for whichever user (`NoteUndecided`). The
-execution profile's note no longer lets a statement run: it is found by the text alone, whoever decided it and whatever
-was read since. The one exception is a note a Flight door gives back for a statement it prepared on the connection
-(`note_given`), until another note or a reading of the text while a result is open (`DistrustGivenNote`): the connection
-remembers 4096 texts, and a door's prepared statement may be older. The same text read again with no result open is
-decided again. A client's own prepared statement of that very text is refused at its next execution until it is prepared
-again.
+**A bound connection** runs a text it decided itself (`AclBinding::Decided`, asked by
+`AclProfileState::StatementBegin`), and a text read while a result is open takes back what was decided of it, for
+whichever user and view-as mode (`NoteUndecided`). The execution profile's note no longer lets a statement run: it is
+found by the text alone, whoever decided it and whatever was read since. The one exception is a note a Flight door gives
+back for a statement it prepared on the connection (`note_given`), in the mode the session is in (spec 273), until
+another note or a reading of the text while a result is open (`DistrustGivenNote`): the connection remembers 4096 texts,
+and a door's prepared statement may be older. The same text read again with no result open is decided again. A client's
+own prepared statement of that very text is refused at its next execution until it is prepared again.
 
 **A token.** `VerifyJwtPrincipal` refuses a token with an empty subject and names the claims it looked for. The client's
 `SUBJECT` says where the user is.

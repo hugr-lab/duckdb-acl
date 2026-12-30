@@ -185,4 +185,5 @@ Clients do not sign in again by themselves after these: `sqlcmd`, go-mssqldb, Fr
   disconnected when another statement needs the memory.
   Microsoft's ODBC driver may then end with the rows it had and no error, as it does when it loses a real SQL Server: a
   client that pauses inside a long answer should compare the number of rows.
-- With MARS one session has several connections of DuckDB; inside a transaction they are one.
+- With MARS one session has several connections of DuckDB; inside a transaction they are one. A statement beside another
+  does not wait for memory; when the node has no room, one of a session runs anyway and a further one answers 40501.
