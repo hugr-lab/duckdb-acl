@@ -1,0 +1,270 @@
+# name: test/sql/acl_write_columns.test
+# description: spec 265 - a write reads its target as the principal reads it: every way of naming a column the
+#   grant leaves out, or masks, is refused or answers the mask
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.t(id INT, name VARCHAR, hid VARCHAR, note VARCHAR);
+
+statement ok
+INSERT INTO phys.main.t VALUES (1, 'a', 'H1', 'n1'), (2, 'b', 'H2', 'n2');
+
+statement ok
+CREATE TABLE phys.main.src(id INT, name VARCHAR);
+
+statement ok
+INSERT INTO phys.main.src VALUES (1, 's');
+
+statement ok
+CREATE TABLE phys.main.lg(id INT, note VARCHAR, "user" VARCHAR, secret STRUCT(x VARCHAR));
+
+statement ok
+INSERT INTO phys.main.lg VALUES (1, 'n', 'REAL', {'x': 'FIELD'});
+
+statement ok
+ATTACH ':memory:' AS aclcat;
+
+statement ok
+SELECT acl_use_db('aclcat', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.t AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.src AS phys.main.src;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.lg AS phys.main.lg;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+# e: columns left out by name; l: columns listed
+statement ok
+ACL ADMIN CREATE ROLE l;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE l CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.t TO ROLE r WITH (select, insert, update, delete, merge) COLUMNS (* EXCLUDE (hid));
+
+statement ok
+ACL ADMIN GRANT TABLE c.t TO ROLE l WITH (select, insert, update, delete, merge) COLUMNS (id, name, note);
+
+statement ok
+ACL ADMIN GRANT TABLE c.src TO ROLE r WITH (select);
+
+statement ok
+ACL ADMIN GRANT TABLE c.src TO ROLE l WITH (select);
+
+statement ok
+ACL ADMIN GRANT TABLE c.lg TO ROLE r WITH (select, update) COLUMNS (* EXCLUDE (secret)) MASK ("user" AS 'm' || id);
+
+statement ok
+ACL ADMIN GRANT TABLE c.lg TO ROLE l WITH (select, update) COLUMNS (id, note);
+
+foreach role r l
+
+# --- a column by its position
+statement error
+ACL ROLE "${role}" UPDATE t SET note = 'x' WHERE id = 1 RETURNING #3;
+----
+<REGEX>:.*names the columns it returns.*
+
+statement error
+ACL ROLE "${role}" UPDATE t SET note = #3 WHERE id = 1;
+----
+<REGEX>:.*does not name the columns it reads.*
+
+statement error
+ACL ROLE "${role}" DELETE FROM t WHERE #3 = 'H1';
+----
+<REGEX>:.*does not name the columns it reads.*
+
+# --- the left side of an arrow
+statement error
+ACL ROLE "${role}" UPDATE t SET note = 'x' WHERE (hid -> '$') IS NULL;
+----
+<REGEX>:.*column "hid" of "t" is not readable.*
+
+statement error
+ACL ROLE "${role}" UPDATE t SET note = (hid -> '$')::VARCHAR;
+----
+<REGEX>:.*column "hid" of "t" is not readable.*
+
+# --- the whole row by the table's name or alias
+statement error
+ACL ROLE "${role}" UPDATE t SET note = 'x' WHERE id = 1 RETURNING t;
+----
+<REGEX>:.*(is its whole row|not readable).*
+
+statement error
+ACL ROLE "${role}" UPDATE t SET note = t::VARCHAR WHERE id = 1;
+----
+<REGEX>:.*(is its whole row|not readable).*
+
+statement error
+ACL ROLE "${role}" DELETE FROM t AS q WHERE q::VARCHAR LIKE '%H1%';
+----
+<REGEX>:.*(is its whole row|not readable).*
+
+statement error
+ACL ROLE "${role}" UPDATE t SET note = (SELECT t::VARCHAR) WHERE id = 1;
+----
+<REGEX>:.*(is its whole row|not readable).*
+
+# --- RETURNING under the table's full name
+statement error
+ACL ROLE "${role}" INSERT INTO t(id, name) VALUES (7, 'z') RETURNING main.t.hid;
+----
+<REGEX>:.*not readable.*
+
+# --- every branch of a merge
+statement error
+ACL ROLE "${role}" MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN INSERT (id, name, note) VALUES (9, src.name, t.hid);
+----
+<REGEX>:.*column "hid" of "t" is not readable.*
+
+statement error
+ACL ROLE "${role}" MERGE INTO t USING (SELECT 'H1' AS hid) s USING (hid) WHEN MATCHED THEN UPDATE SET note = 'x';
+----
+<REGEX>:.*column "hid" of "t" is not readable.*
+
+# --- a subquery's ranking expression, a derived table in it
+statement error
+ACL ROLE "${role}" UPDATE t SET note = (SELECT s.name FROM (SELECT 1 AS k) q INNER JOIN src s EXACT NEAREST 1 BY DISTANCE abs(s.id - length(t.hid)));
+----
+<REGEX>:.*column "hid" of "t" is not readable.*
+
+statement error
+ACL ROLE "${role}" UPDATE t SET note = (SELECT max(q.v) FROM (SELECT t.hid AS v FROM src) q);
+----
+<REGEX>:.*column "hid" of "t" is not readable.*
+
+# --- a relation named as the column left out: its field would be the target's
+statement error
+ACL ROLE "${role}" UPDATE lg SET note = secret.x FROM (SELECT 1 AS y) AS secret;
+----
+<REGEX>:.*give the relation another alias.*
+
+statement error
+ACL ROLE "${role}" UPDATE lg AS secret SET note = secret.x;
+----
+<REGEX>:.*(another alias|not readable).*
+
+endloop
+
+# nothing was written
+query IIII
+SELECT * FROM phys.main.t ORDER BY id;
+----
+1	a	H1	n1
+2	b	H2	n2
+
+query II
+SELECT id, note FROM phys.main.lg;
+----
+1	n
+
+# --- a masked column with a value keyword's name reads as its mask
+statement ok
+ACL ROLE "r" UPDATE lg SET note = "user";
+
+query I
+SELECT note FROM phys.main.lg;
+----
+m1
+
+# a mask reads the target's columns, whatever else is in scope
+statement ok
+ACL ROLE "r" UPDATE lg SET note = lg."user" FROM (SELECT 5 AS id) s WHERE s.id > lg.id;
+
+query I
+SELECT note FROM phys.main.lg;
+----
+m1
+
+statement ok
+ACL ROLE "r" UPDATE lg SET note = (SELECT lg."user" FROM (SELECT 9 AS id) s);
+
+query I
+SELECT note FROM phys.main.lg;
+----
+m1
+
+# --- what stays as it was: another relation in scope, its star in a subquery, USING of a readable column
+foreach role r l
+
+statement ok
+ACL ROLE "${role}" UPDATE t SET note = src.name FROM src WHERE src.id = t.id;
+
+query I
+SELECT note FROM phys.main.t ORDER BY id;
+----
+s
+n2
+
+statement ok
+ACL ROLE "${role}" UPDATE t SET note = (SELECT count(*)::VARCHAR FROM (SELECT * FROM src) s) WHERE id = 1;
+
+query I
+ACL ROLE "${role}" UPDATE t SET note = 'n1' WHERE id = 1 RETURNING t.note;
+----
+n1
+
+statement ok
+ACL ROLE "${role}" MERGE INTO t USING src USING (id) WHEN MATCHED THEN UPDATE SET note = src.name WHEN NOT MATCHED THEN INSERT (id, name) VALUES (src.id, src.name);
+
+query II
+SELECT id, note FROM phys.main.t ORDER BY id;
+----
+1	s
+2	n2
+
+endloop
+
+# --- lambdas and JSON of a readable column
+require json
+
+statement ok
+CREATE TABLE phys.main.js(id INT, doc JSON, tags INT[], note VARCHAR);
+
+statement ok
+INSERT INTO phys.main.js VALUES (1, '{"k": "v"}', [1, 2, 3], 'n');
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.js AS phys.main.js;
+
+statement ok
+ACL ADMIN GRANT TABLE c.js TO ROLE r WITH (select, update) COLUMNS (* EXCLUDE (id));
+
+statement ok
+ACL ROLE "r" UPDATE js SET note = list_transform(tags, lambda x: x + 1)::VARCHAR || (doc ->> '$.k');
+
+query I
+SELECT note FROM phys.main.js;
+----
+[2, 3, 4]v
+
+statement ok
+ACL ROLE "r" UPDATE js SET note = (doc -> 'k')::VARCHAR WHERE (doc ->> 'k') = 'v';
+
+query I
+SELECT note FROM phys.main.js;
+----
+"v"

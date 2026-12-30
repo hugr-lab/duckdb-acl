@@ -2348,6 +2348,11 @@ void CatalogBackend::ApplyGrantPolicy(const string &vname, const GrantUnion &gra
 			out.invoker_after += inner.after;
 		}
 	};
+	if (!out.query.empty() && !out.rls.empty()) {
+		// spec 265: a view's own filter (a driver's row may state one) is applied as the grant's is
+		predicate = predicate.empty() ? out.rls : "(" + out.rls + ") AND (" + predicate + ")";
+		out.rls.clear();
+	}
 	if (!out.query.empty() && !out.casts.empty()) {
 		// spec 099: a view's output is cast right above the grant's row filter - the predicate reads
 		// the view's own values, the grant's columns and masks the exposed ones
@@ -2400,6 +2405,7 @@ void CatalogBackend::ApplyGrantPolicy(const string &vname, const GrantUnion &gra
 			     column.second.empty() ? Ident(column.first) : column.second + " AS " + Ident(column.first),
 			     ReadsOwnColumn(column.second, column.first)});
 		}
+		out.subquery_form = out.subquery_form || !out.rls.empty(); // spec 265: an alias's own filter filters it
 		return;
 	}
 	if (!out.query.empty()) {

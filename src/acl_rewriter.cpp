@@ -1177,6 +1177,13 @@ private:
 			RewriteQueryNode(*table_info.query->node);
 		}
 		RewriteColumnDefinitions(table_info);
+		for (auto &constraint : table_info.constraints) {
+			if (constraint && constraint->type == ConstraintType::FOREIGN_KEY) {
+				// spec 265: duckdb finds the referenced table by its physical name, and answers which values it holds
+				Deny(Reason::STATEMENT_TYPE, "a FOREIGN KEY names a physical table, so a table created through the "
+				                             "ACL has none - a relationship is a virtual reference");
+			}
+		}
 		auto key = Key(info.GetQualifiedName());
 		DdlTarget target;
 		if (!store.ResolveDdlTarget(principal, key, "create", target)) {
@@ -2317,7 +2324,7 @@ private:
 		RewriteExpr(conflict.set_info->condition);
 		MapColumnRefs(conflict.set_info->condition, policy, vname);
 		// which rows it may update at all, and what they may become
-		AndPolicyPredicate(conflict.set_info->condition, policy);
+		ConfineCondition(conflict.set_info->condition, WritePredicate(policy));
 		ApplyUpdateCheck(*conflict.set_info, policy, vname, Identifier());
 	}
 
@@ -2374,16 +2381,12 @@ private:
 			}
 			ApplyComputedUpdate(*node.set_info, policy, vname,
 			                    node.from_table ? TargetAliasOf(node.table) : Identifier()); // spec 172
-			ApplyUpdateCheck(*node.set_info, policy, vname, node.from_table ? TargetAliasOf(node.table) : Identifier());
+			ApplyUpdateCheck(*node.set_info, policy, vname, target, single);
 			RewriteExpr(node.set_info->condition);
 			MapColumnRefs(node.set_info->condition, policy, vname,
 			              node.from_table ? TargetAliasOf(node.table) : Identifier());
 			MapReadable(node.set_info->condition, reads, vname, target, single, others);
-			if (node.from_table) {
-				AndInto(node.set_info->condition, TargetPredicate(policy, TargetAliasOf(node.table), vname));
-			} else {
-				AndPolicyPredicate(node.set_info->condition, policy);
-			}
+			ConfineCondition(node.set_info->condition, TargetPredicate(policy, target, vname, others, single), others);
 			NoteReadableGuard(vname, policy); // spec 157
 		}
 		for (auto &item : node.returning_list) {
@@ -2563,17 +2566,77 @@ private:
 			CollectRefNames(using_ref.get(), others);
 		}
 		MapReadable(node.condition, reads, vname, TargetAliasOf(node.table), node.using_clauses.empty(), others);
-		if (!node.using_clauses.empty()) {
-			AndInto(node.condition, TargetPredicate(policy, TargetAliasOf(node.table), vname));
-		} else {
-			AndPolicyPredicate(node.condition, policy);
-		}
+		ConfineCondition(node.condition,
+		                 TargetPredicate(policy, TargetAliasOf(node.table), vname, others, node.using_clauses.empty()),
+		                 others);
 		NoteReadableGuard(vname, policy); // spec 157
 		for (auto &item : node.returning_list) {
 			RewriteExpr(item);
 			MapColumnRefs(item, policy, vname);
 		}
 		RequireReadableReturning(node.returning_list, policy, vname, TargetAliasOf(node.table));
+	}
+
+	//! A constant, a parameter, DEFAULT
+	static bool IsGiven(const ParsedExpression &expr) {
+		auto kind = expr.GetExpressionClass();
+		return kind == ExpressionClass::CONSTANT || kind == ExpressionClass::PARAMETER ||
+		       kind == ExpressionClass::DEFAULT;
+	}
+
+	//! An expression of a merge's branch, computed only over a target row the grant admits
+	void Admit(unique_ptr<ParsedExpression> &expr, const TablePolicy &policy, const Identifier &alias,
+	           const string &vname, const case_insensitive_set_t &others) {
+		if (policy.rls.empty() || !expr || IsGiven(*expr)) {
+			return; // a value of the statement's own: it reads no row
+		}
+		expr = WhereAdmitted(std::move(expr), TargetPredicate(policy, alias, vname, others));
+	}
+
+	//! spec 265: a merge that deletes needs what a DELETE needs - the capability, and the slice of the grants that hold
+	//! it
+	void ConfineMergeDelete(MergeIntoAction &action, const Identifier &alias, const string &vname,
+	                        const case_insensitive_set_t &others) {
+		if (dml_target_temp) {
+			return;
+		}
+		TablePolicy removes;
+		if (!store.ResolveTable(principal, vname, removes, "delete") || !removes.caps.count("delete")) {
+			Deny(Reason::CAPABILITY, "delete on " + Shown(vname) + " is not allowed - this merge deletes rows");
+		}
+		RefuseVersionedWrite(vname, "delete", removes);
+		if (removes.exposes_nothing) {
+			Deny(Reason::POLICY_ERROR, "delete on " + Shown(vname) + " is not allowed: it exposes no column");
+		}
+		auto predicate = TargetPredicate(removes, alias, vname, others);
+		if (predicate && action.condition) {
+			action.condition = WhereAdmitted(std::move(action.condition), std::move(predicate));
+		} else {
+			AndInto(action.condition, std::move(predicate));
+		}
+	}
+
+	//! spec 265: `USING (k)` of a merge as the condition it is, so the columns it names are mapped and judged as any -
+	//! and a row filter is added to it (duckdb takes a condition or the list, never both)
+	void JoinConditionOfUsing(MergeQueryNode &node, const Identifier &target, const string &vname) {
+		if (node.using_columns.empty() || !node.source) {
+			return;
+		}
+		Identifier source = node.source->alias;
+		if (source.empty() && node.source->type == TableReferenceType::BASE_TABLE) {
+			source = node.source->Cast<BaseTableRef>().Table();
+		}
+		if (source.empty()) {
+			Deny(Reason::WRITE_POLICY, "a merge into " + Shown(vname) +
+			                               " USING (…) needs its source to have an alias - or write its condition: ON");
+		}
+		for (auto &column : node.using_columns) {
+			AndInto(node.join_condition,
+			        make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL,
+			                                        make_uniq<ColumnRefExpression>(column, target),
+			                                        make_uniq<ColumnRefExpression>(column, source)));
+		}
+		node.using_columns.clear();
 	}
 
 	void RewriteMergeNode(MergeQueryNode &node) {
@@ -2584,6 +2647,7 @@ private:
 		}
 		auto reads = dml_read_policy; // spec 145: the conditions read under the read policy
 		auto alias = TargetAliasOf(node.target);
+		JoinConditionOfUsing(node, alias, vname);
 		RewriteTableRef(node.source);
 		RewriteExpr(node.join_condition);
 		MapColumnRefs(node.join_condition, policy, vname, alias);
@@ -2592,7 +2656,11 @@ private:
 		MapReadable(node.join_condition, reads, vname, alias, false, others);
 		// The predicate joins the target rather than filters the result: a row outside the grant is
 		// never matched, so no WHEN MATCHED branch can reach it.
-		AndInto(node.join_condition, TargetPredicate(policy, alias, vname));
+		// spec 265: with a branch for the rows the source does not match, duckdb computes the condition and every
+		// branch's expressions over those rows too - the ones the grant hides among them, where a plain comparison's
+		// implicit cast may fail
+		bool every_row = node.actions.count(MergeActionCondition::WHEN_NOT_MATCHED_BY_SOURCE) > 0;
+		ConfineCondition(node.join_condition, TargetPredicate(policy, alias, vname, others), others, every_row);
 		NoteReadableGuard(vname, policy); // spec 157
 		for (auto &action_set : node.actions) {
 			for (auto &action : action_set.second) {
@@ -2610,7 +2678,16 @@ private:
 				if (action_set.first == MergeActionCondition::WHEN_NOT_MATCHED_BY_SOURCE) {
 					// ... but "not matched" now includes every row the predicate excluded, and this
 					// branch acts on exactly those, so it needs the predicate of its own.
-					AndInto(action->condition, TargetPredicate(policy, alias, vname));
+					if (action->condition && !IsGiven(*action->condition)) {
+						Admit(action->condition, policy, alias, vname, others);
+					} else {
+						AndInto(action->condition, TargetPredicate(policy, alias, vname, others));
+					}
+				} else if (every_row && action_set.first == MergeActionCondition::WHEN_MATCHED) {
+					Admit(action->condition, policy, alias, vname, others);
+				}
+				if (action->action_type == MergeActionType::MERGE_DELETE) {
+					ConfineMergeDelete(*action, alias, vname, others);
 				}
 				if (action->update_info) {
 					for (auto &column : action->update_info->columns) {
@@ -2629,14 +2706,29 @@ private:
 					MapColumnRefs(action->update_info->condition, policy, vname, alias);
 					MapReadable(action->update_info->condition, reads, vname, alias, false, others);
 				}
+				bool sees_target = action_set.first != MergeActionCondition::WHEN_NOT_MATCHED_BY_TARGET;
 				for (auto &expr : action->expressions) {
 					RewriteExpr(expr);
 					MapColumnRefs(expr, policy, vname, alias);
+					if (sees_target) {
+						MapReadable(expr, reads, vname, alias, false, others);
+					}
 				}
 				if (action->action_type == MergeActionType::MERGE_INSERT) {
 					ApplyMergeInsertPolicy(*action, policy, vname);
 					ApplyComputedMergeInsert(*action, policy, vname); // spec 172
 					ApplyMergeInsertCheck(*action, policy, vname);
+				}
+				if (every_row && sees_target) {
+					if (action->update_info) {
+						for (auto &expr : action->update_info->expressions) {
+							Admit(expr, policy, alias, vname, others);
+						}
+						Admit(action->update_info->condition, policy, alias, vname, others);
+					}
+					for (auto &expr : action->expressions) {
+						Admit(expr, policy, alias, vname, others);
+					}
 				}
 			}
 		}
@@ -4725,24 +4817,65 @@ private:
 		case_insensitive_set_t lambda_params;
 	};
 
-	//! The names a FROM's relations answer to (an alias, else the table's name)
+	//! The names a FROM's relations answer to (an alias, the table's or the function's name)
+	static void NoteRefName(const TableRef &ref, case_insensitive_set_t &out) {
+		if (!ref.alias.empty()) {
+			out.insert(ref.alias.GetIdentifierName());
+		}
+		if (ref.type == TableReferenceType::BASE_TABLE) {
+			out.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+		} else if (ref.type == TableReferenceType::TABLE_FUNCTION) {
+			auto &function = ref.Cast<TableFunctionRef>().function;
+			if (function && function->GetExpressionClass() == ExpressionClass::FUNCTION) {
+				out.insert(function->Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+			}
+		}
+	}
 	static void CollectRefNames(const TableRef *ref, case_insensitive_set_t &out) {
 		if (!ref) {
 			return;
 		}
-		if (!ref->alias.empty()) {
-			out.insert(ref->alias.GetIdentifierName());
-		}
-		switch (ref->type) {
-		case TableReferenceType::BASE_TABLE:
-			out.insert(ref->Cast<BaseTableRef>().Table().GetIdentifierName());
-			break;
-		case TableReferenceType::JOIN:
+		NoteRefName(*ref, out);
+		if (ref->type == TableReferenceType::JOIN) {
 			CollectRefNames(ref->Cast<JoinRef>().left.get(), out);
 			CollectRefNames(ref->Cast<JoinRef>().right.get(), out);
-			break;
-		default:
-			break;
+		}
+	}
+
+	static optional_ptr<const std::pair<string, string>> MaskOf(const TablePolicy &policy, const string &column) {
+		for (auto &injection : policy.injections) {
+			if (StringUtil::CIEquals(injection.first, column)) {
+				return injection;
+			}
+		}
+		return nullptr;
+	}
+
+	//! `SELECT "__acl_target"."<name>" FROM <the target>`, bound alone before the write runs (BindGuardReads)
+	void GuardTargetColumn(GuardRead::Kind kind, const TablePolicy &policy, const string &name, string refusal) {
+		auto reference = make_uniq<ColumnRefExpression>(Identifier(name), Identifier("__acl_target"));
+		for (auto &guard : guards) {
+			if (guard.kind == kind && guard.object == refusal) {
+				return;
+			}
+		}
+		Guard(kind,
+		      "SELECT " + reference->ToString() + " FROM " + NamePath::KeyToSql(policy.phys) + " AS \"__acl_target\"",
+		      std::move(refusal));
+	}
+
+	//! spec 265: `<name>.x`, the name another relation's or the target's own alias: duckdb reads it as a field of the
+	//! target's column `<name>` where that relation has no column x - so the target has none the role does not read
+	void RequireNoHiddenColumn(const TablePolicy &policy, const string &name, const string &vname) {
+		auto why = "\"" + name + "\" in a write to \"" + vname +
+		           "\" is a relation's name and a column's the role does not read as stored - give the relation "
+		           "another alias";
+		if (MaskOf(policy, name) || (policy.columns_excluded && policy.excluded_columns.count(name))) {
+			Deny(Reason::WRITE_POLICY, why);
+		}
+		if (!policy.columns_excluded && !policy.visible_columns.count(name)) {
+			// the columns a list leaves out are not known here
+			GuardTargetColumn(GuardRead::Kind::NO_COLUMN, policy, name, why);
 		}
 	}
 
@@ -4778,6 +4911,12 @@ private:
 		}
 		case ExpressionClass::LAMBDA: {
 			auto &lambda = expr->Cast<LambdaExpression>();
+			if (lambda.GetLambdaSyntaxType() != LambdaSyntaxType::LAMBDA_KEYWORD) {
+				// spec 265: `a -> b` is JSON's operator, both sides expressions (as a lambda duckdb no longer takes it)
+				MapReadable(lambda.LeftMutable(), scope);
+				MapReadable(lambda.RightMutable(), scope);
+				return;
+			}
 			vector<string> names;
 			CollectColumnNames(lambda.Left(), names);
 			auto inner = scope;
@@ -4789,10 +4928,38 @@ private:
 		}
 		case ExpressionClass::COLUMN_REF:
 			break;
-		default:
+		case ExpressionClass::STAR: {
+			// in a subquery it is that FROM's; the target's is every physical column
+			auto relation = expr->Cast<StarExpression>().RelationName().GetIdentifierName();
+			if (!scope.in_from_subquery || StringUtil::CIEquals(relation, scope.alias.GetIdentifierName())) {
+				Deny(Reason::WRITE_POLICY, "a star in a write to " + Shown(scope.vname) +
+				                               " reads every column of it, which the grant narrows - name the columns");
+			}
 			ParsedExpressionIterator::EnumerateChildren(
 			    *expr, [&](unique_ptr<ParsedExpression> &child) { MapReadable(child, scope); });
 			return;
+		}
+		case ExpressionClass::CASE:
+		case ExpressionClass::CAST:
+		case ExpressionClass::COMPARISON:
+		case ExpressionClass::CONJUNCTION:
+		case ExpressionClass::CONSTANT:
+		case ExpressionClass::DEFAULT:
+		case ExpressionClass::FUNCTION:
+		case ExpressionClass::OPERATOR:
+		case ExpressionClass::WINDOW:
+		case ExpressionClass::PARAMETER:
+		case ExpressionClass::COLLATE:
+		case ExpressionClass::BETWEEN:
+		case ExpressionClass::TYPE:
+			ParsedExpressionIterator::EnumerateChildren(
+			    *expr, [&](unique_ptr<ParsedExpression> &child) { MapReadable(child, scope); });
+			return;
+		default:
+			// a reference by position, and whatever a later duckdb adds: which column it reads is not known here
+			Deny(Reason::WRITE_POLICY,
+			     "an expression in a write to " + Shown(scope.vname) +
+			         " does not name the columns it reads, which the grant narrows: " + expr->ToString());
 		}
 		auto &policy = scope.policy;
 		auto &vname = scope.vname;
@@ -4803,9 +4970,20 @@ private:
 		auto head = names[0].GetIdentifierName();
 		bool qualified = names.size() >= 2 && StringUtil::CIEquals(head, scope.alias.GetIdentifierName());
 		if (!qualified && names.size() >= 2 && (scope.others.count(head) || scope.inner.count(head))) {
+			RequireNoHiddenColumn(policy, head, vname);
 			return; // `other.x`: qualified by another relation in scope - not the target's
 		}
-		if (!qualified && names.size() == 1 && IsValueKeyword(head)) {
+		if (qualified && policy.columns_excluded) {
+			RequireNoHiddenColumn(policy, head, vname); // a listed column is there: `alias.x` is x
+		}
+		if (names.size() == 1 && StringUtil::CIEquals(head, scope.alias.GetIdentifierName()) &&
+		    policy.columns_excluded && policy.Readable(head) && !MaskOf(policy, head)) {
+			// the alias alone is the whole physical row, unless a column has that name
+			GuardTargetColumn(GuardRead::Kind::HAS_COLUMN, policy, head,
+			                  "\"" + head + "\" in a write to \"" + vname +
+			                      "\" is its whole row, which the grant narrows - name the columns");
+		}
+		if (!qualified && names.size() == 1 && IsValueKeyword(head) && !MaskOf(policy, head)) {
 			// duckdb binds `user` / `current_date` to a column of that name before the value: where the role does not
 			// read such a column, the value is written as the call duckdb would make, so a hidden one is never read
 			// (spec 171's review; the column the role reads keeps its name)
@@ -4820,13 +4998,7 @@ private:
 		}
 		idx_t at = qualified ? 1 : 0;
 		auto column = names[at].GetIdentifierName();
-		optional_ptr<const std::pair<string, string>> mask;
-		for (auto &injection : policy.injections) {
-			if (StringUtil::CIEquals(injection.first, column)) {
-				mask = &injection;
-				break;
-			}
-		}
+		auto mask = MaskOf(policy, column);
 		bool plain = policy.Readable(column) && !mask;
 		if (!qualified && (scope.in_from_subquery || !scope.single) && !plain) {
 			// another relation may own the name - or, unqualified, the binder may give it to the target
@@ -4845,6 +5017,15 @@ private:
 		// what the principal reads of the column (its mask), then any field steps after it
 		auto read = store.InstantiateExpr(mask->second, template_options);
 		BakeMarkers(read, nullptr); // a read of the mask, not an assignment: it may read the row
+		// spec 265: what the mask reads is the target's row, wherever it is put
+		auto shadowed = scope.inner.count(scope.alias.GetIdentifierName()) > 0;
+		if (shadowed || (scope.in_from_subquery && ContainsSubquery(*read))) {
+			Deny(Reason::WRITE_POLICY,
+			     "column \"" + VirtualColumn(policy, column) + "\" of " + Shown(vname) +
+			         " is masked, and its mask cannot be read inside this subquery" +
+			         (shadowed ? ": a relation there has the target's name - give one of them another alias" : ""));
+		}
+		QualifyWithTarget(read, scope.alias, policy, scope.single && !scope.in_from_subquery);
 		for (idx_t i = at + 1; i < names.size(); i++) {
 			vector<unique_ptr<ParsedExpression>> args;
 			args.push_back(std::move(read));
@@ -4859,19 +5040,22 @@ private:
 	//! does not own may be the target's (correlated) - judged with the scope above
 	void MapReadableNode(QueryNode &node, const ReadScope &scope) {
 		auto inner = scope;
-		if (node.type == QueryNodeType::SELECT_NODE) {
-			auto &select = node.Cast<SelectNode>();
-			if (select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) {
+		BodyVisitor names;
+		names.expr = [](unique_ptr<ParsedExpression> &) {
+		};
+		names.ref = [&](TableRef &ref) {
+			if (ref.type != TableReferenceType::EMPTY_FROM) {
 				inner.in_from_subquery = true;
-				CollectRefNames(select.from_table.get(), inner.inner);
+				NoteRefName(ref, inner.inner);
 			}
-		}
-		ParsedExpressionIterator::EnumerateQueryNodeChildren(
-		    node, [&](unique_ptr<ParsedExpression> &child) { MapReadable(child, inner); },
-		    [&](TableRef &ref) {
-			    // a derived table's body is its own scope (no LATERAL here); a subquery in a join
-			    // condition is walked as an expression by the iterator
-		    });
+		};
+		VisitBodyNode(node, names);
+		// every place of the node (spec 264's walk): a NEAREST join's ranking expression, a PIVOT's, a derived table's
+		BodyVisitor visitor;
+		visitor.expr = [&](unique_ptr<ParsedExpression> &child) {
+			MapReadable(child, inner);
+		};
+		VisitBodyNode(node, visitor);
 	}
 
 	//! A grant's value column is an assignment, so it may only be built from claims and constants: an
@@ -4929,21 +5113,117 @@ private:
 		     "column \"" + column.GetIdentifierName() + "\" of " + Shown(vname) + " is not writable");
 	}
 
-	//! AND the policy's (already composed) predicate into a statement's WHERE, so an UPDATE/DELETE
-	//! only reaches rows the principal can see. The predicate names physical columns, so it is added
-	//! after the user's own condition has been mapped.
-	void AndPolicyPredicate(unique_ptr<ParsedExpression> &condition, const TablePolicy &policy) {
-		if (policy.rls.empty()) {
+	//! Whether a condition is only plain comparisons of columns and constants: nothing in it answers (or fails) by a
+	//! value but the comparison itself
+	static bool PlainCondition(const ParsedExpression &expr) {
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::COLUMN_REF:
+		case ExpressionClass::CONSTANT:
+		case ExpressionClass::PARAMETER:
+			return true;
+		case ExpressionClass::COMPARISON:
+		case ExpressionClass::CONJUNCTION:
+		case ExpressionClass::BETWEEN:
+			break;
+		case ExpressionClass::OPERATOR:
+			switch (expr.GetExpressionType()) {
+			case ExpressionType::COMPARE_IN:
+			case ExpressionType::COMPARE_NOT_IN:
+			case ExpressionType::OPERATOR_NOT:
+			case ExpressionType::OPERATOR_IS_NULL:
+			case ExpressionType::OPERATOR_IS_NOT_NULL:
+				break;
+			default:
+				return false;
+			}
+			break;
+		default:
+			return false;
+		}
+		bool plain = true;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { plain = plain && PlainCondition(child); });
+		return plain;
+	}
+
+	//! Every column reference of an expression is qualified by one of `relations`
+	static bool ReadsOnly(const ParsedExpression &expr, const case_insensitive_set_t &relations) {
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return false;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+			return names.size() >= 2 && relations.count(names[0].GetIdentifierName());
+		}
+		bool only = true;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { only = only && ReadsOnly(child, relations); });
+		return only;
+	}
+
+	static unique_ptr<ParsedExpression> WhereAdmitted(unique_ptr<ParsedExpression> value,
+	                                                  unique_ptr<ParsedExpression> predicate) {
+		auto guard = make_uniq<CaseExpression>();
+		CaseCheck check;
+		check.when_expr = std::move(predicate);
+		check.then_expr = std::move(value);
+		guard->CaseChecksMutable().push_back(std::move(check));
+		guard->ElseMutable() = ConstantExpression::FromValue(Value());
+		return std::move(guard);
+	}
+
+	//! spec 265: the row filter decides before anything of the client's looks at a row - its own conditions behind
+	//! duckdb's barrier (evaluated after the filters beside them), so an error they raise is of a row it may reach.
+	//! A plain comparison stands as it is, after the filter: a source takes it, a join finds its keys. `others`: the
+	//! statement's other relations - a computed side of a comparison stays a join key, the target's side read as
+	//! NULL where the filter refuses the row. `every_row`: the filter does not stop the row from being computed (an
+	//! outer join's side), so no comparison is plain
+	void ConfineCondition(unique_ptr<ParsedExpression> &condition, unique_ptr<ParsedExpression> predicate,
+	                      const case_insensitive_set_t &others = {}, bool every_row = false) {
+		if (!predicate) {
 			return;
 		}
-		auto predicate = store.InstantiateExpr(policy.rls, template_options);
-		BakeMarkers(predicate, nullptr);
 		if (!condition) {
 			condition = std::move(predicate);
 			return;
 		}
-		condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(condition),
-		                                             std::move(predicate));
+		vector<unique_ptr<ParsedExpression>> parts;
+		SplitAnd(std::move(condition), parts);
+		vector<unique_ptr<ParsedExpression>> all;
+		all.push_back(predicate->Copy());
+		bool subquery = ContainsSubquery(*predicate);
+		for (auto &part : parts) {
+			if (every_row || !PlainCondition(*part)) {
+				if (!others.empty() && !subquery && part->GetExpressionType() == ExpressionType::COMPARE_EQUAL &&
+				    !ContainsSubquery(*part)) {
+					auto &comparison = part->Cast<ComparisonExpression>();
+					for (auto side : {&comparison.LeftMutable(), &comparison.RightMutable()}) {
+						if ((every_row ? !IsGiven(**side) : !PlainCondition(**side)) && !ReadsOnly(**side, others)) {
+							*side = WhereAdmitted(std::move(*side), predicate->Copy());
+						}
+					}
+				} else {
+					vector<unique_ptr<ParsedExpression>> arguments;
+					arguments.push_back(std::move(part));
+					part =
+					    make_uniq<FunctionExpression>(QualifiedName::FromPath({Identifier("system"), Identifier("main"),
+					                                                           Identifier("__internal_barrier")}),
+					                                  std::move(arguments));
+				}
+			}
+			all.push_back(std::move(part));
+		}
+		condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(all));
+	}
+
+	static void SplitAnd(unique_ptr<ParsedExpression> expr, vector<unique_ptr<ParsedExpression>> &parts) {
+		if (expr->GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
+			parts.push_back(std::move(expr));
+			return;
+		}
+		for (auto &child : expr->Cast<ConjunctionExpression>().GetChildrenMutable()) {
+			SplitAnd(std::move(child), parts);
+		}
 	}
 
 	//! Whether a grant narrows what may be written at all
@@ -4966,7 +5246,7 @@ private:
 		}
 		// a predicate reading a column the row does not carry cannot be evaluated at all
 		vector<string> read;
-		CollectColumnNames(*predicate, read);
+		CollectReadColumns(*predicate, policy, read);
 		for (auto &name : read) {
 			bool written = false;
 			for (auto &column : node.columns) {
@@ -4988,6 +5268,8 @@ private:
 		}
 		// the guard rides the first column: one CASE per row, judged before anything is written
 		if (!items.empty()) {
+			QualifyWithTarget(predicate, Identifier("__acl_check"), policy, true);
+			BindBodyNames(*predicate, policy, Identifier("__acl_check"), {}, vname);
 			items[0] = GuardedValue(std::move(items[0]), std::move(predicate), vname);
 		}
 		auto source = make_uniq<SubqueryRef>(std::move(node.select_statement), Identifier("__acl_check"));
@@ -5013,7 +5295,7 @@ private:
 			                               "decides which rows may be written");
 		}
 		vector<string> read;
-		CollectColumnNames(*predicate, read);
+		CollectReadColumns(*predicate, policy, read);
 		for (auto &name : read) {
 			bool written = false;
 			for (auto &column : action.insert_columns) {
@@ -5034,38 +5316,223 @@ private:
 			as_row.columns.push_back(action.insert_columns[i]);
 			as_row.expressions.push_back(action.expressions[i]->Copy());
 		}
-		SubstituteSetValues(predicate, as_row);
+		if (ContainsSubquery(*predicate)) {
+			// a name of its subquery that is no column of the new row may be the target's, and there would read the
+			// source's
+			vector<string> inner;
+			CollectSubqueryNames(*predicate, policy, inner);
+			for (auto &name : inner) {
+				bool written = false;
+				for (auto &column : action.insert_columns) {
+					written = written || StringUtil::CIEquals(column.GetIdentifierName(), name);
+				}
+				if (!written) {
+					GuardTargetColumn(
+					    GuardRead::Kind::NO_COLUMN, policy, name,
+					    "the insert branch of a merge into " + Shown(vname) + " must supply \"" + name +
+					        "\": the grant's predicate reads it to decide whether the row may be written");
+				}
+			}
+		}
+		JudgeNewRow(predicate, as_row, policy, Identifier(), vname);
 		action.expressions[0] = GuardedValue(std::move(action.expressions[0]), std::move(predicate), vname);
+	}
+
+	//! The names in the subqueries of a predicate that may be the target's: unqualified, or its table's
+	static void CollectSubqueryNames(ParsedExpression &expr, const TablePolicy &policy, vector<string> &names,
+	                                 bool inside = false) {
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr.Cast<SubqueryExpression>();
+			if (subquery.GetChildMutable()) {
+				CollectSubqueryNames(*subquery.GetChildMutable(), policy, names, inside);
+			}
+			if (subquery.SubqueryMutable() && subquery.SubqueryMutable()->node) {
+				BodyVisitor visitor;
+				visitor.expr = [&](unique_ptr<ParsedExpression> &child) {
+					CollectSubqueryNames(*child, policy, names, true);
+				};
+				VisitBodyNode(*subquery.SubqueryMutable()->node, visitor);
+			}
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &parts = expr.Cast<ColumnRefExpression>().ColumnNames();
+			if (inside && parts.size() == 1) {
+				names.push_back(parts[0].GetIdentifierName());
+			} else if (inside && StringUtil::CIEquals(parts[0].GetIdentifierName(), PhysicalLeaf(policy))) {
+				names.push_back(parts[1].GetIdentifierName());
+			}
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](ParsedExpression &child) { CollectSubqueryNames(child, policy, names, inside); });
+	}
+
+	//! spec 265: the grant's predicate over the row a write leaves: a column it writes is the value written - read
+	//! once more, so that value is one that answers the same twice - every other column the target's own
+	void JudgeNewRow(unique_ptr<ParsedExpression> &predicate, const UpdateSetInfo &row, const TablePolicy &policy,
+	                 const Identifier &target, const string &vname) {
+		vector<string> read;
+		CollectAllNames(*predicate, read);
+		vector<unique_ptr<ParsedExpression>> items;
+		for (idx_t i = 0; i < row.columns.size() && i < row.expressions.size(); i++) {
+			auto name = row.columns[i].GetIdentifierName();
+			bool reads = false;
+			for (auto &known : read) {
+				reads = reads || StringUtil::CIEquals(known, name);
+			}
+			if (!reads) {
+				continue;
+			}
+			RequireStableValue(*row.expressions[i], name, vname);
+			items.push_back(row.expressions[i]->Copy());
+			items.back()->SetAlias(row.columns[i]);
+		}
+		if (!ContainsSubquery(*predicate)) {
+			SubstituteSetValues(predicate, row, policy, target);
+			return;
+		}
+		// a subquery's names find the new row by its scope: its own FROM, then the values written, then the target
+		if (!target.empty()) {
+			QualifyWithTarget(predicate, target, policy, false, row);
+		}
+		BindBodyNames(*predicate, policy, target, {}, vname, row);
+		if (items.empty()) {
+			return;
+		}
+		auto values = make_uniq<SelectNode>();
+		values->select_list = std::move(items);
+		values->from_table = make_uniq<EmptyTableRef>();
+		auto values_statement = make_uniq<SelectStatement>();
+		values_statement->node = std::move(values);
+		auto judged = make_uniq<SelectNode>();
+		judged->select_list.push_back(std::move(predicate));
+		judged->from_table = make_uniq<SubqueryRef>(std::move(values_statement), Identifier("__acl_new"));
+		auto statement = make_uniq<SelectStatement>();
+		statement->node = std::move(judged);
+		auto subquery = make_uniq<SubqueryExpression>();
+		subquery->GetSubqueryTypeMutable() = SubqueryType::SCALAR;
+		subquery->SubqueryMutable() = std::move(statement);
+		predicate = std::move(subquery);
+	}
+
+	//! A value the grant's predicate judges is evaluated by the judgement and by the write: one that may answer
+	//! otherwise the second time is refused
+	void RequireStableValue(const ParsedExpression &expr, const string &column, const string &vname) {
+		bool stable = expr.GetExpressionClass() != ExpressionClass::SUBQUERY;
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto parts = NameParts(expr.Cast<FunctionExpression>().GetQualifiedName());
+			stable = (parts.size() == 1 || StringUtil::CIEquals(parts[0], "system")) &&
+			         store.SystemFunctionStable(parts.back());
+		}
+		if (!stable) {
+			Deny(Reason::WRITE_POLICY, "the value of \"" + column + "\" in a write to " + Shown(vname) +
+			                               " decides whether the grant admits the row, so it may hold no subquery and "
+			                               "no function whose answer may differ between two calls");
+		}
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { RequireStableValue(child, column, vname); });
+	}
+
+	//! Every part of every column reference of an expression, its subqueries' too: a column that is none of them is
+	//! not read
+	static void CollectAllNames(ParsedExpression &expr, vector<string> &names) {
+		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			for (auto &part : expr.Cast<ColumnRefExpression>().ColumnNames()) {
+				names.push_back(part.GetIdentifierName());
+			}
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr.Cast<SubqueryExpression>();
+			if (subquery.SubqueryMutable() && subquery.SubqueryMutable()->node) {
+				BodyVisitor visitor;
+				visitor.expr = [&](unique_ptr<ParsedExpression> &child) {
+					CollectAllNames(*child, names);
+				};
+				VisitBodyNode(*subquery.SubqueryMutable()->node, visitor);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr,
+		                                            [&](ParsedExpression &child) { CollectAllNames(child, names); });
+	}
+
+	//! The physical table's own name, which a stored predicate may qualify its columns by
+	static string PhysicalLeaf(const TablePolicy &policy) {
+		return policy.phys.empty() ? string() : NamePath::FromKey(policy.phys).Parts().back();
+	}
+
+	//! Where a stored expression's reference names its column: after the physical table's name, else first (`meta.x` is
+	//! the field x of the column meta)
+	static idx_t ColumnPart(const vector<Identifier> &names, const TablePolicy &policy, const Identifier &target) {
+		if (names.size() < 2) {
+			return 0;
+		}
+		auto head = names[0].GetIdentifierName();
+		return StringUtil::CIEquals(head, PhysicalLeaf(policy)) ||
+		               (!target.empty() && StringUtil::CIEquals(head, target.GetIdentifierName()))
+		           ? 1
+		           : 0;
+	}
+
+	//! The columns a stored predicate reads itself, its subqueries' names left out
+	static void CollectReadColumns(const ParsedExpression &expr, const TablePolicy &policy, vector<string> &names) {
+		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &parts = expr.Cast<ColumnRefExpression>().ColumnNames();
+			names.push_back(parts[ColumnPart(parts, policy, Identifier())].GetIdentifierName());
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::LAMBDA &&
+		    expr.Cast<LambdaExpression>().GetLambdaSyntaxType() == LambdaSyntaxType::LAMBDA_KEYWORD) {
+			auto &lambda = expr.Cast<LambdaExpression>();
+			vector<string> params, body;
+			CollectColumnNames(lambda.Left(), params);
+			CollectReadColumns(lambda.Right(), policy, body);
+			for (auto &name : body) {
+				if (std::find(params.begin(), params.end(), name) == params.end()) {
+					names.push_back(name);
+				}
+			}
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { CollectReadColumns(child, policy, names); });
 	}
 
 	//! The row an UPDATE leaves behind: a column it sets takes the new value, every other keeps its own.
 	//! Substituting the SET list into the grant's predicate is what turns "which rows may be touched"
 	//! into "what they may become" (spec 024).
-	static void SubstituteSetValues(unique_ptr<ParsedExpression> &expr, const UpdateSetInfo &set_info) {
+	static void SubstituteSetValues(unique_ptr<ParsedExpression> &expr, const UpdateSetInfo &set_info,
+	                                const TablePolicy &policy, const Identifier &target) {
 		if (!expr) {
 			return;
 		}
 		if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 			auto &parts = expr->Cast<ColumnRefExpression>().ColumnNames();
-			if (parts.empty()) {
-				return;
-			}
-			auto name = parts.back().GetIdentifierName();
+			auto at = ColumnPart(parts, policy, target);
+			auto name = parts[at].GetIdentifierName();
 			for (idx_t i = 0; i < set_info.columns.size() && i < set_info.expressions.size(); i++) {
 				if (StringUtil::CIEquals(set_info.columns[i].GetIdentifierName(), name)) {
-					expr = set_info.expressions[i]->Copy();
+					auto value = set_info.expressions[i]->Copy();
+					for (idx_t field = at + 1; field < parts.size(); field++) {
+						vector<unique_ptr<ParsedExpression>> args;
+						args.push_back(std::move(value));
+						args.push_back(ConstantExpression::String(parts[field].GetIdentifierName()));
+						value = make_uniq<FunctionExpression>(Identifier("struct_extract"), std::move(args));
+					}
+					expr = std::move(value);
 					return;
 				}
 			}
 			return;
 		}
 		ParsedExpressionIterator::EnumerateChildren(
-		    *expr, [&](unique_ptr<ParsedExpression> &child) { SubstituteSetValues(child, set_info); });
+		    *expr, [&](unique_ptr<ParsedExpression> &child) { SubstituteSetValues(child, set_info, policy, target); });
 	}
 
 	//! spec 024: the row an UPDATE writes must satisfy the grant, not merely the row it started from
 	void ApplyUpdateCheck(UpdateSetInfo &set_info, const TablePolicy &policy, const string &vname,
-	                      const Identifier &target_alias) {
+	                      const Identifier &target_alias, bool alone = false) {
 		auto predicate = WritePredicate(policy);
 		if (!predicate || set_info.columns.empty() || set_info.expressions.empty()) {
 			return;
@@ -5076,7 +5543,7 @@ private:
 		// WHEN NOT MATCHED BY SOURCE branch evaluates this expression for rows the branch never
 		// touches, and a guard would fire on them.
 		vector<string> read;
-		CollectColumnNames(*predicate, read);
+		CollectAllNames(*predicate, read); // a subquery's names too, and a field's struct (spec 265)
 		bool touches = false;
 		for (auto &name : read) {
 			for (auto &column : set_info.columns) {
@@ -5091,10 +5558,10 @@ private:
 		}
 		// the predicate's own names are the target's, so they are bound to it before the SET list is
 		// folded in - otherwise a same-named column on the other relation captures them (spec 020)
-		if (!target_alias.empty()) {
-			QualifyWithTarget(predicate, target_alias);
+		if (!target_alias.empty() && !ContainsSubquery(*predicate)) {
+			QualifyWithTarget(predicate, target_alias, policy, alone);
 		}
-		SubstituteSetValues(predicate, set_info);
+		JudgeNewRow(predicate, set_info, policy, target_alias, vname);
 		set_info.expressions[0] = GuardedValue(std::move(set_info.expressions[0]), std::move(predicate), vname);
 	}
 
@@ -5302,6 +5769,11 @@ private:
 		if (expr.GetExpressionClass() == ExpressionClass::STAR) {
 			Deny(Reason::WRITE_POLICY, "RETURNING * on " + Shown(vname) + " is not allowed under a column policy");
 		}
+		if (expr.GetExpressionClass() == ExpressionClass::POSITIONAL_REFERENCE ||
+		    expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			Deny(Reason::WRITE_POLICY, "RETURNING on " + Shown(vname) +
+			                               " names the columns it returns under a column policy: " + expr.ToString());
+		}
 		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 			auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
 			if (names.empty()) {
@@ -5317,9 +5789,22 @@ private:
 			}
 			string parent, leaf;
 			NamePath::SplitLeaf(vname, parent, leaf);
-			if (candidates.size() == 2 && (StringUtil::CIEquals(candidates[0], target.GetIdentifierName()) ||
-			                               StringUtil::CIEquals(candidates[0], leaf))) {
+			auto head = candidates[0];
+			bool relation = StringUtil::CIEquals(head, target.GetIdentifierName()) || StringUtil::CIEquals(head, leaf);
+			if (relation && candidates.size() == 2) {
 				candidates.erase(candidates.begin());
+				if (policy.columns_excluded) {
+					RequireNoHiddenColumn(policy, head, vname); // spec 265: else `alias.x` may be a field of it
+				}
+			} else if (names.size() > 2) {
+				// `schema.table.column`: which part is the column is not known, so none may be hidden
+				for (idx_t part = 2; part < names.size() && policy.columns_excluded; part++) {
+					candidates.push_back(names[part].GetIdentifierName());
+				}
+			} else if (relation && policy.columns_excluded) {
+				GuardTargetColumn(GuardRead::Kind::HAS_COLUMN, policy, head,
+				                  "RETURNING \"" + head + "\" on \"" + vname +
+				                      "\" is its whole row, which the grant narrows - name the columns");
 			}
 			auto masked = [&](const string &name) {
 				for (auto &injection : policy.injections) {
@@ -5345,7 +5830,13 @@ private:
 
 	//! Qualify every bare column reference with the target's alias. Without this, a column of the same
 	//! name on the other relation in scope captures the grant's predicate and it filters the wrong rows.
-	static void QualifyWithTarget(unique_ptr<ParsedExpression> &expr, const Identifier &alias) {
+	//! `meta.x` is a field of the target's column meta (spec 265), a name under the physical table's a column;
+	//! `written`: the columns a write gives a value - those are read from it (`__acl_new`). `alone`: the target is the
+	//! only relation in scope, so `current_date` stays as written - a column of that name, else the value, as in a read
+	static void QualifyWithTarget(unique_ptr<ParsedExpression> &expr, const Identifier &alias,
+	                              const TablePolicy &policy, bool alone = false,
+	                              optional_ptr<const UpdateSetInfo> written = nullptr,
+	                              const case_insensitive_set_t &params = {}) {
 		if (!expr) {
 			return;
 		}
@@ -5353,18 +5844,47 @@ private:
 			// The operand of `x IN (SELECT …)` is in the outer scope and needs the target's name; the
 			// subquery's own body does not - a bare name in there belongs to its own scope, and the
 			// grant is known to bind against its target (spec 021), so leaving it alone keeps its meaning.
-			QualifyWithTarget(expr->Cast<SubqueryExpression>().GetChildMutable(), alias);
+			QualifyWithTarget(expr->Cast<SubqueryExpression>().GetChildMutable(), alias, policy, alone, written,
+			                  params);
+			return;
+		}
+		if (expr->GetExpressionClass() == ExpressionClass::LAMBDA &&
+		    expr->Cast<LambdaExpression>().GetLambdaSyntaxType() == LambdaSyntaxType::LAMBDA_KEYWORD) {
+			auto &lambda = expr->Cast<LambdaExpression>();
+			vector<string> names;
+			CollectColumnNames(lambda.Left(), names);
+			auto inner = params;
+			inner.insert(names.begin(), names.end());
+			QualifyWithTarget(lambda.RightMutable(), alias, policy, alone, written, inner);
 			return;
 		}
 		if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 			auto &names = expr->Cast<ColumnRefExpression>().ColumnNamesMutable();
-			if (names.size() == 1) {
-				names.insert(names.begin(), alias);
+			if (params.count(names[0].GetIdentifierName())) {
+				return;
+			}
+			if (alone && names.size() == 1 && IsValueKeyword(names[0].GetIdentifierName())) {
+				return;
+			}
+			auto at = ColumnPart(names, policy, Identifier());
+			auto relation = alias;
+			if (written) {
+				for (auto &column : written->columns) {
+					if (StringUtil::CIEquals(column.GetIdentifierName(), names[at].GetIdentifierName())) {
+						relation = Identifier("__acl_new");
+					}
+				}
+			}
+			if (at == 1) {
+				names[0] = relation;
+			} else {
+				names.insert(names.begin(), relation);
 			}
 			return;
 		}
-		ParsedExpressionIterator::EnumerateChildren(
-		    *expr, [&](unique_ptr<ParsedExpression> &child) { QualifyWithTarget(child, alias); });
+		ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
+			QualifyWithTarget(child, alias, policy, alone, written, params);
+		});
 	}
 
 	//! The name the target answers to after ResolveDmlTarget: its alias, which is the virtual name
@@ -5391,8 +5911,10 @@ private:
 	}
 
 	//! The grant's predicate, baked and bound to the target by name; nullptr when the grant has none
+	//! `others`: the names of the statement's other relations; `alone`: it has none
 	unique_ptr<ParsedExpression> TargetPredicate(const TablePolicy &policy, const Identifier &alias,
-	                                             const string &vname) {
+	                                             const string &vname, const case_insensitive_set_t &others,
+	                                             bool alone = false) {
 		if (policy.rls.empty()) {
 			return nullptr;
 		}
@@ -5402,15 +5924,86 @@ private:
 		// QualifyWithTarget) - which is safe exactly because the predicate was bound against its target
 		// when it was written (spec 021). Without that verdict a bare name in there could resolve
 		// against the source instead, and quietly filter the wrong rows (spec 027).
-		if (policy.rls_unchecked && ContainsSubquery(*predicate)) {
+		if (!alone && policy.rls_unchecked && ContainsSubquery(*predicate)) {
 			NoteDenyReason(Reason::UNCHECKED_PREDICATE);
 			throw BinderException("acl: the predicate of \"%s\" contains a subquery and was never checked against "
 			                      "the object, so it cannot be used where a second relation is in scope - run "
 			                      "acl_refresh_schema() with the object reachable, or rewrite the grant",
 			                      vname);
 		}
-		QualifyWithTarget(predicate, alias);
+		BindBodyNames(*predicate, policy, alias, others, vname);
+		QualifyWithTarget(predicate, alias, policy, alone);
 		return predicate;
+	}
+
+	//! spec 265: the names in the subqueries of a grant's predicate that are the target's. `g.x`, g the physical table,
+	//! is bound to `relation` (empty: the target answers to its own name there), or to the row a write leaves
+	//! (`written`, `__acl_new`). `meta.x` is a field of the target's column meta - and, where a relation of the
+	//! statement is named meta, that relation's column: such a name is refused
+	void BindBodyNames(ParsedExpression &expr, const TablePolicy &policy, const Identifier &relation,
+	                   const case_insensitive_set_t &others, const string &vname,
+	                   optional_ptr<const UpdateSetInfo> written = nullptr,
+	                   optional_ptr<const case_insensitive_set_t> own = nullptr) {
+		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &parts = expr.Cast<ColumnRefExpression>().ColumnNamesMutable();
+			if (!own || parts.size() < 2) {
+				return;
+			}
+			auto head = parts[0].GetIdentifierName();
+			if (own->count(head)) {
+				return;
+			}
+			if (StringUtil::CIEquals(head, PhysicalLeaf(policy))) {
+				auto to = relation;
+				if (written) {
+					for (auto &column : written->columns) {
+						if (StringUtil::CIEquals(column.GetIdentifierName(), parts[1].GetIdentifierName())) {
+							to = Identifier("__acl_new");
+						}
+					}
+				}
+				if (to.empty()) {
+					return;
+				}
+				if (own->count(to.GetIdentifierName())) {
+					Deny(Reason::WRITE_POLICY, "the grant on " + Shown(vname) +
+					                               " reads a relation of its own named \"" + to.GetIdentifierName() +
+					                               "\" - give the target another alias");
+				}
+				parts[0] = to;
+				return;
+			}
+			if (others.count(head) || (!relation.empty() && StringUtil::CIEquals(head, relation.GetIdentifierName()))) {
+				Deny(Reason::WRITE_POLICY, "the grant on " + Shown(vname) + " reads \"" + head +
+				                               "\", which is a relation's name in this statement - give that relation "
+				                               "another alias");
+			}
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr.Cast<SubqueryExpression>();
+			if (subquery.SubqueryMutable() && subquery.SubqueryMutable()->node) {
+				case_insensitive_set_t names;
+				if (own) {
+					names = *own;
+				}
+				BodyVisitor visitor;
+				visitor.expr = [](unique_ptr<ParsedExpression> &) {
+				};
+				visitor.ref = [&](TableRef &ref) {
+					NoteRefName(ref, names);
+				};
+				VisitBodyNode(*subquery.SubqueryMutable()->node, visitor);
+				BodyVisitor bind;
+				bind.expr = [&](unique_ptr<ParsedExpression> &child) {
+					BindBodyNames(*child, policy, relation, others, vname, written, names);
+				};
+				VisitBodyNode(*subquery.SubqueryMutable()->node, bind);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+			BindBodyNames(child, policy, relation, others, vname, written, own);
+		});
 	}
 
 	static void AndInto(unique_ptr<ParsedExpression> &condition, unique_ptr<ParsedExpression> predicate) {
@@ -5701,6 +6294,11 @@ private:
 	//! CHECK constraints are written by the principal, so they pass the type gate and the walker (a
 	//! function in a DEFAULT is a function call like any other)
 	void RewriteColumnDefinitions(CreateTableInfo &info) {
+		if (!info.options.empty()) {
+			// spec 265: a lakehouse's options say where the table's files lie: the source's owner's to say
+			Deny(Reason::STATEMENT_TYPE, "CREATE TABLE … WITH (…) is not allowed: a table's storage options are the "
+			                             "source's");
+		}
 		// a DEFAULT, a generated column, a CHECK is stored and runs for whoever writes the table later: no call acl
 		// emits in a principal's place (a call in the user's context, a source refresh) may be stored there
 		in_column_definition = true;
@@ -5722,6 +6320,12 @@ private:
 			if (constraint && constraint->type == ConstraintType::CHECK) {
 				RewriteExpr(constraint->Cast<CheckConstraint>().expression);
 			}
+		}
+		for (auto &key : info.partition_keys) {
+			RewriteExpr(key);
+		}
+		for (auto &key : info.sort_keys) {
+			RewriteExpr(key);
 		}
 		in_column_definition = false;
 	}

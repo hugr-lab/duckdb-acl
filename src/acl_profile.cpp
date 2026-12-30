@@ -1466,7 +1466,10 @@ bool NameNotFound(const ErrorData &error) {
 	    (subtype->second == COLUMN_NOT_FOUND || subtype->second == PRINCIPAL_COLUMN_NOT_FOUND)) {
 		return true;
 	}
-	return error.Type() == ExceptionType::BINDER && StringUtil::Contains(error.RawMessage(), "not found");
+	// a qualified name's refusal has a text of its own (`Table "t" does not have a column named "x"`)
+	return error.Type() == ExceptionType::BINDER &&
+	       (StringUtil::Contains(error.RawMessage(), "not found") ||
+	        StringUtil::Contains(error.RawMessage(), "does not have a column named"));
 }
 
 //! spec 200: the guards' markers in a bound plan - each one's keys taken, TRUE in its place
@@ -1537,11 +1540,20 @@ void BindGuardReads(ClientContext &context, optional_ptr<PolicyStore> store, con
 		// a statement of its own: no name of the write is in scope to bind a name the source lost to
 		Parser parser(ParserOptions::Builtin());
 		parser.ParseQuery(read.sql);
+		bool absent = read.kind == GuardRead::Kind::NO_COLUMN; // spec 265: the name is no column of a write's target
+		bool found = false;
 		try {
 			auto binder = Binder::CreateBinder(context);
 			binder->Bind(*parser.statements[0]);
+			found = true;
 		} catch (std::exception &ex) {
 			ErrorData error(ex);
+			if (absent && NameNotFound(error)) {
+				continue;
+			}
+			if (read.kind == GuardRead::Kind::HAS_COLUMN && NameNotFound(error)) {
+				throw BinderException("acl_rewrite: %s", read.object);
+			}
 			if (names_only && !NameNotFound(error)) {
 				continue;
 			}
@@ -1554,6 +1566,9 @@ void BindGuardReads(ClientContext &context, optional_ptr<PolicyStore> store, con
 			info.erase("position"); // an offset into the read, not into the client's text
 			info.erase("location");
 			throw Exception(info, error.Type(), error.RawMessage());
+		}
+		if (absent && found) {
+			throw BinderException("acl_rewrite: %s", read.object);
 		}
 	}
 }

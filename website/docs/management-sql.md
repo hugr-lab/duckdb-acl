@@ -738,9 +738,9 @@ an object grant that states none takes the catalog grant's, and `ALTER GRANT` ke
 
 - **Capabilities.** `WITH (…)` is the list form of `CAPS '{"select": true, …}'`. A grant that states
   nothing holds every data capability - `select`, `insert`, `update`, `delete`, `merge` - and never
-  `manage`; `CAPS '{}'` holds none. The capabilities outside that default are explicit-only and never
-  implied: `manage` (administer this catalog, see below), `create`/`drop` (reserved - a principal never creates
-  a schema, spec 113),
+  `manage`; `CAPS '{}'` holds none. A `MERGE` with a `DELETE` branch needs `delete` beside `merge`.
+  The capabilities outside that default are explicit-only and never implied: `manage` (administer this catalog, see
+  below), `create`/`drop` (reserved - a principal never creates a schema, spec 113),
   `temp` (session temp tables on the Flight door), `explain` (EXPLAIN), `secrets` (the node's
   secrets service, see below) and `trace` (a client tracing its own session, see
   [tracing a session](#tracing-a-session)) on the main catalog grant, and `lineage` (the catalog's definition lineage,

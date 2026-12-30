@@ -1,0 +1,59 @@
+# name: test/sql/acl_create_table_limits.test
+# description: spec 265 - what a principal's CREATE TABLE may not say: a key over a physical table, storage options, an
+#   ungated call in its partitions
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.parent(id INT PRIMARY KEY);
+
+statement ok
+ATTACH ':memory:' AS aclcat;
+
+statement ok
+SELECT acl_use_db('aclcat', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.w AS phys.main;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r WITH (select, insert) MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.w TO ROLE r WITH (select, insert, create);
+
+statement error
+ACL ROLE "r" CREATE TABLE w.child(id INT REFERENCES parent(id));
+----
+<REGEX>:.*a FOREIGN KEY names a physical table.*
+
+statement error
+ACL ROLE "r" CREATE TABLE w.child(id INT, FOREIGN KEY (id) REFERENCES parent(id));
+----
+<REGEX>:.*a FOREIGN KEY names a physical table.*
+
+statement error
+ACL ROLE "r" CREATE TABLE w.child(id INT) WITH (location = '/tmp/x');
+----
+<REGEX>:.*storage options are the source's.*
+
+statement error
+ACL ROLE "r" CREATE TABLE w.child PARTITIONED BY (acl_version()) AS SELECT 1 AS id;
+----
+<REGEX>:.*acl_version.*
+
+statement ok
+ACL ROLE "r" CREATE TABLE w.child(id INT PRIMARY KEY, n INT CHECK (n > 0));

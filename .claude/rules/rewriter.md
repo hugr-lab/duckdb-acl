@@ -245,3 +245,17 @@ attachment on any `COLUMN_NOT_FOUND` it is shown (`OnPlanningError`). `Principal
 `OperatorExtension` whose `Bind` duckdb calls when a statement did not bind) raises a principal's under
 `ACL_COLUMN_NOT_FOUND`; `ScrubPrincipalError` puts duckdb's subtype back for the client. The operator's and NATIVE keep
 the scanner's healing. Tests: `test/cpp/test_acl_column_error.cpp`, `test/sql/integration/acl_column_error_postgres.test`.
+
+**Spec 265 — a write reads the columns and the rows the role reads**: `MapReadable` walks a list of expression classes
+and refuses any other (a position, a later duckdb's class); an arrow is JSON's operator, both sides walked; the target's
+alias alone is its whole row; a relation named as a hidden or masked column is refused - in list mode by a guard
+(`GuardRead::Kind::NO_COLUMN`, `HAS_COLUMN`, bound by `BindGuardReads`); a mask is qualified with the target's alias;
+bodies go through `VisitBodyNode`. A MERGE's USING is turned into ON (`JoinConditionOfUsing`), its INSERT / ERROR
+expressions are walked, its DELETE needs `delete` (`ConfineMergeDelete`). `ConfineCondition`: the row filter first, the
+client's computed conditions behind `__internal_barrier`, an equality's target side under `CASE WHEN <filter>` so a join
+keeps its keys; with a WHEN NOT MATCHED BY SOURCE branch every expression that reads a row is under it (`Admit`).
+`JudgeNewRow`: the filter over the row left - substituted, or over `__acl_new` when it holds a subquery
+(`BindBodyNames`); the value judged must be stable (`PolicyStore::SystemFunctionStable`), except an INSERT's, computed
+once. A stored predicate's `meta.x` is a field of the column meta (`ColumnPart`). CREATE TABLE: no FOREIGN KEY but a
+temp table's, no `WITH (…)`, partition / sort keys walked. Tests `acl_write_columns.test`, `acl_write_rows.test`,
+`acl_create_table_limits.test`.
