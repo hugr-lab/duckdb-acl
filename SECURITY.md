@@ -32,8 +32,8 @@ statement with no `ACL` prefix on a connection nobody bound is the operator's ow
 connect to DuckDB, and section 6 lists the accepted risks. If you are not sure on which side a finding falls, report
 it privately.
 
-A vulnerability in DuckDB itself or in another extension goes to that project. If it opens a way past duckdb-acl, tell us
-too.
+A vulnerability in DuckDB itself or in another extension goes to that project. If it opens a way past duckdb-acl,
+tell us too.
 
 ## Supported versions
 
