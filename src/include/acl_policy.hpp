@@ -13,6 +13,7 @@
 #include "acl_function_categories.hpp"
 #include "acl_identity.hpp"
 #include "acl_principal.hpp"
+#include "acl_probe.hpp"
 #include "acl_session_hooks.hpp"
 #include "acl_user_call.hpp"
 #include "acl_memory_guard.hpp"
@@ -2186,6 +2187,17 @@ inline void MarkAclScalar(ScalarFunction &function, const shared_ptr<PolicyStore
 	function.SetExtraFunctionInfo(make_shared_ptr<AclScalarInfo>(store));
 	function.SetFallible();
 	function.SetVolatile();
+	// spec 264: a definition's probe runs what its author wrote on a connection of the node's own - none of acl's
+	// functions is there to be called
+	auto inner = function.GetFunctionCallback();
+	if (inner) {
+		function.SetFunctionCallback([inner](DataChunk &args, ExpressionState &state, Vector &result) {
+			if (state.HasContext() && InProbe(state.GetContext())) {
+				throw BinderException("acl: a definition calls none of acl's own functions");
+			}
+			inner(args, state, result);
+		});
+	}
 }
 
 } // namespace acl

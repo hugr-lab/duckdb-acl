@@ -13,10 +13,13 @@
 #include "acl_door_common.hpp"
 #include "acl_name_path.hpp"
 #include "acl_node_load.hpp"
+#include "acl_body_walk.hpp"
+#include "acl_probe.hpp"
 #include "acl_policy_catalog.hpp"
 #include "acl_rewriter.hpp"
 #include "acl_session_scripts.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
@@ -42,6 +45,7 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/parser/tableref/at_clause.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
@@ -1616,7 +1620,9 @@ bool PolicyBundleOnly(const string &target) {
 	    "acl_try_session_script", "acl_create_user", "acl_alter_user", "acl_reset_user_password", "acl_drop_user",
 	    "acl_set_act_for", "acl_drop_act_for", "acl_set_doors", "acl_drop_doors",
 	    // spec 239: whoever says what a set may hold, or who syncs it, says what a role may write
-	    "acl_create_policy_set", "acl_alter_policy_set", "acl_grant_policy_set", "acl_revoke_policy_set"};
+	    "acl_create_policy_set", "acl_alter_policy_set", "acl_grant_policy_set", "acl_revoke_policy_set",
+	    // spec 264: a source's cache reset is a script the node runs as itself, as a session script is
+	    "acl_set_source_cache_reset", "acl_drop_source_cache_reset"};
 	for (auto name : ONLY) {
 		if (StringUtil::CIEquals(target, name)) {
 			return true;
@@ -2019,49 +2025,16 @@ void WalkBodyExpr(ParsedExpression &expr, const std::set<const ParsedExpression 
 
 void WalkBodyNode(QueryNode &node, const std::function<void(const QualifiedName &, FunctionKind)> &callback) {
 	std::set<const ParsedExpression *> table_functions;
-	vector<QueryNode *> pivot_subqueries;
-	vector<ParsedExpression *> pivot_expressions;
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node, [](unique_ptr<ParsedExpression> &) {},
-	    [&](TableRef &ref) {
-		    if (ref.type == TableReferenceType::TABLE_FUNCTION) {
-			    table_functions.insert(ref.Cast<TableFunctionRef>().function.get());
-		    } else if (ref.type == TableReferenceType::JOIN) {
-			    // spec 139: NEAREST's ranking expression - duckdb's iterator does not walk it
-			    auto &join = ref.Cast<JoinRef>();
-			    if (join.ranking_expression) {
-				    pivot_expressions.push_back(join.ranking_expression.get());
-			    }
-		    } else if (ref.type == TableReferenceType::BASE_TABLE) {
-			    // spec 139: an AT clause's expression, evaluated while the reference binds
-			    auto &base = ref.Cast<BaseTableRef>();
-			    if (base.at_clause && base.at_clause->ExpressionMutable()) {
-				    pivot_expressions.push_back(base.at_clause->ExpressionMutable().get());
-			    }
-		    } else if (ref.type == TableReferenceType::PIVOT) {
-			    for (auto &column : ref.Cast<PivotRef>().pivots) {
-				    for (auto &pivot : column.pivot_expressions) {
-					    pivot_expressions.push_back(pivot.get());
-				    }
-				    for (auto &entry : column.entries) {
-					    if (entry.expr) {
-						    pivot_expressions.push_back(entry.expr.get());
-					    }
-				    }
-				    if (column.subquery) {
-					    pivot_subqueries.push_back(column.subquery.get());
-				    }
-			    }
-		    }
-	    });
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node, [&](unique_ptr<ParsedExpression> &child) { WalkBodyExpr(*child, table_functions, callback); });
-	for (auto expr : pivot_expressions) {
-		WalkBodyExpr(*expr, table_functions, callback);
-	}
-	for (auto subquery : pivot_subqueries) {
-		WalkBodyNode(*subquery, callback);
-	}
+	BodyVisitor visitor;
+	visitor.ref = [&](TableRef &ref) {
+		if (ref.type == TableReferenceType::TABLE_FUNCTION) {
+			table_functions.insert(ref.Cast<TableFunctionRef>().function.get());
+		}
+	};
+	visitor.expr = [&](unique_ptr<ParsedExpression> &child) {
+		WalkBodyExpr(*child, table_functions, callback);
+	};
+	VisitBodyNode(node, visitor);
 }
 
 } // namespace
@@ -2286,6 +2259,7 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 			// is the expansion's stored origin, judged like the schema path it was created over
 			string vcat, path;
 			if (text_of(call, 0, vcat) && text_of(call, 1, path)) {
+				path = NameKey(path, "acl admin", "schema path"); // as the call reads it, whatever the spelling (264)
 				auto origin = store.catalog->Query("SELECT \"origin\" FROM " + store.catalog->Tbl("schemas") +
 				                                   " WHERE " + KeyEqSql("\"vcat\"", acl_detail::Lit(vcat)) + " AND " +
 				                                   KeyEqSql("\"path\"", acl_detail::Lit(path)));
@@ -2342,7 +2316,7 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 				for (auto &piece : pieces) {
 					auto baked = BakeTemplateForProbe(piece.first, ParserOptions::Builtin(), piece.second, {});
 					auto probe = piece.second ? "SELECT (" + baked + ") AS \"value\"" : baked;
-					Connection con(*store.catalog->Db());
+					ProbeConnection con(*store.catalog->Db());
 					con.GetTableNames(probe, true); // the body must bind
 					BodyReferences(piece.first, piece.second, references);
 				}
@@ -2422,6 +2396,24 @@ void QualifyBodies(vector<unique_ptr<SQLStatement>> &statements, PolicyStore &st
 	}
 }
 
+//! Whether the node has a function of this qualified name (a scalar, an aggregate, a macro - duckdb keeps them in one
+//! set). What cannot be told is one: the call is then judged by the name as written
+static bool NamesFunction(DatabaseInstance &db, const QualifiedName &name) {
+	bool found = true;
+	try {
+		Connection con(db);
+		con.context->RunFunctionInTransaction([&]() {
+			auto resolved = name;
+			Binder::BindSchemaOrCatalog(*con.context, resolved);
+			EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, resolved);
+			found = Catalog::GetEntry(*con.context, lookup, OnEntryNotFound::RETURN_NULL) != nullptr;
+		});
+	} catch (std::exception &) {
+		found = true;
+	}
+	return found;
+}
+
 void AuthorizeBodies(vector<unique_ptr<SQLStatement>> &statements, const PolicyStore::AdminRights &rights,
                      PolicyStore &store, const Principal &author) {
 	if (rights.passthrough) {
@@ -2448,9 +2440,18 @@ void AuthorizeBodies(vector<unique_ptr<SQLStatement>> &statements, const PolicyS
 				auto kind_here = body.shape == BodyShape::FUNCTION_NAME ? body.kind : kind;
 				auto decision = store.ResolveFunction(author, name, kind_here);
 				if (decision.verdict == FunctionVerdict::UNKNOWN_QUALIFIED && name.Path().size() >= 2 &&
-				    body.shape != BodyShape::FUNCTION_NAME) {
-					// duckdb's method-call spelling: `x.lower()` is `lower(x)`
+				    body.shape != BodyShape::FUNCTION_NAME && kind_here != FunctionKind::TABLE &&
+				    !NamesFunction(*store.catalog->Db(), name)) {
+					// duckdb's method-call spelling: `x.lower()` is `lower(x)` - where no function is named so: duckdb
+					// looks for that one first (spec 264)
 					decision = store.ResolveFunction(author, QualifiedName(name.Name()), kind_here);
+				}
+				if (decision.verdict == FunctionVerdict::ADMITTED && decision.user_context) {
+					// spec 264: granted AS USER, it runs in the caller's context - a stored body runs in the node's
+					NoteDenyReason(Reason::FUNCTION_DENIED);
+					throw BinderException("acl admin: the definition calls \"%s\", which its author may call in the "
+					                      "user's context only (AS USER) - a definition does so with acl_user_call",
+					                      name.Name().GetIdentifierName());
 				}
 				if (decision.verdict != FunctionVerdict::ADMITTED) {
 					NoteDenyReason(Reason::FUNCTION_DENIED);
@@ -3517,6 +3518,7 @@ bool PlatformReadFunctionSql(PolicyStore &store, const Principal &principal, con
 	// gate as the write it stands for would be - and answers what the write stores (spec 160)
 	QualifyBodies(judged, store);
 	AuthorizeBodies(judged, rights, store, principal);
+	AuthorizeSources(judged, rights, store); // spec 264: as the statement of its own is
 	sql = judged[0]->ToString();
 	return true;
 }

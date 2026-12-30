@@ -10,6 +10,7 @@
 #include "acl_platform.hpp"
 
 #include "acl_door_common.hpp"
+#include "acl_probe.hpp"
 #include "acl_policy_catalog.hpp"
 #include "acl_types.hpp"
 #include "acl_rewriter.hpp"
@@ -53,7 +54,7 @@ string FirstLine(const string &error) {
 //! call, exactly as acl_refresh_schema probes - never on a principal's query.
 bool Binds(CatalogBackend &catalog, const string &sql, string &error) {
 	auto instance = catalog.Db();
-	Connection con(*instance);
+	ProbeConnection con(*instance);
 	auto result = con.Query(sql);
 	if (result->HasError()) {
 		error = FirstLine(result->GetError());
@@ -277,7 +278,7 @@ private:
 			} else if (!relation.declared.empty()) {
 				bool any_missing = false;
 				for (auto &entry : relation.declared) {
-					if (EntryBinds(catalog, relation.phys, entry, error)) {
+					if (EntryBinds(catalog, relation.Source(), entry, error)) {
 						continue;
 					}
 					any_missing = true;
@@ -845,7 +846,7 @@ private:
 				return;
 			}
 			auto instance = catalog.Db();
-			Connection con(*instance);
+			ProbeConnection con(*instance);
 			auto object =
 			    acl_detail::ObjectListSelect(relation.declared, " FROM " + relation.Source()) + " WHERE false";
 			if (con.Query(object)->HasError()) {
@@ -1530,7 +1531,7 @@ int64_t PolicyStore::CatalogRepairRelation(const string &vcat, const string &vna
 			}
 			// probed to bind before anything is written: a remap to a name that is not there either
 			// would trade one dead object for another
-			if (!ItemBinds(*catalog, phys, item.second, error)) {
+			if (!ItemBinds(*catalog, NamePath::KeyToSql(phys), item.second, error)) {
 				throw BinderException("acl admin: \"%s.%s\": \"%s = %s\" does not bind against \"%s\": %s", vcat, vname,
 				                      item.first, item.second, phys, error);
 			}
@@ -1541,7 +1542,8 @@ int64_t PolicyStore::CatalogRepairRelation(const string &vcat, const string &vna
 		bool and_masks = action == "drop_missing_and_masks";
 		case_insensitive_set_t missing;
 		for (auto &column : columns) {
-			if (!acl_detail::IsStarItem(column) && !ItemBinds(*catalog, phys, EntryItem(column), error)) {
+			if (!acl_detail::IsStarItem(column) &&
+			    !ItemBinds(*catalog, NamePath::KeyToSql(phys), EntryItem(column), error)) {
 				missing.insert(column.first);
 			}
 		}

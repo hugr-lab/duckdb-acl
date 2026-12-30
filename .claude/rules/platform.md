@@ -205,6 +205,15 @@ case-insensitively (`ALTER ISSUER KC` is kc), and judges a batch with its own `a
 a property once and the attributes in one spelling. Judged when decided (a prepared statement executes as decided - a
 known limit). Test `platform_review.test`.
 
+**Spec 264 — a definition's names stay names, its body is judged whole**: every check of a stored body walks duckdb's
+tree by one walk (`acl_body_walk.hpp`: `VisitBodyNode`, `VisitRefExpressions`) - a PIVOT's `FOR` / `IN`, `USING KEY`, `AT`,
+NEAREST included; a kind of node it does not know throws, so a pin bump adds the new one there. A definition is probed
+on a `ProbeConnection` (`acl_probe.hpp`): one SELECT, and every `MarkAclScalar` function refuses under its mark - never a
+plain `Connection` for a text an author wrote. SQL over a stored name is `NamePath::KeyToSql(key)`. `AuthorizeBodies`
+refuses a function its author holds `AS USER`, and reads `x.f()` as a method call only for a scalar the node has no
+function of that name for. `set_ / drop_source_cache_reset` are `PolicyBundleOnly`; a `passthrough` row with a catalog
+grants nothing. Test `acl_names_and_bodies.test`.
+
 **Spec 160 — a policy's tables are written whole**: `QualifyBodies` (acl_platform.cpp, before the authorizers) has
 `QualifiedBodyTables` (acl_platform_rights.cpp) rewrite each table a stored body names (RLS, mask, computed column, view
 SQL, template - `BodiesOf`) to its entry's `<db>.<schema>.<table>` (`ResolvedReference`, the binder's reading), at the

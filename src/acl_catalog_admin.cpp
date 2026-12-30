@@ -5,6 +5,7 @@
 
 #include "acl_door_common.hpp"
 #include "acl_result_rows.hpp"
+#include "acl_probe.hpp"
 #include "acl_policy_catalog.hpp"
 #include "acl_versions.hpp"
 #include "acl_platform.hpp"
@@ -510,7 +511,7 @@ void RequireWriteValues(CatalogBackend &catalog, const string &vname, const stri
 	}
 	auto source = NamePath::KeyToSql(phys);
 	auto instance = catalog.Db();
-	Connection con(*instance);
+	ProbeConnection con(*instance);
 	bool binds = !phys.empty() && !con.Query("SELECT * FROM " + source + " WHERE false")->HasError();
 	if (known.empty() && binds) {
 		auto probe = con.Query("SELECT * FROM " + source + " WHERE false"); // kept: GetNames is the result's
@@ -747,7 +748,7 @@ vector<string> RelationStatements(CatalogBackend &catalog, const string &vcat, c
 	}
 	if (known.empty() && !pk.empty() && !phys.empty()) {
 		vector<std::pair<string, string>> probed;
-		if (catalog.ProbeSchema("SELECT * FROM " + phys, false, {}, probed)) {
+		if (catalog.ProbeSchema("SELECT * FROM " + NamePath::KeyToSql(phys), false, {}, probed)) {
 			for (auto &entry : probed) {
 				known.push_back(StringUtil::Lower(entry.first));
 			}
@@ -805,7 +806,7 @@ string AliasObjectAt(CatalogBackend &catalog, const ReadFn &read, const string &
 	auto path = row.GetValue(0, 0).ToString();
 	auto phys = NamePath::JoinKeys(row.GetValue(1, 0).ToString(), vname.substr(path.size() + 1));
 	auto instance = catalog.Db();
-	Connection con(*instance);
+	ProbeConnection con(*instance);
 	return con.Query("SELECT * FROM " + NamePath::KeyToSql(phys) + " WHERE false")->HasError() ? string() : phys;
 }
 
@@ -1059,7 +1060,7 @@ NormalisedGrant NormaliseObjectGrant(CatalogBackend &catalog, const ReadFn &read
 		granted.test = test;
 		granted.masks = mask_items;
 		auto instance = catalog.Db();
-		Connection con(*instance);
+		ProbeConnection con(*instance);
 		auto bound = con.Query("SELECT * FROM (" + GrantOverSql(granted, probe) + ") WHERE false");
 		if (bound->HasError()) {
 			throw InvalidInputException("acl: the projection of the grant on \"%s\" does not bind against it: %s",
@@ -1341,7 +1342,7 @@ void RequireNotPolicyStore(CatalogBackend &catalog, const char *what, const stri
 		auto baked = BakeTemplateForProbe(body, options, expression, param_types);
 		auto probe = expression ? "SELECT (" + baked + ") AS \"value\"" : baked;
 		auto instance = catalog.Db();
-		Connection con(*instance);
+		ProbeConnection con(*instance);
 		for (auto &written : con.GetTableNames(probe, true)) {
 			// the binder answers a reference as duckdb prints it (`store.acl.admins AS a`): read back by its parser
 			// (spec 194), so a quoted part holding ` as ` or a dot is the part it is
@@ -1615,7 +1616,7 @@ bool PolicyStore::RelationDefinitionWalk(const string &vcat, const string &vname
 		ResultRows column_rows(*columns);
 		if (form != "view" && !phys.empty()) {
 			vector<std::pair<string, string>> probed;
-			if (catalog->ProbeSchema("SELECT * FROM " + phys, false, {}, probed)) {
+			if (catalog->ProbeSchema("SELECT * FROM " + NamePath::KeyToSql(phys), false, {}, probed)) {
 				for (auto &entry : probed) {
 					source_columns.insert(entry.first);
 				}
@@ -2912,7 +2913,7 @@ void PolicyStore::CatalogSetKey(const string &vcat, const string &vname, const s
 		if (phys_row->RowCount() > 0 && !phys_row->Collection().GetValue(0, 0).IsNull()) {
 			auto phys = phys_row->Collection().GetValue(0, 0).ToString();
 			vector<std::pair<string, string>> probed;
-			if (!phys.empty() && catalog->ProbeSchema("SELECT * FROM " + phys, false, {}, probed)) {
+			if (!phys.empty() && catalog->ProbeSchema("SELECT * FROM " + NamePath::KeyToSql(phys), false, {}, probed)) {
 				for (auto &entry : probed) {
 					known.push_back(StringUtil::Lower(entry.first));
 				}

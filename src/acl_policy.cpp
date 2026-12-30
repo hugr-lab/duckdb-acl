@@ -2493,6 +2493,11 @@ void ApplyAdminRow(PolicyStore::AdminRights &rights, const string &scope_text, c
 		}
 		return;
 	case AdminScope::PASSTHROUGH:
+		if (!vcat.empty()) {
+			// spec 264: the node's, as the others are - written for one catalog it grants nothing
+			rights.unknown_scope = true;
+			return;
+		}
 		rights.passthrough = true;
 		rights.cluster = ClusterScopeRegistered().load(); // spec 126: only where the platform part is linked
 		rights.operate = true;

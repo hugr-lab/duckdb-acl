@@ -1062,7 +1062,9 @@ ACL ADMIN GRANT FUNCTION CATEGORY readers TO ROLE analyst AS USER;  -- read with
 principal's session, where a secrets service acting for sessions resolves the principal's own secrets; its first
 argument must be a remote path (the node's disk is guarded by no user's secret). A scalar granted so runs per row the
 same way. Without `AS USER` a call reads with the node's secrets, as before. A role granting a key AS USER makes it the
-user's whatever another of the principal's roles grants; a deny takes no `AS USER`.
+user's whatever another of the principal's roles grants; a deny takes no `AS USER`. A definition - a virtual view, a
+function, a mask - runs in the node's context, so its author may not call there what they hold `AS USER`: write
+`acl_user_call`.
 
 The bulk form is a native statement (the operator's own connection, or `ACL NATIVE` under a passthrough
 principal): `SELECT acl_function_category_add('myext', list(function_name || CASE WHEN function_type IN
@@ -1419,7 +1421,8 @@ that level, a drop goes back to the extension's default); one level a statement,
 as the node). `REFRESH SOURCE <database>[.<schema>[.<table>]]` resets it on every node, this one too, for a change made
 outside acl - the `cluster` bundle's or passthrough. `platform.source_cache_resets` lists what runs (policy-catalog.md,
 "The attached sources' own metadata caches"). Functions: `acl_set_source_cache_reset(database, level, sql)`,
-`acl_drop_source_cache_reset(database[, level])`, `acl_refresh_source(database[, schema[, table]])`.
+`acl_drop_source_cache_reset(database[, level])`, `acl_refresh_source(database[, schema[, table]])`. The reset runs as
+the node, so setting and dropping it are the `policy` bundle's and never granted by name.
 
 ### A lazy source, attached by a client
 

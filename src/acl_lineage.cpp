@@ -5,6 +5,7 @@
 #include "acl_door_common.hpp"
 #include "acl_policy.hpp"
 #include "acl_policy_catalog.hpp"
+#include "acl_probe.hpp"
 #include "acl_result_rows.hpp"
 #include "acl_lineage_sources.hpp"
 
@@ -587,7 +588,7 @@ bool WalkDefinition(DatabaseInstance &db, const string &sql, idx_t max_edges, Li
 		if (parser.statements.size() != 1) {
 			return false;
 		}
-		Connection con(db);
+		ProbeConnection con(db); // spec 264: a definition binds here as where it was written
 		LineageWalkOptions options;
 		options.max_edges = max_edges;
 		options.db = db;
