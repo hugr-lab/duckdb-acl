@@ -2928,7 +2928,11 @@ FunctionDecision PolicyStore::ResolveFunction(const Principal &principal, const 
 	// the kind. The verdict for one principal and one spelling never changes under one model.
 	auto roles = principal.roles;
 	std::sort(roles.begin(), roles.end());
-	string cache_key = StringUtil::Join(roles, "\x1e") + "\x1f" + name.ToString() + "\x1f" + FunctionKindName(kind);
+	string cache_key;
+	for (auto &role : roles) {
+		cache_key += std::to_string(role.size()) + ":" + role; // its length says where a role ends, whatever it holds
+	}
+	cache_key += "\x1f" + name.ToString() + "\x1f" + FunctionKindName(kind);
 	{
 		lock_guard<mutex> guard(lock);
 		if (function_decisions.model == model) {

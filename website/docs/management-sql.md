@@ -359,8 +359,12 @@ DROP VIRTUAL SCHEMA [IF EXISTS] <catalog>.<path> [CASCADE]
   but only the ones the expansion itself produced. The call returns how many records changed.
   `REFRESH` on a live alias is an error.
 - `SET PHYS` retargets an alias. A path may nest (`sales.raw.eu`).
+- An alias of a whole database (`AS <db>`) names its tables with their schema: `c.whole.main.orders`, not
+  `c.whole.orders` (spec 268).
 - An expansion's records are relations of the catalog in their own right, so the schema is dropped
-  with them only under `CASCADE`; without it the drop fails and says how many would be orphaned.
+  with them only under `CASCADE`; without it the drop fails and says how many would be orphaned. The same holds for
+  object grants under the schema, a live alias's included. `CASCADE` also drops the schemas nested under it and their
+  grants. A schema under another live alias is not dropped while it holds object grants: revoke them first (spec 268).
 
 ```sql
 ACL ADMIN CREATE VIRTUAL SCHEMA sales.raw AS phys.main COMMENT 'everything in main, live';
@@ -790,7 +794,7 @@ ACL ADMIN REVOKE CATALOG sales FROM ROLE auditor;
 Functions: `acl_grant_catalog(role, vcat, caps_json[, is_main[, rls, columns[, versions[, comment]]]])` (`columns` empty, spec
 158), `acl_alter_grant(role, vcat, field, value)` with `field` = `caps` | `rls` | `main` (and `columns` to clear a
 stored list),
-`acl_revoke_catalog(role, vcat)` - the revoke also removes the role's object grants in that catalog. A role that holds no grant there is refused (`holds no grant on catalog`), as
+`acl_revoke_catalog(role, vcat)` - the revoke also removes the role's schema and object grants in that catalog. A role that holds no grant there is refused (`holds no grant on catalog`), as
 `REVOKE TABLE` and `REVOKE ADMIN` are: a revoke never answers success for a name it did not find.
 
 ## Schema grants
@@ -845,6 +849,9 @@ ACL ADMIN REVOKE SCHEMA sales.raw.eu FROM ROLE analyst;
   principal and a schema of its MAIN catalog is refused as ambiguous.
 - **`CREATE [OR REPLACE] TABLE|VIEW`** and **`DROP TABLE|VIEW [IF EXISTS]`** in the home; `CASCADE`
   is taken off, so a drop never reaches past the one object (an object with dependents refuses).
+  A `REPLACE` is refused for an object that carries the operator's predicate or columns, and a view does not
+  replace a table. A view never takes the name of an object of its live schema alias, by `CREATE` or by `RENAME`; one
+  the operator put over such an object is the operator's to drop or rename (spec 268).
 - **`CREATE SCHEMA IF NOT EXISTS`** on a schema the principal holds is a no-op; without `IF NOT
   EXISTS` it is "already exists"; a schema it does not hold is refused - schemas are the operator's.
 - **`ALTER TABLE|VIEW … RENAME TO`** in the same home, priced at `create` + `drop` on it: the new name
@@ -2146,7 +2153,7 @@ comments, declared key and every reference that names it with it; a schema dropp
 takes those of its expanded records too. A relation whose name is also an object of a live schema alias
 (`c.raw.t` under `CREATE VIRTUAL SCHEMA c.raw AS …`) is not dropped while object grants are on that name: a grant is
 kept by name and cannot say which of the two it was written for, so revoke them first and grant the alias's object
-what it should read (spec 170). A principal's own `DROP TABLE | VIEW` takes its grants with it.
+what it should read (spec 170); a function follows the same rule (spec 268). A principal's own `DROP TABLE | VIEW` takes its grants with it.
 
 ## Statements and authorization
 

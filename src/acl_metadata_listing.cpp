@@ -929,16 +929,23 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// may say things about it the role is not reading (spec 035)
 	// spec 136: an object over a source that could not be read stays listed - with no physical row, as a
 	// table, its comment saying why - instead of vanishing
+	// spec 268: `acl_object` is the name an object is stored under, beside the two parts a surface shows of it - what
+	// its grants and facts are joined on; no surface shows it
+	auto listed_name = [](const string &row) {
+		return "coalesce(" + row + ".acl_object, CASE WHEN " + row + ".table_schema = 'main' THEN " + row +
+		       ".table_name ELSE " + row + ".table_schema || '.' || " + row + ".table_name END)";
+	};
 	string tables_sql =
 	    string("SELECT i.* REPLACE (o.vcat AS table_catalog, o.vschema AS table_schema, o.vname AS table_name,"
 	           " coalesce(i.table_type, 'BASE TABLE') AS table_type, o.comment AS \"TABLE_COMMENT\", ") +
-	    object_insertable + ") FROM objects o LEFT JOIN " + itables("sources") + " i ON " + physical +
+	    object_insertable + "), o.stored_name AS acl_object FROM objects o LEFT JOIN " + itables("sources") + " i ON " +
+	    physical +
 	    " WHERE len(o.parts) = 3 AND (i.table_name IS NOT NULL OR o.unread)"
 	    " UNION ALL BY NAME"
 	    // a view's own comment (spec 117 §7: it never reached duckdb_views / information_schema.tables)
 	    " SELECT o.vcat AS table_catalog, o.vschema AS table_schema, o.vname AS table_name,"
-	    " 'VIEW' AS table_type, 'NO' AS is_insertable_into, o.comment AS \"TABLE_COMMENT\" FROM objects o"
-	    " WHERE o.form = 'view'"
+	    " 'VIEW' AS table_type, 'NO' AS is_insertable_into, o.comment AS \"TABLE_COMMENT\","
+	    " o.stored_name AS acl_object FROM objects o WHERE o.form = 'view'"
 	    " UNION ALL BY NAME"
 	    " SELECT i.* REPLACE (a.vcat AS table_catalog, a.path AS table_schema, " +
 	    KeyQuotePartSql("i.\"table_name\"") + " AS table_name, " + alias_insertable + ") FROM aliases a JOIN " +
@@ -959,11 +966,11 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	const vector<std::pair<const char *, Shown>> table_names = {
 	    {"table_catalog", Shown::CATALOG}, {"table_schema", Shown::SCHEMA}, {"table_name", Shown::NAME}};
 	if (surface == "tables") {
-		return prelude + named("SELECT * EXCLUDE (acl_tags) FROM (" + tables_sql + ")", table_names);
+		return prelude + named("SELECT * EXCLUDE (acl_tags, acl_object) FROM (" + tables_sql + ")", table_names);
 	}
 	if (surface == "tables_tagged") {
 		// spec 143: information_schema.tables with the hidden acl_tags kept - DescribeObject's and ObjectTags'
-		return prelude + named(tables_sql, table_names);
+		return prelude + named("SELECT * EXCLUDE (acl_object) FROM (" + tables_sql + ")", table_names);
 	}
 	if (surface == "show_tables") {
 		// a bare `SHOW TABLES` is the schema an unqualified name resolves in - `main` of the MAIN
@@ -982,9 +989,8 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	}
 	// the columns a role actually sees: an object's own projection when it has one (its rows in
 	// relation_columns name the visible columns, and for an alias form they map virtual -> physical)
-	string projection = " LEFT JOIN " + facts("relation_columns") +
-	                    " c ON c.\"vcat\" = o.vcat AND c.\"vname\" = CASE WHEN o.vschema = 'main' THEN o.vname"
-	                    " ELSE o.vschema || '.' || o.vname END";
+	string projection =
+	    " LEFT JOIN " + facts("relation_columns") + " c ON c.\"vcat\" = o.vcat AND c.\"vname\" = o.stored_name";
 	// An `alias` relation is the physical table under a virtual name (possibly with renamed
 	// columns), so its listing is the physical row with the identity columns replaced - the rich
 	// shape, for free. So is a relation that only filters (an RLS predicate and no column list): its
@@ -1001,7 +1007,8 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		       " AND pk.\"vname\" = " + vname_expr + " AND pk.\"kind\" = 'relation'" + " AND " +
 		       KeyFoldSql("pk.\"column\"") + " = " + KeyFoldSql(column_expr) + ")";
 	};
-	string alias_vname = "CASE WHEN o.vschema = 'main' THEN o.vname ELSE o.vschema || '.' || o.vname END";
+	// spec 268: an object's facts are found by the name it is stored under - `main.x` is stored so or bare
+	string alias_vname = "o.stored_name";
 	string alias_nullable = "CASE WHEN c.\"nullable\" IS NOT NULL THEN"
 	                        " CASE WHEN c.\"nullable\" THEN 'YES' ELSE 'NO' END WHEN " +
 	                        pk_implies("o.vcat", alias_vname, "coalesce(c.\"name\", i.\"column_name\")") +
@@ -1029,8 +1036,8 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    alias_nullable +
 	    " AS is_nullable, coalesce(ocv.\"comment\", cc.\"comment\", i.\"COLUMN_COMMENT\") AS \"COLUMN_COMMENT\","
 	    // spec 172: a column the object computes on an INSERT shows that expression as its default
-	    " coalesce(wv.\"expr\", i.\"column_default\") AS column_default)" +
-	    " FROM objects o JOIN " + icolumns("sources") + " i ON " + physical + projection +
+	    " coalesce(wv.\"expr\", i.\"column_default\") AS column_default)," +
+	    " o.stored_name AS acl_object FROM objects o JOIN " + icolumns("sources") + " i ON " + physical + projection +
 	    // a renaming list keeps its columns' comments in object_columns (the writer's), under the virtual name
 	    " AND c.\"expr\" = i.\"column_name\" LEFT JOIN " + facts("object_columns") +
 	    " ocv ON c.\"name\" IS NOT NULL AND ocv.\"vcat\" = o.vcat AND ocv.\"kind\" = 'relation' AND ocv.\"vname\" = " +
@@ -1044,8 +1051,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    " WHERE len(o.parts) = 3 AND o.form IN ('alias', 'subquery') AND NOT EXISTS"
 	    " (SELECT 1 FROM " +
 	    facts("relation_columns") +
-	    " c3 WHERE c3.\"vcat\" = o.vcat AND c3.\"vname\" = CASE WHEN o.vschema = 'main' THEN o.vname"
-	    " ELSE o.vschema || '.' || o.vname END)"
+	    " c3 WHERE c3.\"vcat\" = o.vcat AND c3.\"vname\" = o.stored_name)"
 	    " UNION ALL BY NAME"
 	    " SELECT o.vcat AS table_catalog, o.vschema AS table_schema, o.vname AS table_name,"
 	    " oc.\"name\" AS column_name, oc.\"pos\" + 1 AS ordinal_position,"
@@ -1062,12 +1068,11 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    " (SELECT wv.\"expr\" FROM " +
 	    facts("relation_write_values") + " wv WHERE wv.\"vcat\" = o.vcat AND wv.\"vname\" = " + alias_vname +
 	    " AND wv.\"verb\" = 'insert' AND " + KeyFoldSql("wv.\"column\"") + " = " + KeyFoldSql("oc.\"name\"") +
-	    ") AS column_default FROM objects o"
+	    ") AS column_default, o.stored_name AS acl_object FROM objects o"
 	    " JOIN " +
 	    facts("object_columns") +
 	    " oc ON oc.\"vcat\" = o.vcat AND oc.\"kind\" = 'relation'"
-	    " AND oc.\"vname\" = CASE WHEN o.vschema = 'main' THEN o.vname"
-	    " ELSE o.vschema || '.' || o.vname END"
+	    " AND oc.\"vname\" = o.stored_name"
 	    // spec 143: a declared list's column carries its source column's tags - a column it reads by name
 	    " LEFT JOIN " +
 	    facts("relation_columns") +
@@ -1094,12 +1099,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	    " i ON i.\"table_catalog\" = a.parts[1] AND i.\"table_schema\" = a.parts[2]"
 	    " WHERE len(a.parts) = 2" +
 	    alias_visible + ") __acl_alias_columns WHERE data_type IS NOT NULL";
-	auto path = [](const string &alias) {
-		return "CASE WHEN " + alias + ".vschema = 'main' THEN " + alias + ".vname ELSE " + alias +
-		       ".vschema || '.' || " + alias + ".vname END";
-	};
-	string listed_path = "CASE WHEN l.table_schema = 'main' THEN l.table_name"
-	                     " ELSE l.table_schema || '.' || l.table_name END";
+	string listed_path = listed_name("l");
 	// spec 158: what a role reads of an object is the object's columns its grants' tests admit - a grant names, types
 	// and adds no column of its own (a mask keeps its column's type)
 	prelude += ", lcols AS (" + columns_sql + ") ";
@@ -1115,8 +1115,8 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	string effective_columns =
 	    stated_lists.empty()
 	        ? effective_columns_body
-	        : "SELECT * REPLACE (CAST(row_number() OVER (PARTITION BY table_catalog, table_schema, table_name ORDER BY"
-	          " ordinal_position, column_name) AS INTEGER) AS ordinal_position) FROM (" +
+	        : "SELECT * REPLACE (CAST(row_number() OVER (PARTITION BY table_catalog, table_schema, table_name,"
+	          " acl_object ORDER BY ordinal_position, column_name) AS INTEGER) AS ordinal_position) FROM (" +
 	              effective_columns_body + ") __acl_kept WHERE data_type IS NOT NULL";
 	// spec 205: the surfaces that count a table's columns or list them in their order (duckdb_tables / _views, the
 	// expanded SHOW TABLES, keys, references) never show a position - the renumbering is the columns surfaces' alone;
@@ -1125,10 +1125,11 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	                          ? effective_columns_body
 	                          : "SELECT * FROM (" + effective_columns_body + ") __acl_kept WHERE data_type IS NOT NULL";
 	if (surface == "columns") {
-		return prelude + named("SELECT * EXCLUDE (acl_tags) FROM (" + effective_columns + ")", table_names);
+		return prelude + named("SELECT * EXCLUDE (acl_tags, acl_object) FROM (" + effective_columns + ")", table_names);
 	}
 	if (surface == "columns_tagged") {
-		return prelude + named(effective_columns, table_names); // spec 143: DescribeObject's
+		// spec 143: DescribeObject's
+		return prelude + named("SELECT * EXCLUDE (acl_object) FROM (" + effective_columns + ")", table_names);
 	}
 	if (surface == "duckdb_columns") {
 		// the same rows as information_schema.columns, in duckdb's own shape. `is_nullable` and
@@ -1179,12 +1180,10 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		              empty_map + ") AS tags, false AS internal, false AS temporary, ";
 		// has_primary_key stops being a refused physical fact and reports the *declared* key
 		// (spec 048) - the same rows acl_keys() answers with, so the two cannot disagree
-		string key_path = "CASE WHEN t.table_schema = 'main' THEN t.table_name"
-		                  " ELSE t.table_schema || '.' || t.table_name END";
+		string key_path = listed_name("t");
 		// the same rule as acl_keys(): a key over a hidden column is not this role's to see, so
 		// has_primary_key and the keys listing cannot disagree under any grant
-		string key_col_path = "CASE WHEN vc.table_schema = 'main' THEN vc.table_name"
-		                      " ELSE vc.table_schema || '.' || vc.table_name END";
+		string key_col_path = listed_name("vc");
 		string has_key = "EXISTS (SELECT 1 FROM " + facts("keys") +
 		                 " k WHERE k.\"vcat\" = t.table_catalog AND k.\"vname\" = " + key_path +
 		                 " AND k.\"kind\" = 'relation'"
@@ -1228,8 +1227,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// A grant's columns list narrows a table function's result exactly as it narrows a relation
 	// (spec 011), so a function's key hides with any key column the narrowing takes away.
 	if (surface == "keys") {
-		string kcolumn_path = "CASE WHEN vc.table_schema = 'main' THEN vc.table_name"
-		                      " ELSE vc.table_schema || '.' || vc.table_name END";
+		string kcolumn_path = listed_name("vc");
 		// spec 145: as gcolumns - the rows that may call it (a call is a read), else every visible row's
 		string gfcolumns = "gfcolumns AS (SELECT vcat, vname, cat_columns, obj_columns FROM pfun WHERE kind = 'table')";
 		string fkey = "gf.vcat = k.\"vcat\" AND gf.vname = k.\"vname\"";
@@ -1245,7 +1243,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 		                 " THEN EXISTS (SELECT 1 FROM vfunctions vf WHERE vf.vcat = k.\"vcat\""
 		                 " AND vf.vname = k.\"vname\")"
 		                 " ELSE EXISTS (SELECT 1 FROM objects o WHERE o.vcat = k.\"vcat\" AND " +
-		                 path("o") +
+		                 "o.stored_name" +
 		                 " = k.\"vname\") END)"
 		                 " AND NOT EXISTS (SELECT 1 FROM " +
 		                 Tbl("keys") +
@@ -1260,8 +1258,7 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	// spec 022: a reference is visible when both of its ends are, and when every column it names is
 	// a column the role can see. Anything else would describe an object - or a column - the role
 	// has no access to, which is what a listing must never do.
-	string column_path = "CASE WHEN vc.table_schema = 'main' THEN vc.table_name"
-	                     " ELSE vc.table_schema || '.' || vc.table_name END";
+	string column_path = listed_name("vc");
 	return prelude + ", vcolumns AS (" + kept_columns + ") " +
 	       named("SELECT r.\"vcat\" AS vcat, r.\"name\" AS name, r.\"from_vname\" AS from_object,"
 	             " r.\"to_vname\" AS to_object,"
@@ -1309,13 +1306,13 @@ string CatalogBackend::MetadataListingSql(const Principal &principal, const stri
 	                 " r.\"to_kind\" AS to_kind, r.\"expr\" AS expression, r.\"cardinality\" AS cardinality,"
 	                 " r.\"optional\" AS optional, r.\"join_method\" AS join_method, r.\"comment\" AS comment FROM " +
 	                 Tbl("references") + " r WHERE EXISTS (SELECT 1 FROM objects o WHERE o.vcat = r.\"vcat\" AND " +
-	                 path("o") + " = r.\"from_vname\")" +
+	                 "o.stored_name" + " = r.\"from_vname\")" +
 	                 // the far end is an object, or - for a lateral call - a table function the role may use
 	                 " AND (CASE WHEN r.\"to_kind\" = 'function'"
 	                 " THEN EXISTS (SELECT 1 FROM vfunctions vf WHERE vf.vcat = r.\"vcat\""
 	                 " AND vf.vname = r.\"to_vname\")"
 	                 " ELSE EXISTS (SELECT 1 FROM objects o WHERE o.vcat = r.\"vcat\" AND " +
-	                 path("o") + " = r.\"to_vname\") END)" +
+	                 "o.stored_name" + " = r.\"to_vname\") END)" +
 	                 // every column it names must be one the role sees. The `to` side of a lateral call names
 	                 // parameters, not columns, so there is nothing there to hide or to check.
 	                 " AND NOT EXISTS (SELECT 1 FROM " + Tbl("reference_columns") +
@@ -1897,8 +1894,16 @@ shared_ptr<const PolicyStore::ObjectDescription> PolicyStore::DescribeObject(con
 	std::set<std::pair<string, string>> lists; // the grants' column lists that read it: a catalog's, an object's
 	auto rows = catalog->ListingObjectRows(listed.roles, scope, -1, false); // held: a range-for would not
 	for (auto &row : *rows) {
+		auto name = row[1].ToString();
+		if (!vname.empty() && (name != vname || row[0].ToString() != vcat)) {
+			// spec 268: `x` and `main.x` are two objects shown under one name - `main.x` is what that name reads
+			if (NamePath::KeySize(name) < NamePath::KeySize(vname)) {
+				continue;
+			}
+			lists.clear();
+		}
 		vcat = row[0].ToString();
-		vname = row[1].ToString();
+		vname = name;
 		lists.insert({StatedList(row[6]), StatedList(row[7])});
 	}
 	if (vname.empty() && !DescribedAlias(*catalog, listed.roles, scope, vcat, alias, phys, lists)) {

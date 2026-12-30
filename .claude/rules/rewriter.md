@@ -269,3 +269,11 @@ rewritten whole (FILTER, ORDER BY); an alias of a system aggregate stays the que
 (`SystemCall(name, or_aggregate)`), a template takes no DISTINCT / ORDER BY / FILTER. A PIVOT's `IN <enum>` is only the
 parser's own (`pivot_enums`). The quack drain's arguments are judged by `RequireDrainArguments`. Tests
 `test_acl_statement_depth.cpp`, `acl_function_gate_arguments.test`.
+
+**Spec 268 — one name, one object**: an alias's grants are read by the part of the name its reading matched (`path_case`);
+a relation's readings are the qualified name, the whole name, then the bare one `main.` stands for (prio 1, 2, 3) - in
+`…FromChunks` and `…FromSql` alike. An alias of a whole database names `<schema>.<table>` only (`LookupSchemaAlias`,
+`DdlTarget`). DDL: `LiveAliasHolds` (through the client's own transaction, if one runs) refuses a view renamed onto an
+alias's object and the drop / rename of a view over one (`RequireNothingUncovered`); `CatalogRelationShaped` refuses a
+REPLACE of a record with a predicate or columns; the rights of a REPLACE / RENAME must name one `phys_schema`. Test
+`acl_names_and_grants.test`.

@@ -801,8 +801,8 @@ struct CatalogBackend {
 	// spec 203: a role set's rights (`acl_rights`), whether the policy knows a role (`acl_known_role`, spec 147), a
 	// role's default claims (`acl_role_claims`) and a role set's session scripts (`acl_session_scripts`, spec 181)
 	// are entries of the object cache, weighed into the pool - no map of ours outside it
-	case_insensitive_map_t<vector<GrantRow>> fn_grants; // function mode: role -> rows
-	case_insensitive_set_t fn_grants_loaded;
+	std::map<string, vector<GrantRow>> fn_grants; // function mode: role (exactly as written) -> rows
+	std::set<string> fn_grants_loaded;
 
 	string Tbl(const char *table);
 

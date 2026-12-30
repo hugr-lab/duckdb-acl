@@ -1124,7 +1124,9 @@ private:
 		}
 		DdlTarget drop_target;
 		if (!store.ResolveDdlTarget(principal, key, "drop", drop_target) || drop_target.vcat != target.vcat ||
-		    drop_target.schema_path != target.schema_path) {
+		    drop_target.schema_path != target.schema_path ||
+		    // spec 268: one role may create elsewhere (INTO) than another drops - priced where the replace happens
+		    !NamePath::KeyEquals(drop_target.phys_schema, target.phys_schema)) {
 			Deny(Reason::DDL_HOME,
 			     "CREATE OR REPLACE drops \"" + key +
 			         "\" before it creates, so it needs the drop capability on the schema that hosts it");
@@ -1136,7 +1138,7 @@ private:
 	//! this is the only place the clause can be enforced. A view record occupies a name with nothing
 	//! physical behind it, so the TABLE path needs this exactly as much as the view path (the
 	//! review's finding). True = proceed; false = IF NOT EXISTS found the name taken (a no-op).
-	bool AdmitRecordConflict(const CreateInfo &info, const string &vcat, const string &key) {
+	bool AdmitRecordConflict(const CreateInfo &info, const string &vcat, const string &key, bool view) {
 		if (!store.CatalogObjectExists(vcat, key, "relation")) {
 			return true;
 		}
@@ -1145,6 +1147,16 @@ private:
 		}
 		if (info.on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT) {
 			Deny(Reason::DDL_HOME, "" + Shown(key) + " already exists");
+		}
+		if (store.CatalogRelationShaped(vcat, key)) {
+			// spec 268: the record is written over - the rows and columns the operator left visible would go with it
+			Deny(Reason::DDL_HOME, "" + Shown(key) +
+			                           " carries the operator's declarations (a predicate or columns), which are tied "
+			                           "to its definition - it is not replaced");
+		}
+		TablePolicy existing;
+		if (view && store.ResolveTable(principal, NamePath::JoinKeys(vcat, key), existing) && !existing.is_view) {
+			Deny(Reason::DDL_HOME, "" + Shown(key) + " is a table - a view does not replace it");
 		}
 		if (store.CatalogHasWriteValues(vcat, key)) {
 			// spec 172: judged before the DDL runs - its record would keep the operator's values over a new shape
@@ -1219,7 +1231,7 @@ private:
 		// the record check guards the TABLE path too: a view record occupies the name with nothing
 		// physical behind it, so "the physical CREATE fails natively" is not enough (the review's
 		// finding - a plain CREATE TABLE clobbered a view record)
-		if (!AdmitRecordConflict(info, target.vcat, target.vname)) {
+		if (!AdmitRecordConflict(info, target.vcat, target.vname, false)) {
 			drop_statement = true; // IF NOT EXISTS: the name is taken - a no-op, not an error
 			return;
 		}
@@ -1697,7 +1709,7 @@ private:
 		// the same rules as a table's (spec 051): REPLACE priced as a drop on the schema that hosts
 		// the create, and an existing name never overwritten by omission
 		RequireReplaceDroppable(info, key, target);
-		if (!AdmitRecordConflict(info, target.vcat, target.vname)) {
+		if (!AdmitRecordConflict(info, target.vcat, target.vname, true)) {
 			drop_statement = true; // IF NOT EXISTS: the name is taken - a no-op, not an error
 			return;
 		}
@@ -1814,6 +1826,16 @@ private:
 		return read;
 	}
 
+	//! spec 268: a view that stands over an object of its live schema alias is the operator's cover of it (a
+	//! principal's view never takes such a name): taken away, the object would be read in its place
+	void RequireNothingUncovered(const DdlTarget &target, const string &key) {
+		if (store.LiveAliasHolds(target.vcat, target.vname, client_context)) {
+			Deny(Reason::DDL_HOME, "" + Shown(key) +
+			                           " stands over an object of its live schema alias - it is the "
+			                           "operator's to drop or rename");
+		}
+	}
+
 	void RewriteDropStatement(DropStatement &stmt) {
 		if (!stmt.info) {
 			Deny(Reason::STATEMENT_TYPE, "unsupported DROP form");
@@ -1849,6 +1871,7 @@ private:
 		TablePolicy existing;
 		if (store.ResolveTable(principal, key, existing) && existing.is_view) {
 			// a view has no physical object behind it: the record is the whole of it
+			RequireNothingUncovered(target, key);
 			drop_statement = true;
 			follow_ups.push_back(
 			    AclRecord("acl_drop_relation", {Value(target.vcat), Value(target.vname), Value("skip")}));
@@ -1902,7 +1925,7 @@ private:
 			Deny(Reason::DDL_HOME, "no schema of the catalog allows renaming " + Shown(key));
 		}
 		if (!store.ResolveDdlTarget(principal, new_key, "create", to) || to.vcat != from.vcat ||
-		    to.schema_path != from.schema_path) {
+		    to.schema_path != from.schema_path || !NamePath::KeyEquals(to.phys_schema, from.phys_schema)) {
 			Deny(Reason::DDL_HOME, "RENAME drops " + Shown(key) + " and creates \"" + new_key +
 			                           "\", so it needs create and drop on the schema that hosts both");
 		}
@@ -1943,6 +1966,13 @@ private:
 			// a view record: nothing physical, the record is the whole of it
 			if (!view_form) {
 				Deny(Reason::DDL_HOME, "" + Shown(key) + " is a view - ALTER VIEW renames it");
+			}
+			RequireNothingUncovered(from, key);
+			if (store.LiveAliasHolds(to.vcat, to.vname, client_context)) {
+				// spec 170's rule for a CREATE VIEW: the view would read in the object's place, under its grants
+				Deny(Reason::DDL_HOME,
+				     "" + Shown(new_key) +
+				         " is already an object of its live schema alias - a view takes another name");
 			}
 			drop_statement = true;
 			follow_ups.push_back(

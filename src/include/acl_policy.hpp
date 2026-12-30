@@ -943,6 +943,11 @@ struct PolicyStore {
 	//! Answers whether the object had a record.
 	bool CatalogRenameRelation(const string &vcat, const string &vname, const string &new_vname, const string &new_phys,
 	                           optional_ptr<RecordWrite> write = nullptr);
+	//! spec 268: the operator gave the relation a predicate or a column list - what a CREATE OR REPLACE would take away
+	bool CatalogRelationShaped(const string &vcat, const string &vname);
+	//! spec 268: a live schema alias holds an object under `vname` - as `context`'s own transaction sees it, if one
+	//! runs
+	bool LiveAliasHolds(const string &vcat, const string &vname, optional_ptr<ClientContext> context);
 	//! spec 113: the object carries the operator's own declarations - a predicate, a column list, keys,
 	//! references, or a grant on it by name: its name is what they are tied to, so no principal renames it
 	bool CatalogRelationDeclared(const string &vcat, const string &vname);

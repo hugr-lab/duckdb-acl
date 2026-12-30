@@ -1,0 +1,523 @@
+# name: test/sql/acl_names_and_grants.test
+# description: a name has one owner, and a grant lives as long as what it was written on (spec 268)
+# group: [acl]
+
+require acl
+
+require core_functions
+
+statement ok
+SET GLOBAL acl_jwks_locations = 'test/idp/';
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+CREATE SCHEMA phys.home;
+
+statement ok
+CREATE TABLE phys.home.cust AS SELECT * FROM (VALUES (1, 'S1'), (2, 'S2')) AS v(id, ssn);
+
+statement ok
+CREATE SCHEMA phys.lake;
+
+statement ok
+CREATE TABLE phys.lake.cust AS SELECT * FROM (VALUES (1, 'S1'), (2, 'S2')) AS v(id, ssn);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r CAPS '{}' MAIN;
+
+# --- a principal's view never takes the place of a live alias's object ---
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.home AS phys.home;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.home TO ROLE r WITH (select, create, drop);
+
+statement ok
+ACL ADMIN GRANT TABLE c.home.cust TO ROLE r WITH (select) MASK (ssn AS '***');
+
+statement ok
+ACL ROLE "r" CREATE VIEW home.v AS SELECT 1 AS id;
+
+statement error
+ACL ROLE "r" ALTER VIEW home.v RENAME TO cust;
+----
+<REGEX>:.*already an object of its live schema alias.*
+
+statement error
+ACL ROLE "r" ALTER VIEW home.v RENAME TO CUST;
+----
+<REGEX>:.*(already an object of its live schema alias|differs only by case|only by letter case).*
+
+query II rowsort
+ACL ROLE "r" SELECT * FROM home.cust;
+----
+1	***
+2	***
+
+# in one transaction the name is free once its table moved away, as dbt swaps a table for a view
+statement ok
+CREATE TABLE phys.home.model AS SELECT 1 AS id;
+
+statement ok
+BEGIN;
+
+statement ok
+ACL ROLE "r" ALTER TABLE home.model RENAME TO model_backup;
+
+statement ok
+ACL ROLE "r" ALTER VIEW home.v RENAME TO model;
+
+statement ok
+ACL ROLE "r" DROP TABLE home.model_backup;
+
+statement ok
+COMMIT;
+
+query I
+ACL ROLE "r" SELECT * FROM home.model;
+----
+1
+
+statement ok
+ACL ROLE "r" DROP VIEW home.model;
+
+# --- an operator's view over a live alias's table is not the principal's to take away ---
+
+statement ok
+CREATE TABLE phys.home.people AS SELECT 1 AS id, 'P1' AS ssn;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW c.home.people AS SELECT id, NULL AS ssn FROM phys.home.people;
+
+statement error
+ACL ROLE "r" DROP VIEW home.people;
+----
+<REGEX>:.*stands over an object of its live schema alias.*
+
+statement error
+ACL ROLE "r" ALTER VIEW home.people RENAME TO people2;
+----
+<REGEX>:.*stands over an object of its live schema alias.*
+
+query II
+ACL ROLE "r" SELECT * FROM home.people;
+----
+1	NULL
+
+# --- a rename asks for the operator's declarations however the name is written ---
+
+statement error
+ACL ROLE "r" ALTER TABLE home.CUST RENAME TO c2;
+----
+<REGEX>:.*carries the operator's declarations.*
+
+# --- a rolled back registration leaves the grants it found ---
+
+statement ok
+ACL ADMIN CREATE ROLE curator;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE curator CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.home TO ROLE curator WITH (select, create) VIRTUAL ONLY;
+
+statement ok
+ACL ADMIN GRANT TABLE c.home.cust TO ROLE curator WITH (select) MASK (ssn AS '***');
+
+statement ok
+BEGIN;
+
+statement ok
+ACL ROLE "curator" CREATE TABLE home.cust(id INT);
+
+statement ok
+ROLLBACK;
+
+query II rowsort
+ACL ROLE "curator" SELECT * FROM home.cust;
+----
+1	***
+2	***
+
+query II rowsort
+ACL ROLE "r" SELECT * FROM home.cust;
+----
+1	***
+2	***
+
+# --- CREATE OR REPLACE takes no operator's declaration away ---
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.vs FROM phys.lake;
+
+statement ok
+ACL ADMIN CREATE OR REPLACE VIRTUAL TABLE c.vs.cust AS phys.lake.cust RLS (id = 1);
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.vs TO ROLE curator WITH (select, create, drop) VIRTUAL ONLY;
+
+statement error
+ACL ROLE "curator" CREATE OR REPLACE TABLE vs.cust(x INT);
+----
+<REGEX>:.*carries the operator's declarations.*
+
+statement error
+ACL ROLE "curator" CREATE OR REPLACE VIEW vs.cust AS SELECT 1 AS x;
+----
+<REGEX>:.*carries the operator's declarations.*
+
+query I
+ACL ROLE "curator" SELECT id FROM vs.cust;
+----
+1
+
+# a table without any is still no view's to replace
+statement ok
+CREATE TABLE phys.lake.plain AS SELECT 5 AS id;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.vs.plain AS phys.lake.plain;
+
+statement error
+ACL ROLE "curator" CREATE OR REPLACE VIEW vs.plain AS SELECT 1 AS x;
+----
+<REGEX>:.*is a table.*
+
+# --- the replace is priced where it writes: one role creates elsewhere than the other drops ---
+
+statement ok
+SELECT acl_define_issuer('test/idp/rs', '{"url": "test/idp/rs", "client": {"audiences": ["api://acl-test"], "roles_from": ["roles"]}}');
+
+statement ok
+CREATE SCHEMA phys.staging;
+
+statement ok
+CREATE TABLE phys.staging.t AS SELECT 7 AS id;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.vt FROM phys.lake;
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE ROLE auditor;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE analyst CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE auditor CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.vt TO ROLE analyst WITH (create) INTO phys.staging;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.vt TO ROLE auditor WITH (drop);
+
+statement error
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJ0ZXN0L2lkcC9ycyIsImF1ZCI6ImFwaTovL2FjbC10ZXN0IiwiZXhwIjo0MTAyNDQ0ODAwLCJzdWIiOiJ1MiIsInJvbGVzIjpbImFuYWx5c3QiLCJhdWRpdG9yIl0sInRpZCI6ImFjbWUifQ.SPf0FiV3Her6HFT4awngyv27bHcGkGga5ptlaaDVdjmX6Y2PgaXLHbpnXXdPO0XO52kqA5BnoomOItvUxZtwFL1sQamV95sd4XTbhjXlrwtpzXzwKE-xaQYNHYprOsRZtET3o2x_L9nGzqU0ziCnDDiMsMjF_PZ4FB84C89dKJJVkDUdGMIM6OFQo-6GYrOAvVR0c7zbYjKgfO6XMRx1X_i9uSebASQvX8tv6ryTJyaCb5h9H4ETBCiyJO0EnYd8n2r-t0wQUQNIL8dP96C7agt6xkEqfEHNubCBQjWt4Ay7IdtkIJPdMEVwDc_8mZOf6OrnFb3gibgpPqxzgNBiFA' CREATE OR REPLACE TABLE vt.t(id INT);
+----
+<REGEX>:.*needs the drop capability.*
+
+query I
+SELECT id FROM phys.staging.t;
+----
+7
+
+# --- one name, whatever way it is read ---
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.c AS phys.home;
+
+statement ok
+ACL ADMIN CREATE ROLE q;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE q WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.c.cust TO ROLE q WITH (select) MASK (ssn AS '***');
+
+foreach name c.c.cust c.cust C.CUST
+
+query I
+ACL ROLE "q" SELECT DISTINCT ssn FROM {name};
+----
+***
+
+endloop
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.main AS phys.home;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.main.cust AS phys.home.cust COLUMNS (id) RLS (id = 1);
+
+foreach name c.main.cust main.cust
+
+query I
+ACL ROLE "q" SELECT * FROM {name};
+----
+1
+
+endloop
+
+query I
+ACL ROLE "q" SELECT column_name FROM information_schema.columns WHERE table_schema = 'main' AND table_name = 'cust';
+----
+id
+
+query I
+ACL ROLE "q" SELECT column_name FROM duckdb_columns() WHERE schema_name = 'main' AND table_name = 'cust';
+----
+id
+
+# --- a revoke takes the schema grants too ---
+
+statement ok
+ACL ADMIN CREATE ROLE contractor;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE contractor CAPS '{}';
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.home TO ROLE contractor WITH (select, insert);
+
+statement ok
+ACL ADMIN REVOKE CATALOG c FROM ROLE contractor;
+
+statement ok
+ACL ADMIN GRANT TABLE c.home.people TO ROLE contractor WITH (select);
+
+statement error
+ACL ROLE "contractor" SELECT * FROM c.home.cust;
+----
+<REGEX>:.*(no access|not allowed).*
+
+# --- dropping one object leaves another's grants ---
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.home.cust AS SELECT 1 AS x;
+
+statement error
+ACL ADMIN DROP VIRTUAL TABLE FUNCTION c.home.cust;
+----
+<REGEX>:.*holds object grants.*
+
+query II rowsort
+ACL ROLE "r" SELECT * FROM home.cust;
+----
+1	***
+2	***
+
+statement ok
+CREATE SCHEMA phys.empty;
+
+statement ok
+CREATE SCHEMA phys.deep;
+
+statement ok
+CREATE TABLE phys.deep.people AS SELECT 1 AS id, 'P1' AS ssn;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.a FROM phys.empty;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.a.raw AS phys.deep;
+
+statement ok
+ACL ADMIN GRANT TABLE c.a.raw.people TO ROLE q WITH (select) MASK (ssn AS '***');
+
+statement ok
+ACL ADMIN DROP VIRTUAL SCHEMA c.a CASCADE;
+
+# the schemas under it went with it, so nothing shows the table uncovered
+statement error
+ACL ROLE "q" SELECT ssn FROM c.a.raw.people;
+----
+<REGEX>:.*(no access|does not exist).*
+
+# --- a schema dropped does not leave grants for the next of its name ---
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.raw AS phys.deep;
+
+statement ok
+ACL ADMIN GRANT TABLE c.raw.people TO ROLE contractor WITH (select);
+
+statement error
+ACL ADMIN DROP VIRTUAL SCHEMA c.raw;
+----
+<REGEX>:.*object grants.*CASCADE.*
+
+statement ok
+ACL ADMIN DROP VIRTUAL SCHEMA c.raw CASCADE;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.raw AS phys.home;
+
+statement error
+ACL ROLE "contractor" SELECT * FROM c.raw.people;
+----
+<REGEX>:.*(no access|not allowed).*
+
+# what a nested schema inherited goes with the grant it came from
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.p FROM phys.empty;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.p.n AS phys.deep;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.p TO ROLE contractor WITH (select);
+
+query I
+ACL ROLE "contractor" SELECT id FROM c.p.n.people;
+----
+1
+
+statement ok
+ACL ADMIN DROP VIRTUAL SCHEMA c.p;
+
+statement error
+ACL ROLE "contractor" SELECT id FROM c.p.n.people;
+----
+<REGEX>:.*(no access|not allowed).*
+
+# --- roles compare exactly, functions included ---
+
+statement ok
+ACL ADMIN CREATE ROLE "Analyst";
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE "Analyst" WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT FUNCTION current_setting TO ROLE "Analyst";
+
+statement ok
+ACL ROLE "Analyst" SELECT current_setting('threads') > 0;
+
+statement error
+ACL ROLE "analyst" SELECT current_setting('threads') > 0;
+----
+<REGEX>:.*current_setting.*not allowed.*
+
+# --- one physical table has one name under an alias ---
+
+statement ok
+CREATE TABLE phys.main.pay AS SELECT 100 AS amount;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.whole AS phys;
+
+statement ok
+ACL ADMIN GRANT TABLE c.whole.main.pay TO ROLE q CAPS '{}';
+
+statement error
+ACL ROLE "q" SELECT * FROM c.whole.main.pay;
+----
+<REGEX>:.*(no access|not allowed).*
+
+statement error
+ACL ROLE "q" SELECT * FROM c.whole.pay;
+----
+<REGEX>:.*(no access|not allowed).*
+
+# a table made through it would have no name there either
+statement ok
+ACL ADMIN GRANT SCHEMA c.whole TO ROLE q WITH (select, create, drop);
+
+statement error
+ACL ROLE "q" CREATE TABLE c.whole.made(i INT);
+----
+<REGEX>:.*create on schema "whole" is not allowed.*
+
+# a schema under a live alias: its grants are not left to the alias above it
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.whole.deep AS phys.deep;
+
+statement ok
+ACL ADMIN GRANT TABLE c.whole.deep.people TO ROLE q WITH (select) MASK (ssn AS '***');
+
+statement error
+ACL ADMIN DROP VIRTUAL SCHEMA c.whole.deep CASCADE;
+----
+<REGEX>:.*would take over.*revoke them first.*
+
+query I
+ACL ROLE "q" SELECT ssn FROM c.whole.deep.people;
+----
+***
+
+# --- a refresh that prunes a record leaves the grants of the function of its name ---
+
+statement ok
+CREATE SCHEMA phys.src;
+
+statement ok
+CREATE TABLE phys.src.gone AS SELECT 1 AS id;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.pr FROM phys.src;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE FUNCTION c.pr.gone AS SELECT 1 AS x, 'P' AS ssn;
+
+statement ok
+ACL ADMIN GRANT OBJECT c.pr.gone TO ROLE q WITH (select);
+
+statement ok
+DROP TABLE phys.src.gone;
+
+statement ok
+ACL ADMIN ALTER VIRTUAL SCHEMA c.pr REFRESH PRUNE;
+
+query I
+SELECT count(*) FROM store.acl.role_object_caps WHERE vname = 'pr.gone';
+----
+1
+
+# --- `x` and `main.x` are two objects: each name reads its own ---
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.cust AS phys.home.cust COLUMNS (id) RLS (id = 2);
+
+query I
+ACL ROLE "q" SELECT * FROM cust;
+----
+2
+
+query I
+ACL ROLE "q" SELECT * FROM main.cust;
+----
+1
+
+# with the bare one alone, `main.` stands for it
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.only AS phys.home.cust COLUMNS (id) RLS (id = 2);
+
+query I
+ACL ROLE "q" SELECT * FROM main.only;
+----
+2
