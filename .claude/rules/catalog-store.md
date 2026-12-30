@@ -327,7 +327,10 @@ never of `all`), in a load too. **The right to a set** (`GRANT PLAN | SYNC ON PO
 (kinds `plan_policy_set` / `sync_policy_set`, the set's name folded - set names are one in any case, `SetNamedSql`; `DROP
 POLICY SET` deletes them), read by `AdminRights::PolicySetRight`. Such a set is `PolicySet::by_right`: `AuthorizeSetCall`
 stands for `AuthorizeMgmt` alone - sources, bodies and role targets are judged as ever - and `PlanOf` refuses a difference
-that gives or takes a catalog's `manage` or lies in no set of the plan. A new management call a file may hold: is it safe
+that gives or takes more than a catalog's data capabilities (`HandsOutMore`, an allowlist) or lies in no set of the
+plan. Bodies are judged by the node's store, not the copy, below the policy bundle; `Keeps(set)` says who may name its
+repository or release from it; the copy (`acl_load_<uuid>`, `IsWorkingCopy`) is the policy store to every definition
+(spec 264, `acl_policy_set_limits.test`). A new management call a file may hold: is it safe
 under the right alone (`PolicyBundleOnly`, `AuthorizeSources`)? Test `acl_policy_set_rights.test`.
 **The cluster profile** is the part `bootstrap` (`IsProfileSpace`; the writers and `CLUSTER` are hugr-node's, its spec
 074): `INFRASTRUCTURE` calls, so the `cluster` bundle's under a right too. A platform writer does nothing but rows where

@@ -1100,6 +1100,27 @@ std::map<string, std::map<string, std::pair<string, string>>> CatalogBackend::So
 	return bound;
 }
 
+//! The placeholders of a source's reset script, filled in one pass: a name that reads like a placeholder is a name
+//! (spec 264)
+static string FillSourceReset(const string &script, const vector<std::pair<string, string>> &values) {
+	string out;
+	for (idx_t at = 0; at < script.size();) {
+		bool filled = false;
+		for (auto &value : values) {
+			if (script.compare(at, value.first.size(), value.first) == 0) {
+				out += value.second;
+				at += value.first.size();
+				filled = true;
+				break;
+			}
+		}
+		if (!filled) {
+			out += script[at++];
+		}
+	}
+	return out;
+}
+
 void CatalogBackend::RunSourceResets(const vector<PolicyChange> &rows, bool every_source) {
 	static constexpr idx_t SCHEMA_TABLES = 32; // more tables of one schema in a batch: the schema's reset
 	static constexpr idx_t SOURCE_SCHEMAS = 8; // more schemas of one source: the source's reset
@@ -1187,9 +1208,8 @@ void CatalogBackend::RunSourceResets(const vector<PolicyChange> &rows, bool ever
 				return;
 			}
 			// the names come from a principal's DDL: literals only, never spliced as text
-			script = StringUtil::Replace(script, "${database}", Lit(source.name));
-			script = StringUtil::Replace(script, "${schema}", Lit(schema));
-			script = StringUtil::Replace(script, "${table}", Lit(table));
+			script = FillSourceReset(
+			    script, {{"${database}", Lit(source.name)}, {"${schema}", Lit(schema)}, {"${table}", Lit(table)}});
 			if (!ran.insert(script).second) {
 				return;
 			}

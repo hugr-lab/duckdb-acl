@@ -7,6 +7,7 @@
 #include "acl_grant_columns.hpp"
 #include "acl_list_items.hpp"
 #include "acl_name_path.hpp"
+#include "acl_probe.hpp"
 #include "acl_policy_catalog.hpp"
 #include "acl_rewriter.hpp"
 #include "acl_types.hpp"
@@ -166,7 +167,7 @@ bool CatalogBackend::ProbeBound(const string &sql, bool expression, const vector
 	} catch (std::exception &) {
 		return false; // an unparsable template: the definition itself will report it
 	}
-	Connection con(*instance);
+	ProbeConnection con(*instance);
 	auto result = con.Query(probe);
 	if (result->HasError()) {
 		return false;
@@ -245,7 +246,7 @@ string CatalogBackend::PredicateError(const string &source, const string &rls, b
 		return "the predicate is " + problem + " (spec 148: one expression)";
 	}
 	auto instance = Db();
-	Connection con(*instance);
+	ProbeConnection con(*instance);
 	auto base = con.Query("SELECT * FROM " + source + " WHERE false");
 	if (base->HasError()) {
 		return string(); // the object itself does not bind here; not the predicate's fault
@@ -293,7 +294,7 @@ bool CatalogBackend::CatalogPredicateChecked(const std::function<unique_ptr<Quer
 	// failing over one refuses)
 	constexpr idx_t CHUNK = 200;
 	auto instance = Db();
-	Connection con(*instance);
+	ProbeConnection con(*instance);
 	auto options = ParserOptions::Builtin();
 	bool any = false;
 	for (idx_t start = 0; start < sources.size(); start += CHUNK) {
@@ -389,7 +390,7 @@ string CatalogBackend::DuplicateName(const string &source, const DeclaredList &l
 		return string();
 	}
 	auto instance = Db();
-	Connection con(*instance);
+	ProbeConnection con(*instance);
 	if (con.Query("SELECT * FROM " + source + " WHERE false")->HasError()) {
 		return string(); // the source does not bind here: judged where it does
 	}
@@ -428,7 +429,7 @@ bool CatalogBackend::ExposedColumns(const string &source, const DeclaredList &de
 		return true;
 	}
 	auto instance = Db();
-	Connection con(*instance);
+	ProbeConnection con(*instance);
 	auto read = declared.empty() ? "SELECT * FROM " + source : ObjectListSelect(declared, " FROM " + source);
 	if (!declared.empty()) {
 		if (!StoredListOk(*Db(), declared)) {
@@ -484,7 +485,7 @@ string CatalogBackend::ProjectionSchema(const string &source, const RoleColumns 
 		return string();
 	}
 	auto instance = Db();
-	Connection con(*instance);
+	ProbeConnection con(*instance);
 	if (!binds && con.Query("SELECT * FROM " + source + " WHERE false")->HasError()) {
 		return string(); // the object does not bind here; not the projection's fault
 	}
@@ -503,7 +504,7 @@ string CatalogBackend::ProjectionSchema(const string &source, const RoleColumns 
 
 bool CatalogBackend::ColumnBinds(const string &source, const string &column) {
 	auto instance = Db();
-	Connection con(*instance);
+	ProbeConnection con(*instance);
 	auto base = con.Query("SELECT * FROM " + source + " WHERE false");
 	if (base->HasError()) {
 		return true;

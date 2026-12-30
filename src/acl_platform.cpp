@@ -13,10 +13,13 @@
 #include "acl_door_common.hpp"
 #include "acl_name_path.hpp"
 #include "acl_node_load.hpp"
+#include "acl_body_walk.hpp"
+#include "acl_probe.hpp"
 #include "acl_policy_catalog.hpp"
 #include "acl_rewriter.hpp"
 #include "acl_session_scripts.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
@@ -27,10 +30,12 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/call_statement.hpp"
@@ -42,6 +47,7 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/parser/tableref/at_clause.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
@@ -1616,7 +1622,9 @@ bool PolicyBundleOnly(const string &target) {
 	    "acl_try_session_script", "acl_create_user", "acl_alter_user", "acl_reset_user_password", "acl_drop_user",
 	    "acl_set_act_for", "acl_drop_act_for", "acl_set_doors", "acl_drop_doors",
 	    // spec 239: whoever says what a set may hold, or who syncs it, says what a role may write
-	    "acl_create_policy_set", "acl_alter_policy_set", "acl_grant_policy_set", "acl_revoke_policy_set"};
+	    "acl_create_policy_set", "acl_alter_policy_set", "acl_grant_policy_set", "acl_revoke_policy_set",
+	    // spec 264: a source's cache reset is a script the node runs as itself, as a session script is
+	    "acl_set_source_cache_reset", "acl_drop_source_cache_reset"};
 	for (auto name : ONLY) {
 		if (StringUtil::CIEquals(target, name)) {
 			return true;
@@ -1992,82 +2000,132 @@ void AuthorizeSetCall(SQLStatement &statement, const PolicyStore::AdminRights &r
 
 namespace {
 
-void WalkBodyNode(QueryNode &node, const std::function<void(const QualifiedName &, FunctionKind)> &callback);
+//! What a walk of a body reports: every call, and - when asked - every type it names
+struct BodyCallbacks {
+	const std::function<void(const QualifiedName &, FunctionKind)> &call;
+	const std::function<void(const TypeExpression &)> &type;
+};
+
+//! The named types of a type as written, at any depth: a STRUCT's fields, a LIST's element (the constructors too)
+void VisitTypeNames(ParsedExpression &expr, const std::function<void(const TypeExpression &)> &callback) {
+	if (expr.GetExpressionClass() == ExpressionClass::TYPE) {
+		auto &type = expr.Cast<TypeExpression>();
+		callback(type);
+		for (auto &child : type.GetChildren()) {
+			if (child) {
+				VisitTypeNames(*child, callback);
+			}
+		}
+		return;
+	}
+	// a modifier, or a STRUCT's field carrying its type
+	ParsedExpressionIterator::EnumerateChildren(expr,
+	                                            [&](ParsedExpression &child) { VisitTypeNames(child, callback); });
+}
+
+//! A type written as text: a parameter's declared one, a leaf of a JSON structure
+void VisitTypeText(const string &text, const std::function<void(const TypeExpression &)> &callback) {
+	auto parsed = Parser(ParserOptions::Builtin()).ParseExpressionList("CAST(NULL AS " + text + ")");
+	if (parsed.size() != 1 || parsed[0]->GetExpressionClass() != ExpressionClass::CAST) {
+		throw BinderException("acl admin: \"%s\" is no type", text);
+	}
+	VisitTypeNames(parsed[0]->Cast<CastExpression>().TargetTypeMutable(), callback);
+}
+
+void VisitStructureTypes(duckdb_yyjson::yyjson_val *value,
+                         const std::function<void(const TypeExpression &)> &callback) {
+	using namespace duckdb_yyjson; // NOLINT
+	size_t index, count;
+	yyjson_val *key, *item;
+	if (yyjson_is_str(value)) {
+		VisitTypeText(string(yyjson_get_str(value), yyjson_get_len(value)), callback);
+	} else if (yyjson_is_arr(value)) {
+		yyjson_arr_foreach(value, index, count, item) {
+			VisitStructureTypes(item, callback);
+		}
+	} else if (yyjson_is_obj(value)) {
+		yyjson_obj_foreach(value, index, count, key, item) {
+			VisitStructureTypes(item, callback);
+		}
+	}
+}
+
+//! spec 099's functions take their result's types as a JSON text: the names in it are the body's as a cast's are
+void TextTypes(FunctionExpression &function, const std::function<void(const TypeExpression &)> &callback) {
+	static const case_insensitive_set_t TYPED = {"from_json", "from_json_strict", "json_transform",
+	                                             "json_transform_strict"};
+	auto &arguments = function.GetArguments();
+	if (!TYPED.count(function.FunctionName().GetIdentifierName()) || arguments.size() < 2) {
+		return;
+	}
+	auto &structure = arguments[1].GetExpression();
+	if (structure.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		throw BinderException("acl admin: the structure of %s names types, so in a catalog admin's definition it is a "
+		                      "constant",
+		                      function.FunctionName().GetIdentifierName());
+	}
+	auto json = structure.Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+	std::unique_ptr<duckdb_yyjson::yyjson_doc, void (*)(duckdb_yyjson::yyjson_doc *)> doc(
+	    duckdb_yyjson::yyjson_read(json.c_str(), json.size(), 0), duckdb_yyjson::yyjson_doc_free);
+	if (doc) { // no JSON: the call itself refuses it
+		VisitStructureTypes(duckdb_yyjson::yyjson_doc_get_root(doc.get()), callback);
+	}
+}
+
+void WalkBodyNode(QueryNode &node, const BodyCallbacks &callback);
 
 void WalkBodyExpr(ParsedExpression &expr, const std::set<const ParsedExpression *> &table_functions,
-                  const std::function<void(const QualifiedName &, FunctionKind)> &callback) {
+                  const BodyCallbacks &callback) {
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
 		auto &function = expr.Cast<FunctionExpression>();
 		auto name = StringUtil::Lower(function.FunctionName().GetIdentifierName());
 		bool marker = function.GetQualifiedName().Path().size() <= 1 &&
 		              (name == "acl_claim" || name == "acl_arg" || name == "acl_has_role");
 		if (!marker) {
-			callback(function.GetQualifiedName(),
-			         table_functions.count(&expr) ? FunctionKind::TABLE : FunctionKind::SCALAR);
+			callback.call(function.GetQualifiedName(),
+			              table_functions.count(&expr) ? FunctionKind::TABLE : FunctionKind::SCALAR);
+		}
+		if (callback.type) {
+			TextTypes(function, callback.type);
 		}
 	} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
-		callback(expr.Cast<WindowExpression>().GetQualifiedName(), FunctionKind::SCALAR);
+		callback.call(expr.Cast<WindowExpression>().GetQualifiedName(), FunctionKind::SCALAR);
 	} else if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 		auto &subquery = expr.Cast<SubqueryExpression>().SubqueryMutable();
 		if (subquery && subquery->node) {
 			WalkBodyNode(*subquery->node, callback);
 		}
 	}
+	if (callback.type && expr.GetExpressionClass() == ExpressionClass::CAST) {
+		VisitTypeNames(expr.Cast<CastExpression>().TargetTypeMutable(), callback.type);
+	} else if (callback.type && expr.GetExpressionClass() == ExpressionClass::TYPE) {
+		VisitTypeNames(expr, callback.type);
+		return;
+	}
 	ParsedExpressionIterator::EnumerateChildren(
 	    expr, [&](ParsedExpression &child) { WalkBodyExpr(child, table_functions, callback); });
 }
 
-void WalkBodyNode(QueryNode &node, const std::function<void(const QualifiedName &, FunctionKind)> &callback) {
+void WalkBodyNode(QueryNode &node, const BodyCallbacks &callback) {
 	std::set<const ParsedExpression *> table_functions;
-	vector<QueryNode *> pivot_subqueries;
-	vector<ParsedExpression *> pivot_expressions;
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node, [](unique_ptr<ParsedExpression> &) {},
-	    [&](TableRef &ref) {
-		    if (ref.type == TableReferenceType::TABLE_FUNCTION) {
-			    table_functions.insert(ref.Cast<TableFunctionRef>().function.get());
-		    } else if (ref.type == TableReferenceType::JOIN) {
-			    // spec 139: NEAREST's ranking expression - duckdb's iterator does not walk it
-			    auto &join = ref.Cast<JoinRef>();
-			    if (join.ranking_expression) {
-				    pivot_expressions.push_back(join.ranking_expression.get());
-			    }
-		    } else if (ref.type == TableReferenceType::BASE_TABLE) {
-			    // spec 139: an AT clause's expression, evaluated while the reference binds
-			    auto &base = ref.Cast<BaseTableRef>();
-			    if (base.at_clause && base.at_clause->ExpressionMutable()) {
-				    pivot_expressions.push_back(base.at_clause->ExpressionMutable().get());
-			    }
-		    } else if (ref.type == TableReferenceType::PIVOT) {
-			    for (auto &column : ref.Cast<PivotRef>().pivots) {
-				    for (auto &pivot : column.pivot_expressions) {
-					    pivot_expressions.push_back(pivot.get());
-				    }
-				    for (auto &entry : column.entries) {
-					    if (entry.expr) {
-						    pivot_expressions.push_back(entry.expr.get());
-					    }
-				    }
-				    if (column.subquery) {
-					    pivot_subqueries.push_back(column.subquery.get());
-				    }
-			    }
-		    }
-	    });
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node, [&](unique_ptr<ParsedExpression> &child) { WalkBodyExpr(*child, table_functions, callback); });
-	for (auto expr : pivot_expressions) {
-		WalkBodyExpr(*expr, table_functions, callback);
-	}
-	for (auto subquery : pivot_subqueries) {
-		WalkBodyNode(*subquery, callback);
-	}
+	BodyVisitor visitor;
+	visitor.ref = [&](TableRef &ref) {
+		if (ref.type == TableReferenceType::TABLE_FUNCTION) {
+			table_functions.insert(ref.Cast<TableFunctionRef>().function.get());
+		}
+	};
+	visitor.expr = [&](unique_ptr<ParsedExpression> &child) {
+		WalkBodyExpr(*child, table_functions, callback);
+	};
+	VisitBodyNode(node, visitor);
 }
 
 } // namespace
 
 void WalkBodyCalls(const string &text, BodyShape shape,
-                   const std::function<void(const QualifiedName &name, FunctionKind kind)> &callback) {
+                   const std::function<void(const QualifiedName &name, FunctionKind kind)> &call,
+                   const std::function<void(const TypeExpression &type)> &type) {
+	BodyCallbacks callback {call, type};
 	auto trimmed = text;
 	StringUtil::Trim(trimmed);
 	if (trimmed.empty()) {
@@ -2077,7 +2135,7 @@ void WalkBodyCalls(const string &text, BodyShape shape,
 	std::set<const ParsedExpression *> none;
 	switch (shape) {
 	case BodyShape::FUNCTION_NAME:
-		callback(NamePath::KeyToQualified(NameKey(trimmed, "acl admin", "function target")), FunctionKind::SCALAR);
+		call(NamePath::KeyToQualified(NameKey(trimmed, "acl admin", "function target")), FunctionKind::SCALAR);
 		return;
 	case BodyShape::EXPRESSION:
 		for (auto &expr : Parser(options).ParseExpressionList(trimmed)) {
@@ -2254,9 +2312,57 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 		auto db = store.catalog->Db();
 		return db && DatabaseManager::Get(*db).GetDatabase(Identifier(name)) != nullptr;
 	};
+	// spec 264: a type of an attached database is that source's - an ENUM's labels are its data
+	std::function<void(const TypeExpression &)> judge_type = [&](const TypeExpression &type) {
+		auto catalog = type.GetCatalog().GetIdentifierName();
+		auto schema = type.GetSchema().GetIdentifierName();
+		auto name = type.GetTypeName().GetIdentifierName();
+		static const case_insensitive_set_t CONSTRUCTORS = {"struct", "list", "map", "union", "array", "tuple", "row"};
+		if (catalog.empty() ? (schema.empty() || StringUtil::CIEquals(schema, "main")) &&
+		                          (CONSTRUCTORS.count(name) || store.SystemTypeExists(name))
+		                    : StringUtil::CIEquals(catalog, "system")) {
+			return;
+		}
+		if (catalog.empty() || schema.empty() || !SourceGranted(granted, {catalog, schema}, true)) {
+			refuse("the definition", "the type \"" + type.GetQualifiedName().ToString() + "\"");
+		}
+	};
+	auto judge_types = [&](const std::function<void()> &walk) {
+		try {
+			walk();
+		} catch (BinderException &) {
+			throw;
+		} catch (std::exception &ex) {
+			throw BinderException("acl admin: a definition whose types do not parse cannot be judged: %s",
+			                      ErrorData(ex).RawMessage());
+		}
+	};
 	for (auto &statement : statements) {
 		auto &call = CompiledCall(*statement);
 		auto target = StringUtil::Lower(call.FunctionName().GetIdentifierName());
+		if (target == "acl_check_catalog") {
+			// spec 264: the check reads every source of the catalog as the node; what it finds in one the caller is not
+			// granted it counts and does not name
+			auto &arguments = call.GetArgumentsMutable();
+			while (arguments.size() > 1) {
+				arguments.pop_back();
+			}
+			arguments.emplace_back(ConstantExpression::FromValue(Value(StringUtil::Join(granted, "\x1f"))));
+			continue;
+		}
+		if (target == "acl_add_table_function" || target == "acl_add_table_function_alias" ||
+		    target == "acl_add_scalar" || target == "acl_add_scalar_alias") {
+			string params;
+			if (text_of(call, 3, params) && !params.empty()) {
+				judge_types([&]() {
+					for (auto &type : acl_detail::CatalogBackend::DeclaredTypes(params)) {
+						if (!type.empty()) {
+							VisitTypeText(type, judge_type);
+						}
+					}
+				});
+			}
+		}
 		// the physical names a call stores: (argument, a schema path?, a function?)
 		vector<std::tuple<idx_t, bool, bool>> names;
 		if (target == "acl_add_relation") {
@@ -2286,6 +2392,7 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 			// is the expansion's stored origin, judged like the schema path it was created over
 			string vcat, path;
 			if (text_of(call, 0, vcat) && text_of(call, 1, path)) {
+				path = NameKey(path, "acl admin", "schema path"); // as the call reads it, whatever the spelling (264)
 				auto origin = store.catalog->Query("SELECT \"origin\" FROM " + store.catalog->Tbl("schemas") +
 				                                   " WHERE " + KeyEqSql("\"vcat\"", acl_detail::Lit(vcat)) + " AND " +
 				                                   KeyEqSql("\"path\"", acl_detail::Lit(path)));
@@ -2314,12 +2421,19 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 		}
 		// the tables a stored body reads: bound on the node, every one inside a granted source
 		for (auto &body : BodiesOf(target, call)) {
-			if (body.shape == BodyShape::FUNCTION_NAME || body.shape == BodyShape::SET_ITEMS) {
-				continue; // a function name reads no table, nor does a computed value (no subquery in it, spec 172)
+			if (body.shape == BodyShape::FUNCTION_NAME) {
+				continue; // reads no table
 			}
 			string text;
 			if (!text_of(call, body.index, text) || StringUtil::Replace(text, " ", "").empty()) {
 				continue;
+			}
+			judge_types([&]() {
+				WalkBodyCalls(
+				    text, body.shape, [](const QualifiedName &, FunctionKind) {}, judge_type);
+			});
+			if (body.shape == BodyShape::SET_ITEMS) {
+				continue; // a computed value reads no table (no subquery in it, spec 172)
 			}
 			// a column list (a grant's, a relation's, a REMAP) is checked item by item, each expression as one
 			vector<std::pair<string, bool>> pieces;
@@ -2342,7 +2456,7 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 				for (auto &piece : pieces) {
 					auto baked = BakeTemplateForProbe(piece.first, ParserOptions::Builtin(), piece.second, {});
 					auto probe = piece.second ? "SELECT (" + baked + ") AS \"value\"" : baked;
-					Connection con(*store.catalog->Db());
+					ProbeConnection con(*store.catalog->Db());
 					con.GetTableNames(probe, true); // the body must bind
 					BodyReferences(piece.first, piece.second, references);
 				}
@@ -2422,6 +2536,24 @@ void QualifyBodies(vector<unique_ptr<SQLStatement>> &statements, PolicyStore &st
 	}
 }
 
+//! Whether the node has a function of this qualified name (a scalar, an aggregate, a macro - duckdb keeps them in one
+//! set). What cannot be told is one: the call is then judged by the name as written
+static bool NamesFunction(DatabaseInstance &db, const QualifiedName &name) {
+	bool found = true;
+	try {
+		Connection con(db);
+		con.context->RunFunctionInTransaction([&]() {
+			auto resolved = name;
+			Binder::BindSchemaOrCatalog(*con.context, resolved);
+			EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, resolved);
+			found = Catalog::GetEntry(*con.context, lookup, OnEntryNotFound::RETURN_NULL) != nullptr;
+		});
+	} catch (std::exception &) {
+		found = true;
+	}
+	return found;
+}
+
 void AuthorizeBodies(vector<unique_ptr<SQLStatement>> &statements, const PolicyStore::AdminRights &rights,
                      PolicyStore &store, const Principal &author) {
 	if (rights.passthrough) {
@@ -2448,9 +2580,18 @@ void AuthorizeBodies(vector<unique_ptr<SQLStatement>> &statements, const PolicyS
 				auto kind_here = body.shape == BodyShape::FUNCTION_NAME ? body.kind : kind;
 				auto decision = store.ResolveFunction(author, name, kind_here);
 				if (decision.verdict == FunctionVerdict::UNKNOWN_QUALIFIED && name.Path().size() >= 2 &&
-				    body.shape != BodyShape::FUNCTION_NAME) {
-					// duckdb's method-call spelling: `x.lower()` is `lower(x)`
+				    body.shape != BodyShape::FUNCTION_NAME && kind_here != FunctionKind::TABLE &&
+				    !NamesFunction(*store.catalog->Db(), name)) {
+					// duckdb's method-call spelling: `x.lower()` is `lower(x)` - where no function is named so: duckdb
+					// looks for that one first (spec 264)
 					decision = store.ResolveFunction(author, QualifiedName(name.Name()), kind_here);
+				}
+				if (decision.verdict == FunctionVerdict::ADMITTED && decision.user_context) {
+					// spec 264: granted AS USER, it runs in the caller's context - a stored body runs in the node's
+					NoteDenyReason(Reason::FUNCTION_DENIED);
+					throw BinderException("acl admin: the definition calls \"%s\", which its author may call in the "
+					                      "user's context only (AS USER) - a definition does so with acl_user_call",
+					                      name.Name().GetIdentifierName());
 				}
 				if (decision.verdict != FunctionVerdict::ADMITTED) {
 					NoteDenyReason(Reason::FUNCTION_DENIED);
@@ -2509,7 +2650,7 @@ void AuthorizeRoleTargets(vector<unique_ptr<SQLStatement>> &statements, const Po
 	// batch holding both refuses too
 	struct Target {
 		string function;
-		bool manage = false;
+		bool manage = false; // makes its role administer: a catalog's manage, or (spec 264) a right to a policy set
 		string manage_role;
 	};
 	vector<Target> targets;
@@ -2526,9 +2667,9 @@ void AuthorizeRoleTargets(vector<unique_ptr<SQLStatement>> &statements, const Po
 			auto value = ConstantArgument(call, 3, "alter_grant");
 			entry.manage = field == "caps" && !value.empty() && acl_detail::ParseCaps(value).count("manage");
 		}
+		entry.manage = entry.manage || entry.function == "acl_grant_policy_set";
 		if (entry.manage) {
-			entry.manage_role =
-			    ConstantArgument(call, 0, entry.function == "acl_grant_catalog" ? "grant_catalog" : "alter_grant");
+			entry.manage_role = ConstantArgument(call, 0, "grant");
 			managed_here.insert(entry.manage_role);
 		}
 		if (entry.function == "acl_map_role") {
@@ -2536,6 +2677,23 @@ void AuthorizeRoleTargets(vector<unique_ptr<SQLStatement>> &statements, const Po
 		}
 		targets.push_back(std::move(entry));
 	}
+	// spec 264: the native user a role is given to (spec 192), whichever came first; users that cannot be read hold it
+	bool users_read = false;
+	vector<NativeUser> users;
+	auto native_user_of = [&](const string &role) {
+		if (!users_read) {
+			users = store.NativeUsers();
+			users_read = true;
+		}
+		for (auto &user : users) {
+			for (auto &held : user.roles) {
+				if (held == role) {
+					return user.login;
+				}
+			}
+		}
+		return string();
+	};
 	for (idx_t index = 0; index < statements.size(); index++) {
 		auto &call = CompiledCall(*statements[index]);
 		auto &target = targets[index];
@@ -2574,9 +2732,17 @@ void AuthorizeRoleTargets(vector<unique_ptr<SQLStatement>> &statements, const Po
 			}
 			if (mapped) {
 				throw BinderException("acl admin: \"%s\" is reached by a role mapping, so granting it a "
-				                      "catalog's manage hands administration to whoever holds the claim - it "
-				                      "requires a passthrough scope, as mapping to an administering role does",
+				                      "catalog's manage or a right to a policy set hands administration to whoever "
+				                      "holds the claim - it requires a passthrough scope, as mapping to an "
+				                      "administering role does",
 				                      target.manage_role);
+			}
+			auto user = native_user_of(target.manage_role);
+			if (!user.empty()) {
+				throw BinderException("acl admin: user \"%s\" holds \"%s\", so granting it a catalog's manage or a "
+				                      "right to a policy set makes an administrator of them - it requires a "
+				                      "passthrough scope, as making such a user does",
+				                      user, target.manage_role);
 			}
 		}
 		// spec 192: a native user holding administration is passthrough's to make, change, give a password or drop -
@@ -2593,7 +2759,7 @@ void AuthorizeRoleTargets(vector<unique_ptr<SQLStatement>> &statements, const Po
 				roles.insert(roles.end(), existing.roles.begin(), existing.roles.end());
 			}
 			for (auto &role : roles) {
-				if (store.RolePrivileged(role)) {
+				if (managed_here.count(role) || store.RolePrivileged(role)) {
 					throw BinderException(
 					    "acl admin: user \"%s\" holds \"%s\", which holds administration - a user who "
 					    "administers is made, changed and dropped by a passthrough scope",
@@ -3517,6 +3683,7 @@ bool PlatformReadFunctionSql(PolicyStore &store, const Principal &principal, con
 	// gate as the write it stands for would be - and answers what the write stores (spec 160)
 	QualifyBodies(judged, store);
 	AuthorizeBodies(judged, rights, store, principal);
+	AuthorizeSources(judged, rights, store); // spec 264: as the statement of its own is
 	sql = judged[0]->ToString();
 	return true;
 }

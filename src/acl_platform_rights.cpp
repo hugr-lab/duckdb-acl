@@ -10,6 +10,7 @@
 // catalog: the deciding level and the capabilities. Policy facts only: a stored body is parsed, never bound.
 //===----------------------------------------------------------------------===//
 
+#include "acl_body_walk.hpp"
 #include "acl_list_items.hpp"
 #include "acl_platform.hpp"
 #include "acl_sql_text.hpp"
@@ -114,27 +115,21 @@ void BodyTablesOfExpr(ParsedExpression &expr, vector<vector<string>> &tables) {
 }
 
 void BodyTablesOfNode(QueryNode &node, vector<vector<string>> &tables) {
-	vector<QueryNode *> pivot_subqueries;
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node, [&](unique_ptr<ParsedExpression> &child) { BodyTablesOfExpr(*child, tables); },
-	    [&](TableRef &ref) {
-		    if (ref.type == TableReferenceType::BASE_TABLE) {
-			    vector<string> parts;
-			    for (auto &part : ref.Cast<BaseTableRef>().GetQualifiedName().Path()) {
-				    parts.push_back(part.GetIdentifierName());
-			    }
-			    tables.push_back(std::move(parts));
-		    } else if (ref.type == TableReferenceType::PIVOT) {
-			    for (auto &column : ref.Cast<PivotRef>().pivots) {
-				    if (column.subquery) {
-					    pivot_subqueries.push_back(column.subquery.get());
-				    }
-			    }
-		    }
-	    });
-	for (auto subquery : pivot_subqueries) {
-		BodyTablesOfNode(*subquery, tables);
-	}
+	BodyVisitor visitor;
+	visitor.expr = [&](unique_ptr<ParsedExpression> &child) {
+		BodyTablesOfExpr(*child, tables);
+	};
+	visitor.ref = [&](TableRef &ref) {
+		if (ref.type != TableReferenceType::BASE_TABLE) {
+			return;
+		}
+		vector<string> parts;
+		for (auto &part : ref.Cast<BaseTableRef>().GetQualifiedName().Path()) {
+			parts.push_back(part.GetIdentifierName());
+		}
+		tables.push_back(std::move(parts));
+	};
+	VisitBodyNode(node, visitor);
 }
 
 //! The tables a stored body names, as written (a view's SELECT, a macro's expression)
@@ -168,6 +163,12 @@ struct ScopedReferences {
 			if (kv.second->query_node) {
 				Node(*kv.second->query_node, scope);
 			}
+			for (auto &target : kv.second->key_targets) {
+				Expr(*target, scope);
+			}
+			for (auto &aggregate : kv.second->payload_aggregates) {
+				Expr(*aggregate, scope);
+			}
 			scope.insert(kv.first.GetIdentifierName());
 		}
 		switch (node.type) {
@@ -200,6 +201,9 @@ struct ScopedReferences {
 			auto with_self = scope;
 			with_self.insert(recursive.ctename.GetIdentifierName());
 			Node(*recursive.right, with_self);
+			for (auto &target : recursive.key_targets) {
+				Expr(*target, scope); // USING KEY's (spec 264: duckdb's iterator skips them)
+			}
 			break;
 		}
 		default:
@@ -237,6 +241,9 @@ struct ScopedReferences {
 		}
 	}
 	void Ref(TableRef &ref, const case_insensitive_set_t &scope) {
+		// what the reference holds itself: a join's conditions, a call, a VALUES' rows, an AT clause, a PIVOT's
+		// aggregates and FOR (spec 264: one list, the walks of a body share it)
+		VisitRefExpressions(ref, [&](unique_ptr<ParsedExpression> &child) { Expr(*child, scope); });
 		switch (ref.type) {
 		case TableReferenceType::BASE_TABLE:
 			Base(ref.Cast<BaseTableRef>(), scope);
@@ -245,26 +252,14 @@ struct ScopedReferences {
 			auto &join = ref.Cast<JoinRef>();
 			Ref(*join.left, scope);
 			Ref(*join.right, scope);
-			if (join.condition) {
-				Expr(*join.condition, scope);
-			}
-			if (join.ranking_expression) {
-				Expr(*join.ranking_expression, scope); // NEAREST's (spec 139: duckdb's iterator skips it)
-			}
 			break;
 		}
 		case TableReferenceType::SUBQUERY:
 			Node(*ref.Cast<SubqueryRef>().subquery->node, scope);
 			break;
-		case TableReferenceType::TABLE_FUNCTION:
-			Expr(*ref.Cast<TableFunctionRef>().function, scope);
-			break;
 		case TableReferenceType::PIVOT: {
 			auto &pivot = ref.Cast<PivotRef>();
 			Ref(*pivot.source, scope);
-			for (auto &aggregate : pivot.aggregates) {
-				Expr(*aggregate, scope);
-			}
 			for (auto &column : pivot.pivots) {
 				if (column.subquery) {
 					Node(*column.subquery, scope);
@@ -272,25 +267,19 @@ struct ScopedReferences {
 			}
 			break;
 		}
-		case TableReferenceType::EXPRESSION_LIST:
-			for (auto &row : ref.Cast<ExpressionListRef>().values) {
-				for (auto &value : row) {
-					Expr(*value, scope);
-				}
-			}
-			break;
 		case TableReferenceType::SHOW_REF: {
-			// SUMMARIZE / DESCRIBE: the query it describes, or the object it names (review 138)
+			// SUMMARIZE / DESCRIBE read a query, `lone` in it a CTE as anywhere; what SHOW names duckdb looks up in the
+			// catalog, whatever CTE has the name (review 138, spec 264)
 			auto &show = ref.Cast<ShowRef>();
 			if (show.query) {
 				Node(*show.query, scope);
 			} else if (!show.qualified_name.Path().empty()) {
-				Name(show.qualified_name, scope);
+				Name(show.qualified_name, case_insensitive_set_t());
 			}
 			break;
 		}
 		default:
-			break; // nothing to read: an empty FROM, column data
+			break; // no table under it
 		}
 	}
 	void Expr(ParsedExpression &expr, const case_insensitive_set_t &scope) {

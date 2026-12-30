@@ -158,7 +158,7 @@ needs an unrestricted manage scope
 statement error
 ACL ROLE "ci" SYNC POLICY SET people '{"kind": "role", "name": "x"}';
 ----
-needs an unrestricted manage scope
+is planned and synced by the policy bundle
 
 statement error
 ACL ROLE "ci" SYNC POLICY SET model FROM (SELECT 'role' AS kind, 'x' AS name);
@@ -426,7 +426,7 @@ ACL ADMIN REVOKE SYNC ON POLICY SET jobs FROM ROLE ci;
 statement error
 ACL ROLE "ci" SYNC POLICY SET jobs '{"kind": "sql", "sql": "ALTER ROLE analyst SET SESSION SCRIPT $$SELECT 3$$"}';
 ----
-needs the policy bundle
+is planned and synced by the policy bundle
 
 statement ok
 ACL ADMIN DROP POLICY SET access;
@@ -445,7 +445,7 @@ ACL ADMIN CREATE POLICY SET access CONTAINS (all);
 statement error
 ACL ROLE "ci" SYNC POLICY SET access '{"kind": "sql", "sql": "GRANT TABLE sales.orders2 TO ROLE ci WITH (select)"}';
 ----
-requires an unrestricted manage
+is planned and synced by the policy bundle
 
 # --- a role's rights on `platform` and to functions go with it: one made later under the name begins with nothing
 

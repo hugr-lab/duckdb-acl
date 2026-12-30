@@ -13,6 +13,7 @@
 #include "acl_function_categories.hpp"
 #include "acl_identity.hpp"
 #include "acl_principal.hpp"
+#include "acl_probe.hpp"
 #include "acl_session_hooks.hpp"
 #include "acl_user_call.hpp"
 #include "acl_memory_guard.hpp"
@@ -1147,7 +1148,9 @@ struct PolicyStore {
 	};
 	//! spec 039: probe every stored fact of a catalog (every catalog when `only` is empty) against
 	//! the source, off the query path, and answer what no longer holds; writes nothing
-	vector<CatalogFinding> CatalogCheck(const string &only);
+	//! `granted` (spec 264): the sources whose unrecorded objects the caller is told by name; none given - every one
+	vector<CatalogFinding> CatalogCheck(const string &vcat = string(),
+	                                    optional_ptr<const vector<string>> granted = nullptr);
 	//! spec 120.5: source_not_granted - appended to a catalog's findings
 	void SourcesNotGranted(const string &vcat, vector<CatalogFinding> &out);
 	//! spec 039: mend a declared COLUMNS list on purpose - `remap` (spec: "name = expression, ..."),
@@ -2186,6 +2189,17 @@ inline void MarkAclScalar(ScalarFunction &function, const shared_ptr<PolicyStore
 	function.SetExtraFunctionInfo(make_shared_ptr<AclScalarInfo>(store));
 	function.SetFallible();
 	function.SetVolatile();
+	// spec 264: a definition's probe runs what its author wrote on a connection of the node's own - none of acl's
+	// functions is there to be called
+	auto inner = function.GetFunctionCallback();
+	if (inner) {
+		function.SetFunctionCallback([inner](DataChunk &args, ExpressionState &state, Vector &result) {
+			if (state.HasContext() && InProbe(state.GetContext())) {
+				throw BinderException("acl: a definition calls none of acl's own functions");
+			}
+			inner(args, state, result);
+		});
+	}
 }
 
 } // namespace acl

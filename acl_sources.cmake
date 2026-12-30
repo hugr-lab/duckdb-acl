@@ -23,6 +23,7 @@ include_directories(${ACL_ROOT}/duckdb-ext-common/contracts ${DUCKDB_EXT_COMMON_
 set(EXTENSION_SOURCES
     ${ACL_ROOT}/src/acl_admin_functions.cpp
     ${ACL_ROOT}/src/acl_audit.cpp
+    ${ACL_ROOT}/src/acl_body_walk.cpp
     ${ACL_ROOT}/src/acl_profile.cpp
     ${ACL_ROOT}/src/acl_session_hooks.cpp
     ${ACL_ROOT}/src/acl_session_scripts.cpp

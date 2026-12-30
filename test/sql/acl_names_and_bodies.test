@@ -1,0 +1,172 @@
+# name: test/sql/acl_names_and_bodies.test
+# description: spec 264 - a definition's names stay names and its body is judged whole, whoever probes it
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.t AS SELECT 1 AS id, 'a' AS name;
+
+statement ok
+ATTACH ':memory:' AS other;
+
+statement ok
+CREATE SCHEMA other.hr;
+
+statement ok
+CREATE TABLE other.main.private AS SELECT 'x' AS v;
+
+statement ok
+ATTACH ':memory:' AS aclcat;
+
+statement ok
+SELECT acl_use_db('aclcat', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+SELECT acl_grant_catalog('mgr', 'c', '{"manage": true, "select": true}', true);
+
+statement ok
+SELECT acl_grant_source('mgr', 'phys');
+
+statement ok
+CREATE SEQUENCE probed;
+
+# a physical name is a name, whatever it holds: a key probe evaluates nothing written in it
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL TABLE c.k AS phys.main."t, repeat(nextval('probed'), 1)" PRIMARY KEY (id);
+
+statement ok
+ACL ROLE "mgr" ACL ALTER VIRTUAL TABLE c.k SET PRIMARY KEY (id);
+
+query I
+SELECT nextval('probed');
+----
+1
+
+# a table whose name holds a comma is found by that name, its key probed
+statement ok
+CREATE TABLE phys.main."a, b" AS SELECT 7 AS id;
+
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL TABLE c.odd AS phys.main."a, b" PRIMARY KEY (id);
+
+query I
+ACL ROLE "mgr" SELECT id FROM odd;
+----
+7
+
+# a source the author holds not, wherever the body names it: a PIVOT's FOR, its IN (SELECT ...)
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.p1 AS SELECT * FROM (SELECT 1 AS a, 2 AS b) PIVOT (max(b) FOR (SELECT v FROM other.main.private) IN ('x'));
+----
+outside the sources granted to the principal
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.p2 AS SELECT * FROM (PIVOT (SELECT 1 AS a, 2 AS b) ON a IN (SELECT v FROM other.main.private) USING max(b));
+----
+a definition body is one SELECT
+
+# SHOW looks its table up in the catalog, not among the CTEs
+statement ok
+CREATE TABLE lone AS SELECT 'x' AS v;
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.p4 AS WITH lone AS (SELECT 1 AS v) SELECT * FROM (SHOW lone);
+----
+this body names memory.main.lone
+
+# ... a list of the node's own objects or settings is no source of a catalog
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.p5 AS WITH "__show_tables_expanded" AS (SELECT 1 AS v) SELECT * FROM (SHOW ALL TABLES);
+----
+outside the sources granted to the principal
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.p5 AS WITH "__show_tables_expanded" AS (SELECT 1 AS v) SELECT * FROM (SHOW TABLES);
+----
+outside the sources granted to the principal
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.p5 AS WITH "__show_tables_expanded" AS (SELECT 1 AS v) SELECT * FROM (SHOW DATABASES);
+----
+outside the sources granted to the principal
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.p5 AS WITH "__show_tables_expanded" AS (SELECT 1 AS v) SELECT * FROM (SHOW threads);
+----
+outside the sources granted to the principal
+
+# ... while DESCRIBE and SUMMARIZE read the CTE
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.p6 AS WITH lone AS (SELECT 1 AS v) SELECT column_name FROM (SUMMARIZE lone);
+
+# USING KEY's targets are calls of the body as any other
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.w AS WITH RECURSIVE x(a, b) USING KEY (a, max(current_setting('threads')::VARCHAR) AS b) AS (SELECT 1, '1' UNION SELECT a, b FROM x WHERE false) SELECT * FROM x;
+----
+"current_setting", which its author may not call
+
+# granted AS USER, a function runs in the caller's context: a stored body runs in the node's
+statement ok
+ACL ADMIN GRANT FUNCTION glob TABLE TO ROLE mgr AS USER;
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.f AS SELECT * FROM glob('*.none');
+----
+in the user's context only (AS USER)
+
+# a qualified name that is a function of the node is judged as that one, not by its last part
+statement ok
+CREATE MACRO other.main.upper(x) AS x || '!';
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.m AS SELECT other.main.upper('a') AS v;
+----
+which its author may not call
+
+# ... while duckdb's method call of a column stays the function's
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.m AS SELECT t.name.upper() AS v FROM phys.main.t AS t;
+
+query T
+ACL ROLE "mgr" SELECT v FROM m;
+----
+A
+
+# a schema path is judged as the call reads it, quoted or not
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.raw FROM other.hr;
+
+statement error
+ACL ROLE "mgr" SELECT platform.refresh_schema_objects('c', 'raw');
+----
+outside the sources granted to the principal
+
+statement error
+ACL ROLE "mgr" SELECT platform.refresh_schema_objects('c', '"raw"');
+----
+outside the sources granted to the principal
+
+# a source's cache reset is a script the node runs: the policy bundle's, no point grant's
+statement error
+ACL ADMIN GRANT FUNCTION platform.set_source_cache_reset TO ROLE mgr;
+----
+is the policy bundle's - it is never granted by name
+
+# passthrough is the node's: written for one catalog, it grants nothing
+statement ok
+INSERT INTO aclcat.acl.admins ("role", "scope", "vcat") VALUES ('scoped', 'passthrough', 'c');
+
+statement error
+ACL ROLE "scoped" ACL NATIVE SELECT 1;
+----
+has no ACL administration scope

@@ -1,4 +1,5 @@
 #include "acl_rewriter.hpp"
+#include "acl_body_walk.hpp"
 #include "duckdb/parser/expression/parameter_expression.hpp"
 #include "acl_binding.hpp"
 #include "duckdb/function/replacement_scan.hpp"
@@ -6181,28 +6182,11 @@ private:
 	//! operations - because a marker left behind fails closed at bind, which would make a perfectly
 	//! reasonable template (a predicate over a subquery, a UNION of two tenant slices) unusable.
 	void BakeMarkersInNode(QueryNode &node, const vector<unique_ptr<ParsedExpression>> *args) {
-		for (auto &entry : node.cte_map.map) {
-			if (entry.second->query_node) {
-				BakeMarkersInNode(*entry.second->query_node, args);
-			}
-		}
-		if (node.type == QueryNodeType::CTE_NODE) {
-			// a guard, not a live path: a template's WITH clause currently parses into a subquery ref
-			// in the FROM, so this node does not reach us - but duckdb's iterator has no case for it
-			// and its default throws, and we track duckdb's main branch
-			auto &cte = node.Cast<CTENode>();
-			if (cte.query) {
-				BakeMarkersInNode(*cte.query, args);
-			}
-			if (cte.child) {
-				BakeMarkersInNode(*cte.child, args);
-			}
-			ParsedExpressionIterator::EnumerateQueryNodeModifiers(
-			    node, [&](unique_ptr<ParsedExpression> &child) { BakeMarkers(child, args); });
-			return;
-		}
-		ParsedExpressionIterator::EnumerateQueryNodeChildren(
-		    node, [&](unique_ptr<ParsedExpression> &child) { BakeMarkers(child, args); });
+		BodyVisitor visitor;
+		visitor.expr = [&](unique_ptr<ParsedExpression> &child) {
+			BakeMarkers(child, args);
+		};
+		VisitBodyNode(node, visitor);
 	}
 
 	void BakeMarkers(unique_ptr<ParsedExpression> &expr, const vector<unique_ptr<ParsedExpression>> *args) {
@@ -6588,8 +6572,11 @@ void BakeNullMarkers(unique_ptr<ParsedExpression> &expr, const vector<string> &p
 //! Every expression the node owns, at any depth: a marker left standing anywhere makes the probe
 //! unbindable, and a resolved body puts the author's policy in a FROM subquery rather than on top.
 void BakeNullMarkersInNode(QueryNode &node, const vector<string> &param_types, const ParserOptions &options) {
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node, [&](unique_ptr<ParsedExpression> &child) { BakeNullMarkers(child, param_types, options); });
+	BodyVisitor visitor;
+	visitor.expr = [&](unique_ptr<ParsedExpression> &child) {
+		BakeNullMarkers(child, param_types, options);
+	};
+	VisitBodyNode(node, visitor);
 }
 
 } // namespace

@@ -1,0 +1,163 @@
+# name: test/sql/acl_policy_set_limits.test
+# description: spec 264 - a right to a policy set reaches the catalogs' data, judged by the policy as it stood; a set is
+#   planned by who has to do with it, and what it is of is said by who keeps it
+# group: [acl]
+
+require acl
+
+require json
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+CREATE TABLE phys.main.orders AS SELECT 1 AS id;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG sales;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG hr;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE hr.staff AS phys.main.orders;
+
+statement ok
+ACL ADMIN CREATE ROLE analyst;
+
+statement ok
+ACL ADMIN CREATE ROLE ci;
+
+statement ok
+ACL ADMIN CREATE ROLE looker;
+
+statement ok
+ACL ADMIN CREATE ROLE boss;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE boss;
+
+statement ok
+ACL ADMIN CREATE ROLE duty;
+
+statement ok
+ACL ADMIN GRANT ADMIN operate TO ROLE duty;
+
+statement ok
+ACL ADMIN CREATE ROLE keeper;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE keeper WITH (select, manage);
+
+statement ok
+ACL ADMIN CREATE POLICY SET access CONTAINS (grants) IN (CATALOG sales);
+
+statement ok
+ACL ADMIN CREATE POLICY SET everything CONTAINS (all);
+
+statement ok
+ACL ADMIN GRANT SYNC ON POLICY SET access TO ROLE ci;
+
+statement ok
+ACL ADMIN GRANT PLAN ON POLICY SET everything TO ROLE looker;
+
+statement ok
+ACL ADMIN GRANT SOURCE phys TO ROLE looker;
+
+# --- the node's secrets are no catalog's data --------------------------------------------------------------------------
+
+statement error
+ACL ROLE "ci" SYNC POLICY SET access '{"kind": "sql", "sql": "GRANT CATALOG sales TO ROLE ci WITH (select, secrets) MAIN"}';
+----
+or the node's secrets
+
+statement ok
+ACL ROLE "ci" SYNC POLICY SET access '{"kind": "sql", "sql": "GRANT CATALOG sales TO ROLE analyst WITH (select, insert, create, explain)"}';
+
+# --- a body calls what its author might call before the document -----------------------------------------------------
+
+statement ok
+ACL ADMIN CREATE FUNCTION CATEGORY own;
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY own TO ROLE looker;
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY own TO ROLE boss;
+
+query TTTTTTTT
+ACL ROLE "looker" PLAN POLICY SET everything '{"kind": "sql", "sql": "CREATE FUNCTION CATEGORY own; ALTER FUNCTION CATEGORY own ADD (system.main.glob TABLE); CREATE VIRTUAL VIEW sales.v AS SELECT * FROM glob($$*.none$$)"}';
+----
+refused	view	NULL	sales.v	NULL	NULL	NULL	<REGEX>:.*which its author may not call.*
+
+# ... and who holds the policy, what the document adds: two statements of its own would
+statement ok
+ACL ROLE "boss" SYNC POLICY SET everything '{"kind": "sql", "sql": "CREATE FUNCTION CATEGORY own; ALTER FUNCTION CATEGORY own ADD (system.main.glob TABLE); CREATE VIRTUAL VIEW sales.v AS SELECT * FROM glob($$*.none$$)"}';
+
+# --- who has nothing to do with a set reads nothing of it --------------------------------------------------------------
+
+statement ok
+ACL ADMIN CREATE POLICY SET others CONTAINS (all);
+
+statement ok
+ACL ROLE "boss" SYNC POLICY SET others '{"kind": "sql", "sql": "CREATE ROLE hidden_one; GRANT TABLE hr.staff TO ROLE hidden_one WITH (select)"}';
+
+statement error
+ACL ROLE "duty" PLAN POLICY SET others EMPTY;
+----
+is planned and synced by the policy bundle
+
+# an administrator of another catalog: the object by its name, whose grant it is and which role not
+query TTTTTTTT rowsort
+ACL ROLE "keeper" PLAN POLICY SET others EMPTY;
+----
+refused	object_grant	NULL	hr.staff	NULL	NULL	NULL	<REGEX>:the files no longer hold it, and it is not removed: .*
+refused	role	NULL	NULL	NULL	NULL	NULL	<REGEX>:the files no longer hold it, and it is not removed: .*
+
+# --- a set's repository is said by who keeps it ------------------------------------------------------------------------
+
+statement ok
+ACL ADMIN CREATE POLICY SET untold CONTAINS (objects) IN (CATALOG sales);
+
+statement error
+ACL ROLE "keeper" SYNC POLICY SET untold EMPTY REPOSITORY 'corp/mine';
+----
+the repository of the policy set "untold" is said by
+
+query I
+SELECT count(*) FROM store.acl.policy_sets WHERE repository = 'corp/mine';
+----
+0
+
+# --- a grant whose capabilities are not stated grants them all: it does not go unsaid ----------------------------------
+
+statement ok
+ACL ADMIN CREATE POLICY SET shops CONTAINS (objects) IN (CATALOG shop);
+
+statement ok
+ACL ADMIN SYNC POLICY SET shops '{"kind": "sql", "sql": "CREATE VIRTUAL CATALOG shop"}';
+
+statement ok
+ACL ADMIN GRANT CATALOG shop TO ROLE analyst;
+
+query TTTTTTTT
+ACL ADMIN PLAN POLICY SET shops EMPTY;
+----
+refused	catalog_grant	NULL	shop	analyst	NULL	NULL	it goes with what the files no longer hold, and is of no set
+
+# --- who administers is not told to who may not write a role ------------------------------------------------------------
+
+query TITTTT
+ACL ROLE "keeper" CHECK POLICY LOAD '[{"kind": "role", "name": "boss", "comment": "x"}, {"kind": "role", "name": "analyst", "comment": "x"}]';
+----
+refused	1	role	boss	NULL	<REGEX>:.*needs an unrestricted manage scope.*
+refused	2	role	analyst	NULL	<REGEX>:.*needs an unrestricted manage scope.*
