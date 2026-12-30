@@ -234,8 +234,9 @@ void PolicyStore::LoadSystemFunctions() {
 		return;
 	}
 	Connection con(*db);
-	auto result = con.Query("SELECT DISTINCT function_name, function_type FROM system.main.duckdb_functions() WHERE "
-	                        "database_name = 'system'");
+	auto result =
+	    con.Query("SELECT DISTINCT function_name, function_type, stability FROM system.main.duckdb_functions() WHERE "
+	              "database_name = 'system'");
 	if (result->HasError()) {
 		return;
 	}
@@ -251,6 +252,9 @@ void PolicyStore::LoadSystemFunctions() {
 		if (type == "macro" || type == "table_macro") {
 			system_macros.insert(name);
 		}
+		if (rows.GetValue(2, row).ToString() == "VOLATILE") {
+			system_volatile.insert(name);
+		}
 	}
 	system_functions_loaded = true;
 }
@@ -259,6 +263,12 @@ bool PolicyStore::SystemFunctionExists(const string &name) {
 	LoadSystemFunctions();
 	lock_guard<mutex> guard(system_functions_lock);
 	return system_functions.count(name) > 0;
+}
+
+bool PolicyStore::SystemFunctionStable(const string &name) {
+	LoadSystemFunctions();
+	lock_guard<mutex> guard(system_functions_lock);
+	return system_functions.count(name) > 0 && !system_volatile.count(name) && !system_macros.count(name);
 }
 
 bool PolicyStore::SystemScalarFunction(const string &name) {

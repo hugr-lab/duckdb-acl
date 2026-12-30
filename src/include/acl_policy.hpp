@@ -565,7 +565,8 @@ private:
 //! probe) refuses only a name it cannot resolve; `DISTINCT` (spec 158 stage 2, a star list's names) refuses a name read
 //! twice, naming `object`
 struct GuardRead {
-	enum class Kind : uint8_t { READ, NAMES_ONLY, DISTINCT };
+	//! HAS_COLUMN / NO_COLUMN (spec 265): `sql` reads one name of a write's target - it binds, or it finds no column
+	enum class Kind : uint8_t { READ, NAMES_ONLY, DISTINCT, HAS_COLUMN, NO_COLUMN };
 	Kind kind = Kind::READ;
 	string object;
 	string sql;
@@ -1015,10 +1016,13 @@ struct PolicyStore {
 	bool SystemScalarFunction(const string &name);
 	//! spec 163: a system function of that name with a macro overload
 	bool SystemMacroFunction(const string &name);
+	//! spec 265: a system function of that name none of whose overloads is volatile - two evaluations answer the same
+	bool SystemFunctionStable(const string &name);
 	mutex system_functions_lock;
 	case_insensitive_set_t system_functions;
 	case_insensitive_set_t system_aggregates; // names with an aggregate or window overload
 	case_insensitive_set_t system_macros;     // names with a macro overload (its body may read a table)
+	case_insensitive_set_t system_volatile;   // names with a volatile overload
 	bool system_functions_loaded = false;
 	void LoadSystemFunctions();
 	//! Read one listing of the active policy source for an operator (spec 010 part 3). `listing` names

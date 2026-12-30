@@ -1,0 +1,309 @@
+# name: test/sql/acl_write_rows.test
+# description: spec 265 - a grant's row filter in a write: decided before the client's own conditions look at a row,
+#   bound to the target whatever else is in scope, and judged over the row the write leaves
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.t(id INT, name VARCHAR, note VARCHAR);
+
+statement ok
+INSERT INTO phys.main.t VALUES (1, 'a', '10'), (2, 'b', 'text');
+
+statement ok
+CREATE TABLE phys.main.o(id INT, meta STRUCT(tenant VARCHAR));
+
+statement ok
+INSERT INTO phys.main.o VALUES (1, {'tenant': 'acme'}), (2, {'tenant': 'globex'});
+
+statement ok
+CREATE TABLE phys.main.mem(org INT);
+
+statement ok
+INSERT INTO phys.main.mem VALUES (1), (3);
+
+statement ok
+CREATE TABLE phys.main.g(org INT, note VARCHAR);
+
+statement ok
+INSERT INTO phys.main.g VALUES (1, 'x'), (2, 'y');
+
+statement ok
+CREATE TABLE phys.main.d(id INT, kind VARCHAR);
+
+statement ok
+INSERT INTO phys.main.d VALUES (1, 'own'), (2, 'own'), (3, 'other');
+
+statement ok
+ATTACH ':memory:' AS aclcat;
+
+statement ok
+SELECT acl_use_db('aclcat', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.t AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.o AS phys.main.o;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.g AS phys.main.g;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.d AS phys.main.d;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.t TO ROLE r WITH (select, insert, update, delete, merge) RLS (id = 1);
+
+statement ok
+ACL ADMIN GRANT TABLE c.o TO ROLE r WITH (select, insert, update, delete, merge) RLS (meta.tenant = 'acme');
+
+statement ok
+ACL ADMIN GRANT TABLE c.g TO ROLE r WITH (select, insert, update, merge) RLS (EXISTS (SELECT 1 FROM phys.main.mem m WHERE m.org = g.org));
+
+# --- a condition of the client's is evaluated only over rows the grant admits: row 2's note is no number
+query I
+ACL ROLE "r" DELETE FROM t WHERE note::INTEGER = 11;
+----
+0
+
+query I
+ACL ROLE "r" DELETE FROM t WHERE CASE WHEN id = 2 THEN note::INTEGER IS NULL ELSE false END;
+----
+0
+
+query I
+ACL ROLE "r" UPDATE t SET name = 'aa' WHERE note::INTEGER = 10;
+----
+1
+
+query I
+ACL ROLE "r" UPDATE t SET name = 'ab' FROM (SELECT 10 AS n) s WHERE t.note::INTEGER = s.n;
+----
+1
+
+query I
+ACL ROLE "r" DELETE FROM t USING (SELECT 11 AS n) s WHERE t.note::INTEGER = s.n;
+----
+0
+
+query I
+ACL ROLE "r" MERGE INTO t USING (SELECT 10 AS n) s ON t.note::INTEGER = s.n WHEN MATCHED THEN UPDATE SET name = 'ac';
+----
+1
+
+query I
+ACL ROLE "r" MERGE INTO t USING (SELECT 5 AS n) s ON t.id = s.n WHEN NOT MATCHED BY SOURCE AND t.note::INTEGER = 10 THEN UPDATE SET name = (t.note::INTEGER + 1)::VARCHAR;
+----
+1
+
+query III
+SELECT * FROM phys.main.t ORDER BY id;
+----
+1	11	10
+2	b	text
+
+# such a merge computes a plain comparison's implicit cast over every row too: in its condition, a branch's, a value
+query I
+ACL ROLE "r" MERGE INTO t USING (SELECT 11 AS n) s ON t.note = s.n WHEN NOT MATCHED BY SOURCE THEN UPDATE SET name = 'c1';
+----
+1
+
+query I
+ACL ROLE "r" MERGE INTO t USING (SELECT 11 AS n) s ON t.id = s.n WHEN NOT MATCHED BY SOURCE AND t.note = 10 THEN UPDATE SET name = 'c2';
+----
+1
+
+statement ok
+CREATE TABLE phys.main.n(id INT, v INT, note VARCHAR);
+
+statement ok
+INSERT INTO phys.main.n VALUES (1, 0, '5'), (2, 0, 'text');
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.n AS phys.main.n;
+
+statement ok
+ACL ADMIN GRANT TABLE c.n TO ROLE r WITH (select, update, merge) RLS (id = 1);
+
+query I
+ACL ROLE "r" MERGE INTO n USING (SELECT 11 AS k) s ON n.id = s.k WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = note;
+----
+1
+
+query III
+SELECT * FROM phys.main.n ORDER BY id;
+----
+1	5	5
+2	0	text
+
+query III
+SELECT * FROM phys.main.t ORDER BY id;
+----
+1	c2	10
+2	b	text
+
+# --- a filter over a struct's field is the target's, whatever relation is named so
+query I
+ACL ROLE "r" UPDATE o SET id = o.id + 100 FROM (SELECT 'acme' AS tenant) AS meta;
+----
+1
+
+query I
+SELECT id FROM phys.main.o ORDER BY id;
+----
+2
+101
+
+# setting the struct the filter reads is judged
+statement error
+ACL ROLE "r" UPDATE o SET meta = {'tenant': 'globex'};
+----
+<REGEX>:.*the row does not satisfy the grant on.*
+
+statement error
+ACL ROLE "r" INSERT INTO o(id, meta) VALUES (5, {'tenant': 'globex'});
+----
+<REGEX>:.*the row does not satisfy the grant on.*
+
+statement ok
+ACL ROLE "r" INSERT INTO o(id, meta) VALUES (5, {'tenant': 'acme'});
+
+statement ok
+ACL ROLE "r" UPDATE o SET meta = {'tenant': 'acme'} WHERE id = 5;
+
+# --- a filter with a subquery judges the row the write leaves
+statement error
+ACL ROLE "r" UPDATE g SET org = 2 WHERE org = 1;
+----
+<REGEX>:.*the row does not satisfy the grant on.*
+
+query I
+ACL ROLE "r" UPDATE g SET org = 3 WHERE org = 1;
+----
+1
+
+query I
+ACL ROLE "r" UPDATE g SET note = 'z';
+----
+1
+
+statement error
+ACL ROLE "r" INSERT INTO g(org, note) VALUES (2, 'q');
+----
+<REGEX>:.*the row does not satisfy the grant on.*
+
+query I
+ACL ROLE "r" INSERT INTO g(org, note) VALUES (1, 'q');
+----
+1
+
+query II
+SELECT * FROM phys.main.g ORDER BY ALL;
+----
+1	q
+2	y
+3	z
+
+# --- an insert judges the value it writes, computed once
+statement error
+ACL ROLE "r" INSERT INTO t(id, name) SELECT CASE WHEN random() < 0.5 THEN 1 ELSE 2 END, 'z' FROM range(60);
+----
+<REGEX>:.*the row does not satisfy the grant on.*
+
+query I
+SELECT count(*) FROM phys.main.t WHERE name = 'z';
+----
+0
+
+# an update and a merge compute it for the judgement and for the write: a value that may differ is refused
+statement error
+ACL ROLE "r" UPDATE t SET id = CASE WHEN random() < 0.5 THEN 1 ELSE 77 END;
+----
+<REGEX>:.*decides whether the grant admits the row.*
+
+statement error
+ACL ROLE "r" MERGE INTO t USING (SELECT 9 AS id) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, name) VALUES (CASE WHEN random() < 0.5 THEN 1 ELSE 2 END, 'z');
+----
+<REGEX>:.*decides whether the grant admits the row.*
+
+# a column the filter does not read may be anything
+statement ok
+ACL ROLE "r" UPDATE t SET note = random()::VARCHAR;
+
+statement ok
+ACL ROLE "r" UPDATE t SET id = abs(-1);
+
+# --- a merge that deletes needs `delete`, and stays in that grant's slice
+statement ok
+ACL ADMIN CREATE ROLE m;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE m CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.d TO ROLE m WITH (select, update, merge);
+
+statement error
+ACL ROLE "m" MERGE INTO d USING (SELECT 1 AS id) s ON d.id = s.id WHEN MATCHED THEN DELETE;
+----
+<REGEX>:.*this merge deletes rows.*
+
+statement ok
+ACL ROLE "m" MERGE INTO d USING (SELECT 1 AS id) s ON d.id = s.id WHEN MATCHED THEN UPDATE SET kind = 'own';
+
+statement ok
+ACL ADMIN GRANT TABLE c.d TO ROLE m WITH (select, update, delete, merge) RLS (kind = 'own');
+
+query I
+ACL ROLE "m" MERGE INTO d USING (SELECT unnest([1, 3]) AS id) s ON d.id = s.id WHEN MATCHED THEN DELETE;
+----
+1
+
+query II
+SELECT * FROM phys.main.d ORDER BY id;
+----
+2	own
+3	other
+
+# --- a relation's own filter, a driver's row may state one, is applied whatever its form and however wide the grant
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.fa AS phys.main.d;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW c.fv AS SELECT * FROM phys.main.d;
+
+statement ok
+UPDATE aclcat.acl.relations SET rls = 'id = 2' WHERE vname IN ('fa', 'fv');
+
+statement ok
+ACL ADMIN GRANT TABLE c.fa TO ROLE r WITH (select);
+
+statement ok
+ACL ADMIN GRANT TABLE c.fv TO ROLE r WITH (select);
+
+query I
+ACL ROLE "r" SELECT id FROM fa;
+----
+2
+
+query I
+ACL ROLE "r" SELECT id FROM fv;
+----
+2

@@ -119,6 +119,16 @@ share sessions" (spec 040).
   carries it on the `ON` clause and on every `WHEN NOT MATCHED BY SOURCE` branch (spec 020). A
   predicate containing a subquery that was never checked where it was written is refused on those
   four paths (spec 027) - "Fail closed on the unknown".
+- **The predicate decides first** (spec 265): the writer's own conditions are evaluated only over rows the
+  predicate admits. A computed condition (`lower(name) = 'x'`) is therefore not sent to the source when the target
+  has a predicate; a plain comparison is.
+- **A write reads the target as the role reads it** (specs 145, 265): naming a hidden column is refused in every
+  form - by position, as a part of the whole row, in a `MERGE`'s `USING (…)` - and a masked one reads as its mask. A
+  relation in the statement may not have the name of a column the role does not read: give it another alias.
+- **The new row is judged with the values written.** In an `UPDATE` and a `MERGE`, a value of a column the predicate
+  reads may hold no subquery, no macro and no function that may answer differently on a second call (`random()`).
+- **A `MERGE` that deletes needs `delete`** beside `merge`, and deletes only in the slice of the grants that hold
+  `delete` (spec 265).
 
 ### DDL
 
@@ -126,6 +136,8 @@ share sessions" (spec 040).
   can be created through the ACL"; a table lands in a granted physical home under the explicit
   `create` capability, `DROP` needs `drop`, and `CREATE OR REPLACE` is priced at `create`+`drop`
   because "REPLACE is a drop" (specs 016/051). A plain `CREATE` refuses an existing name (spec 051).
+- A principal's `CREATE TABLE` takes no `FOREIGN KEY` (it names a physical table; a temporary table may reference
+  another temporary one) and no `WITH (…)` storage options, which are the source's owner's to choose (spec 265).
 - The policy record a principal's DDL writes "can only add a record for the object just created, and
   its shape is fixed (`alias` form, the schema's origin) - a principal cannot choose a form, a
   projection or an RLS clause" (spec 016). `create` "is a data capability, not a manage scope, and
@@ -500,7 +512,7 @@ bounded, is in [Observability](observability.md#what-the-audit-guarantees).
 | capability | where it is granted | in the unstated default? | gates |
 | --- | --- | --- | --- |
 | `select` | catalog, schema, object grant | yes | every read of a relation; every virtual function call (specs 003/012) |
-| `insert`, `update`, `delete`, `merge` | catalog, schema, object grant | yes | the DML verb on a RENAME-form target; predicate-checked per row (spec 024) |
+| `insert`, `update`, `delete`, `merge` | catalog, schema, object grant | yes | the DML verb on a RENAME-form target; predicate-checked per row (spec 024); a `MERGE` that deletes needs `delete` too (spec 265) |
 | `manage` | catalog grant (`{"manage": true}`) | **no** | `ACL <mgmt>` over that catalog; never `GRANT CATALOG` / `ALTER GRANT` / admin scopes (spec 009) |
 | `create`, `drop` | schema (or catalog) grant | **no** | `CREATE TABLE|VIEW` into the granted physical home; `DROP`; `CREATE OR REPLACE` = both (specs 016/051) |
 | `temp` | MAIN catalog grant | **no** | `CREATE TEMP TABLE` and temp-name resolution on a session connection (spec 050) |
