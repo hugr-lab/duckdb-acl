@@ -4,6 +4,9 @@
 
 #include "acl_sign_in_limits.hpp"
 
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/hash.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <system_error>
@@ -19,15 +22,32 @@ string AddressKey(const string &login, const string &address) {
 
 } // namespace
 
+string SignInLimits::KeyOf(const string &login) {
+	auto key = StringUtil::Lower(login);
+	return key.size() > 256 ? std::to_string(Hash(key.c_str(), key.size())) : key;
+}
+
 SignInLimits::Window &SignInLimits::WindowOf(const string &key, int64_t now) {
 	if (windows.size() >= MAX_KEYS && windows.find(key) == windows.end()) {
-		// bounded: windows that ended go first; a map still full forgets one nobody is waiting on
+		// bounded: windows that ended go first; a map still full forgets the one with the fewest failures, the oldest
+		// among equals (spec 273) - many names tried once must not make it forget a login that is refused
 		for (auto entry = windows.begin(); entry != windows.end();) {
 			auto over = entry->second.under_way == 0 && now - entry->second.start >= WINDOW_SECONDS;
 			entry = over ? windows.erase(entry) : std::next(entry);
 		}
-		for (auto entry = windows.begin(); windows.size() >= MAX_KEYS && entry != windows.end();) {
-			entry = entry->second.under_way == 0 ? windows.erase(entry) : std::next(entry);
+		if (windows.size() >= MAX_KEYS) {
+			auto least = windows.end();
+			for (auto entry = windows.begin(); entry != windows.end(); ++entry) {
+				auto &window = entry->second;
+				if (window.under_way == 0 &&
+				    (least == windows.end() || window.failures < least->second.failures ||
+				     (window.failures == least->second.failures && window.start < least->second.start))) {
+					least = entry;
+				}
+			}
+			if (least != windows.end()) {
+				windows.erase(least);
+			}
 		}
 	}
 	auto &window = windows[key];

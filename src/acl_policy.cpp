@@ -590,6 +590,7 @@ string PolicyStore::SessionOpenBody(const string &token, const string &door, Pri
 		}
 		return refused(principal, "wrong_resource_group", limits.refusal);
 	}
+	auto native_key = LooksLikeTicket(token) ? NativeUserKey(principal.subject) : 0;
 	// Minted before the lock because it needs none, so that checking the cap and inserting happen in
 	// ONE critical section: doing them in two let concurrent opens step over the cap between them.
 	auto now = NowSeconds();
@@ -671,6 +672,8 @@ string PolicyStore::SessionOpenBody(const string &token, const string &door, Pri
 	opened.opened_at = now;
 	opened.expires_at = expires_at;
 	Session session {std::move(principal), id, expires_at, now};
+	session.native_key = native_key;
+	session.native_judged_at = now;
 	session.door = door;
 	session.opened_at = now;
 	session.audit_level = session_level;
@@ -1375,6 +1378,12 @@ string PolicyStore::SessionViewAsOf(const string &id) {
 	return string();
 }
 
+string PolicyStore::SessionViewAsBy(const string &handle) {
+	lock_guard<mutex> guard(lock);
+	auto entry = sessions.find(handle);
+	return entry == sessions.end() ? string() : entry->second.view_as;
+}
+
 string PolicyStore::SessionDoorOf(const string &id) {
 	lock_guard<mutex> guard(lock);
 	for (auto &entry : sessions) {
@@ -1998,7 +2007,45 @@ string PolicyStore::SessionSql(const string &handle, const string &sql, const st
 	return SessionSql(handle, sql, correlation_id, traceparent, string(), string(), string());
 }
 
+void PolicyStore::JudgeNativeSession(const string &handle) {
+	string login;
+	{
+		auto now = NowSeconds();
+		lock_guard<mutex> guard(lock);
+		auto entry = sessions.find(handle);
+		if (entry == sessions.end() || entry->second.native_key == 0 ||
+		    now - entry->second.native_judged_at < NATIVE_JUDGED_EVERY_SECONDS) {
+			return;
+		}
+		entry->second.native_judged_at = now; // by one of the statements that come now
+		login = entry->second.principal.subject;
+	}
+	uint64_t key = 0;
+	try {
+		if (NativeUserStorages().empty()) {
+			return;
+		}
+		key = NativeUserKey(login);
+	} catch (std::exception &) {
+		return; // the storage does not answer: that ends no session, the next look asks again
+	}
+	DeliverSessionNotices deliver(session_notices); // spec 078: after the lock below is released
+	auto now = NowSeconds();
+	lock_guard<mutex> guard(lock);
+	auto entry = sessions.find(handle);
+	if (entry == sessions.end() || entry->second.native_key == key) {
+		return;
+	}
+	NoteKilledLocked(handle, now);
+	SessionClosed(entry->second, "killed", now, "the user was dropped, or has a new password");
+	sessions.erase(entry);
+	for (auto binding = session_bindings.begin(); binding != session_bindings.end();) {
+		binding = binding->second == handle ? session_bindings.erase(binding) : std::next(binding);
+	}
+}
+
 bool PolicyStore::SessionUse(const string &handle, SessionContext *context) {
+	JudgeNativeSession(handle);
 	// as SessionSql judges (spec 054): a dead session is left in place for SessionReason and the sweep, never erased;
 	// a live one is bumped - using it keeps it alive (spec 044)
 	auto now = NowSeconds();

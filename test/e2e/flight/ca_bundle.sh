@@ -114,10 +114,14 @@ echo "SET GLOBAL ca_cert_file = '';" >&3
 refused=""
 for _ in $(seq 1 40); do
 	got="$(ask "$URI" password alice wonder "SELECT 1")"
-	case "$got" in *"OIDC discovery against $IDP failed"*) refused=1; break;; esac
+	case "$got" in *"acl: authentication failed"*) refused=1; break;; esac
 	sleep 0.25
 done
-[ -n "$refused" ] || fail "the handshake was not refused at discovery without the CA: $got"
+[ -n "$refused" ] || fail "the handshake was not refused without the CA: $got"
+case "$got" in *"$IDP"*) fail "the refusal names the IdP to a client that did not: $got";; esac
+echo "SELECT acl_audit_flush(); SELECT 'discovery=' || (count(*) > 0) || ';' FROM acl_audit_events() WHERE reason LIKE '%OIDC discovery against $IDP failed%';" >&3
+for _ in $(seq 1 40); do grep -q "discovery=" "$TMP/server.log" && break; sleep 0.25; done
+grep -q "discovery=true;" "$TMP/server.log" || fail "the audit does not say it was the discovery"
 echo "SELECT acl_flight_stop('$URI');" >&3
 
 # --- the quack provider secret: the same client, on a client process ------------------------------------------

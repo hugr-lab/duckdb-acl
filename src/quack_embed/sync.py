@@ -101,6 +101,22 @@ PATCHES = {
         ),
     ],
     "quack_server.cpp": [
+        # spec 273: a connection's id is what its client is known by, and a statement's text may hold a secret: the log
+        # names the connection by a hash and leaves the text out
+        (
+            "\t\trecord->connection_id = header.connection_id;\n",
+            "\t\trecord->connection_id = acl::AclQuackLogId(header.connection_id);\n",
+        ),
+        (
+            "\t\trecord->query = ExtractQuery(*received_message);\n",
+            "\t\trecord->query = acl::AclQuackLogText(ExtractQuery(*received_message));\n",
+        ),
+        # spec 273: what broke the database is the operator's to read (the log, the audit), not a client's
+        (
+            "\t\t                                \"restarted before it can be used again. Original error: \\\"%s\\\"\",\n"
+            "\t\t                                ValidChecker::Get(db).InvalidatedMessage());\n",
+            "\t\t                                \"restarted before it can be used again\");\n",
+        ),
         # spec 269: a connection taken out while its PREPARE was starting: whoever took it out stopped what it saw
         (
             "\t\tAbortDetachedStatement(connection, std::move(superseded), \"superseded by a new query\");\n"

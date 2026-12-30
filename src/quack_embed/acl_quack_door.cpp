@@ -15,6 +15,7 @@
 #include "acl_placement.hpp"
 #include "acl_pool_bytes.hpp"
 #include "acl_stream_place.hpp"
+#include "mbedtls_wrapper.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
@@ -672,6 +673,31 @@ void AclQuackReleaseUnread(DatabaseInstance &db, QuackConnection &connection) {
 		}
 	} catch (...) { // the next sweep judges it again
 	}
+}
+
+static string ShortHash(const string &text) {
+	duckdb_mbedtls::MbedTlsWrapper::SHA256State state;
+	state.AddString(text);
+	string hex(duckdb_mbedtls::MbedTlsWrapper::SHA256_HASH_LENGTH_TEXT, '\0');
+	state.FinishHex(&hex[0]);
+	return "#" + hex.substr(0, 16);
+}
+
+string AclQuackLogText(const string &query) {
+	return query.empty() ? query : ShortHash(query);
+}
+
+string AclQuackLogId(const string &connection_id) {
+	if (connection_id.empty()) {
+		return connection_id;
+	}
+	auto dot = connection_id.rfind('.');
+	// the label as the node writes it - a client may send anything as an id
+	auto label = dot == string::npos || dot > 64 ? string() : connection_id.substr(0, dot + 1);
+	for (auto &c : label) {
+		c = StringUtil::CharacterIsAlphaNumeric(c) || c == '.' || c == '-' || c == '_' ? c : '?';
+	}
+	return label + ShortHash(connection_id);
 }
 
 bool AclQuackSessionLives(QuackConnection &connection, bool used) {

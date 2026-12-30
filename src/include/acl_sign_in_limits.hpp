@@ -45,6 +45,19 @@ public:
 	Admission Begin(const string &login, const string &address, int64_t now, int64_t wait_ms = CHECK_WAIT_MS);
 	//! Every ADMITTED attempt ends here
 	void End(const string &login, const string &address, int64_t now, Outcome outcome);
+	//! ... with this gone
+	struct Attempt {
+		SignInLimits &limits;
+		const string login, address;
+		const int64_t now;
+		Outcome outcome = Outcome::NOT_JUDGED;
+		~Attempt() {
+			limits.End(login, address, now, outcome);
+		}
+	};
+	//! What a login is counted by: in any case, and what is kept of a client's text is small
+	static string KeyOf(const string &login);
+	static constexpr const char *THROTTLED_TEXT = "acl: too many failed sign-ins - try again later";
 	//! Runs `check` in one of the CHECKS threads and waits for its end; false when none began it within `wait_ms`
 	bool Run(const std::function<void()> &check, int64_t wait_ms = CHECK_WAIT_MS);
 

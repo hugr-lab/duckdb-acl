@@ -48,7 +48,8 @@ public:
 	                    shared_ptr<MemoryPlace> &place, string &refusal);
 
 	//! ... and takes it without waiting, for a statement that must not. Null when it asks nothing
-	static shared_ptr<MemoryPlace> Join(DatabaseInstance &db, const shared_ptr<PolicyStore> &store, MemoryAsk ask);
+	static shared_ptr<MemoryPlace> Join(DatabaseInstance &db, const shared_ptr<PolicyStore> &store, MemoryAsk ask,
+	                                    bool &fits);
 
 	MemoryPlace(shared_ptr<PolicyStore> store, const MemoryAsk &ask);
 	~MemoryPlace();

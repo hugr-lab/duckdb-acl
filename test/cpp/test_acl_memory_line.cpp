@@ -242,7 +242,13 @@ int main() {
 			Check(node.Take(first) && !node.Take(Read(100)), "the reads' share is taken");
 			auto beside = Read(300);
 			beside.warmup = node.warmup;
-			node.line.Join(beside, [&node] { return node.room; });
+			beside.max_percent = node.max_percent;
+			beside.free_percent = node.free_percent;
+			Check(!node.line.Join(beside, [&node] { return node.room; }), "it is told it does not fit (spec 273)");
+			auto small = Read(0);
+			small.compute = 10;
+			Check(node.line.Join(small, [&node] { return node.room; }), "one that fits is told so");
+			node.line.Release(small);
 			Check(node.Now().read_bytes == 1300 && node.Now().reading == 2, "it runs, and counts");
 			node.End(first);
 			Check(!node.Take(Read(800)), "others wait for its memory");

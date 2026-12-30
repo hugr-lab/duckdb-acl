@@ -189,13 +189,31 @@ echo "$got" | grep -q "'n': \[3\]" || fail "the password handshake did not read 
 got="$(ask "$URI" password-raw bob builder "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
 echo "$got" | grep -q "'n': \[3\]" || fail "an unpadded BasicAuth (arrow-go's encoding) earned no bearer: $got"
 
-# a wrong password is the IdP's refusal, surfaced - not a mystery timeout, not a success
+# a password the IdP refuses, whatever the reason: the one sentence a native user's wrong password gets (spec 273),
+# and what the IdP said is the audit's
+flat_refusal() { # <what it is about> <the answer>
+	case "$2" in *"acl: authentication failed"*) ;; *) fail "$1 was not refused: $2";; esac
+	case "$2" in *"$IDP"* | *grant* | *IdP*) fail "$1: the refusal says whose the login is: $2";; esac
+}
 got="$(ask "$URI" password alice nope "SELECT 1" --tls-roots "$TMP/cert.pem")"
-case "$got" in *"refused the password grant"*) ;; *) fail "a wrong password was not refused with the IdP's answer: $got";; esac
-
-# an IdP with ROPC off refuses by protocol; the door hands that refusal on
+flat_refusal "a wrong password" "$got"
 got="$(ask "$URI" password noropc x "SELECT 1" --tls-roots "$TMP/cert.pem")"
-case "$got" in *"refused the password grant"*) ;; *) fail "the ROPC-off refusal was not surfaced: $got";; esac
+flat_refusal "an IdP with the password flow off" "$got"
+cat >&3 <<SQL
+SELECT acl_audit_flush();
+SELECT 'told=' || count(*) FILTER (WHERE reason LIKE '%refused the password grant: invalid_grant%') || '/' ||
+       count(*) FILTER (WHERE reason LIKE '%refused the password grant: unsupported_grant_type%') || ';'
+FROM acl_audit_events() WHERE kind = 'door';
+SQL
+for _ in $(seq 1 40); do grep -q "told=" "$TMP/server.log" && break; sleep 0.25; done
+grep -q "told=1/1;" "$TMP/server.log" || { grep "told=" "$TMP/server.log" >&2; fail "the audit does not say what the IdP answered"; }
+# failures are counted here too: the IdP sees the node, not who guesses
+for _ in 1 2 3 4 5; do got="$(ask "$URI" password carol guess "SELECT 1" --tls-roots "$TMP/cert.pem")"; done
+flat_refusal "the fifth guess" "$got"
+got="$(ask "$URI" password CAROL guess "SELECT 1" --tls-roots "$TMP/cert.pem")"
+case "$got" in *"too many failed sign-ins"*) ;; *) fail "a sixth guess went on to the IdP: $got";; esac
+got="$(ask "$URI" password alice wonder "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
+echo "$got" | grep -q "'n': \[3\]" || fail "another login was kept out with it: $got"
 
 # --- spec 192: a native user signs in on the same handshake, decided by the node ------------------------
 cat >&3 <<SQL
@@ -229,7 +247,7 @@ case "$got" in *"authentication failed"*) ;; *) fail "an unknown native login wa
 got="$(ask "$URI" password-as idp - - alice wonder "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
 echo "$got" | grep -q "'n': \[3\]" || fail "an IdP account named as one did not sign in: $got"
 got="$(ask "$URI" password-as idp - - nat native-pw "SELECT 1" --tls-roots "$TMP/cert.pem")"
-case "$got" in *"refused the password grant"*) ;; *) fail "an IdP sign-in was judged by the node's own users: $got";; esac
+flat_refusal "an IdP sign-in with a native user's password" "$got"
 # ... its issuer named by URL (a trailing slash or not), or a name the door does not have
 got="$(ask "$URI" password-as - "$IDP/" - alice wonder "SELECT count(*) AS n FROM orders" --tls-roots "$TMP/cert.pem")"
 echo "$got" | grep -q "'n': \[3\]" || fail "a sign-in naming its issuer by URL did not sign in: $got"
@@ -327,4 +345,4 @@ grep -q 'COUNTER acl.door.discoveries.*"result":"denied".*1' "$TMP/server.log" \
 
 echo "SELECT acl_flight_stop('$URI'); SELECT acl_flight_stop('$PLAIN_URI');" >&3
 
-echo "PASS: discovery answered unauthenticated from the live policy, the password handshake earned the tenant's slice (an IdP user's and a native user's), the IdP's refusals were surfaced, a sign-in named its account (spec 206), the cleartext door refused, the bearer path held, and a broken policy source refused both paths without a word about itself"
+echo "PASS: discovery answered unauthenticated from the live policy, the password handshake earned the tenant's slice (an IdP user's and a native user's), the IdP's refusals said nothing of the login and were counted, a sign-in named its account (spec 206), the cleartext door refused, the bearer path held, and a broken policy source refused both paths without a word about itself"

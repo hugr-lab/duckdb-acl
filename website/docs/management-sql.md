@@ -1100,7 +1100,8 @@ CREATE [PERSISTENT] SECRET [<name>] [IN <catalog>] (TYPE …, …)
 DROP [PERSISTENT] SECRET <name> [FROM <catalog>]
 ```
 
-A principal's `CREATE SECRET` states its values: `PROVIDER credential_chain` is refused, because the chain is resolved on
+A principal's `CREATE SECRET` states its values. `TYPE quack, PROVIDER oidc` is refused: it signs in from where it runs -
+create it in your own duckdb. `PROVIDER credential_chain` is refused, because the chain is resolved on
 the node and finds the node's credentials (spec 270).
 
 - **The catalog** is the one written, which must be a secrets service; otherwise the one attached.

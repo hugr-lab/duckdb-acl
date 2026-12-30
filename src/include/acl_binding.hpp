@@ -46,6 +46,8 @@ struct BoundCall {
 	string acting_key;
 };
 
+struct PolicyStore;
+
 class AclBinding : public ClientContextState {
 public:
 	static constexpr const char *KEY = "acl_binding";
@@ -94,8 +96,10 @@ public:
 
 	//! spec 200 stage 4: the texts acl decided on this connection (by StatementTextHash) - what may run on it besides
 	//! the statement whose decision is the connection's note (a prepared statement's later execution)
-	void NoteDecided(uint64_t text_hash);
-	bool Decided(uint64_t text_hash) const;
+	//! `mode`: the role the session views the catalog as, or "" - a text decided in one mode is not decided in another
+	//! (spec 273)
+	void NoteDecided(uint64_t text_hash, const string &mode);
+	bool Decided(uint64_t text_hash, const string &mode) const;
 
 	//! The grammar extension a bound connection parses with: duckdb's grammar, ours around each statement
 	static constexpr const char *GRAMMAR = "acl_bound";
@@ -109,6 +113,9 @@ private:
 	unordered_set<uint64_t> decided;
 	std::deque<uint64_t> decided_order;
 };
+
+//! The role the session bound here views the catalog as (spec 120.3), or ""
+string BoundViewAs(PolicyStore &store, const AclBinding &binding);
 
 //! spec 200 stage 4b: an ordinary connection parses with `acl` - the ACL prefix covering one statement, the management
 //! statements under it, ATTACH … LINEAGE - switched on as the connection opens (and, at load, on each one open); a

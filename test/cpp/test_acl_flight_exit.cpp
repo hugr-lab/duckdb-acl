@@ -6,6 +6,7 @@
 
 #include "acl_test_util.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <sys/wait.h>
 
@@ -43,11 +44,43 @@ int Child(const std::string &extension) {
 	return 0; // the DuckDB goes out of scope here; the door is left serving until the process ends
 }
 
+//! spec 273: the same, and then a call to the door that outlived its database
+int CallAfter(const std::string &extension) {
+	auto served = Child(extension);
+	if (served != 0) {
+		return served;
+	}
+	// an empty gRPC message (GetFlightInfo), and ListActions: what the door answers is in the response's headers
+	auto command = std::string("printf '\\0\\0\\0\\0\\0' | curl -s -m 10 -D - -o /dev/null --http2-prior-knowledge "
+	                           "-H 'content-type: application/grpc' -H 'te: trailers' --data-binary @- "
+	                           "http://localhost:31613/arrow.flight.protocol.FlightService/");
+	for (auto call : {"GetFlightInfo", "ListActions", "GetFlightInfo"}) {
+		auto pipe = popen((command + call).c_str(), "r");
+		std::string answer;
+		char buffer[1024];
+		while (pipe && fgets(buffer, sizeof(buffer), pipe)) {
+			answer += buffer;
+		}
+		if (pipe) {
+			pclose(pipe);
+		}
+		if (answer.find("grpc-status: 14") == std::string::npos ||
+		    answer.find("the database is closed") == std::string::npos) {
+			std::cerr << call << " answered: " << answer << "\n";
+			return 3;
+		}
+	}
+	return 0;
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
 	if (argc > 1 && std::string(argv[1]) == "--child") {
 		return Child(argc > 2 ? argv[2] : "build/release/extension/acl/acl.duckdb_extension");
+	}
+	if (argc > 1 && std::string(argv[1]) == "--call-after") {
+		return CallAfter(argc > 2 ? argv[2] : "build/release/extension/acl/acl.duckdb_extension");
 	}
 	std::string extension = argc > 1 ? argv[1] : "build/release/extension/acl/acl.duckdb_extension";
 	return RunMain("a Flight door nobody stopped, at exit (spec 084)", [&] {
@@ -62,6 +95,16 @@ int main(int argc, char *argv[]) {
 				Check(clean, "run " + std::to_string(run + 1) + ": the process exited cleanly (status " +
 				                 std::to_string(status) + ")");
 			}
+		});
+
+		Scenario("a call to a door whose database is closed is answered so (spec 273)", [&] {
+			if (std::system("curl --version 2>/dev/null | grep -q HTTP2") != 0) {
+				std::cout << "  note: no curl with HTTP/2, skipped\n";
+				return;
+			}
+			auto status = std::system((std::string(argv[0]) + " --call-after '" + extension + "'").c_str());
+			auto code = status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+			Check(code == 0 || code == NO_DOOR, "UNAVAILABLE, and the process goes on (" + std::to_string(code) + ")");
 		});
 	});
 }

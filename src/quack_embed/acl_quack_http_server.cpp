@@ -28,6 +28,7 @@
 #include "quack_periodic_worker.hpp"
 #include "quack_uri.hpp"
 
+#include "acl_door_port.hpp"
 #include "acl_quack_server.hpp"
 #include "acl_quack_embed.hpp"
 #include "acl_quack_load.hpp"
@@ -352,6 +353,15 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 	server->set_keep_alive_max_count(1 << 20);
 	server->set_keep_alive_timeout(NumericCast<time_t>(keep_alive_timeout));
 	server->set_tcp_nodelay(true);
+	// spec 273: the port is this door's alone - httplib's default lets another process listen on it beside us, and the
+	// kernel deals the clients out between the two
+	server->set_socket_options([](socket_t sock) {
+#ifdef _WIN32
+		duckdb_httplib::set_socket_opt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
+		duckdb_httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
+	});
 
 	// spec 269: nothing but these two routes has a body to read
 	server->set_pre_routing_handler([](const duckdb_httplib::Request &req, duckdb_httplib::Response &res) {
@@ -596,6 +606,7 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 			uri = QuackUri(uri_p, NumericCast<uint16_t>(actual_port));
 		}
 	} else {
+		acl::RequirePortFree(uri_p.Host(), uri_p.Port(), "acl_quack_serve");
 		success = server->bind_to_port(uri_p.Host(), uri_p.Port());
 	}
 	if (!success) {

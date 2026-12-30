@@ -253,7 +253,16 @@ private:
 			throw InterruptException();
 		}
 		if (!place) {
-			place = MemoryPlace::Join(db, held, ask);
+			bool fits = true;
+			place = MemoryPlace::Join(db, held, ask, fits);
+			if (!fits && !TakeBeyond(place)) {
+				place.reset();
+				const string refusal = "acl: node at capacity - this session has a statement beyond the node's room "
+				                       "already, beside another; take that one's rows, or try again";
+				held->AuditDoor(DOOR, "stream_refused", false, "at_capacity", refusal, handle);
+				ticket->Refuse(refusal);
+				throw Exception(ExceptionType::RESOURCE_IN_USE, refusal);
+			}
 		}
 		LimitReadThreads(plan, place ? place->Threads() : ask.threads, ask.threads); // spec 254
 		if (place) {
@@ -269,7 +278,19 @@ private:
 		}
 	}
 
+	//! spec 273: a statement beside another must not wait for room, and may go beyond it - one of the session at a time
+	bool TakeBeyond(const shared_ptr<MemoryPlace> &place) {
+		lock_guard<mutex> guard(beyond_lock);
+		if (!beyond.expired()) {
+			return false;
+		}
+		beyond = place;
+		return true;
+	}
+
 	weak_ptr<PolicyStore> store;
+	mutex beyond_lock;
+	weak_ptr<MemoryPlace> beyond;
 	const shared_ptr<TdsRuns> runs;
 	const string handle;
 	const string name;
