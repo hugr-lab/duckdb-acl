@@ -74,8 +74,10 @@ PATCHES = {
             '#include "acl_quack_load.hpp"\n#include "quack_insert_stream.hpp"\n',
         ),
         (
-            "\tvector<unique_ptr<DataChunk>> batch_buffer;\n\tsize_t batch_pos = 0;\n",
-            "\tvector<unique_ptr<DataChunk>> batch_buffer;\n\tacl::AclQuackLoadReader batch_reader;\n",
+            "\tvector<unique_ptr<DataChunk>> batch_buffer;\n\tsize_t batch_pos = 0;\n"
+            "\tunique_ptr<DataChunk> current_chunk; // keeps the referenced chunk alive between scan calls\n",
+            "\tvector<unique_ptr<DataChunk>> batch_buffer;\n"
+            "\tacl::AclQuackLoadReader batch_reader; // keeps the referenced chunk alive between scan calls\n",
         ),
         (
             "\t\tif (local_state.batch_pos < local_state.batch_buffer.size()) {\n"
@@ -85,9 +87,8 @@ PATCHES = {
             "\t\t}\n"
             "\t\tlocal_state.batch_buffer.clear();\n"
             "\t\tlocal_state.batch_pos = 0;\n",
-            "\t\tif (auto next = local_state.batch_reader.Next(bind_data.types)) {\n"
-            "\t\t\tlocal_state.current_chunk = std::move(next);\n"
-            "\t\t\toutput.Reference(*local_state.current_chunk);\n"
+            "\t\tif (auto next = local_state.batch_reader.Next(context, bind_data.types)) {\n"
+            "\t\t\toutput.Reference(*next);\n"
             "\t\t\treturn;\n"
             "\t\t}\n",
         ),
@@ -100,6 +101,29 @@ PATCHES = {
         ),
     ],
     "quack_server.cpp": [
+        # spec 266: a client's numbers are its word - its inline rows are at most the server's, its index does not wrap
+        (
+            "\t\t        ? prepare_request_message.InlineRows().GetIndex()\n"
+            "\t\t        : QuackGetUBigintSetting(db, \"acl_quack_prepare_inline_rows\", QUACK_PREPARE_INLINE_ROWS_DEFAULT);\n",
+            "\t\t        ? prepare_request_message.InlineRows().GetIndex()\n"
+            "\t\t        : DConstants::INVALID_INDEX;\n"
+            "\t\tmax_inline_rows = MinValue<idx_t>(\n"
+            "\t\t    max_inline_rows,\n"
+            "\t\t    QuackGetUBigintSetting(db, \"acl_quack_prepare_inline_rows\", QUACK_PREPARE_INLINE_ROWS_DEFAULT));\n",
+        ),
+        (
+            "\t\tauto dense_index = fetch_request_message.BatchIndex() + stream->prepare_batches;\n",
+            "\t\tauto dense_index = acl::AclQuackDenseIndex(fetch_request_message.BatchIndex(), stream->prepare_batches);\n",
+        ),
+        # spec 266: a statement that waits for its client's data answers before it is planned: its planner may be writing
+        # the types then, and they are read only once Bound() says it has
+        (
+            "\t\treturn make_uniq<PrepareResponseMessage>(stream->types, stream->names, std::move(results), needs_more_fetch,\n",
+            "\t\tauto bound = stream->Bound();\n"
+            "\t\treturn make_uniq<PrepareResponseMessage>(bound ? stream->types : vector<LogicalType>(),\n"
+            "\t\t                                         bound ? stream->names : vector<string>(), std::move(results),\n"
+            "\t\t                                         needs_more_fetch,\n",
+        ),
         # spec 246: a stream's buffer keeps within the session's own memory limit too
         (
             "make_shared_ptr<QuackResultStream>(QuackServerStreamBufferBytes(db));\n",
@@ -229,7 +253,7 @@ PATCHES = {
         # pop, the header and the retain stay quack's - and the terminal total counts the empties.
         (
             "\t\tauto dense_ack = fetch_request_message.AckIndex() + stream->prepare_batches;\n",
-            "\t\tauto dense_ack = fetch_request_message.AckIndex() + stream->prepare_batches;\n"
+            "\t\tauto dense_ack = acl::AclQuackDenseIndex(fetch_request_message.AckIndex(), stream->prepare_batches);\n"
             "\t\t// acl (spec 077): past the client's window an index is answered by an empty batch\n"
             "\t\tauto window = acl::AclQuackFetchWindowFor(*connection.duckdb_connection->context, stream, db);\n",
         ),

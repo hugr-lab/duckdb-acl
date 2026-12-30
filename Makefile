@@ -149,8 +149,12 @@ $(TEST_CPP_DIR)/test_acl_quack_embed: TEST_CPP_EXTRA := duckdb-ext-common/oidc/s
 # spec 245: a load's batch is read by code the library keeps to itself, so the test compiles it with quack's message code
 QUACK_LOAD := src/quack_embed/acl_quack_load.cpp src/quack_embed/acl_quack_batch.cpp \
 	third_party/quack/src/quack_message.cpp third_party/quack/src/serialize_quack_message.cpp
-$(TEST_CPP_DIR)/test_acl_quack_load: $(QUACK_LOAD) src/quack_embed/include/acl_quack_load.hpp
-$(TEST_CPP_DIR)/test_acl_quack_load: TEST_CPP_EXTRA := -I third_party/quack/src/include $(QUACK_LOAD)
+$(TEST_CPP_DIR)/test_acl_quack_load: $(QUACK_LOAD) src/quack_embed/include/acl_quack_load.hpp \
+	src/quack_embed/include/acl_quack_wire.hpp src/include/acl_value_check.hpp
+# spec 266: with simdutf when the build took it from vcpkg, as the extension itself is built
+TEST_CPP_SIMDUTF := $(firstword $(wildcard build/release/vcpkg_installed/*/lib/libsimdutf.a))
+$(TEST_CPP_DIR)/test_acl_quack_load: TEST_CPP_EXTRA := -I third_party/quack/src/include $(QUACK_LOAD) \
+	$(if $(TEST_CPP_SIMDUTF),-DACL_TSQL_ENABLED -isystem $(dir $(TEST_CPP_SIMDUTF))../include $(TEST_CPP_SIMDUTF))
 
 # spec 225: the cluster-issuer test serves https itself, with the OpenSSL the build took from vcpkg. A tree without it
 # (no Flight door) still compiles the test, which then checks the refusal alone
@@ -289,6 +293,7 @@ test-flight:
 	test/e2e/flight/drain.sh
 	test/e2e/flight/stream.sh
 	test/e2e/flight/prepared.sh
+	test/e2e/flight/checked.sh
 	test/e2e/flight/admin.sh
 
 # The TDS door end to end (specs/250): Microsoft's ODBC driver and FreeTDS. Skips itself without the door or the

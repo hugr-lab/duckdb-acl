@@ -17,23 +17,35 @@
 #include "acl_flight_catalog.hpp"
 
 #include "acl_catalog_rpc.hpp"
+#include "acl_value_check.hpp"
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
+#include "duckdb/common/arrow/schema_metadata.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/parallel/task_executor.hpp"
 
+#include <arrow/array/array_binary.h>
+#include <arrow/array/array_dict.h>
+#include <arrow/array/array_nested.h>
+#include <arrow/array/array_primitive.h>
+#include <arrow/array/array_run_end.h>
 #include <arrow/array/builder_binary.h>
+#include <arrow/array/util.h>
 #include <arrow/array/builder_nested.h>
 #include <arrow/array/builder_primitive.h>
 #include <arrow/c/bridge.h>
+#include <arrow/extension_type.h>
 #include <arrow/flight/sql/column_metadata.h>
 #include <arrow/ipc/writer.h>
 #include <arrow/record_batch.h>
 #include <arrow/table.h>
+#include <arrow/util/byte_size.h>
+#include <arrow/util/key_value_metadata.h>
 
 namespace duckdb {
 namespace acl {
@@ -688,21 +700,437 @@ struct ParamScanFactory : public ArrowScanFactory {
 
 } // namespace
 
-arrow::Result<vector<vector<Value>>> ParamRowsFrom(DatabaseInstance &db, flight::FlightMessageReader &reader,
+namespace {
+
+//! What Arrow's own validation is not asked: the bytes duckdb takes for values of its own (arrow.opaque of the vendor
+//! DuckDB), the times and dates it holds to Arrow's narrower ranges - TIME '24:00:00' is a value of duckdb's - and the
+//! text, which it reads string by string, several times slower than a column's bytes are read at once
+enum class ClientBytes : uint8_t { PLAIN, BIT, BIGNUM, TIME_TZ };
+
+bool ReadHere(const arrow::DataType &type) {
+	switch (type.id()) {
+	case arrow::Type::TIME32:
+	case arrow::Type::TIME64:
+	case arrow::Type::DATE64:
+	case arrow::Type::STRING:
+	case arrow::Type::LARGE_STRING:
+	case arrow::Type::STRING_VIEW:
+		return true;
+	case arrow::Type::EXTENSION:
+		return ReadHere(*static_cast<const arrow::ExtensionType &>(type).storage_type());
+	case arrow::Type::DICTIONARY:
+		return ReadHere(*static_cast<const arrow::DictionaryType &>(type).value_type());
+	default:
+		return std::any_of(type.fields().begin(), type.fields().end(),
+		                   [](const std::shared_ptr<arrow::Field> &field) { return ReadHere(*field->type()); });
+	}
+}
+
+//! The same type with integers for its times and dates and bytes for its text; null where a type is one duckdb does not
+//! read either
+std::shared_ptr<arrow::DataType> Plain(const std::shared_ptr<arrow::DataType> &type) {
+	arrow::FieldVector fields;
+	for (auto &field : type->fields()) {
+		auto plain = Plain(field->type());
+		if (!plain) {
+			return nullptr;
+		}
+		fields.push_back(field->WithType(plain));
+	}
+	switch (type->id()) {
+	case arrow::Type::TIME32:
+		return arrow::int32();
+	case arrow::Type::TIME64:
+	case arrow::Type::DATE64:
+		return arrow::int64();
+	case arrow::Type::STRING:
+		return arrow::binary();
+	case arrow::Type::LARGE_STRING:
+		return arrow::large_binary();
+	case arrow::Type::STRING_VIEW:
+		return arrow::binary_view();
+	case arrow::Type::EXTENSION:
+		return Plain(static_cast<const arrow::ExtensionType &>(*type).storage_type());
+	case arrow::Type::DICTIONARY: {
+		auto &dictionary = static_cast<const arrow::DictionaryType &>(*type);
+		auto values = Plain(dictionary.value_type());
+		return values ? arrow::dictionary(dictionary.index_type(), values, dictionary.ordered()) : nullptr;
+	}
+	case arrow::Type::LIST:
+		return arrow::list(fields[0]);
+	case arrow::Type::LARGE_LIST:
+		return arrow::large_list(fields[0]);
+	case arrow::Type::LIST_VIEW:
+		return arrow::list_view(fields[0]);
+	case arrow::Type::LARGE_LIST_VIEW:
+		return arrow::large_list_view(fields[0]);
+	case arrow::Type::FIXED_SIZE_LIST:
+		return arrow::fixed_size_list(fields[0], static_cast<const arrow::FixedSizeListType &>(*type).list_size());
+	case arrow::Type::STRUCT:
+		return arrow::struct_(fields);
+	case arrow::Type::MAP:
+		return std::make_shared<arrow::MapType>(fields[0]);
+	case arrow::Type::RUN_END_ENCODED:
+		return arrow::run_end_encoded(fields[0]->type(), fields[1]->type());
+	case arrow::Type::SPARSE_UNION:
+		return arrow::sparse_union(fields, static_cast<const arrow::UnionType &>(*type).type_codes());
+	case arrow::Type::DENSE_UNION:
+		return arrow::dense_union(fields, static_cast<const arrow::UnionType &>(*type).type_codes());
+	default:
+		return fields.empty() ? type : nullptr;
+	}
+}
+
+std::shared_ptr<arrow::ArrayData> WithType(const arrow::ArrayData &data, const std::shared_ptr<arrow::DataType> &type) {
+	auto copy = data.Copy();
+	copy->type = type;
+	for (idx_t i = 0; i < copy->child_data.size(); i++) {
+		copy->child_data[i] = WithType(*copy->child_data[i], type->field(NumericCast<int>(i))->type());
+	}
+	if (copy->dictionary) {
+		copy->dictionary = WithType(*copy->dictionary, static_cast<const arrow::DictionaryType &>(*type).value_type());
+	}
+	return copy;
+}
+
+//! Whether the element is one duckdb reads: not NULL, nor within a NULL struct or array
+using ElementRead = std::function<bool(int64_t)>;
+
+template <class ARRAY, class CHECK>
+bool AllValues(const arrow::Array &array, const ElementRead &read, CHECK check) {
+	auto &values = static_cast<const ARRAY &>(array);
+	for (int64_t i = 0; i < values.length(); i++) {
+		if (values.IsValid(i) && !check(values, i) && read(i)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+template <class ARRAY>
+bool AllBytes(const arrow::Array &array, ClientBytes bytes, const ElementRead &read) {
+	return AllValues<ARRAY>(array, read, [&](const ARRAY &values, int64_t i) {
+		auto value = values.GetView(i);
+		auto data = const_data_ptr_cast(value.data());
+		switch (bytes) {
+		case ClientBytes::BIT:
+			return ValidBitValue(data, value.size());
+		case ClientBytes::BIGNUM:
+			return ValidBignumValue(data, value.size());
+		default:
+			return value.size() == sizeof(uint64_t) && ValidTimeTZValue(dtime_tz_t(duckdb::Load<uint64_t>(data)));
+		}
+	});
+}
+
+//! The column's text as one run: its offsets only grow, its bytes are UTF-8, and no string begins within a character.
+//! False: not known by this alone - what a NULL covers may be anything. The ends of the offsets are within the bytes
+template <class ARRAY>
+bool TextRun(const ARRAY &text) {
+	if (text.length() == 0 || !text.value_data()) {
+		return false;
+	}
+	auto offsets = text.raw_value_offsets();
+	auto count = text.length();
+	bool back = false;
+	for (int64_t i = 0; i < count; i++) {
+		back |= offsets[i + 1] < offsets[i];
+	}
+	if (back) {
+		return false;
+	}
+	auto bytes = text.value_data()->data();
+	auto first = bytes + offsets[0];
+	auto size = NumericCast<idx_t>(offsets[count] - offsets[0]);
+	if (AsciiBytes(first, size)) {
+		return true;
+	}
+	if (!ValidText(first, size)) {
+		return false;
+	}
+	bool cut = false;
+	for (int64_t i = 0; i < count; i++) {
+		cut |= offsets[i] < offsets[count] && (bytes[offsets[i]] & 0xC0) == 0x80;
+	}
+	return !cut;
+}
+
+template <class ARRAY>
+bool AllText(const arrow::Array &array, const ElementRead &read) {
+	return AllValues<ARRAY>(array, read, [](const ARRAY &values, int64_t i) {
+		auto value = values.GetView(i);
+		return ValidText(const_data_ptr_cast(value.data()), value.size());
+	});
+}
+
+template <class ARRAY>
+bool AllTimes(const arrow::Array &array, int64_t day, const ElementRead &read) {
+	return AllValues<ARRAY>(
+	    array, read, [&](const ARRAY &values, int64_t i) { return values.Value(i) >= 0 && values.Value(i) <= day; });
+}
+
+//! What duckdb makes of the field's type, by the same metadata. An Arrow that knows arrow.opaque has it as the type,
+//! one built without it leaves it on the field
+ClientBytes ClientBytesOf(const arrow::Field &field) {
+	ArrowSchemaMetadata said;
+	std::string name;
+	std::string serialized;
+	if (field.type()->id() == arrow::Type::EXTENSION) {
+		auto &extension = static_cast<const arrow::ExtensionType &>(*field.type());
+		name = extension.extension_name();
+		serialized = extension.Serialize();
+	} else if (auto metadata = field.metadata()) {
+		for (int64_t i = 0; i < metadata->size(); i++) { // the last one of a key, as duckdb reads them
+			if (metadata->key(i) == ArrowSchemaMetadata::ARROW_EXTENSION_NAME) {
+				name = metadata->value(i);
+			} else if (metadata->key(i) == ArrowSchemaMetadata::ARROW_METADATA_KEY) {
+				serialized = metadata->value(i);
+			}
+		}
+	}
+	if (name != ArrowExtensionMetadata::ARROW_EXTENSION_NON_CANONICAL) {
+		return ClientBytes::PLAIN;
+	}
+	auto parts = StringUtil::ParseJSONMap(serialized);
+	auto type = parts["type_name"];
+	return parts["vendor_name"] != "DuckDB" ? ClientBytes::PLAIN
+	       : type == "bit"                  ? ClientBytes::BIT
+	       : type == "bignum"               ? ClientBytes::BIGNUM
+	       : type == "time_tz"              ? ClientBytes::TIME_TZ
+	                                        : ClientBytes::PLAIN;
+}
+
+bool ClientValues(const arrow::Array &array, const ElementRead &read, ClientBytes bytes);
+
+//! ... of a column or of what a column is made of: `field` is its own
+bool ClientFieldValues(const arrow::Array &array, const arrow::Field &field, const ElementRead &read) {
+	return ClientValues(array, read, ClientBytesOf(field));
+}
+
+//! ... of an array ValidateFull found whole: its offsets and indices are followed here
+bool ClientValues(const arrow::Array &array, const ElementRead &read, ClientBytes bytes) {
+	static const ElementRead EVERY = [](int64_t) {
+		return true;
+	};
+	auto unit = [&]() {
+		return static_cast<const arrow::TimeType &>(*array.type()).unit();
+	};
+	switch (array.type_id()) {
+	case arrow::Type::EXTENSION:
+		return ClientValues(*static_cast<const arrow::ExtensionArray &>(array).storage(), read, bytes);
+	case arrow::Type::DICTIONARY:
+		return ClientValues(*static_cast<const arrow::DictionaryArray &>(array).dictionary(), EVERY, bytes);
+	case arrow::Type::RUN_END_ENCODED:
+		return ClientValues(*static_cast<const arrow::RunEndEncodedArray &>(array).values(), EVERY, bytes);
+	case arrow::Type::STRUCT: {
+		auto &parent = static_cast<const arrow::StructArray &>(array);
+		ElementRead within = [&](int64_t i) {
+			return parent.IsValid(i) && read(i);
+		};
+		for (int i = 0; i < parent.num_fields(); i++) {
+			if (!ClientFieldValues(*parent.field(i), *array.type()->field(i), within)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	case arrow::Type::SPARSE_UNION:
+	case arrow::Type::DENSE_UNION: {
+		auto &parent = static_cast<const arrow::UnionArray &>(array);
+		for (int i = 0; i < parent.num_fields(); i++) {
+			if (!ClientFieldValues(*parent.field(i), *array.type()->field(i), EVERY)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	case arrow::Type::LIST:
+	case arrow::Type::MAP:
+		return ClientFieldValues(*static_cast<const arrow::ListArray &>(array).values(), *array.type()->field(0),
+		                         EVERY);
+	case arrow::Type::LARGE_LIST:
+		return ClientFieldValues(*static_cast<const arrow::LargeListArray &>(array).values(), *array.type()->field(0),
+		                         EVERY);
+	case arrow::Type::LIST_VIEW:
+		return ClientFieldValues(*static_cast<const arrow::ListViewArray &>(array).values(), *array.type()->field(0),
+		                         EVERY);
+	case arrow::Type::LARGE_LIST_VIEW:
+		return ClientFieldValues(*static_cast<const arrow::LargeListViewArray &>(array).values(),
+		                         *array.type()->field(0), EVERY);
+	case arrow::Type::FIXED_SIZE_LIST: {
+		auto &parent = static_cast<const arrow::FixedSizeListArray &>(array);
+		auto size = parent.value_length();
+		return ClientFieldValues(*parent.values(), *array.type()->field(0), [&](int64_t i) {
+			auto row = i / size - parent.offset(); // asked of an element only, so there are some
+			return row < 0 || row >= parent.length() || (parent.IsValid(row) && read(row));
+		});
+	}
+	case arrow::Type::TIME32:
+		return AllTimes<arrow::Time32Array>(
+		    array, unit() == arrow::TimeUnit::SECOND ? Interval::SECS_PER_DAY : Interval::SECS_PER_DAY * 1000, read);
+	case arrow::Type::TIME64:
+		return AllTimes<arrow::Time64Array>(
+		    array, unit() == arrow::TimeUnit::MICRO ? Interval::MICROS_PER_DAY : Interval::NANOS_PER_DAY, read);
+	case arrow::Type::STRING:
+		if (bytes == ClientBytes::PLAIN) {
+			return TextRun(static_cast<const arrow::StringArray &>(array)) || AllText<arrow::StringArray>(array, read);
+		}
+		return AllBytes<arrow::BinaryArray>(array, bytes, read);
+	case arrow::Type::LARGE_STRING:
+		if (bytes == ClientBytes::PLAIN) {
+			return TextRun(static_cast<const arrow::LargeStringArray &>(array)) ||
+			       AllText<arrow::LargeStringArray>(array, read);
+		}
+		return AllBytes<arrow::LargeBinaryArray>(array, bytes, read);
+	case arrow::Type::STRING_VIEW:
+		return bytes == ClientBytes::PLAIN ? AllText<arrow::StringViewArray>(array, read)
+		                                   : AllBytes<arrow::BinaryViewArray>(array, bytes, read);
+	case arrow::Type::BINARY:
+		return bytes == ClientBytes::PLAIN || AllBytes<arrow::BinaryArray>(array, bytes, read);
+	case arrow::Type::LARGE_BINARY:
+		return bytes == ClientBytes::PLAIN || AllBytes<arrow::LargeBinaryArray>(array, bytes, read);
+	case arrow::Type::BINARY_VIEW:
+		return bytes == ClientBytes::PLAIN || AllBytes<arrow::BinaryViewArray>(array, bytes, read);
+	case arrow::Type::FIXED_SIZE_BINARY:
+		return bytes == ClientBytes::PLAIN || AllBytes<arrow::FixedSizeBinaryArray>(array, bytes, read);
+	default:
+		return true;
+	}
+}
+
+bool ClientColumn(const std::shared_ptr<arrow::Array> &column, const arrow::Field &field) {
+	// a column of text is one look at its offsets and one at its bytes
+	auto text = [&]() {
+		switch (column->type_id()) {
+		case arrow::Type::STRING:
+			return column->Validate().ok() && TextRun(static_cast<const arrow::StringArray &>(*column));
+		case arrow::Type::LARGE_STRING:
+			return column->Validate().ok() && TextRun(static_cast<const arrow::LargeStringArray &>(*column));
+		default:
+			return false;
+		}
+	};
+	if (text() && ClientBytesOf(field) == ClientBytes::PLAIN) {
+		return true;
+	}
+	if (!ReadHere(*column->type())) {
+		if (!column->ValidateFull().ok()) {
+			return false;
+		}
+	} else {
+		auto type = Plain(column->type());
+		if (!type || !column->Validate().ok() ||
+		    !arrow::MakeArray(WithType(*column->data(), type))->ValidateFull().ok()) {
+			return false;
+		}
+	}
+	return ClientFieldValues(*column, field, [](int64_t) { return true; });
+}
+
+} // namespace
+
+arrow::Status CheckClientBatch(const arrow::RecordBatch &batch) {
+	auto refused = [&](int column) {
+		// Arrow's own words may quote a value: they would reach the audit with ours
+		return arrow::Status::Invalid("acl: the client's data does not hold together: column \"" +
+		                              batch.schema()->field(column)->name() + "\" is not of its type");
+	};
+	for (int i = 0; i < batch.num_columns(); i++) {
+		try {
+			if (batch.column(i)->length() == batch.num_rows() &&
+			    ClientColumn(batch.column(i), *batch.schema()->field(i))) {
+				continue;
+			}
+		} catch (std::exception &) {
+			// a type's metadata duckdb does not read either
+		}
+		return refused(i);
+	}
+	return arrow::Status::OK();
+}
+
+namespace {
+
+//! What a bound value takes once it is a Value, counted before it is made: a dictionary's megabyte is one on the wire
+//! and one per row here. Stops at `most`
+idx_t BoundBytes(const RecursiveUnifiedVectorFormat &format, idx_t row, idx_t most) {
+	auto index = format.unified.sel->get_index(row);
+	idx_t bytes = sizeof(Value);
+	if (!format.unified.validity.RowIsValid(index)) {
+		return bytes;
+	}
+	auto elements = [&](idx_t from, idx_t count) {
+		for (idx_t i = 0; i < count && bytes <= most; i++) {
+			bytes += BoundBytes(format.children[0], from + i, most - bytes);
+		}
+	};
+	switch (format.logical_type.InternalType()) {
+	case PhysicalType::VARCHAR:
+		bytes += UnifiedVectorFormat::GetData<string_t>(format.unified)[index].GetSize();
+		break;
+	case PhysicalType::STRUCT:
+		for (auto &child : format.children) {
+			if (bytes > most) {
+				break;
+			}
+			bytes += BoundBytes(child, index, most - bytes);
+		}
+		break;
+	case PhysicalType::ARRAY: {
+		auto size = ArrayType::GetSize(format.logical_type);
+		elements(index * size, size);
+		break;
+	}
+	case PhysicalType::LIST: {
+		auto entry = UnifiedVectorFormat::GetData<list_entry_t>(format.unified)[index];
+		elements(entry.offset, entry.length);
+		break;
+	}
+	default:
+		break;
+	}
+	return bytes;
+}
+
+arrow::Status BoundTooLarge(idx_t limit) {
+	return arrow::Status::OutOfMemory(
+	    "acl: the bound parameters take more than the session's operator_memory_limit, or "
+	    "than the node has left (",
+	    StringUtil::BytesToHumanReadableString(limit), ") - batch data belongs to ingest");
+}
+
+} // namespace
+
+arrow::Result<shared_ptr<BoundRows>> ParamRowsFrom(ClientContext &context, flight::FlightMessageReader &reader,
                                                    idx_t max_rows) {
+	auto &db = *context.db;
+	auto limit = BufferManager::GetBufferManager(context).GetOperatorMemoryLimit();
+	auto bound = make_shared_ptr<BoundRows>();
+	bound->held.Attach(db);
 	// Collect the client's batches - refusing *while reading*, not after they sit in RAM: a bound
 	// enforced post-materialization is no bound at all against a multi-gigabyte "parameter" stream.
 	std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
-	int64_t total_rows = 0;
+	PoolHeld received;
+	received.Attach(db);
+	idx_t total_rows = 0;
 	while (true) {
 		ARROW_ASSIGN_OR_RAISE(auto chunk, reader.Next());
 		if (!chunk.data) {
 			break;
 		}
-		total_rows += chunk.data->num_rows();
-		if (total_rows > static_cast<int64_t>(max_rows)) {
+		auto rows = NumericCast<idx_t>(chunk.data->num_rows());
+		if (rows == 0) {
+			continue; // nothing is bound by it, and nothing is kept
+		}
+		if (rows > max_rows - total_rows) {
 			return arrow::Status::Invalid("acl: too many parameter rows bound - batch data belongs to ingest");
 		}
+		total_rows += rows;
+		auto bytes = NumericCast<idx_t>(MaxValue<int64_t>(arrow::util::TotalBufferSize(*chunk.data), 0));
+		if (bytes + NumericCast<idx_t>(received.Held()) > limit || !received.Reserve(db, bytes)) {
+			return BoundTooLarge(limit);
+		}
+		ARROW_RETURN_NOT_OK(CheckClientBatch(*chunk.data));
 		batches.push_back(std::move(chunk.data));
 	}
 	ARROW_ASSIGN_OR_RAISE(auto schema, reader.GetSchema());
@@ -710,48 +1138,63 @@ arrow::Result<vector<vector<Value>>> ParamRowsFrom(DatabaseInstance &db, flight:
 		// a statement without parameters, executed through DoPut: Arrow's JDBC sends a batch with no
 		// columns (spec 111 announces a prepared DML as an update, so every parameterless one comes
 		// this way) - no parameters, and the statement runs once
-		return vector<vector<Value>>();
+		return bound;
 	}
 	ARROW_ASSIGN_OR_RAISE(auto table, arrow::Table::FromRecordBatches(schema, batches));
 	auto batch_reader = std::make_shared<arrow::TableBatchReader>(*table);
 	ArrowArrayStream stream;
 	ARROW_RETURN_NOT_OK(arrow::ExportRecordBatchReader(batch_reader, &stream));
 
-	vector<vector<Value>> rows;
-	try {
+	auto read = [&]() -> arrow::Status {
 		Connection con(db);
-		auto result = con.TableFunction("arrow_scan", vector<Value>(), named_parameter_map_t(),
-		                                make_shared_ptr<ParamScanFactory>(stream))
-		                  ->Execute();
-		if (result->HasError()) {
-			if (stream.release) {
-				stream.release(&stream);
-			}
-			return arrow::Status::Invalid("acl: reading bound parameters: " + result->GetError());
-		}
-		while (true) {
-			auto chunk = result->Fetch();
+		// a stream: what a dictionary repeats would be written out for a result kept whole
+		QueryResultStream<> result(
+		    con.context->Submit(con.TableFunction("arrow_scan", vector<Value>(), named_parameter_map_t(),
+		                                          make_shared_ptr<ParamScanFactory>(stream)),
+		                        QueryParameters()));
+		idx_t kept = 0;
+		while (!result.HasError()) {
+			auto chunk = result.Fetch();
 			if (!chunk || chunk->size() == 0) {
 				break;
 			}
+			vector<RecursiveUnifiedVectorFormat> columns(chunk->ColumnCount());
+			for (idx_t col = 0; col < columns.size(); col++) {
+				Vector::RecursiveToUnifiedFormat(chunk->data[col], columns[col]);
+			}
 			for (idx_t row = 0; row < chunk->size(); row++) {
+				idx_t bytes = sizeof(vector<Value>);
+				for (idx_t col = 0; col < columns.size() && bytes <= limit - kept; col++) {
+					bytes += BoundBytes(columns[col], row, limit - kept);
+				}
+				if (bytes > limit - kept || !bound->held.Reserve(db, bytes)) {
+					return BoundTooLarge(limit);
+				}
+				kept += bytes;
 				vector<Value> values;
-				for (idx_t col = 0; col < chunk->ColumnCount(); col++) {
+				values.reserve(columns.size());
+				for (idx_t col = 0; col < columns.size(); col++) {
 					values.push_back(chunk->GetValue(col, row));
 				}
-				rows.push_back(std::move(values));
+				bound->rows.push_back(std::move(values));
 			}
 		}
-	} catch (std::exception &ex) {
-		if (stream.release) {
-			stream.release(&stream);
+		if (result.HasError()) {
+			return arrow::Status::Invalid("acl: reading bound parameters: " + result.GetError());
 		}
-		return arrow::Status::Invalid("acl: reading bound parameters: " + ErrorData(ex).Message());
+		return arrow::Status::OK();
+	};
+	arrow::Status status;
+	try {
+		status = read();
+	} catch (std::exception &ex) {
+		status = arrow::Status::Invalid("acl: reading bound parameters: " + ErrorData(ex).Message());
 	}
 	if (stream.release) {
 		stream.release(&stream);
 	}
-	return rows;
+	ARROW_RETURN_NOT_OK(status);
+	return bound;
 }
 
 CatalogFilter FilterFrom(const flightsql::GetTables &command) {
