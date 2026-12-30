@@ -969,7 +969,7 @@ struct FunctionSpec {
 	bool kind_explicit = false;
 };
 
-FunctionSpec ParseFunctionSpec(const string &spec_p, const char *fn) {
+FunctionSpec ParseFunctionSpec(const string &spec_p, const char *fn, bool removes = false) {
 	auto spec = spec_p;
 	StringUtil::Trim(spec);
 	if (spec.empty()) {
@@ -1069,7 +1069,7 @@ FunctionSpec ParseFunctionSpec(const string &spec_p, const char *fn) {
 		                      "itself (acl_grant_platform / GRANT FUNCTION platform.<f> TO ROLE r)",
 		                      fn, spec_p);
 	}
-	if (FunctionNeverCallable(key.name, key.database)) {
+	if (!removes && FunctionNeverCallable(key.name, key.database, key.kind)) {
 		throw BinderException("%s: \"%s\" is never callable under a principal - it runs SQL past the rewriter or "
 		                      "reads memory by pointer - and only ACL NATIVE may run it; no category or grant "
 		                      "can hold it",
@@ -1118,7 +1118,7 @@ void RequireFunctionOnNode(ClientContext &context, const FunctionSpec &spec, con
 }
 
 //! The members argument: a list of specs, or one VARCHAR holding a comma-separated list
-vector<FunctionSpec> ParseFunctionSpecs(DataChunk &args, idx_t col, idx_t row, const char *fn) {
+vector<FunctionSpec> ParseFunctionSpecs(DataChunk &args, idx_t col, idx_t row, const char *fn, bool removes) {
 	vector<FunctionSpec> keys;
 	auto value = args.GetValue(col, row);
 	if (value.IsNull()) {
@@ -1140,7 +1140,7 @@ vector<FunctionSpec> ParseFunctionSpecs(DataChunk &args, idx_t col, idx_t row, c
 		if (trimmed.empty()) {
 			continue;
 		}
-		keys.push_back(ParseFunctionSpec(trimmed, fn));
+		keys.push_back(ParseFunctionSpec(trimmed, fn, removes));
 	}
 	if (keys.empty()) {
 		throw BinderException("%s: the members are required", fn);
@@ -1187,7 +1187,7 @@ void AclDropFunctionCategoryFunc(DataChunk &args, ExpressionState &state, Vector
 void FunctionCategoryMembers(DataChunk &args, ExpressionState &state, Vector &result, const char *fn, bool add) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto name = RequiredArg(args, 0, row, fn, "category");
-		auto specs = ParseFunctionSpecs(args, 1, row, fn);
+		auto specs = ParseFunctionSpecs(args, 1, row, fn, !add);
 		vector<FunctionKey> keys;
 		for (auto &spec : specs) {
 			if (add) {
@@ -1299,7 +1299,7 @@ void AclRevokeFunctionCategoryFunc(DataChunk &args, ExpressionState &state, Vect
 void FunctionNameGrant(DataChunk &args, ExpressionState &state, Vector &result, const char *fn, bool remove) {
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto role = OptionalArg(args, 0, row, "");
-		auto spec = ParseFunctionSpec(RequiredArg(args, 1, row, fn, "function"), fn);
+		auto spec = ParseFunctionSpec(RequiredArg(args, 1, row, fn, "function"), fn, remove);
 		auto allowed = OptionalArg(args, 2, row, "true");
 		bool verdict = !StringUtil::CIEquals(allowed, "false");
 		bool user_context = GrantContextArg(args, 3, row, fn, verdict);

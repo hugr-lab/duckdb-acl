@@ -61,7 +61,7 @@ void RegisterNeverCallablePrefix(const string &lowered_prefix) {
 	}
 }
 
-bool FunctionNeverCallable(const string &name, const string &database) {
+bool FunctionNeverCallable(const string &name, const string &database, FunctionKind kind) {
 	// the extension's own surface, the lakehouse's, the door's, unity catalog's - and the optimizer's
 	// own helpers, which no statement spells by name
 	for (auto prefix : {"acl_", "ducklake_", "quack_", "uc_", "__internal_"}) {
@@ -90,10 +90,30 @@ bool FunctionNeverCallable(const string &name, const string &database) {
 	    "add_grammar_extension", "remove_grammar_extension",
 	    // spec 250: tsql's doors are the operator's, and its translator reads any text
 	    "tsql_serve", "tsql_stop", "tsql_doors", "tsql_connections", "tsql_transpile",
+	    // spec 267: a statement given as text is planned, and what is constant in it runs; a plan given as bytes is run
+	    "json_serialize_plan", "get_substrait", "get_substrait_json", "from_substrait", "from_substrait_json",
+	    // spec 267: a tree built from the caller's JSON, which duckdb's reader trusts to be whole
+	    "json_deserialize_sql",
+	    // spec 267: the node's external resources - each names the function that makes or drops it
+	    "create_external_resource", "destroy_external_resource", "register_external_resource",
+	    "deregister_external_resource", "register_external_resource_type",
+	    // spec 267: takes a table by its physical name
+	    "index_key",
+	    // spec 267: SQL Server's own text, as mssql_query is
+	    "mssql_scan",
+	    // spec 267: emeans runs the query it is given as text
+	    "emeans_stream", "emeans_stream_spherical",
 	    // the engine's own: how it invokes, combines and
 	    // finalizes, and what a mask says with error()
 	    "error", "constant_or_null", "create_sort_key", "invoke", "combine", "finalize", "to_aggregate_state"};
 	if (NAMES.count(name)) {
+		return true;
+	}
+	// spec 267: read a table by its physical name, or every statement's text of the node. In FROM only: the aggregate
+	// histogram(x) is a function like any other
+	static const case_insensitive_set_t TABLE_NAMES = {"histogram", "histogram_values", "duckdb_table_sample",
+	                                                   "duckdb_logs", "duckdb_logs_parsed"};
+	if (kind == FunctionKind::TABLE && TABLE_NAMES.count(name)) {
 		return true;
 	}
 	if (FunctionNeverOnlyInSystem(name) && (database.empty() || StringUtil::CIEquals(database, "system"))) {
@@ -103,6 +123,12 @@ bool FunctionNeverCallable(const string &name, const string &database) {
 	// _attach, _clear_cache, and the pool/connection knobs
 	static const char *const SCANNERS[] = {"postgres_", "pg_", "mysql_", "mssql_", "sqlite_", "odbc_"};
 	static const char *const VERBS[] = {"query",
+	                                    "exec",
+	                                    "exec_params",
+	                                    "dml",
+	                                    "scan_params",
+	                                    "scan_unsafe",
+	                                    "scan_params_unsafe",
 	                                    "execute",
 	                                    "attach",
 	                                    "clear_cache",
@@ -450,8 +476,8 @@ vector<FunctionKey> FunctionCategoryModel::AdmittedKeys(const vector<string> &ro
 			for (auto &candidate : entry.second) {
 				auto &key = candidate.key;
 				// the never set, as Resolve judges it: by name everywhere, or as one catalog's
-				if ((FunctionNeverCallable(key.name) && !FunctionNeverOnlyInSystem(key.name)) ||
-				    FunctionNeverCallable(key.name, key.database)) {
+				if ((FunctionNeverCallable(key.name, string(), key.kind) && !FunctionNeverOnlyInSystem(key.name)) ||
+				    FunctionNeverCallable(key.name, key.database, key.kind)) {
 					continue;
 				}
 				FunctionDecision decision;
@@ -483,14 +509,14 @@ FunctionDecision FunctionCategoryModel::Resolve(const vector<string> &roles, con
 	out.key.kind = kind;
 	out.key.database = "system";
 	out.key.schema = "main";
-	if (FunctionNeverCallable(name) && !FunctionNeverOnlyInSystem(name)) {
+	if (FunctionNeverCallable(name, string(), kind) && !FunctionNeverOnlyInSystem(name)) {
 		out.verdict = FunctionVerdict::NEVER;
 		out.decided_by = "never";
 		return out;
 	}
 	// a name that is never only as the system catalog's is judged on the key it resolves to
 	auto never_by_key = [&]() {
-		if (FunctionNeverCallable(out.key.name, out.key.database)) {
+		if (FunctionNeverCallable(out.key.name, out.key.database, out.key.kind)) {
 			out.verdict = FunctionVerdict::NEVER;
 			out.decided_by = "never";
 		}

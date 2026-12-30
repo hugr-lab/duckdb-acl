@@ -67,13 +67,9 @@ void AddUnique(vector<LineageContribution> &into, const LineageContribution &ite
 	into.push_back(item);
 }
 
-void Merge(BindingLineage &into, const BindingLineage &from) {
-	for (auto &item : from.direct) {
-		AddUnique(into.direct, item);
-	}
-	for (auto &item : from.indirect) {
-		AddUnique(into.indirect, item);
-	}
+//! What one binding (or one expression) reads, as many entries
+idx_t SizeOf(const BindingLineage &lineage) {
+	return lineage.direct.size() + lineage.indirect.size();
 }
 
 //! An expression over a value: an IDENTITY becomes a TRANSFORMATION; an AGGREGATION stays one.
@@ -214,6 +210,9 @@ private:
 	LineageWalk &walk;
 	const LineageWalkOptions &options;
 	column_binding_map_t<BindingLineage> bindings;
+	//! The entries the walk may read for each edge it may report: a plan's own operators each read their child's
+	static constexpr idx_t READS_PER_EDGE = 32;
+	idx_t read = 0;
 	unordered_map<idx_t, vector<ColumnBinding>> ctes; // a CTE's table index -> its definition's bindings
 	vector<vector<BindingLineage>> delim_columns;     // the enclosing delim joins' eliminated columns
 
@@ -241,9 +240,39 @@ private:
 			walk.approximate = true;
 			return BindingLineage();
 		}
+		// spec 267: a column that reads a thousand others, read by a thousand more: what is copied here is compared and
+		// kept again by whoever reads it, so the work of the whole walk is bounded, not only the edges it reports
+		if (!Afford(SizeOf(entry->second))) {
+			return BindingLineage();
+		}
 		return entry->second;
 	}
+	void Merge(BindingLineage &into, const BindingLineage &from) {
+		if (!Afford(SizeOf(from))) {
+			return;
+		}
+		for (auto &item : from.direct) {
+			AddUnique(into.direct, item);
+		}
+		for (auto &item : from.indirect) {
+			AddUnique(into.indirect, item);
+		}
+	}
+	bool Afford(idx_t entries) {
+		read += entries;
+		if (read > MaxValue(options.max_edges, LineageWalkOptions().max_edges) * READS_PER_EDGE) {
+			walk.truncated = true;
+			return false;
+		}
+		return true;
+	}
 	void Set(const ColumnBinding &binding, BindingLineage lineage) {
+		for (auto items : {&lineage.direct, &lineage.indirect}) {
+			if (items->size() > options.max_edges) {
+				walk.truncated = true;
+				items->resize(options.max_edges);
+			}
+		}
 		bindings[binding] = std::move(lineage);
 	}
 	void AddWhole(const BindingLineage &lineage, const string &subtype) {

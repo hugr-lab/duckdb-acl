@@ -54,6 +54,7 @@
 #include "duckdb/parser/tableref/pivotref.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "acl_identity.hpp"
+#include "acl_statement_depth.hpp"
 
 #include <cstdlib>
 #include <set>
@@ -2139,12 +2140,14 @@ void WalkBodyCalls(const string &text, BodyShape shape,
 		return;
 	case BodyShape::EXPRESSION:
 		for (auto &expr : Parser(options).ParseExpressionList(trimmed)) {
+			RequireExpressionDepth(*expr, options);
 			WalkBodyExpr(*expr, none, callback);
 		}
 		return;
 	case BodyShape::COLUMNS: // spec 158: a grant's MASK items
 		for (auto &mask : ReadMasks(trimmed)) {
 			for (auto &expr : Parser(options).ParseExpressionList(mask.second)) {
+				RequireExpressionDepth(*expr, options);
 				WalkBodyExpr(*expr, none, callback);
 			}
 		}
@@ -2152,6 +2155,7 @@ void WalkBodyCalls(const string &text, BodyShape shape,
 	case BodyShape::SET_ITEMS: // spec 172: each item's expression
 		for (auto &item : ReadWriteValues(trimmed, "the computed values", true)) {
 			for (auto &expr : Parser(options).ParseExpressionList(item.second)) {
+				RequireExpressionDepth(*expr, options);
 				WalkBodyExpr(*expr, none, callback);
 			}
 		}
@@ -2160,6 +2164,7 @@ void WalkBodyCalls(const string &text, BodyShape shape,
 		for (auto &column : SplitDeclaredColumns(trimmed, "the object's column list", true)) {
 			if (!column.expr.empty()) {
 				for (auto &expr : Parser(options).ParseExpressionList(column.expr)) {
+					RequireExpressionDepth(*expr, options);
 					WalkBodyExpr(*expr, none, callback);
 				}
 			}
@@ -2172,6 +2177,7 @@ void WalkBodyCalls(const string &text, BodyShape shape,
 			if (statement->type != StatementType::SELECT_STATEMENT) {
 				throw BinderException("acl admin: a definition body is one SELECT");
 			}
+			RequireStatementDepth(*statement, options);
 			WalkBodyNode(*statement->Cast<SelectStatement>().node, callback);
 		}
 		return;

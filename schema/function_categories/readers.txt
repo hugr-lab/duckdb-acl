@@ -8,7 +8,6 @@ iceberg_snapshots TABLE
 lance_fts TABLE
 lance_hybrid_search TABLE
 lance_vector_search TABLE
-mssql_scan TABLE
 mysql_scan TABLE
 parquet_bloom_probe TABLE
 parquet_file_metadata TABLE

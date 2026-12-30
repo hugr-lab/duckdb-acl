@@ -190,3 +190,7 @@ TABLE | SCHEMA | SOURCE '<sql>'` / `… DROP CACHE RESET [level]` (`AclAlterSour
 three). Routing: `'SOURCE'` in `AclRouteAlter`, `'REFRESH' 'SOURCE'` in `AclRouteWords`, `refresh` a reserved module
 keyword; forms `AclFormAlterSource` / `AclFormRefreshSource` with `FormUsage` texts. Rights are the functions' (POLICY;
 INFRASTRUCTURE). Test `acl_source_cache_reset.test` (spec 218's section).
+
+**Spec 267 — a prefix inside a running statement**: `DecidePrefixedStatement` refuses a prefixed text that is parsed while
+a principal's statement runs (`QueryActive` and `StatementDecidedVirtual`: `json_serialize_sql('ACL …')`); the operator's
+`query('ACL …')` is a statement decided as any other.

@@ -14,6 +14,7 @@
 #include "acl_rewriter.hpp"
 #include "acl_scan_util.hpp"
 #include "acl_session_hooks.hpp"
+#include "acl_statement_depth.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
@@ -1246,6 +1247,7 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 	StatementAudit audit(store->audit.get(), store->principal_texts);
 	audit.client_text = text; // spec 222: a bound connection's statement is the client's text as it is
 	try {
+		RequireStatementDepth(*statement, options); // spec 267: before anything goes down its tree
 		statement = RouteManagement(*store, options, std::move(statement), text, false);
 		if (NativeByMode(*binding, *statement)) {
 			statement = MakeNativeStatement(std::move(statement), text); // spec 201: as if written `ACL NATIVE`
@@ -1406,6 +1408,16 @@ unique_ptr<SQLStatement> DecidePrefixedStatement(ParserOptions &options, Prefixe
 		                      "refused");
 	}
 	auto &context = *options.context;
+	if (QueryActive(context)) {
+		// spec 267: a text a principal's own running statement reads (json_serialize_sql's argument) is no statement of
+		// anyone's: decided here, it would show its reader what it became. The operator's `query('ACL …')` is one
+		Principal reader;
+		string reader_door;
+		if (StatementDecidedVirtual(context, reader, reader_door)) {
+			throw BinderException("acl_rewrite: an ACL prefix stands before a statement of its own - a text read "
+			                      "inside a principal's statement takes none");
+		}
+	}
 	auto store = PolicyStore::Of(DatabaseInstance::GetDatabase(context));
 	if (!store) {
 		throw BinderException("acl: the policy store is gone - the statement is refused");
@@ -1464,7 +1476,9 @@ unique_ptr<SQLStatement> DecidePrefixedStatement(ParserOptions &options, Prefixe
 		if (!statement) {
 			audit.phase = Reason::PARSE;
 			statement = ReadUnreadRest(*store, prefix, read.rest, options, audit.proto.session);
+			RequireStatementDepth(*statement, options);
 		} else {
+			RequireStatementDepth(*statement, options); // spec 267: before anything goes down its tree
 			auto rest = read.text.substr(MinValue<idx_t>(read.rest_offset, read.text.size()));
 			statement =
 			    RouteManagement(*store, options, std::move(statement), rest, prefix.kind == AclPrefix::Kind::ADMIN);

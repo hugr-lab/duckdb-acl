@@ -114,7 +114,9 @@ public:
 
 private:
 	static bool NeverCalled(CatalogEntry &entry) {
-		return FunctionNeverCallable(StringUtil::Lower(entry.name.GetIdentifierName()));
+		return FunctionNeverCallable(StringUtil::Lower(entry.name.GetIdentifierName()), string(),
+		                             entry.type == CatalogType::TABLE_MACRO_ENTRY ? FunctionKind::TABLE
+		                                                                          : FunctionKind::SCALAR);
 	}
 
 	//! duckdb registers what an extension of its own would add to a function (icu's timezone) as an overload that loads

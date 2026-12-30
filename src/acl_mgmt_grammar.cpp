@@ -11,6 +11,7 @@
 #include "acl_name_path.hpp"
 #include "acl_platform.hpp"
 #include "acl_policy_catalog.hpp"
+#include "acl_statement_depth.hpp"
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -4135,9 +4136,14 @@ void JudgeBody(const string &body, const string &what, bool expression, const Pa
 	idx_t statements = 1;
 	try {
 		if (expression) {
-			parser.ParseExpressionList(body);
+			for (auto &expr : parser.ParseExpressionList(body)) {
+				RequireExpressionDepth(*expr, inner);
+			}
 		} else {
 			parser.ParseQuery(body);
+			for (auto &statement : parser.statements) {
+				RequireStatementDepth(*statement, inner);
+			}
 			statements = parser.statements.size();
 		}
 	} catch (ParserException &error) {

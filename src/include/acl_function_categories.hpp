@@ -54,8 +54,10 @@ FunctionKey FunctionKeyOf(const string &spec, const char *fn);
 //! that no grant can re-open one (the review's finding on arrow_scan, kept). `database` is the key's
 //! ('' = the system catalog): a few names are never only as the system catalog's - quack's
 //! `whoami()` - and an attached catalog's function of that name (tresor's) is categorized like any
-//! other (spec 082).
-bool FunctionNeverCallable(const string &lowered_name, const string &database = string());
+//! other (spec 082). A few are never only as `kind` TABLE: `histogram` reads a table by its physical
+//! name in FROM and is an aggregate elsewhere (spec 267).
+bool FunctionNeverCallable(const string &lowered_name, const string &database = string(),
+                           FunctionKind kind = FunctionKind::SCALAR);
 //! spec 178: a module linked into the extension (the platform part) puts its own operator-only functions in the never
 //! set by their prefix (hugr-node: `hugr_node_`) - at load, before the first statement; idempotent
 void RegisterNeverCallablePrefix(const string &lowered_prefix);
