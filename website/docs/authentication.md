@@ -471,17 +471,19 @@ The Handshake RPC answers two pre-auth questions unauthenticated (spec 064):
   - None of these: the node's own user first, then the one password client, as above. Any other value of
     `x-acl-sign-in` is refused. The headers pass through the platform's front untouched.
 
-  Refusals
+  A password that is refused - by the node, by the IdP, or because the IdP could not be asked - answers one sentence,
+  *"authentication failed"*; the audit's `door` event says which it was. A client that names no account can still tell a
+  native user's login from an IdP's by how long the answer takes: name the account with `x-acl-sign-in` where that
+  matters. With `x-acl-sign-in: idp` an IdP that does not answer is *"the node cannot decide now - try again"*. The node
+  counts the failures of IdP accounts as it counts its own users' ([The limits](#native-users)).
+
+  Refusals of the door's configuration
   are named: *"the password handshake needs a TLS door (acl_flight_serve with a certificate) -
   refused over cleartext"*, *"no client here runs the password flow (FLOWS (password)), so the door cannot
   run the password grant - authenticate with a bearer token instead"*, *"several clients run the
   password flow (a, b), so the door cannot tell whose IdP the password is for - name one with
   x-acl-issuer / x-acl-client, …"*, *"no client here named by x-acl-issuer / x-acl-client runs the
-  password flow"*, *"x-acl-sign-in is native or idp"*, *"the token
-  endpoint of X is not a location this node reads: …"*, *"OIDC discovery against X failed: ..."*, *"the
-  IdP at X refused the password grant: ..."* (an IdP with ROPC off answers
-  `unsupported_grant_type`), *"the token the IdP at X answered does not verify against this door's
-  issuers"*, and *"node is draining - not accepting new sessions"* (spec 066).
+  password flow"*, *"x-acl-sign-in is native or idp"*, and *"node is draining - not accepting new sessions"* (spec 066).
 
 A payload-less, header-less handshake still succeeds and gates nothing (spec 058): the per-call
 Bearer header remains the real gate.
@@ -547,8 +549,9 @@ under the user's key. A ticket goes wherever a token goes: a Flight call's beare
 **Its life.** A ticket lives `acl_user_ticket_lifetime` seconds (12 h). Its roles and claims are the ones of the
 sign-in: a change to the user counts from the next one. A new password or `DROP USER` replaces the user's key, so
 every ticket of the user stops verifying. The node that ran it ends the user's sessions at once; another node of the
-cluster refuses its Flight calls within a minute (it keeps a user's key for 60 s). A session open under the
-`connect` binding is judged as a JWT's is (spec 059).
+cluster refuses the user's tickets and ends the user's open sessions, on every door, within about a minute (it keeps a
+user's key for 60 s, and compares it when a statement comes). A secrets service that does not answer ends no session.
+Otherwise a session open under the `connect` binding is judged as a JWT's is (spec 059).
 
 **A move to another node** (spec 135) works as with a JWT: the other node reads the user's key from the cluster's
 secrets service and verifies the ticket.

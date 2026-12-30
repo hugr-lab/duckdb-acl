@@ -173,18 +173,26 @@ string Lowered(const string &text) {
 	return StringUtil::Lower(text);
 }
 
-void RequireLogin(const string &login, const char *fn) {
+//! What is wrong with a login, or ""
+string LoginFault(const string &login) {
 	if (login.empty() || login.size() > MAX_LOGIN) {
-		throw InvalidInputException("%s: a login is 1..%llu characters", fn,
-		                            static_cast<unsigned long long>(MAX_LOGIN));
+		return "a login is 1.." + std::to_string(MAX_LOGIN) + " characters";
 	}
 	for (unsigned char c : login) {
 		if (c < 0x20 || c == 0x7f) {
-			throw InvalidInputException("%s: a login holds no control character", fn);
+			return "a login holds no control character";
 		}
 	}
 	if (login.front() == ' ' || login.back() == ' ') {
-		throw InvalidInputException("%s: a login has no space at its ends", fn);
+		return "a login has no space at its ends";
+	}
+	return string();
+}
+
+void RequireLogin(const string &login, const char *fn) {
+	auto fault = LoginFault(login);
+	if (!fault.empty()) {
+		throw InvalidInputException("%s: %s", fn, fault);
 	}
 }
 
@@ -263,9 +271,8 @@ unique_ptr<BaseSecret> CreateNativeUserSecret(ClientContext &, CreateSecretInput
 	return std::move(secret);
 }
 
-//! What the object cache keeps of a user for verifying tickets: the user (or none) and when it was read
+//! What the object cache keeps of a user for verifying tickets: the user and when it was read
 struct KeptUser {
-	bool found = false;
 	NativeUser user;
 	int64_t read_at = 0;
 };
@@ -452,7 +459,7 @@ bool ReadTicket(const string &token, NativeTicket &out) {
 			}
 			out.claims[duckdb_yyjson::yyjson_get_str(name)] = duckdb_yyjson::yyjson_get_str(value);
 		}
-		ok = items && !out.login.empty();
+		ok = items && LoginFault(out.login).empty();
 	} while (false);
 	duckdb_yyjson::yyjson_doc_free(doc);
 	return ok;
@@ -594,22 +601,51 @@ bool PolicyStore::CachedNativeUser(const string &login, NativeUser &out) {
 	auto &cache = db->GetObjectCache();
 	auto key = Lowered(login);
 	auto now = NowSeconds();
+	auto recent = [&](int64_t read_at) {
+		return now >= read_at && now - read_at < USER_CACHE_SECONDS;
+	};
 	auto kept = PoolCacheGet<KeptUser>(cache, USER_CACHE_TYPE, key);
-	if (!kept || now - kept->read_at >= USER_CACHE_SECONDS || now < kept->read_at) {
+	if (!kept || !recent(kept->read_at)) {
+		{
+			lock_guard<mutex> guard(native_misses_lock);
+			auto missed = native_misses.find(key);
+			if (missed != native_misses.end() && recent(missed->second)) {
+				return false;
+			}
+		}
 		auto read = make_shared_ptr<KeptUser>();
-		read->found = ReadNativeUser(login, read->user);
 		read->read_at = now;
+		if (!ReadNativeUser(login, read->user)) {
+			if (kept) {
+				PoolCacheDrop(cache, USER_CACHE_TYPE, key);
+			}
+			lock_guard<mutex> guard(native_misses_lock);
+			if (native_misses.size() >= NATIVE_MISSES) {
+				native_misses.clear();
+			}
+			native_misses[key] = now;
+			return false;
+		}
 		PoolCachePut<KeptUser>(cache, USER_CACHE_TYPE, key, read, KeptUserBytes(*read));
 		kept = read;
-	}
-	if (!kept->found) {
-		return false;
 	}
 	out = kept->user;
 	return true;
 }
 
+uint64_t PolicyStore::NativeUserKey(const string &login) {
+	NativeUser user;
+	if (!CachedNativeUser(login, user)) {
+		return 0;
+	}
+	return MaxValue<uint64_t>(Hash(user.ticket_key.c_str(), user.ticket_key.size()), 1);
+}
+
 void PolicyStore::ForgetNativeUser(const string &login) {
+	{
+		lock_guard<mutex> guard(native_misses_lock);
+		native_misses.erase(Lowered(login));
+	}
 	auto db = instance.lock();
 	if (db) {
 		PoolCacheDrop(db->GetObjectCache(), USER_CACHE_TYPE, Lowered(login));
@@ -801,30 +837,18 @@ PolicyStore::SignInResult PolicyStore::NativeSignIn(const string &login, const s
 	// spec 269: failures count per login and address, and far more of them per login alone - or anybody could keep a
 	// named user out. A front or a NAT gives every client one address: its clients share the first count
 	auto now = NowSeconds();
-	auto login_key = Lowered(login);
-	if (login_key.size() > 256) {
-		login_key =
-		    std::to_string(Hash(login_key.c_str(), login_key.size())); // what is kept of a client's text is small
-	}
+	auto login_key = SignInLimits::KeyOf(login);
 	auto began = std::chrono::steady_clock::now();
 	const char *busy = "acl: the node is checking too many sign-ins - try again later";
 	switch (sign_in_limits.Begin(login_key, address, now, check_wait_ms)) {
 	case SignInLimits::Admission::THROTTLED:
-		return refuse("throttled", "principal", "acl: too many failed sign-ins - try again later");
+		return refuse("throttled", "principal", SignInLimits::THROTTLED_TEXT);
 	case SignInLimits::Admission::BUSY:
 		return refuse("at_capacity", "at_capacity", busy);
 	default:
 		break;
 	}
-	struct Attempt {
-		SignInLimits &limits;
-		const string &login, &address;
-		int64_t now;
-		SignInLimits::Outcome outcome = SignInLimits::Outcome::NOT_JUDGED;
-		~Attempt() {
-			limits.End(login, address, now, outcome);
-		}
-	} attempt {sign_in_limits, login_key, address, now};
+	SignInLimits::Attempt attempt {sign_in_limits, login_key, address, now};
 	// an unknown login costs what a known one does: the answer's time tells nothing
 	static const string NO_USER = "$argon2id$v=19$m=19456,t=2,p=1$YWNsLW5vLXVzZXItc2FsdA$"
 	                              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";

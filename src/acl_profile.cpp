@@ -638,6 +638,9 @@ public:
 	//! PREPARE's (whose own tree is skipped) and each EXECUTE of the prepared statement carry the
 	//! text that was prepared - and dropped by the next parse on the thread or a text that differs.
 	bool has_note = false;
+	//! The running statement was decided for this execution: its note came with it, and is none kept from an earlier
+	//! one
+	bool decided_now = false;
 	ProfileNote note;
 	//! Whether this module switched the profiler on for this connection - the only case it may
 	//! switch it off again - and the format and coverage it found, given back then.
@@ -741,10 +744,12 @@ public:
 		// note kept past its statement serves the executions of that very text alone
 		auto &query = context.GetCurrentQuery();
 		auto current = StatementTextHash(query);
+		decided_now = false;
 		if (!batch.empty() && batch.front().text_hash == current) {
 			note = std::move(batch.front());
 			batch.pop_front();
 			has_note = true;
+			decided_now = true;
 		} else if (has_note && note.text_hash != current) {
 			has_note = false;
 		}
@@ -1009,14 +1014,26 @@ public:
 			// the node's
 			throw BinderException("acl: the session ended");
 		}
-		if (!binding || binding->Internal() || has_note) {
+		if (!binding || binding->Internal() || decided_now) {
 			return;
 		}
-		if (binding->Decided(StatementTextHash(context.GetCurrentQuery()))) {
+		// spec 273: in the view-as mode it was decided in, and with the right to it still held
+		auto store = binding->kind == AclBinding::Kind::SESSION ? PolicyStore::Of(*context.db) : nullptr;
+		auto mode = store ? BoundViewAs(*store, *binding) : string();
+		// the note kept from an earlier run, or put by the door with what it held, says it as well as the text does
+		if ((has_note && StringUtil::CIEquals(note.view_as, mode)) ||
+		    binding->Decided(StatementTextHash(context.GetCurrentQuery()), mode)) {
+			Principal viewer;
+			string reason;
+			if (!mode.empty() && (!store->SessionPrincipal(binding->value, viewer, reason) ||
+			                      !store->ViewAsRefusal(store->AdminRightsOf(viewer), mode).empty())) {
+				throw BinderException("acl: the view-as mode can no longer be kept - connect again");
+			}
 			return;
 		}
 		throw BinderException(
-		    "acl: this connection is bound to its principal - a statement acl did not decide is refused");
+		    "acl: this connection is bound to its principal - a statement acl did not decide is refused (one prepared "
+		    "before the session's view-as mode changed is prepared again)");
 	}
 
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {

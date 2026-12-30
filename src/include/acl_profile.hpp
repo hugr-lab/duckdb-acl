@@ -73,6 +73,8 @@ struct ProfileNote {
 	//! door and trace, what the statement's AclConnection says while it runs (no session: empty id)
 	int64_t session_opened_at = 0;
 	int64_t session_expires_at = 0;
+	//! spec 273: the role its session viewed the catalog as when it was decided, or ""
+	string view_as;
 	AuditEvent proto;
 	string statement;
 	vector<AuditObject> objects;

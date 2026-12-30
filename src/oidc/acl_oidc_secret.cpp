@@ -99,6 +99,21 @@ bool KeepsChain(const string &flow) {
 	return flow == "device";
 }
 
+//! spec 273: a grant that sends a password or a client secret to the issuer
+bool SendsSecret(const CreateSecretInput &input, const string &flow) {
+	return flow == "password" || flow == "client_credentials" || !Param(input, "client_secret").empty();
+}
+
+//! spec 273: what an issuer's answer says, as it may stand in a terminal: one line of plain characters, bounded
+string Shown(const string &text) {
+	string out;
+	for (auto c : text.substr(0, 512)) {
+		auto byte = static_cast<unsigned char>(c);
+		out += byte > 0x20 && byte < 0x7f ? c : '?'; // a URL and a user code are printable ASCII without spaces
+	}
+	return out;
+}
+
 string ChainKey(const string &key) {
 	return RefreshChain::ObjectType() + "\x1d" + key;
 }
@@ -142,6 +157,11 @@ oidc::TokenSet Acquire(ClientContext &context, const CreateSecretInput &input, c
 		} else {
 			host = endpoint.substr(0, endpoint.find(':'));
 		}
+		if (SendsSecret(input, flow)) {
+			// spec 273: the door is not to say where a password or a client secret goes
+			throw InvalidInputException("acl oidc secret: name ISSUER - this flow sends it a password or a client "
+			                            "secret, and which issuer gets it is not the door's to say");
+		}
 		bool local = host == "localhost" || host == "127.0.0.1" || host == "::1";
 		auto discovered = oidc::FetchQuackAuth((local ? "http://" : "https://") + endpoint);
 		if (!discovered.Ok()) {
@@ -156,6 +176,11 @@ oidc::TokenSet Acquire(ClientContext &context, const CreateSecretInput &input, c
 			                            int(discovered.issuers.size()));
 		}
 		issuer = discovered.issuers.front();
+		if (!local && !StringUtil::StartsWith(StringUtil::Lower(issuer), "https://")) {
+			throw InvalidInputException("acl oidc secret: the door names the issuer \"%s\", which is not https - name "
+			                            "ISSUER explicitly",
+			                            Shown(issuer));
+		}
 	}
 	resolved_issuer = issuer;
 	auto client_id = Require(input, "client_id", flow.c_str());
@@ -201,9 +226,10 @@ oidc::TokenSet Acquire(ClientContext &context, const CreateSecretInput &input, c
 			throw InvalidInputException("acl oidc secret: device authorization failed: %s", begun.error);
 		}
 		// the CLI is the client here: the statement waits while the user approves in a browser
-		std::cerr << "To authorize, open " << begun.verification_uri << " and enter code " << begun.user_code << "\n";
+		std::cerr << "To authorize, open " << Shown(begun.verification_uri) << " and enter code "
+		          << Shown(begun.user_code) << "\n";
 		if (!begun.verification_uri_complete.empty()) {
-			std::cerr << "  (or open " << begun.verification_uri_complete << " directly)\n";
+			std::cerr << "  (or open " << Shown(begun.verification_uri_complete) << " directly)\n";
 		}
 		// ext-common spec 017: the PKCE verifier of the authorization's challenge, for an issuer that took it
 		return oidc::DevicePoll(endpoints, client_id, begun.device_code, begun.code_verifier, begun.interval,

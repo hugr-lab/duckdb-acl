@@ -115,7 +115,9 @@ CREATE SECRET kc (TYPE quack, PROVIDER oidc, SCOPE 'quack:<host>:<port>',
 ```
 
 The secret refuses the omission by count when the door advertises none or several issuers (*"name ISSUER
-explicitly"*) - name `ISSUER` then. A native user of the node (spec 192) signs in the same way, with
-`FLOW 'password'` against the door itself ([Authentication: native users](../authentication.md#native-users)). The door
+explicitly"*) - name `ISSUER` then. A flow that sends a password or a client secret (`password`, `client_credentials`,
+any with `CLIENT_SECRET`) names its `ISSUER` always: which issuer gets them is not the door's to say. A native user of
+the node (spec 192) signs in with `FLOW 'password'` and the door itself as `ISSUER`
+([Authentication: native users](../authentication.md#native-users)). The door
 itself serves TLS when given a cert/key (`acl_quack_serve(uri, token, cert, key)`); a remote quack
 client speaks https by default, a loopback one stays plain.

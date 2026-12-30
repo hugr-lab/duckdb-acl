@@ -104,7 +104,8 @@ SELECT acl_flight_stop('grpc://localhost:32700');
   `acl_flight_serve: the certificate location "<loc>" holds no single document`; a file that is not
   PEM is `acl_flight_serve: the certificate at "<loc>" is not PEM (no -----BEGIN marker) - pass a PEM
   file/URI or inline PEM text`. A bracketed IPv6 literal (`grpc://[::1]:32700`) parses correctly.
-- One door per uri per process: `acl_flight_serve: a door is already listening on <uri>`. A door left
+- A port has one door. One another process listens on is refused (`IO Error: acl_flight_serve: …`), as the quack and TDS
+  doors refuse it; within a process it is `acl_flight_serve: a door is already listening on <uri>`. A door left
   behind by a database instance that closed without stopping it is reclaimed by the next serve on the
   same uri.
 - `acl_flight_stop(uri)` shuts the listener down synchronously, drops every held session connection
@@ -175,7 +176,8 @@ What the door serves, every RPC authenticated per call from the `authorization: 
   is a `SELECT` over the principal's own `information_schema`, run on the session's own connection as
   its statements are - there is no second path from the door to the physical catalog. A hidden column is absent
   from the promised schema; a masked column keeps its column's type (a mask is stored cast to it, spec 158).
-  `GetSqlInfo` answers build-time constants only (`duckdb-acl`, the version, transactions supported, bulk ingestion supported).
+  `GetSqlInfo` answers build-time constants only (`duckdb-acl`, the version, transactions supported, bulk ingestion
+  supported), to a caller with a token as every other call.
 - **Bulk ingest** (specs 049/051): `DoPut(CommandStatementIngest)` - ADBC `adbc_ingest`. The stream
   becomes a server-composed `INSERT <named columns> SELECT ... FROM arrow_scan(...)`, run as the door's
   own load - set on the session's bound connection by the door's C++, never a text form (spec 200) - so capabilities, the grant's predicate and injected
@@ -437,7 +439,8 @@ reads the policy and the node through the Flight door.
 - **Discovery**: `GET /.well-known/quack-auth` (http or https, per the door) answers the spec-064
   document, composed from the live policy per request - an issuer added or dropped after the serve is
   advertised at once. While the node drains it answers **503** with body `draining`. A `TYPE quack,
-  PROVIDER oidc` secret whose `SCOPE` names the door may omit `ISSUER` and read it from here
+  PROVIDER oidc` secret whose `SCOPE` names the door may omit `ISSUER` and read it from here, unless its flow sends a
+  password or a client secret
   ([clients/quack.md](clients/quack.md)).
 - **Bind failures** are named: `acl_quack_serve: a server is already listening on <host:port>`,
   `acl_quack_serve: failed to bind <uri> (address in use, permission denied, or invalid host/port)`.
@@ -1057,14 +1060,14 @@ the metrics are in [Observability](observability.md#the-audit).
 | `acl_quack_serve: the server needs a writable crypto module ...` | a build without OpenSSL; `LOAD httpfs` before serving |
 | `acl_*_stop: ... belongs to another database instance` | two instances in one process; stop it from the instance that opened it |
 | `acl_flight_stop: no door of ours is listening on <uri>` / `No server found listening on <uri>` | nothing served on that uri (the uri must match what was served); the quack form is a status, not an error, and closes nothing |
-| client: `acl: authentication failed` | no `authorization: Bearer` header, a token that does not verify (issuer, signature, audience, `nbf`), or an expired token at session open; the door says no more by design |
+| client: `acl: authentication failed` | no `authorization: Bearer` header, a token that does not verify (issuer, signature, audience, `nbf`), an expired token at session open, or a password the node or the IdP refused; the door says no more by design - the audit's `door` or `session` event has the reason (`... refused the password grant: ...`, `OIDC discovery against ... failed`) |
 | client: `acl: node at capacity - it seats no new session now; try another node` | `acl_max_sessions` or the resource group's `max_sessions` is reached; raise it, or connect to another node |
 | client: `acl: the node cannot decide now - try again` | the node could not read its policy source or the issuer's keys; the `session` / `refused` event with `source_error` says which |
 | client: `acl: node is draining - not accepting new sessions` / quack discovery `503 draining` | the node is in drain; connect to another node, or `acl_resume()` |
 | client: `acl: the password handshake needs a TLS door ...` | BasicAuth on a cleartext Flight door |
 | client: `acl: no client here runs the password flow ...` | no client has `FLOWS (password)` and a client id; add one, or use a bearer |
 | client: `acl: several clients run the password flow (...)` | the door cannot tell whose IdP a password is for; keep the flow on one client |
-| client: `acl: the IdP at <issuer> refused the password grant: ...` | the IdP said no (wrong password, or ROPC disabled there) |
+| client: `acl: too many failed sign-ins - try again later` | the login's failures within five minutes, a native user's or an IdP account's ([the limits](authentication.md#native-users)) |
 | client: `acl: unknown transaction ...` | a stale or foreign `transaction_id`; begin one, or omit it |
 | client: `acl: a transaction needs a connection-long session ...` / `acl: a session option needs a connection-long session ...` | the client does not echo the session cookie (ADBC: enable the cookie middleware) |
 | client: `no access to object ...` | a physical name, a name outside the grant, or another session's temp table |

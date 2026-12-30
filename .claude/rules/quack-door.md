@@ -135,6 +135,10 @@ no other status. `acl_quack_heartbeat_max` (GLOBAL, 300 s) lowers what a client 
 DISCONNECT stops the statement. A load's batches without room: `StreamPool::Decide(..., load)`, `LOAD_AHEAD`. Tests
 `test_acl_quack_embed.cpp`, `test_acl_quack_load.cpp`, `test_acl_stream_pool.cpp`.
 
+**Spec 273 - the Quack log**: a connection is `<label>.#<16 hex of its id's sha-256>` (`AclQuackLogId`), a statement's text
+its hash (`AclQuackLogText`), both `sync.py` patches; a client of an invalidated database is not told the cause. Test
+`test_acl_quack_embed.cpp`.
+
 **Spec 230 - parked producers wait**: a batch steps aside from its own build account for the pool's decision without
 waking anybody (`StreamPool::StepAside`, `AclQuackPoolGrowth::StepAside`), so producers without room do not wake each
 other; an abort closes the stream for the pool (`StreamPool::Close` by `AclQuackPoolClosed`, a `sync.py` patch of

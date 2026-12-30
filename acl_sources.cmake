@@ -46,6 +46,7 @@ set(EXTENSION_SOURCES
     ${ACL_ROOT}/src/acl_binding.cpp
     ${ACL_ROOT}/src/acl_door_auth.cpp
     ${ACL_ROOT}/src/acl_door_common.cpp
+    ${ACL_ROOT}/src/acl_door_port.cpp
     ${ACL_ROOT}/src/oidc/acl_quack_auth.cpp
     ${ACL_ROOT}/src/oidc/acl_oidc_secret.cpp
     ${ACL_ROOT}/src/acl_function_categories.cpp

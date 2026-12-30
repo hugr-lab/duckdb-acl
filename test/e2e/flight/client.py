@@ -261,6 +261,8 @@ def catalog_command(spec: str) -> bytes:
     if name == "table_types_filter":
         return command("CommandGetTables", text(4, argument) + flag(5, False))
     # the key RPCs name a table: optional catalog = 1, optional db_schema = 2, string table = 3
+    if name == "sqlinfo":
+        return command("CommandGetSqlInfo", b"")
     if name in ("pk", "imported", "exported"):
         message = {"pk": "CommandGetPrimaryKeys", "imported": "CommandGetImportedKeys",
                    "exported": "CommandGetExportedKeys"}[name]

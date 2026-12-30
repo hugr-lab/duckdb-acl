@@ -181,6 +181,11 @@ void AclQuackEndForgotten(DatabaseInstance &db, QuackConnection &connection);
 //! spec 269: whether the connection's session is still there; `used`: a request of it uses the session, which is its
 //! activity (a statement at work, whose rows are taken, is one too). Never throws.
 bool AclQuackSessionLives(QuackConnection &connection, bool used = false);
+
+//! spec 273: a connection in the Quack log: the node's label, when its id has one, and a hash of the id
+string AclQuackLogId(const string &connection_id);
+//! ... and a statement in it: a hash of its text - the same text, the same hash
+string AclQuackLogText(const string &query);
 //! spec 269: stop the connection's statement, whoever waits for it answered with `reason`
 void AclQuackEndStatement(QuackConnection &connection, const string &reason);
 //! spec 269: the heartbeat_timeout a client gets for the one it asked for (`acl_quack_heartbeat_max`)

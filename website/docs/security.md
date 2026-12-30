@@ -570,7 +570,8 @@ The token model - who verifies, who acquires, the admin's flow menu, session tok
   either setting" (authentication.md).
 - The Flight password handshake runs the IdP's password grant as the node's one client with the
   password flow - several are refused, so a password never reaches another customer's IdP, and the
-  token endpoint must be on `acl_jwks_locations`; "the IdP's refusal is the gate"; it is refused on a
+  token endpoint must be on `acl_jwks_locations`; "the IdP's refusal is the gate", told to the client as every refused
+  password is, and counted by the node; it is refused on a
   cleartext door and while draining. No key and
   no client secret is ever in the policy catalog or a listing: they live in the secrets service and
   are read at use (specs 064/066/095); a change of an issuer's or a client's connection made there is

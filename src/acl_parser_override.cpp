@@ -266,6 +266,7 @@ struct StatementAudit {
 	int8_t session_profile = -1;   // spec 074 slice 3: the operator's profile level on the session
 	int64_t session_opened_at = 0; // spec 078: for the statement's AclConnection
 	int64_t session_expires_at = 0;
+	string view_as; // spec 273: the bound session's mode as the statement is decided
 	AuditTrail trail;
 	//! What the override was doing when an exception nobody noted escaped: it names the code
 	Reason phase = Reason::PARSE;
@@ -344,6 +345,7 @@ struct StatementAudit {
 			note.text_hash = stmt.text_hash;
 			note.session_profile_override = session_profile;
 			note.session_opened_at = session_opened_at;
+			note.view_as = view_as;
 			note.session_expires_at = session_expires_at;
 			note.proto = proto;
 			note.statement = stmt.statement;
@@ -1237,7 +1239,7 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 		// spec 201: a native connection is the node's own, as its CLI is - a statement naming a principal (`ACL ROLE
 		// "r" …`) is decided under it, read as an ordinary connection reads it
 		auto decided = ParseAsOrdinary(options, text);
-		binding->NoteDecided(StatementTextHash(text));
+		binding->NoteDecided(StatementTextHash(text), BoundViewAs(*store, *binding));
 		return decided;
 	}
 	AclParseGuard guard;
@@ -1257,6 +1259,8 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 	statement->query = text;
 	vector<unique_ptr<SQLStatement>> statements;
 	statements.push_back(std::move(statement));
+	auto mode = BoundViewAs(*store, *binding);
+	audit.view_as = mode;
 	try {
 		auto result = Bound(*store, *binding, std::move(statements), text, options, audit);
 		if (result.statements.size() != 1) {
@@ -1268,11 +1272,16 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 			entry.text_hash = hash;
 		}
 		audit.Allowed();
-		binding->NoteDecided(hash);
+		if (BoundViewAs(*store, *binding) != mode) {
+			// the session's mode changed while this was decided: it is not known which it was decided in
+			throw BinderException(
+			    "acl: the session's view-as mode changed while the statement was read - run it again");
+		}
+		binding->NoteDecided(hash, mode);
 		if (result.statements[0]->type == StatementType::MULTI_STATEMENT) {
 			// spec 250: the TDS door runs the parts by themselves, and an option before a statement has its own text
 			for (auto &part : result.statements[0]->Cast<MultiStatement>().statements) {
-				binding->NoteDecided(StatementTextHash(part->query));
+				binding->NoteDecided(StatementTextHash(part->query), mode);
 			}
 		}
 		return std::move(result.statements[0]);
