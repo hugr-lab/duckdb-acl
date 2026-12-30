@@ -1004,6 +1004,11 @@ public:
 	//! after ours refused it, a statement parsed before the binding - is refused before it is planned
 	void StatementBegin(ClientContext &context) override {
 		auto binding = AclBinding::Get(context);
+		if (binding && binding->user_call && binding->Internal() && !published_session) {
+			// spec 270: a user context script whose session has just ended - with none published its secrets would be
+			// the node's
+			throw BinderException("acl: the session ended");
+		}
 		if (!binding || binding->Internal() || has_note) {
 			return;
 		}

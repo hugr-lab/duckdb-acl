@@ -4383,6 +4383,11 @@ int64_t PolicyStore::MaxActingRecords() {
 	return 256;
 }
 
+idx_t PolicyStore::MaxUserCalls() {
+	int64_t most = catalog ? catalog->SettingInt64("acl_max_user_calls", 256) : 256; // the registered default
+	return most > 0 ? static_cast<idx_t>(most) : 0;
+}
+
 int64_t PolicyStore::MaxSessions() {
 	if (catalog) {
 		return catalog->SettingInt64("acl_max_sessions", 1000); // the registered default (spec 044)

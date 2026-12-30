@@ -70,6 +70,9 @@ public:
 	//! duckdb-ext-common spec 023: the id of the caller's statement the call is part of - what the call's connection
 	//! publishes as its statement (0 = none)
 	const int64_t user_call_statement;
+	//! spec 270: a function granted AS USER was admitted on this call's connection - from here on it opens remote files
+	//! only (UserCallFileSystem). Set by the rewriter as it decides the call's text, before anything is bound
+	std::atomic<bool> remote_files_only {false};
 
 	BoundCall Call() const;
 	void SetCall(BoundCall call);

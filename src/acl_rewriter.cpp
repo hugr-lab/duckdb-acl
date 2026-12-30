@@ -44,6 +44,7 @@
 #include "yyjson.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/parser/parsed_data/create_secret_info.hpp"
 #include "duckdb/parser/parsed_data/extra_drop_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -1580,6 +1581,28 @@ private:
 		}
 	}
 
+	//! spec 270: a credential chain is resolved where CREATE SECRET runs - on the node, so what it finds is the node's.
+	//! Refused by name, and as a type's own default
+	void RefuseNodeCredentials(const string &type, optional_ptr<ParsedExpression> provider) {
+		string name;
+		if (provider && provider->GetExpressionClass() == ExpressionClass::CONSTANT) {
+			name = provider->Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+		} else if (provider && provider->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			name = provider->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+		} else if (provider) {
+			Deny(Reason::STATEMENT_TYPE, "a secret's PROVIDER is a name");
+		} else if (client_context && !type.empty()) {
+			try {
+				name = SecretManager::Get(*client_context).LookupType(type).default_provider;
+			} catch (std::exception &) { // no such type: duckdb's own answer as the statement binds
+			}
+		}
+		if (StringUtil::CIEquals(name, "credential_chain")) {
+			Deny(Reason::STATEMENT_TYPE, "PROVIDER credential_chain takes the node's own credentials - write the "
+			                             "secret's values");
+		}
+	}
+
 	void RewriteCreateSecret(CreateSecretInfo &info) {
 		RequireSecrets("creating");
 		string type;
@@ -1600,6 +1623,7 @@ private:
 				RequireSecretConstant(*expr);
 			}
 		}
+		RefuseNodeCredentials(type, info.provider.get());
 		for (auto &option : info.options) {
 			RequireSecretConstant(*option.second);
 		}
@@ -5806,6 +5830,9 @@ private:
 					// still the column `tag` after the macro expands (the harness demo lost it)
 					auto alias = function.GetAlias();
 					expr = BuildScalarExpr(name, spolicy, function, carrier_names);
+					if (in_column_definition && HoldsUserCall(*expr)) {
+						RefuseStoredUserCall("function \"" + name + "\" makes a call in the user's context, which");
+					}
 					expr->SetAlias(std::move(alias));
 				} else {
 					function.SetQualifiedName(ParsePhysName(spolicy.phys));
@@ -5863,10 +5890,7 @@ private:
 			GateTypeTextArguments(function);
 			if (scalar_as_user) {
 				if (in_column_definition) {
-					// stored, it would run in the session and the user's context of whoever writes the table later
-					Deny(Reason::FUNCTION_DENIED, "function \"" + name +
-					                                  "\" is granted AS USER - a call in the user's context is no "
-					                                  "part of a column's definition");
+					RefuseStoredUserCall("function \"" + name + "\" is granted AS USER - a call in the user's context");
 				}
 				// spec 207: a grant AS USER - its arguments rewritten first, then the call routed (the routing is acl's
 				// own call, never judged again)
@@ -5925,6 +5949,11 @@ private:
 		}
 		qualified = QualifiedName(Identifier(decision.key.database), Identifier(decision.key.schema),
 		                          Identifier(decision.key.name));
+		if (decision.user_context && in_user_call) {
+			// spec 270: AS USER is remote files only, routed or written by an administrator: the call's file system
+			// refuses the node's from here on
+			AclBinding::Get(*client_context)->remote_files_only = true;
+		}
 		if (user_context) {
 			*user_context = decision.user_context && !in_user_call;
 		}
@@ -6165,6 +6194,32 @@ private:
 		QualifyTemplateCalls(replacement);
 		BakeMarkers(replacement, &refs);
 		return ScalarWithArguments(std::move(replacement), std::move(args_ref));
+	}
+
+	//! spec 207 / 270: stored, it would run in the session and the user's context of whoever writes the table later
+	[[noreturn]] void RefuseStoredUserCall(const string &what) {
+		Deny(Reason::FUNCTION_DENIED, what + " is no part of a column's definition");
+	}
+
+	//! Whether an expanded template calls in the user's context, at any depth
+	bool HoldsUserCall(ParsedExpression &expr) {
+		bool holds = false;
+		std::function<void(unique_ptr<ParsedExpression> &)> walk = [&](unique_ptr<ParsedExpression> &child) {
+			holds = holds || HoldsUserCall(*child);
+		};
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    StringUtil::StartsWith(
+		        StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName()),
+		        "acl_user_call")) {
+			return true;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			BodyVisitor visitor;
+			visitor.expr = walk;
+			VisitBodyNode(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node, visitor);
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, walk);
+		return holds;
 	}
 
 	unique_ptr<ParsedExpression> ScalarWithArguments(unique_ptr<ParsedExpression> value,

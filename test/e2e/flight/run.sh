@@ -1001,7 +1001,9 @@ CUT="$(mint "$(claims u-cut '["analyst", "outsider"]')")"
 NONE="$(mint "$(claims u-none '["outsider"]')")"
 ADMIN="$(mint "$(claims u-admin '["helper"]')")"
 EXPIRED="$(mint "$(claims u-expired '["analyst"]' 1000000000)")"
-got="$(python3 "$HERE/act_as_client.py" "$URI" "$POOL" "$TOKEN" "$USER_B" "$CUT" "$NONE" "$ADMIN" "$EXPIRED" 2>&1 || true)"
+# spec 270: a user nobody can tell from another - a record is found again by its user
+NAMELESS="$(mint '{"iss": "test/idp/s", "aud": "api://acl-test", "exp": 4102444800, "roles": ["analyst"], "tid": "acme"}')"
+got="$(ACL_NAMELESS="$NAMELESS" python3 "$HERE/act_as_client.py" "$URI" "$POOL" "$TOKEN" "$USER_B" "$CUT" "$NONE" "$ADMIN" "$EXPIRED" 2>&1 || true)"
 echo "$got" | grep -q "^pool_after:" || fail "act_as: the client stopped: $got
 --- server: $(grep -n "actforready" -B12 "$TMP/server.log" | tail -14)"
 expect() { echo "$got" | grep -Eq "^$1: $2" || fail "act_as $1 - expected $2: $(echo "$got" | grep "^$1:")"; }
@@ -1046,6 +1048,7 @@ expect with_view_as "refused: .*act_as"
 expect with_native "refused: .*act_as"
 expect two_users "refused: .*act_as"
 expect per_call "refused: .*act_as"
+expect nameless "refused: .*act_as"
 expect pool_after "\[7\]"
 # the node's record of it: a record per user with the pool's session, the statements' events naming the pool, the
 # refusals as act_as events

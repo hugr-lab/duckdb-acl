@@ -1906,6 +1906,8 @@ struct PolicyStore {
 	int64_t MaxSessions();
 	//! spec 223: acl_max_acting_records - the users one pool session may act for at once (0 = unlimited)
 	int64_t MaxActingRecords();
+	//! spec 270: how many calls in a user's context are open on the node at once (acl_max_user_calls; 0 = unlimited)
+	idx_t MaxUserCalls();
 
 	//! Is an ACL door serving on this instance (spec 043)? Set by `acl_quack_serve`, cleared when the
 	//! last door stops. It gates the one thing we do to statements nobody prefixed: refusing a drained
