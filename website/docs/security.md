@@ -201,8 +201,10 @@ Evaluated in this order:
    `arrow_scan` / `arrow_scan_dumb` / `seq_scan` (pointers, spec 049; the one exemption is the Flight
    door's own load, set on its session's bound connection - spec 200), `query` / `query_table` / `json_execute_serialized_sql` (SQL past the
    rewriter), a scanner's `*_query` / `*_execute` / `*_attach` (SQL under the node's credentials on
-   another server), the engine's `__internal_*` helpers. No grant re-opens one: the write refuses
-   the name;
+   another server), the engine's `__internal_*` helpers; what takes a statement, a plan or a physical table's name as
+   text (`json_serialize_plan`, `json_deserialize_sql`, substrait's functions, `index_key`, `emeans_stream` and
+   `emeans_stream_spherical`, and in FROM `histogram`, `histogram_values`, `duckdb_table_sample`), the node's statement
+   log (`duckdb_logs`) and its external resources. No grant re-opens one: the write refuses the name;
 2. the key: a bare name resolves among the members of that name and kind - `system.main` first,
    then `system.pg_catalog`, then any other system schema, then a physical catalog's; two physical
    candidates refuse as ambiguous; a qualified name is its own key; a qualified name that is no
@@ -220,16 +222,27 @@ operators, the names the parser rewrites syntax into), `generators`, `node_facts
 `spatial`, `inet`, `h3`, `hashfuncs`, `a5`, `geosilo`; nobody's until granted - `readers` (files,
 URLs, object stores, other databases: unconfined by construction), `meta` (the `duckdb_*` listings the
 rewriter does not substitute, `pragma_*`, the pg-compatibility readers such as `pg_get_viewdef`,
-`histogram_values`, `stats`), `environment` (`getenv`, `current_setting`, `getvariable`,
-`which_secret`, `duckdb_secrets`, …), `node` (checkpoints, logging, profiling, sequences, external
-resources, servers), `plan` (`json_serialize_plan`, substrait). A function of a newly loaded
+`stats`), `environment` (`getenv`, `current_setting`, `getvariable`,
+`which_secret`, `duckdb_secrets`, …), `node` (checkpoints, logging, profiling, sequences, servers). A function of a newly loaded
 extension, a builtin a pin bump adds, an admin's macro, a macro in a ducklake catalog: in no
 category, refused, until the operator puts it somewhere. `acl_function_status([role])` is the screen
 that shows them (`status = 'uncategorized'`).
 
+A function that is told by an argument what else to use is judged by that argument too: `list_aggregate(l, 'sum')` and
+its aliases call the aggregate they name, `make_type('T')`, `variant_to_parquet_variant(v, 'T')`, `from_json` and
+`json_transform` name types. The argument must be a constant, and all of these but `make_type` take their arguments by
+position. `PIVOT … FOR x IN <enum type>` is refused: write the values, or `IN (SELECT …)`.
+
 What spec 041 said of the denylist - "loading an extension extends the function surface, and this
 gate is a denylist - so its failure mode is the thing nobody named" - no longer holds: the failure
 mode of default-deny is a refusal, and the refusal names the function.
+
+### Depth
+
+A statement that nests deeper than `max_expression_depth` (duckdb's setting, 1000) is refused before it is rewritten.
+Each join, set operation and subquery counts, as each expression does; a flat `UNION ALL` of many parts is one. The same
+holds for the text of a view, a mask or a filter. `acl_max_template_nodes` (100000) limits how far the arguments of a
+statement's virtual functions grow when a template uses an argument more than once.
 
 ### Metadata
 

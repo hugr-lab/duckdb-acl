@@ -213,5 +213,30 @@ int main() {
 			Check(walk.truncated, "truncated");
 			Check(walk.EdgeCount() <= 2, "at most 2 edges, got " + std::to_string(walk.EdgeCount()));
 		});
+
+		// spec 267: what is kept for a binding is bounded, not only what is reported: each column reads all of the last
+		// level's, and is read by all of the next
+		Scenario("columns that read each other's columns", [&] {
+			const int columns = 60;
+			std::string table = "CREATE TABLE wide (";
+			std::string all;
+			for (int i = 0; i < columns; i++) {
+				table += (i ? ", c" : "c") + std::to_string(i) + " INT";
+				all += (i ? " + c" : "c") + std::to_string(i);
+			}
+			Exec(con, table + ")");
+			std::string query = "wide";
+			for (int level = 0; level < 40; level++) {
+				std::string list;
+				for (int i = 0; i < columns; i++) {
+					list += (i ? ", " : "") + all + " AS c" + std::to_string(i);
+				}
+				query = "(SELECT " + list + " FROM " + query + ")";
+			}
+			auto walk = Walk(con, "SELECT c0 FROM " + query);
+			Check(walk.truncated, "the walk stops and says so");
+			auto flat = Walk(con, "SELECT " + all + " AS s FROM wide");
+			Check(!flat.truncated && flat.EdgeCount() == 60, "one level is whole");
+		});
 	});
 }

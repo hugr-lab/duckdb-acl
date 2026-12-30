@@ -277,6 +277,14 @@ public:
 	bool show = false;
 
 	void Node(QueryNode &node) {
+		Targets(node);
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    node, [&](unique_ptr<ParsedExpression> &child) { Expression(*child); }, [&](TableRef &ref) { Ref(ref); });
+	}
+
+private:
+	//! What the node says itself: the names of its CTEs, the tables they insert into
+	void Targets(QueryNode &node) {
 		for (auto &entry : node.cte_map.map) {
 			ctes.insert(entry.first.GetIdentifierName());
 			// an INSERT's target is a name, not a FROM, and duckdb's iterator does not hand it over:
@@ -289,11 +297,8 @@ public:
 				}
 			}
 		}
-		ParsedExpressionIterator::EnumerateQueryNodeChildren(
-		    node, [&](unique_ptr<ParsedExpression> &child) { Expression(*child); }, [&](TableRef &ref) { Ref(ref); });
 	}
 
-private:
 	void Expression(ParsedExpression &expr) {
 		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 			auto &subquery = expr.Cast<SubqueryExpression>();
@@ -309,7 +314,7 @@ private:
 			if (shown.show_type != ShowType::SUMMARY) {
 				show = true; // a description - SUMMARIZE reads every row, and is a read like any other
 			} else if (shown.query) {
-				Node(*shown.query); // duckdb's iterator does not descend into a SHOW_REF's query
+				Targets(*shown.query); // duckdb's iterator goes on into the query itself (spec 267)
 			} else if (!shown.GetTableName().empty()) {
 				Add(FromQualified(shown.qualified_name));
 			}

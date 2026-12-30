@@ -48,8 +48,7 @@ ACL ROLE "r" PRAGMA json_execute_serialized_sql('{}');
 <REGEX>:.*PRAGMA.*not permitted.*
 
 # ahead of the catalog gate: an operator's allow row cannot re-open the executor - since spec 072 the
-# never set is refused where the grant is written, and json_serialize_plan is the `plan` category,
-# granted to nobody here
+# never set is refused where the grant is written, and since spec 267 json_serialize_plan is in it
 statement error
 SELECT acl_allow_function('json_execute_serialized_sql');
 ----

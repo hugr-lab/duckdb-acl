@@ -8,6 +8,7 @@
 #include "acl_platform.hpp"
 
 #include "acl_profile.hpp"
+#include "acl_statement_depth.hpp"
 #include "acl_versions.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"
@@ -258,6 +259,12 @@ QualifiedName ParsePhysName(const string &phys) {
 //! Rewrites a parsed statement tree for one principal: virtual names -> safe subqueries, claims baked.
 class AclRewriter {
 public:
+	//! What is counted and known for one statement alone (spec 267)
+	void StartStatement() {
+		copied_nodes = 0;
+		pivot_enums.clear();
+	}
+
 	AclRewriter(const Principal &principal, const ParserOptions &options, PolicyStore &store, bool metadata_only_p)
 	    : principal(principal), store(store), metadata_only(metadata_only_p) {
 		// spec 207: on acl's call connection the statement is already in the user's context - a grant AS USER admits
@@ -587,6 +594,7 @@ public:
 				     "statement type " + StatementTypeToString(sub.type) + " is not permitted under ACL");
 			}
 			auto &info = sub.Cast<CreateStatement>().info->Cast<CreateTypeInfo>();
+			pivot_enums.insert(info.GetQualifiedName().Name().GetIdentifierName());
 			RewriteQueryNode(*info.query->Cast<SelectStatement>().node);
 		}
 		// the statement the pivot sits in - a SELECT, or an INSERT / CTAS whose source it is - goes
@@ -3239,6 +3247,13 @@ private:
 				for (auto &entry : column.entries) {
 					RewriteExpr(entry.expr);
 				}
+				if (!column.pivot_enum.empty() && !pivot_enums.count(column.pivot_enum.GetIdentifierName())) {
+					// spec 267: `FOR x IN <type>` names a user type of the node's - the parser's own is this
+					// statement's (RewriteMultiStatement), and only that
+					Deny(Reason::TYPE_DENIED, "PIVOT … IN " + Shown(column.pivot_enum.GetIdentifierName()) +
+					                              " is not allowed: a pivot's values are written out, or read by "
+					                              "IN (SELECT …)");
+				}
 				if (column.subquery) {
 					RewriteQueryNode(*column.subquery);
 				}
@@ -3402,7 +3417,7 @@ private:
 		     StringUtil::CIEquals(vname, "scan_data_from_quack_client")) &&
 		    !function.GetArguments().empty()) {
 			// the id is the first argument; the client's call (quack f4328c5) adds the types and
-			// `ordered :=` after it, which pass through untouched
+			// `ordered :=` after it
 			auto &arg = function.GetArguments()[0].GetExpression();
 			if (arg.GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
 				auto value = arg.Cast<ConstantExpression>().GetLiteral().ToValue();
@@ -3415,6 +3430,7 @@ private:
 					// so, and the session remembers the stream so the door's completion hook can tell
 					// the load's outcome from any other statement's.
 					function.SetQualifiedName(ParsePhysName("acl_quack_scan_data"));
+					RequireDrainArguments(function);
 					// spec 173: a drain into a table is a bulk load - the ingest capability on top of insert. The
 					// client's drain is `INSERT INTO t SELECT * FROM <drain>`: a stream read anywhere else (an INSERT's
 					// own WITH, a MERGE's source, a CTAS) has no target judged here, so it drains nothing
@@ -3635,6 +3651,31 @@ private:
 		return "'" + StringUtil::Replace(text, "'", "''") + "'";
 	}
 
+	//! spec 267: what the quack client writes after the stream's id, and no more: `NULL::STRUCT(…)` and `ordered := b`.
+	//! The drain skips the gate, so its arguments hold no call and no query; the types are the principal's to name
+	void RequireDrainArguments(FunctionExpression &function) {
+		auto constant = [](const ParsedExpression &expr) {
+			return expr.GetExpressionType() == ExpressionType::VALUE_CONSTANT;
+		};
+		auto &arguments = function.GetArgumentsMutable();
+		bool plain = !arguments[0].HasName() && !IsAggregateCall(function);
+		for (idx_t i = 1; i < arguments.size() && plain; i++) {
+			auto &arg = *arguments[i].GetExpressionMutable();
+			if (arguments[i].HasName()) {
+				plain = StringUtil::CIEquals(arguments[i].GetName().GetIdentifierName(), "ordered") && constant(arg);
+			} else if (arg.GetExpressionClass() == ExpressionClass::CAST &&
+			           constant(arg.Cast<CastExpression>().Child())) {
+				GateTypeExpression(arg.Cast<CastExpression>().TargetTypeMutable());
+			} else {
+				plain = constant(arg);
+			}
+		}
+		if (!plain) {
+			Deny(Reason::FUNCTION_DENIED, "a client's stream is read by the call its client writes: the stream, the "
+			                              "types, ordered");
+		}
+	}
+
 	//! Rewrite each argument expression of a function call (without re-gating the function itself)
 	void RewriteFunctionArgs(FunctionExpression &function) {
 		for (auto &arg : function.GetArgumentsMutable()) {
@@ -3847,14 +3888,18 @@ private:
 	//! spec 163: a call of the system's plain function (no macro: a system macro's body may read a table too) - written
 	//! `system.…`, or bare / `main.<name>`, which `QualifySystemCall` then writes whole, so a macro of that name in the
 	//! default database never stands in for it
-	bool SystemCall(const QualifiedName &name) {
+	bool SystemCall(const QualifiedName &name, bool or_aggregate = false) {
 		auto parts = NameParts(name);
 		if (parts.empty()) {
 			return false;
 		}
 		bool system_written = parts.size() >= 2 && StringUtil::CIEquals(parts.front(), "system");
 		bool bare = parts.size() == 1 || (parts.size() == 2 && StringUtil::CIEquals(parts.front(), "main"));
-		return (system_written || bare) && store.SystemScalarFunction(parts.back());
+		if (!system_written && !bare) {
+			return false;
+		}
+		return store.SystemScalarFunction(parts.back()) ||
+		       (or_aggregate && store.SystemFunctionExists(parts.back()) && !store.SystemMacroFunction(parts.back()));
 	}
 
 	//! spec 163: a call of the system's table function (no table macro)
@@ -6236,8 +6281,12 @@ private:
 
 	//! A JSON structure, rebuilt with every type text gated: objects and arrays as they are, a string
 	//! leaf through GateTypeText, nothing else
-	string GateJsonStructure(duckdb_yyjson::yyjson_val *value, const string &function) {
+	string GateJsonStructure(duckdb_yyjson::yyjson_val *value, const string &function, idx_t depth = 0) {
 		using namespace duckdb_yyjson; // NOLINT
+		if (depth > template_options.max_expression_depth) {
+			// spec 267: duckdb's own bind goes down the structure as this does, with no limit
+			Deny(Reason::TYPE_DENIED, "the structure of " + function + " nests deeper than max_expression_depth");
+		}
 		auto quote = [](const string &text) {
 			string out = "\"";
 			for (auto ch : text) {
@@ -6256,7 +6305,7 @@ private:
 			size_t index, count;
 			yyjson_val *item;
 			yyjson_arr_foreach(value, index, count, item) {
-				items.push_back(GateJsonStructure(item, function));
+				items.push_back(GateJsonStructure(item, function, depth + 1));
 			}
 			return "[" + StringUtil::Join(items, ", ") + "]";
 		}
@@ -6265,12 +6314,53 @@ private:
 			yyjson_val *key, *item;
 			yyjson_obj_foreach(value, index, count, key, item) {
 				items.push_back(quote(string(yyjson_get_str(key), yyjson_get_len(key))) + ": " +
-				                GateJsonStructure(item, function));
+				                GateJsonStructure(item, function, depth + 1));
 			}
 			return "{" + StringUtil::Join(items, ", ") + "}";
 		}
 		Deny(Reason::TYPE_DENIED, "the structure of " + function + " names something that is not a type");
 		return string();
+	}
+
+	//! The text an argument is written as: what is judged here must be what duckdb binds
+	string ConstantText(const ParsedExpression &expr, const string &what) {
+		Value text;
+		if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+			text = expr.Cast<ConstantExpression>().GetLiteral().ToValue();
+		}
+		if (text.IsNull() || text.type().id() != LogicalTypeId::VARCHAR) {
+			Deny(Reason::TYPE_DENIED, what + " must be a constant string under the ACL");
+		}
+		return text.ToString();
+	}
+
+	//! spec 267: a named argument is bound where its name says, not where it stands
+	void RefuseNamedArguments(const FunctionExpression &function, const string &name) {
+		for (auto &argument : function.GetArguments()) {
+			if (argument.HasName()) {
+				Deny(Reason::FUNCTION_DENIED,
+				     "function \"" + name + "\" takes its arguments by position under the ACL");
+			}
+		}
+	}
+
+	//! spec 267: the aggregate a list function is told by name - `list_aggregate(l, 'string_agg')` - passes the gate as
+	//! if it were called
+	void GateNamedAggregate(FunctionExpression &function) {
+		static const case_insensitive_set_t BY_NAME = {"list_aggregate", "list_aggr", "array_aggregate", "array_aggr",
+		                                               "aggregate"};
+		auto name = function.FunctionName().GetIdentifierName();
+		if (!BY_NAME.count(name)) {
+			return;
+		}
+		RefuseNamedArguments(function, name);
+		auto &arguments = function.GetArguments();
+		if (arguments.size() < 2) {
+			return;
+		}
+		auto aggregate = ConstantText(arguments[1].GetExpression(), "the aggregate " + name + " takes");
+		QualifiedName called {Identifier(aggregate)};
+		GateFunction(called, FunctionKind::SCALAR, "function \"" + aggregate + "\"");
 	}
 
 	//! spec 099: the JSON functions that take their result type as text - `from_json(j, '{"a":
@@ -6281,18 +6371,37 @@ private:
 		                                             "json_transform_strict"};
 		auto name = function.FunctionName().GetIdentifierName();
 		auto &arguments = function.GetArgumentsMutable();
-		if (!TYPED.count(name) || arguments.size() < 2) {
+		// spec 267: one type's name - make_type('T'), variant_to_parquet_variant(v, 'T')
+		if (StringUtil::CIEquals(name, "make_type") && !arguments.empty()) {
+			// the name alone; what follows are its modifiers, a STRUCT's fields by their names
+			auto &type = arguments[0].GetExpressionMutable();
+			auto text = ConstantText(*type, "the type make_type takes");
+			QualifiedName named;
+			string error;
+			if (arguments[0].HasName() || !QualifiedName::TryParse(text, named, error)) {
+				Deny(Reason::TYPE_DENIED, "make_type takes the type's name first");
+			}
+			TypeExpression gated(std::move(named), {});
+			GateTypeExpression(gated);
+			type = ConstantExpression::FromValue(Value(gated.GetQualifiedName().ToString()));
+			return;
+		}
+		if (StringUtil::CIEquals(name, "variant_to_parquet_variant") && arguments.size() > 1) {
+			RefuseNamedArguments(function, name);
+			auto &type = arguments[1].GetExpressionMutable();
+			type = ConstantExpression::FromValue(
+			    Value(GateTypeText(ConstantText(*type, "the type " + name + " takes"), name)));
+			return;
+		}
+		if (!TYPED.count(name)) {
+			return;
+		}
+		RefuseNamedArguments(function, name);
+		if (arguments.size() < 2) {
 			return;
 		}
 		auto &structure = arguments[1].GetExpressionMutable();
-		Value text;
-		if (structure && structure->GetExpressionClass() == ExpressionClass::CONSTANT) {
-			text = structure->Cast<ConstantExpression>().GetLiteral().ToValue();
-		}
-		if (text.IsNull() || text.type().id() != LogicalTypeId::VARCHAR) {
-			Deny(Reason::TYPE_DENIED, "the structure of " + name + " must be a constant string under the ACL");
-		}
-		auto json = text.ToString();
+		auto json = ConstantText(*structure, "the structure of " + name);
 		auto doc = duckdb_yyjson::yyjson_read(json.c_str(), json.size(), 0);
 		if (!doc) {
 			Deny(Reason::TYPE_DENIED, "the structure of " + name + " is not JSON");
@@ -6428,7 +6537,15 @@ private:
 					Deny(Reason::CAPABILITY, "select on scalar function \"" + resolved_name + "\" is not allowed");
 				}
 				auto carrier_names = CarrierNames(function); // spec 166: as the client wrote them
-				RewriteFunctionArgs(function);               // resolve virtual names inside the arguments first
+				if (spolicy.subquery_form && IsAggregateCall(function)) {
+					// spec 267: an expression takes its arguments alone
+					Deny(Reason::STATEMENT_TYPE,
+					     "scalar function \"" + resolved_name + "\" takes no DISTINCT, ORDER BY or FILTER");
+				}
+				// resolve virtual names inside the call first: its arguments, and a FILTER's or an ORDER BY's (spec
+				// 267)
+				ParsedExpressionIterator::EnumerateChildren(
+				    function, [&](unique_ptr<ParsedExpression> &child) { RewriteExpr(child); });
 				if (spolicy.subquery_form) {
 					// the caller's alias names the select item, not the call: `tenant_tag(x) AS tag` is
 					// still the column `tag` after the macro expands (the harness demo lost it)
@@ -6444,8 +6561,10 @@ private:
 					for (auto &arg : function.GetArgumentsMutable()) {
 						args.push_back(arg.GetExpression().Copy());
 					}
-					if (SystemCall(function.GetQualifiedName())) {
-						QualifySystemCall(function); // spec 163: the system's, never a default-database macro's
+					if (SystemCall(function.GetQualifiedName(), true)) {
+						// spec 163: the system's, never a default-database macro's - an aggregate stays the query's own
+						// (spec 267): read beside the call, it would aggregate each row alone
+						QualifySystemCall(function);
 					} else if (NamesCallerColumns(args)) {
 						// spec 163: a macro binds its arguments inside its body - they are read beside the call
 						auto alias = function.GetAlias();
@@ -6492,6 +6611,7 @@ private:
 				             false, &scalar_as_user);
 			}
 			GateTypeTextArguments(function);
+			GateNamedAggregate(function);
 			if (scalar_as_user) {
 				if (in_column_definition) {
 					RefuseStoredUserCall("function \"" + name + "\" is granted AS USER - a call in the user's context");
@@ -6564,13 +6684,18 @@ private:
 		return true;
 	}
 
+	//! Whether a call is written as only an aggregate's may be
+	static bool IsAggregateCall(const FunctionExpression &function) {
+		return function.Filter() || (function.OrderBy() && !function.OrderBy()->orders.empty()) ||
+		       function.Distinct() || function.ExportState();
+	}
+
 	//! spec 207: a scalar call a grant admits AS USER runs as acl_user_call_scalar - per chunk on a connection in the
 	//! user's context, its text the call with `$n` in place of its arguments, the arguments its per-row values. A plain
 	//! call only: an aggregate's FILTER / ORDER BY / DISTINCT is no scalar's
 	unique_ptr<ParsedExpression> RouteScalarToUserCall(unique_ptr<ParsedExpression> expr, const string &name) {
 		auto &function = expr->Cast<FunctionExpression>();
-		if (function.Filter() || (function.OrderBy() && !function.OrderBy()->orders.empty()) || function.Distinct() ||
-		    function.ExportState()) {
+		if (IsAggregateCall(function)) {
 			Deny(Reason::FUNCTION_DENIED,
 			     "function \"" + name + "\" is called in the user's context as a plain scalar");
 		}
@@ -6898,7 +7023,19 @@ private:
 		if (position < 1 || static_cast<idx_t>(position) > args->size() || !(*args)[position - 1]) {
 			Deny(Reason::POLICY_ERROR, "acl_arg(" + std::to_string(position) + ") has no matching call argument");
 		}
-		return (*args)[position - 1]->Copy();
+		// spec 267: a template that uses an argument twice doubles it, and a call inside a call doubles that again
+		auto &argument = *(*args)[position - 1];
+		if (copied_limit == 0) {
+			copied_limit = NumericCast<idx_t>(
+			    MaxValue<int64_t>(1, store.InstanceInt64("acl_max_template_nodes", MAX_TEMPLATE_NODES)));
+		}
+		copied_nodes += CountNodes(argument, copied_limit);
+		if (copied_nodes > copied_limit) {
+			Deny(Reason::STATEMENT_TYPE, "the arguments of this statement's virtual functions grow past "
+			                             "acl_max_template_nodes (" +
+			                                 std::to_string(copied_limit) + ") as the templates use them");
+		}
+		return argument.Copy();
 	}
 
 	//! spec 158: acl_has_role('r') - whether the principal holds role r (as roles compare, exactly)
@@ -6931,6 +7068,11 @@ private:
 
 	//! spec 120.3: the session is viewed as a role - listings answer, any read of rows / write / DDL is refused
 	bool metadata_only = false;
+	//! spec 267: the nodes of the call arguments the statement's templates were given, and their limit (0: not read)
+	idx_t copied_nodes = 0;
+	idx_t copied_limit = 0;
+	//! spec 267: the enum types the parser made for this statement's PIVOTs
+	case_insensitive_set_t pivot_enums;
 	//! spec 207: the statement runs on acl's call connection (bound to the reader, marked the user's context)
 	bool in_user_call = false;
 	optional_ptr<ClientContext> client_context;
@@ -7297,6 +7439,7 @@ void RewriteStatements(vector<unique_ptr<SQLStatement>> &statements, const Princ
 	vector<unique_ptr<SQLStatement>> rewritten;
 	for (auto &stmt : statements) {
 		rewriter.woken.clear();
+		rewriter.StartStatement();
 		rewriter.follow_ups.clear();
 		rewriter.drop_statement = false;
 		rewriter.replacement = nullptr;

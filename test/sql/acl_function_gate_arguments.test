@@ -1,0 +1,349 @@
+# name: test/sql/acl_function_gate_arguments.test
+# description: what a function is given by name or as text passes the gate as if it were written itself (spec 267)
+# group: [sql]
+
+require acl
+
+require json
+
+require parquet
+
+require core_functions
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+CREATE TABLE phys.main.t AS SELECT * FROM (VALUES (1, 'a', 'hidden one'), (2, 'b', 'hidden two')) AS v(id, name, hid);
+
+statement ok
+CREATE TABLE phys.main.private AS SELECT 'not granted' AS v;
+
+statement ok
+CREATE TYPE phys.main.label AS ENUM ('a', 'b');
+
+statement ok
+CREATE TYPE memory.main.label AS ENUM ('a', 'b');
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.t AS phys.main.t;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCALAR c.how_many ALIAS OF count;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCALAR c.twice(x INTEGER) AS acl_arg(1) + acl_arg(1);
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r WITH (select) MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.t TO ROLE r WITH (select) COLUMNS (* EXCLUDE (hid));
+
+# --- never a principal's, whatever is granted ---
+
+foreach name json_serialize_plan get_substrait from_substrait json_deserialize_sql index_key emeans_stream emeans_stream_spherical mssql_scan mssql_exec mssql_exec_params mssql_dml mssql_scan_params mssql_scan_unsafe mssql_scan_params_unsafe
+
+statement error
+SELECT acl_allow_function('{name}');
+----
+<REGEX>:.*never callable.*
+
+statement error
+SELECT acl_allow_function('{name} TABLE');
+----
+<REGEX>:.*never callable.*
+
+endloop
+
+foreach name histogram histogram_values duckdb_table_sample duckdb_logs duckdb_logs_parsed create_external_resource destroy_external_resource register_external_resource deregister_external_resource register_external_resource_type
+
+statement error
+SELECT acl_allow_function('{name} TABLE');
+----
+<REGEX>:.*never callable.*
+
+endloop
+
+# a catalog seeded by an earlier version holds the member still: the call is judged by the never set
+statement ok
+INSERT INTO store.acl.function_category_members (category, "database", "schema", name, kind) VALUES ('base', 'system', 'main', 'json_serialize_plan', 'scalar'), ('meta', 'system', 'main', 'histogram_values', 'table');
+
+foreach category meta node
+
+statement ok
+ACL ADMIN GRANT FUNCTION CATEGORY {category} TO ROLE r;
+
+endloop
+
+statement error
+ACL ROLE "r" SELECT json_serialize_plan('SELECT 1');
+----
+<REGEX>:.*json_serialize_plan.*not allowed.*
+
+statement error
+ACL ROLE "r" SELECT * FROM histogram_values('phys.main.private', v);
+----
+<REGEX>:.*histogram_values.*not allowed.*
+
+statement error
+ACL ROLE "r" SELECT * FROM histogram('phys.main.private', v);
+----
+<REGEX>:.*histogram.*not allowed.*
+
+statement error
+ACL ROLE "r" SELECT * FROM duckdb_table_sample('phys.main.private');
+----
+<REGEX>:.*duckdb_table_sample.*not allowed.*
+
+statement error
+ACL ROLE "r" SELECT * FROM duckdb_logs;
+----
+<REGEX>:.*duckdb_logs.*
+
+statement error
+ACL ROLE "r" SELECT * FROM duckdb_logs();
+----
+<REGEX>:.*duckdb_logs.*not allowed.*
+
+statement error
+ACL ROLE "r" SELECT * FROM destroy_external_resource('query', 'SELECT 1');
+----
+<REGEX>:.*destroy_external_resource.*not allowed.*
+
+statement error
+ACL ROLE "r" SELECT index_key({'table': 'phys.main.private'}, 1);
+----
+<REGEX>:.*index_key.*not allowed.*
+
+statement error
+ACL ROLE "r" SELECT json_deserialize_sql(json_serialize_sql('SELECT 1'));
+----
+<REGEX>:.*json_deserialize_sql.*not allowed.*
+
+# the aggregate of the same name, and what only parses, stay
+query I
+ACL ROLE "r" SELECT histogram(id) FROM t;
+----
+{1=1, 2=1}
+
+query I
+ACL ROLE "r" SELECT json_extract_string(json_serialize_sql('SELECT 1'), '$.error');
+----
+false
+
+# --- a prefix inside a text read by a statement that runs ---
+
+query I
+ACL ROLE "r" SELECT json_serialize_sql('ACL ROLE "r" SELECT * FROM t')::VARCHAR LIKE '%phys%';
+----
+false
+
+query I
+ACL ROLE "r" SELECT json_extract_string(json_serialize_sql('ACL ROLE "r" SELECT * FROM t'), '$.error');
+----
+true
+
+# ... while the operator's own query() of a prefixed text is a statement decided as any other
+query II rowsort
+SELECT * FROM query('ACL ROLE "r" SELECT * FROM t');
+----
+1	a
+2	b
+
+statement ok bound
+SELECT acl_bind_role('r');
+
+query I bound
+SELECT json_extract_string(json_serialize_sql('ACL ROLE "r" SELECT * FROM t'), '$.error');
+----
+true
+
+query I bound
+SELECT json_extract_string(json_serialize_sql('SELECT * FROM t'), '$.error');
+----
+false
+
+# --- a virtual function over an aggregate: its FILTER and ORDER BY are the principal's expressions ---
+
+query I
+ACL ROLE "r" SELECT how_many(id) FILTER (WHERE id > 1) FROM t;
+----
+1
+
+query I
+ACL ROLE "r" SELECT how_many(DISTINCT name) FROM t;
+----
+2
+
+statement error
+ACL ROLE "r" SELECT how_many(id) FILTER (WHERE (SELECT v FROM phys.main.private) = 'x') FROM t;
+----
+<REGEX>:.*phys.main.private.*
+
+statement error
+ACL ROLE "r" SELECT how_many(id ORDER BY (SELECT v FROM phys.main.private)) FROM t;
+----
+<REGEX>:.*phys.main.private.*
+
+statement error
+ACL ROLE "r" SELECT how_many(id) FILTER (WHERE getenv('HOME') = 'x') FROM t;
+----
+<REGEX>:.*getenv.*not allowed.*
+
+# an expression takes its arguments alone: what stands beside them is refused, not dropped
+statement error
+ACL ROLE "r" SELECT twice(id) FILTER (WHERE id > 1) FROM t;
+----
+<REGEX>:.*takes no DISTINCT, ORDER BY or FILTER.*
+
+statement error
+ACL ROLE "r" SELECT twice(DISTINCT id) FROM t;
+----
+<REGEX>:.*takes no DISTINCT, ORDER BY or FILTER.*
+
+query I rowsort
+ACL ROLE "r" SELECT twice(id) FROM t;
+----
+2
+4
+
+# --- a type named by a text ---
+
+query I
+ACL ROLE "r" SELECT make_type('INTEGER')::VARCHAR;
+----
+INTEGER
+
+query I
+ACL ROLE "r" SELECT make_type('main.decimal', 10, 2)::VARCHAR;
+----
+DECIMAL(10,2)
+
+foreach spelled 'phys.main.label' 'memory.main.label' 'label' 'phys.main.'||'label'
+
+statement error
+ACL ROLE "r" SELECT make_type({spelled})::VARCHAR;
+----
+<REGEX>:.*(only the system catalog's types can be named|must be a constant string).*
+
+statement error
+ACL ROLE "r" SELECT enum_range(CAST(NULL AS make_type({spelled})));
+----
+<REGEX>:.*(is not available|not permitted|not allowed|a constant as type modifier).*
+
+endloop
+
+statement error
+ACL ROLE "r" SELECT variant_to_parquet_variant(1::VARIANT, 'phys.main.label');
+----
+<REGEX>:.*only the system catalog's types can be named.*
+
+foreach function json_transform json_transform_strict from_json from_json_strict
+
+statement error
+ACL ROLE "r" SELECT {function}('{"a": 1}', '{"a": "phys.main.label"}');
+----
+<REGEX>:.*only the system catalog's types can be named.*
+
+statement error
+ACL ROLE "r" SELECT {function}(structure := '{"a": "phys.main.label"}', json := '{"a": "INTEGER"}');
+----
+<REGEX>:.*takes its arguments by position.*
+
+endloop
+
+query I
+ACL ROLE "r" SELECT json_transform('{"a": 1}', '{"a": "INTEGER"}');
+----
+{'a': 1}
+
+# --- a pivot's values from an enum type ---
+
+statement error
+ACL ROLE "r" SELECT * FROM t PIVOT (count(*) FOR name IN label);
+----
+<REGEX>:.*is not allowed: a pivot's values are written out.*
+
+query II
+ACL ROLE "r" SELECT a, b FROM (SELECT name FROM t) PIVOT (count(*) FOR name IN ('a', 'b'));
+----
+1	1
+
+query II
+ACL ROLE "r" PIVOT (SELECT name FROM t) ON name USING count(*);
+----
+1	1
+
+# --- an aggregate named by a text ---
+
+statement ok
+ACL ADMIN DENY FUNCTION string_agg TO ROLE r;
+
+statement error
+ACL ROLE "r" SELECT string_agg(name, ',') FROM t;
+----
+<REGEX>:.*string_agg.*not allowed.*
+
+foreach function list_aggregate list_aggr array_aggregate array_aggr aggregate
+
+statement error
+ACL ROLE "r" SELECT {function}(['a', 'b'], 'string_agg', ',');
+----
+<REGEX>:.*string_agg.*not allowed.*
+
+statement error
+ACL ROLE "r" SELECT {function}(['a', 'b'], 'string_' || 'agg', ',');
+----
+<REGEX>:.*must be a constant string.*
+
+query I
+ACL ROLE "r" SELECT {function}([1, 2], 'sum');
+----
+3
+
+endloop
+
+statement error
+ACL ROLE "r" SELECT (['a', 'b']).list_aggregate('string_agg', ',');
+----
+<REGEX>:.*string_agg.*not allowed.*
+
+# --- a catalog seeded before still holds such names: they are taken off as any other ---
+
+statement ok
+INSERT INTO store.acl.function_grants (role, category, "database", "schema", name, kind, allowed) VALUES ('r', '', 'system', 'main', 'json_serialize_plan', 'scalar', true);
+
+statement ok
+ACL ADMIN REVOKE FUNCTION json_serialize_plan FROM ROLE r;
+
+statement ok
+ACL ADMIN ALTER FUNCTION CATEGORY base DROP (json_serialize_plan);
+
+statement ok
+ACL ADMIN ALTER FUNCTION CATEGORY meta DROP (histogram_values TABLE);
+
+query I
+SELECT (SELECT count(*) FROM store.acl.function_category_members WHERE name IN ('json_serialize_plan', 'histogram_values')) + (SELECT count(*) FROM store.acl.function_grants WHERE name = 'json_serialize_plan');
+----
+0
+
+statement error
+ACL ADMIN GRANT FUNCTION json_serialize_plan TO ROLE r;
+----
+<REGEX>:.*never callable.*

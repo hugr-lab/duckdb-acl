@@ -15,6 +15,7 @@
 #include "duckdb/main/settings.hpp"
 
 #include "acl_admin_functions.hpp"
+#include "acl_statement_depth.hpp"
 #include "acl_users.hpp"
 #include "acl_audit_pipeline.hpp"
 #include "acl_introspection.hpp"
@@ -132,6 +133,11 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "acl: versions of policy_changes a policy write keeps behind its own (0 = pruned only by "
 	                          "acl_prune_policy_changes) (spec 213)",
 	                          LogicalType::BIGINT, Value::BIGINT(1024), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption(
+	    "acl_max_template_nodes",
+	    "acl: how many nodes of call arguments the templates of one statement's virtual functions "
+	    "are given, each use counted (spec 267)",
+	    LogicalType::BIGINT, Value::BIGINT(acl::MAX_TEMPLATE_NODES), nullptr, SetScope::GLOBAL);
 	// spec 219: a test's stand-in for another node's commit - each policy-store write's first N tries to take its
 	// version row fail as a conflict (0: none)
 	config.AddExtensionOption("acl_debug_policy_write_conflicts",

@@ -483,6 +483,15 @@ int main() {
 			Check(identity && none.EmptyBatches() == 0, "window 0: index i is batch i, never empty");
 		});
 
+		Scenario("a request acknowledges nothing it asks for: quack ends a load with index 1, ack 1", [] {
+			AclFetchWindowPlan plan(8, 8);
+			Check(plan.Decide(1, 1, 0).kind == Kind::BATCH, "asked for the first time");
+			Check(plan.Decide(1, 1, 0).kind == Kind::BATCH,
+			      "asked again while the batch is produced (the server waits)");
+			Check(plan.Decide(2, 1, 0).kind != Kind::GONE && plan.Decide(1, 1, 0).kind == Kind::GONE,
+			      "acknowledged by a later request: gone");
+		});
+
 		Scenario("an index and an ack are the client's words: neither moves the plan past what was answered (spec 266)",
 		         [] {
 			         AclFetchWindowPlan plan(2, 2);

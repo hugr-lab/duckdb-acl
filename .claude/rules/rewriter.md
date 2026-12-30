@@ -259,3 +259,13 @@ keeps its keys; with a WHEN NOT MATCHED BY SOURCE branch every expression that r
 once. A stored predicate's `meta.x` is a field of the column meta (`ColumnPart`). CREATE TABLE: no FOREIGN KEY but a
 temp table's, no `WITH (…)`, partition / sort keys walked. Tests `acl_write_columns.test`, `acl_write_rows.test`,
 `acl_create_table_limits.test`.
+
+**Spec 267 — a statement's depth and growth**: `RequireStatementDepth` / `RequireExpressionDepth`
+(`acl_statement_depth.hpp`) refuse a tree deeper than `max_expression_depth` with a stack of their own, before anything
+recursive reads it: right after the parse of a prefixed and a bound statement, and wherever a stored body or a template is
+parsed - a new reader of a body calls it too; a refused tree is freed from its leaves up. `ArgExpression` counts the nodes
+a statement's templates copy (`acl_max_template_nodes`, per statement: `StartStatement`). A virtual scalar's call is
+rewritten whole (FILTER, ORDER BY); an alias of a system aggregate stays the query's aggregate
+(`SystemCall(name, or_aggregate)`), a template takes no DISTINCT / ORDER BY / FILTER. A PIVOT's `IN <enum>` is only the
+parser's own (`pivot_enums`). The quack drain's arguments are judged by `RequireDrainArguments`. Tests
+`test_acl_statement_depth.cpp`, `acl_function_gate_arguments.test`.

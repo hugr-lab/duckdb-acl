@@ -321,6 +321,23 @@ int main(int argc, char *argv[]) {
 		          over_session->GetError().find("internal function driven by the quack server") != std::string::npos,
 		      "over a session the ACL admits the call (retargeted) and the bind refuses it: " +
 		          (over_session->HasError() ? over_session->GetError() : "no error"));
+		// spec 267: the drain skips the gate, so it holds what the quack client writes and nothing that would be judged
+		for (auto written : {"'handmade', NULL::STRUCT(id INTEGER, tenant VARCHAR), ordered := (SELECT true)",
+		                     "'handmade', NULL::STRUCT(id INTEGER, tenant VARCHAR), ordered := getenv('HOME') IS NULL",
+		                     "'handmade', (SELECT NULL::STRUCT(id INTEGER, tenant VARCHAR)), ordered := true",
+		                     "'handmade', NULL::STRUCT(id INTEGER, tenant VARCHAR), other := true",
+		                     "'handmade', getenv('HOME')::STRUCT(id INTEGER, tenant VARCHAR)"}) {
+			auto held = con.Query("ACL SESSION '" + handle +
+			                      "' INSERT INTO c.raw (id, tenant) SELECT * FROM scan_data_from_quack_client(" +
+			                      written + ")");
+			Check(held->HasError() && held->GetError().find("by the call its client writes") != std::string::npos,
+			      std::string("a drain with ") + written + ": " + (held->HasError() ? held->GetError() : "no error"));
+		}
+		auto typed = con.Query("ACL SESSION '" + handle +
+		                       "' INSERT INTO c.raw (id, tenant) SELECT * FROM scan_data_from_quack_client('handmade', "
+		                       "NULL::STRUCT(id INTEGER, tenant phys.main.label), ordered := true)");
+		Check(typed->HasError() && typed->GetError().find("only the system catalog's types") != std::string::npos,
+		      "a drain of a user type: " + (typed->HasError() ? typed->GetError() : "no error"));
 		// spec 173's review: the stream drains only into an INSERT's own source - a drain read in the INSERT's WITH, a
 		// MERGE's source or a CTAS judges no target's ingest. Spec 194: the stream's id is read on the AST from the one
 		// INSERT's direct source only, so such a statement carries no stream at all and the gate refuses the call

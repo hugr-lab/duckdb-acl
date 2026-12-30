@@ -65,3 +65,12 @@ bind refuses a first value that is a path on the node - `RequireRemotePath`, `Fi
 into `acl_user_call_scalar` (`RouteScalarToUserCall`). `FROM '<path>'` naming no virtual object reads duckdb's
 replacement scans (`ReplacementScanOf`) into the call it stands for, then the table-call path. Listings carry `context`
 (`acl_function_grants()`, `platform.function_grants`). Test `acl_user_context_grants.test`, `test_acl_user_call.cpp`.
+
+**Spec 267 — the never set by kind, arguments that name something**: `FunctionNeverCallable(name, database, kind)` - some
+names are never only as TABLE (`histogram`, `histogram_values`, `duckdb_table_sample`, `duckdb_logs`,
+`duckdb_logs_parsed`); a function that takes a statement, a plan or a table's name as text belongs in the never set, not
+in a category (there is no category `plan`). A `REVOKE` / a category's DROP may name a never-set function
+(`ParseFunctionSpec(…, removes)`): a catalog seeded before still holds such rows. A function that is told by an argument
+which function or type to use passes that name through the gate: `GateNamedAggregate` (`list_aggregate` and its aliases),
+`GateTypeTextArguments` (`make_type`, `variant_to_parquet_variant`, the JSON structures; by position only, `make_type` apart) - a pin bump's
+new function of that sort is added there. Test `acl_function_gate_arguments.test`.

@@ -234,7 +234,7 @@ unique_ptr<GlobalTableFunctionState> AclFunctionsInit(ClientContext &context, Ta
 		for (auto &category : categories) {
 			category_values.emplace_back(category);
 		}
-		string status = FunctionNeverCallable(key.name, key.database)
+		string status = FunctionNeverCallable(key.name, key.database, key.kind)
 		                    ? "never"
 		                    : (categories.empty() ? "uncategorized" : "categorized");
 		Value allowed;

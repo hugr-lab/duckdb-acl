@@ -6,6 +6,7 @@
 #include "acl_audit_pipeline.hpp"
 #include "acl_rewriter.hpp"
 #include "acl_share.hpp"
+#include "acl_statement_depth.hpp"
 #include "acl_token.hpp"
 #include "duckdb/common/error_data.hpp"
 
@@ -140,6 +141,7 @@ unique_ptr<SelectStatement> PolicyStore::InstantiateSelect(const string &sql, co
 		if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
 			throw BinderException("acl_rewrite: rewrite template is not a single SELECT");
 		}
+		RequireStatementDepth(*parser.statements[0], options);
 		return std::move(parser.statements[0]->Cast<SelectStatement>().node);
 	};
 	auto db = instance.lock();
@@ -156,6 +158,7 @@ unique_ptr<ParsedExpression> PolicyStore::InstantiateExpr(const string &expr, co
 		if (expressions.size() != 1) {
 			throw BinderException("acl_rewrite: scalar template must be a single expression");
 		}
+		RequireExpressionDepth(*expressions[0], options);
 		return std::move(expressions[0]);
 	});
 }

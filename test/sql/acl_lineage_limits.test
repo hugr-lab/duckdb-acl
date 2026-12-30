@@ -1,0 +1,60 @@
+# name: test/sql/acl_lineage_limits.test
+# description: what lineage reads of a statement grows as the statement does (spec 267)
+# group: [sql]
+
+require acl
+
+require json
+
+statement ok
+SET GLOBAL acl_jwks_locations = 'test/idp/';
+
+statement ok
+ATTACH ':memory:' AS store;
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.src(id INTEGER);
+
+statement ok
+SELECT acl_use_db('store', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.src AS phys.main.src;
+
+statement ok
+ACL ADMIN CREATE ROLE w;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE w WITH (select, lineage) MAIN;
+
+statement ok
+SET GLOBAL acl_lineage_level = 'on';
+
+statement ok
+SET GLOBAL acl_lineage_namespace = 'duckdb://test';
+
+# each SUMMARIZE is walked once: read twice, a chain of them doubles with every link
+statement ok
+ACL ROLE "w" LINEAGE PARENT 'a/b/01929e3a-0000-7000-8000-000000000002' SELECT count(*) FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM (SUMMARIZE FROM src))))))))))))))))))))))))))))));
+
+statement ok
+SELECT acl_lineage_flush();
+
+query I
+SELECT count(*) > 0 FROM acl_lineage_events();
+----
+true
+
+query I
+SELECT acl_lineage_status() LIKE 'on%';
+----
+true
