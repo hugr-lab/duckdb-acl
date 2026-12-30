@@ -6,7 +6,7 @@
 Each refusal is told by its message, nothing of the load is stored, and the door goes on serving. The serving process's
 stdin is <dir>/ctl.
 """
-import json, os, sys, time
+import json, os, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # the protocol helpers of client.py (everything above its command line)
@@ -144,6 +144,55 @@ def opaque(name, *values):
     return pa.ExtensionArray.from_storage(pa.opaque(pa.binary(), name, "DuckDB"), storage)
 
 
+def silent_calls():
+    """Spec 269: a call that waits for its client's first message waits 10 s; an upload without a token is not read."""
+    class Says(flight.ClientAuthHandler):
+        def __init__(self, after):
+            super().__init__()
+            self.after = after
+
+        def authenticate(self, outgoing, incoming):
+            time.sleep(self.after)
+            outgoing.write(b"discover-auth")
+            self.answer = incoming.read()
+
+        def get_token(self):
+            return b""
+
+    def timed(fn):
+        began = time.time()
+        return said(fn), time.time() - began
+
+    def handshake(after):
+        says = Says(after)
+        flight.FlightClient(uri).authenticate(says)
+        return says.answer
+
+    def exchange(call_options):
+        writer, reader = client.do_exchange(flight.FlightDescriptor.for_command(b"x"), call_options)
+        try:
+            return reader.read_chunk()
+        finally:
+            writer.close()
+
+    results = {}
+    calls = {
+        "in time": lambda: handshake(1),
+        "late": lambda: handshake(13),
+        "no token": lambda: exchange(flight.FlightCallOptions(timeout=40)),
+    }
+    threads = [threading.Thread(target=lambda name=name, fn=fn: results.__setitem__(name, timed(fn)))
+               for name, fn in calls.items()]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    check("a Handshake that speaks after 1 s is answered", b"issuers" in (results["in time"][0] or b"")
+          if isinstance(results["in time"][0], bytes) else False, str(results["in time"][0])[:80])
+    check("one that is silent for 13 s is ended", str(results["late"][0]).startswith("refused"), results["late"][0])
+    answer, took = results["no token"]
+    check("an upload without a token is refused at once", "authentication failed" in str(answer) and took < 5,
+          f"{took:.1f} s, {answer}")
+
+
 def values_checked():
     # what the door itself sends goes back in: every type duckdb writes to Arrow
     good = {
@@ -253,7 +302,7 @@ def memory_held():
     check("nothing stays counted", after - before < 60_000_000, f"{before} -> {after}")
 
 
-for part in (values_checked, rows_numbered, memory_held):
+for part in (values_checked, rows_numbered, memory_held, silent_calls):
     if not only or part is values_checked:
         print(part.__name__)
         part()

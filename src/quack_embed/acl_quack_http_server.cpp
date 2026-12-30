@@ -33,12 +33,11 @@
 #include "acl_quack_load.hpp"
 #include "acl_placement.hpp"
 
-#include "httplib.hpp"
+#include "acl_quack_door_http.hpp"
 
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
 #include "mbedtls_wrapper.hpp"
 #include <openssl/rand.h>
-#include <type_traits>
 #endif
 
 #include <chrono>
@@ -78,6 +77,13 @@ void RespondObserved(const AclQuackObserveAnswer &answer, const char *content_ty
 	default:
 		res.status = 404;
 		res.set_content("not found\n", "text/plain");
+	}
+}
+
+//! spec 269: the request the calling worker serves is here whole
+void RequestArrived() {
+	if (auto connection = AclQuackStrangers::Connection::Current()) {
+		connection->Arrived();
 	}
 }
 
@@ -216,41 +222,6 @@ struct AclDoorCryptoUtil : public duckdb_mbedtls::MbedTlsWrapper::AESStateMBEDTL
 
 std::mutex g_crypto_lock;
 
-//! duckdb main's httplib (>=0.53) dropped SSLServer(X509*, EVP_PKEY*) for SSLServer(PemMemory); our
-//! older pinned duckdb still has the X509 pair. We build against the pin locally and against duckdb
-//! main at the distribution stage, so detect which constructor the header carries.
-template <typename S, typename = void>
-struct HasPemMemoryCtor : std::false_type {};
-template <typename S>
-struct HasPemMemoryCtor<S, std::void_t<typename S::PemMemory>> : std::true_type {};
-
-//! Build an SSLServer from inline PEM across both httplib generations. Modern: inline PEM straight in
-//! (nothing to own). Legacy: parse PEM into an X509/EVP_PKEY pair the caller then owns (cert_out/
-//! key_out), returning null if it does not parse. A template so `if constexpr` discards - rather than
-//! compiles - the branch whose constructor this header lacks.
-template <typename S = duckdb_httplib::SSLServer>
-std::unique_ptr<S> MakeTlsServer(const string &cert_pem, const string &key_pem, X509 *&cert_out, EVP_PKEY *&key_out) {
-	if constexpr (HasPemMemoryCtor<S>::value) {
-		typename S::PemMemory pem {};
-		pem.cert_pem = cert_pem.c_str();
-		pem.cert_pem_len = cert_pem.size();
-		pem.key_pem = key_pem.c_str();
-		pem.key_pem_len = key_pem.size();
-		return make_uniq<S>(pem);
-	} else {
-		auto *cert_bio = BIO_new_mem_buf(cert_pem.data(), int(cert_pem.size()));
-		cert_out = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
-		BIO_free(cert_bio);
-		auto *key_bio = BIO_new_mem_buf(key_pem.data(), int(key_pem.size()));
-		key_out = PEM_read_bio_PrivateKey(key_bio, nullptr, nullptr, nullptr);
-		BIO_free(key_bio);
-		if (!cert_out || !key_out) {
-			return nullptr;
-		}
-		return make_uniq<S>(cert_out, key_out);
-	}
-}
-
 //! Give the instance a real crypto module for the server's RNG if it has none — WITHOUT loading httpfs
 //! or the unsafe mbedtls flag. Only-if-empty, so a loaded httpfs (its own OpenSSL util) always wins,
 //! and only at serve time, so a non-serving instance keeps duckdb's default crypto posture. The lock
@@ -294,11 +265,13 @@ public:
 
 private:
 	static void ListenThread(AclQuackServer *self);
-	//! spec 230: release what clients that went silent left unread
-	void ReleaseUnread();
+	//! What no message starts: the clients that went silent (specs 230, 269), the sessions that ended (269)
+	void Sweep();
 	//! spec 140: hand the TLS context a renewed pair (already judged whole by the watcher)
 	bool UpdateCertificate(const string &cert_pem, const string &key_pem);
 
+	//! spec 269: before the server, whose workers stand in it
+	AclQuackStrangers strangers;
 	std::unique_ptr<duckdb_httplib::Server> server;
 	//! spec 140: the watcher of a door served from local files, stopped before the listener (the flight
 	//! build's, with its OpenSSL); and the door's withdrawal of what it said of its certificate
@@ -313,11 +286,9 @@ private:
 	ObservedRoute metrics;
 	ObservedRoute node_load;
 	//! spec 230: judges the silent clients' results - nothing else does while no message comes
-	QuackPeriodicWorker unread_sweep;
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-	X509 *tls_cert = nullptr;
-	EVP_PKEY *tls_key = nullptr;
-#endif
+	QuackPeriodicWorker sweep;
+	//! spec 269: ends the overdue strangers - its own, since the sweep may wait for a statement's end
+	QuackPeriodicWorker strangers_watch;
 };
 
 AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, const string &token_p,
@@ -332,10 +303,12 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 		if (cert_pem.empty() || key_pem.empty()) {
 			throw IOException("acl_quack_serve: TLS needs both a certificate and a key");
 		}
-		auto tls = MakeTlsServer(cert_pem, key_pem, tls_cert, tls_key);
-		if (!tls) {
-			throw IOException("acl_quack_serve: the certificate or key did not parse as PEM");
-		}
+		duckdb_httplib::SSLServer::PemMemory pem {};
+		pem.cert_pem = cert_pem.c_str();
+		pem.cert_pem_len = cert_pem.size();
+		pem.key_pem = key_pem.c_str();
+		pem.key_pem_len = key_pem.size();
+		auto tls = make_uniq<AclQuackHttpsListener>(strangers, pem);
 		if (!tls->is_valid()) {
 			throw IOException("acl_quack_serve: the TLS context refused the certificate/key pair");
 		}
@@ -362,7 +335,7 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 		                  "this build serves cleartext only");
 #endif
 	} else {
-		server = make_uniq<duckdb_httplib::Server>();
+		server = make_uniq<AclQuackHttpListener>(strangers);
 	}
 
 	auto &db_config = DBConfig::GetConfig(*context.db);
@@ -379,6 +352,19 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 	server->set_keep_alive_max_count(1 << 20);
 	server->set_keep_alive_timeout(NumericCast<time_t>(keep_alive_timeout));
 	server->set_tcp_nodelay(true);
+
+	// spec 269: nothing but these two routes has a body to read
+	server->set_pre_routing_handler([](const duckdb_httplib::Request &req, duckdb_httplib::Response &res) {
+		if (req.path != "/quack" && req.path != "/acl/token") {
+			RequestArrived();
+			if (duckdb_httplib::detail::has_framed_body(req)) {
+				res.set_header("Connection", "close");
+				res.status = 404;
+				return duckdb_httplib::Server::HandlerResponse::Handled;
+			}
+		}
+		return duckdb_httplib::Server::HandlerResponse::Unhandled;
+	});
 
 	server->Get("/", [](const duckdb_httplib::Request &, duckdb_httplib::Response &res) {
 		res.set_content("This is a DuckDB Quack RPC endpoint. Use ATTACH 'quack:...' to connect here.\n", "text/plain");
@@ -433,21 +419,41 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 			                            "application/json");
 		            });
 		auto si = cfg.sign_in;
-		server->Post("/acl/token", [si](const duckdb_httplib::Request &req, duckdb_httplib::Response &res) {
+		server->Post("/acl/token", [si](const duckdb_httplib::Request &req, duckdb_httplib::Response &res,
+		                                const duckdb_httplib::ContentReader &content_reader) {
 			res.set_header("Cache-Control", "no-store");
 			auto refuse = [&](const char *error) {
 				res.status = 400;
 				res.set_content(string("{\"error\":\"") + error + "\"}", "application/json");
 			};
-			if (req.get_param_value("grant_type") != "password") {
-				refuse("unsupported_grant_type");
-				return;
-			}
-			if (!req.has_param("username") || !req.has_param("password")) {
+			string form;
+			if (req.is_multipart_form_data() || !content_reader([&](const char *data, size_t size) {
+				    if (size > AclQuackReceiver::STRANGER_MAX - form.size()) {
+					    return false;
+				    }
+				    form.append(data, size);
+				    return true;
+			    })) {
+				res.set_header("Connection", "close"); // the rest of it is not read
 				refuse("invalid_request");
 				return;
 			}
-			auto answer = si(req.get_param_value("username"), req.get_param_value("password"));
+			RequestArrived();
+			duckdb_httplib::Params params;
+			duckdb_httplib::detail::parse_query_text(form, params);
+			auto given = [&](const char *name) {
+				auto entry = params.find(name);
+				return entry == params.end() ? string() : string(entry->second);
+			};
+			if (given("grant_type") != "password") {
+				refuse("unsupported_grant_type");
+				return;
+			}
+			if (!params.count("username") || !params.count("password")) {
+				refuse("invalid_request");
+				return;
+			}
+			auto answer = si(given("username"), given("password"), req.remote_addr);
 			res.status = answer.status;
 			res.set_content(answer.body, "application/json");
 		});
@@ -507,22 +513,29 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 			                "text/plain");
 			return;
 		}
-		// spec 245: the body is written into the database's memory - a bulk load's batch waits for its INSERT in it
-		shared_ptr<acl::AclQuackBody> body;
-		if (auto owner = db_ptr.lock()) {
-			body = make_shared_ptr<acl::AclQuackBody>(std::move(owner), req.get_header_value_u64("Content-Length"));
-		}
-		MemoryStream refused; // the instance is gone: HandleMessage answers that without reading
-		MemoryStream &stream = body ? *body : refused;
-		content_reader([&](const char *data, size_t data_length) {
-			if (body) {
-				stream.WriteData((data_ptr_t)data, data_length);
+		// spec 245: the body is written into the database's memory - a bulk load's batch waits for its INSERT in it.
+		// Spec 269: as much of it as its header allows - who the door does not know sends little
+		AclQuackReceiver receiver(db_ptr, req.get_header_value_u64("Content-Length"), [this](const string &id) {
+			if (!GetConnection(id)) {
+				return false;
+			}
+			if (auto connection = AclQuackStrangers::Connection::Current()) {
+				connection->Known();
 			}
 			return true;
 		});
-		if (body) {
-			body->Sealed();
+		auto whole = !req.is_multipart_form_data() &&
+		             content_reader([&](const char *data, size_t size) { return receiver.Write(data, size); });
+		RequestArrived();
+		if (!whole || !receiver.Seal()) {
+			res.set_header("Connection", "close"); // the rest of it is not read
+			MemoryStream answer;
+			ErrorResponse(receiver.Refusal()).ToMemoryStream(answer);
+			res.status = 200; // quack's errors are answers; httplib put its own for a body not taken whole
+			res.set_content((const char *)answer.GetData(), answer.GetPosition(), "application/vnd.duckdb");
+			return;
 		}
+		auto &stream = receiver.Stream();
 		// spec 107: the request's lineage context, noted by its connection for the authorization callback
 		auto parent = req.get_header_value("x-openlineage-parent");
 		auto root_parent = req.get_header_value("x-openlineage-root-parent");
@@ -593,10 +606,11 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 
 	server_state = AclServerState::WAITING_TO_START;
 	listen_threads.emplace_back(ListenThread, this);
-	unread_sweep.Start([this] { return milliseconds(AclQuackUnreadSweepMs(db_ptr)); }, [this] { ReleaseUnread(); });
+	sweep.Start([this] { return milliseconds(AclQuackUnreadSweepMs(db_ptr)); }, [this] { Sweep(); });
+	strangers_watch.Start([] { return milliseconds(1000); }, [this] { strangers.EndOverdue(); });
 }
 
-void AclQuackServer::ReleaseUnread() {
+void AclQuackServer::Sweep() {
 	auto db = db_ptr.lock();
 	if (!db) {
 		return;
@@ -609,6 +623,14 @@ void AclQuackServer::ReleaseUnread() {
 		}
 	}
 	for (auto &connection : connections) {
+		if (!AclQuackSessionLives(*connection)) {
+			// spec 269: the session ended - killed, expired, idle, its user dropped - and the connection with it
+			if (DisconnectConnection(connection->connection_id)) {
+				AclQuackEndStatement(*connection, "acl: the session has ended on this node");
+				AclQuackConnectionGone(*db, connection->connection_id, "client");
+			}
+			continue;
+		}
 		AclQuackReleaseUnread(*db, *connection);
 		AclQuackEndForgotten(*db, *connection);
 	}
@@ -632,13 +654,10 @@ void AclQuackServer::ListenThread(AclQuackServer *self) {
 
 bool AclQuackServer::UpdateCertificate(const string &cert_pem, const string &key_pem) {
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-	if constexpr (HasPemMemoryCtor<duckdb_httplib::SSLServer>::value) {
-		// under the server's own context lock: a handshake that starts after this takes the new pair
-		auto *tls = static_cast<duckdb_httplib::SSLServer *>(server.get());
-		return tls->update_certs_pem(cert_pem.c_str(), key_pem.c_str());
-	}
+	return static_cast<AclQuackHttpsListener *>(server.get())->Renew(cert_pem.c_str(), key_pem.c_str());
+#else
+	return false;
 #endif
-	return false; // an httplib without the in-place update: the pair stays as served (refused_by_door)
 }
 
 void AclQuackServer::StopAccepting() {
@@ -662,7 +681,8 @@ void AclQuackServer::StopAccepting() {
 		}
 		server_state = AclServerState::CLOSED;
 	}
-	unread_sweep.Stop(); // after the listener: a release that waits for its statement's end holds no port
+	strangers_watch.Stop();
+	sweep.Stop(); // after the listener: a release that waits for its statement's end holds no port
 }
 
 void AclQuackServer::Close() {
@@ -679,14 +699,6 @@ AclQuackServer::~AclQuackServer() {
 		AclQuackServer::Close();
 	} catch (std::exception &) {
 	}
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-	if (tls_cert) {
-		X509_free(tls_cert);
-	}
-	if (tls_key) {
-		EVP_PKEY_free(tls_key);
-	}
-#endif
 }
 
 //! Process-wide registry of embedded servers, keyed by canonical uri (host:port). Mirrors quack's own

@@ -43,6 +43,8 @@ static constexpr idx_t ACL_QUACK_CLIENT_DEPTH_DEFAULT = 64;
 static constexpr idx_t ACL_QUACK_RUNNING_SILENCE_MAX_DEFAULT = 3600;
 //! `acl_quack_unread_silence_max`'s default (spec 230): seconds a silent client's unread result is kept
 static constexpr idx_t ACL_QUACK_UNREAD_SILENCE_MAX_DEFAULT = 300;
+//! `acl_quack_heartbeat_max`'s default (spec 269): the longest heartbeat_timeout a client gets, in seconds
+static constexpr idx_t ACL_QUACK_HEARTBEAT_MAX_DEFAULT = 300;
 
 //! Register the embedded server's SQL surface: the acl_quack_* server settings the embedded graph
 //! reads, and the acl_quack_scan_data drain table function.
@@ -176,7 +178,14 @@ void AclQuackReleaseUnread(DatabaseInstance &db, QuackConnection &connection);
 //! spec 247: the same sweep, for a client that is there and takes no rows: past `acl_flight_stream_idle` its statement
 //! is no demand, and gives way when another waits for memory. Never throws.
 void AclQuackEndForgotten(DatabaseInstance &db, QuackConnection &connection);
-//! How long the door waits before it looks again: a quarter of the bound, 5 s at most
+//! spec 269: whether the connection's session is still there; `used`: a request of it uses the session, which is its
+//! activity (a statement at work, whose rows are taken, is one too). Never throws.
+bool AclQuackSessionLives(QuackConnection &connection, bool used = false);
+//! spec 269: stop the connection's statement, whoever waits for it answered with `reason`
+void AclQuackEndStatement(QuackConnection &connection, const string &reason);
+//! spec 269: the heartbeat_timeout a client gets for the one it asked for (`acl_quack_heartbeat_max`)
+idx_t AclQuackHeartbeatSeconds(DatabaseInstance &db, idx_t asked);
+//! How long the door waits before it looks again: a quarter of the bound, 1 s at most
 idx_t AclQuackUnreadSweepMs(const weak_ptr<DatabaseInstance> &db);
 //! spec 187: the last batch of `stream` found no room in the pool - the FETCH handler keeps its window at one
 //! batch (AclFetchWindowPlan::Squeeze) until a batch finds room again. Never throws.

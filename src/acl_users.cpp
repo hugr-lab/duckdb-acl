@@ -769,7 +769,8 @@ void PolicyStore::VerifyTicketPrincipal(const string &ticket, Principal &out, bo
 }
 
 PolicyStore::SignInResult PolicyStore::NativeSignIn(const string &login, const string &password, const string &door,
-                                                    bool unknown_falls_through, int64_t check_wait_ms) {
+                                                    const string &address, bool unknown_falls_through,
+                                                    int64_t check_wait_ms) {
 	SignInResult result;
 	auto count = [&](const char *outcome) {
 		result.outcome = outcome;
@@ -797,25 +798,48 @@ PolicyStore::SignInResult PolicyStore::NativeSignIn(const string &login, const s
 		result.outcome = "unknown"; // the IdP's login: nothing of ours is counted for it
 		return result;
 	}
-	// failures count per login: a front or a NAT gives every client one address, so five anywhere would refuse all
+	// spec 269: failures count per login and address, and far more of them per login alone - or anybody could keep a
+	// named user out. A front or a NAT gives every client one address: its clients share the first count
 	auto now = NowSeconds();
 	auto login_key = Lowered(login);
-	if (!sign_in_limits.Allowed(login_key, now)) {
-		return refuse("throttled", "principal", "acl: too many failed sign-ins - try again later");
+	if (login_key.size() > 256) {
+		login_key =
+		    std::to_string(Hash(login_key.c_str(), login_key.size())); // what is kept of a client's text is small
 	}
+	auto began = std::chrono::steady_clock::now();
+	const char *busy = "acl: the node is checking too many sign-ins - try again later";
+	switch (sign_in_limits.Begin(login_key, address, now, check_wait_ms)) {
+	case SignInLimits::Admission::THROTTLED:
+		return refuse("throttled", "principal", "acl: too many failed sign-ins - try again later");
+	case SignInLimits::Admission::BUSY:
+		return refuse("at_capacity", "at_capacity", busy);
+	default:
+		break;
+	}
+	struct Attempt {
+		SignInLimits &limits;
+		const string &login, &address;
+		int64_t now;
+		SignInLimits::Outcome outcome = SignInLimits::Outcome::NOT_JUDGED;
+		~Attempt() {
+			limits.End(login, address, now, outcome);
+		}
+	} attempt {sign_in_limits, login_key, address, now};
 	// an unknown login costs what a known one does: the answer's time tells nothing
 	static const string NO_USER = "$argon2id$v=19$m=19456,t=2,p=1$YWNsLW5vLXVzZXItc2FsdA$"
 	                              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 	bool matches = false;
+	auto waited =
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
 	if (!sign_in_limits.Run([&] { matches = VerifierMatches(known ? user.verifier : NO_USER, password) && known; },
-	                        check_wait_ms)) {
-		return refuse("at_capacity", "at_capacity", "acl: the node is checking too many sign-ins - try again later");
+	                        check_wait_ms - waited)) {
+		return refuse("at_capacity", "at_capacity", busy);
 	}
 	if (!matches) {
-		sign_in_limits.Failed(login_key, now);
+		attempt.outcome = SignInLimits::Outcome::FAILED;
 		return refuse("bad_password", "principal", "acl: the login or the password is wrong");
 	}
-	sign_in_limits.Forget(login_key);
+	attempt.outcome = SignInLimits::Outcome::MATCHED;
 	auto lifetime = NativeTicketLifetime();
 	result.ticket = MintTicket(user, now, lifetime);
 	result.expires_at = now + lifetime;
@@ -1067,7 +1091,7 @@ void AclUserSignInFunc(DataChunk &args, ExpressionState &state, Vector &result) 
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto login = OptionalArg(args, 0, row, "");
 		auto password = OptionalArg(args, 1, row, "");
-		auto signed_in = store.NativeSignIn(login, password, "gateway");
+		auto signed_in = store.NativeSignIn(login, password, "gateway", string());
 		result.SetValue(row, signed_in.ticket.empty() ? Value(LogicalType::VARCHAR) : Value(signed_in.ticket));
 	}
 }

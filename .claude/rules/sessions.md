@@ -58,6 +58,12 @@ once a minute or whenever the map is at `acl_max_sessions` (default 1000; `0` un
 **refused**, never an old one evicted — making room by ending somebody's session is the worse failure.
 `acl_session_count()` reports the live total; both new functions are the door's, not a principal's.
 
+**Spec 269 — one principal's share**: `PastOwnShare(cap, held, own)` (`acl_share.hpp`) - in the last quarter of a cap, who
+holds a quarter of it is refused (`at_capacity`); caps under 4 have no share. In `SessionOpenBody` over `acl_max_sessions`
+and, for the quack door, `QuackSeats()` (max_connections / client_depth; the sessions of that door counted, a pool's
+acting records not, the session being replaced not), in `PutReservation` over the Flight door's reservations. A principal
+is its issuer and subject; without a subject its `PrincipalIdentity`.
+
 **Spec 066 — node drain**: `acl_drain()` stops seating new clients at the one seam they all cross (`SessionOpen` refuses
 all but each cookie-less Flight call of a principal who holds the node's own rights - `per_call` + `MayOperateNode` (a
 NODE view or an OPERATE function), the token verified for such a call alone, no session cookie handed out while

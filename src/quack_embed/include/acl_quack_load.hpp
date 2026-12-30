@@ -9,10 +9,13 @@
 
 #pragma once
 
+#include "acl_pool_bytes.hpp"
 #include "acl_quack_batch.hpp"
 
 #include "duckdb/common/shared_ptr.hpp"
 #include "quack_insert_stream.hpp"
+
+#include <functional>
 
 namespace duckdb {
 namespace acl {
@@ -37,8 +40,54 @@ public:
 
 	static constexpr idx_t INITIAL_MAX = 16ULL * 1024 * 1024;
 
+	//! spec 269: what the buffer takes is counted in the pool while the request is read and handled. `ask`: the pool
+	//! makes room for it if it can
+	void CountArrived(DatabaseInstance &db, bool ask = true);
+	//! ... and no more: its batch is judged by its bytes now (AclQuackLoadAdmit)
+	void ForgetArrived();
+
 private:
 	idx_t size = 0;
+	PoolHeld arrived {MemoryTag::EXTENSION};
+};
+
+//! A request's body as it comes (spec 269). Its first bytes are its header: whose message it is decides how much more
+//! is read. Until then it is held in HEADER_MAX bytes at most
+class AclQuackReceiver {
+public:
+	static constexpr idx_t HEADER_MAX = 4096;
+	//! A CONNECT: a token, and what the client says of itself
+	static constexpr idx_t STRANGER_MAX = 64ULL * 1024;
+
+	//! `known`: whether the door seated a connection of this id
+	AclQuackReceiver(const weak_ptr<DatabaseInstance> &db, idx_t announced, std::function<bool(const string &)> known);
+
+	//! False: the request is refused, and nothing more of it is to be read
+	bool Write(const char *data, idx_t size);
+	//! The request is whole. False: it is refused - it is no message
+	bool Seal();
+	MemoryStream &Stream() {
+		return body ? *body : nothing;
+	}
+	const string &Refusal() const {
+		return refusal;
+	}
+
+private:
+	bool Refuse(const string &why);
+	//! Reads the header once it is here. False: refused
+	bool ReadHeader(bool whole);
+
+	shared_ptr<DatabaseInstance> db;
+	idx_t announced;
+	std::function<bool(const string &)> known;
+	string head;
+	bool decided = false;
+	idx_t most = STRANGER_MAX;
+	idx_t received = 0;
+	shared_ptr<AclQuackBody> body;
+	MemoryStream nothing; // the instance is gone: HandleMessage answers that without reading
+	string refusal = "acl: the request is no quack message";
 };
 
 //! quack's message, with the body its rows are still in

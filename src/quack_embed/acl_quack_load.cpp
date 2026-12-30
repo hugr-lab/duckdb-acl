@@ -624,6 +624,122 @@ void AclQuackBody::ReadData(QueryContext context, data_ptr_t buffer, idx_t read_
 	MemoryStream::ReadData(context, buffer, read_size);
 }
 
+void AclQuackBody::CountArrived(DatabaseInstance &db, bool ask) {
+	auto capacity = GetCapacity();
+	auto counted = NumericCast<idx_t>(arrived.Held());
+	if (capacity > counted) {
+		arrived.Attach(db);
+		// it is here: the pool makes room if it can, and counts it if not
+		if (!ask || !arrived.Reserve(db, capacity - counted)) {
+			arrived.Add(capacity - counted);
+		}
+	}
+}
+
+void AclQuackBody::ForgetArrived() {
+	arrived.Release(NumericCast<idx_t>(arrived.Held()));
+}
+
+AclQuackReceiver::AclQuackReceiver(const weak_ptr<DatabaseInstance> &db_p, idx_t announced_p,
+                                   std::function<bool(const string &)> known_p)
+    : db(db_p.lock()), announced(announced_p), known(std::move(known_p)) {
+}
+
+bool AclQuackReceiver::Refuse(const string &why) {
+	refusal = why;
+	body.reset();
+	return false;
+}
+
+bool AclQuackReceiver::ReadHeader(bool whole) {
+	auto bytes = const_data_ptr_cast(head.data());
+	MessageHeader header(MessageType::INVALID, string());
+	try {
+		AclQuackWireReader reader(bytes, head.size(), 0);
+		reader.Begin();
+		header = MessageHeader::Deserialize(reader);
+		reader.End();
+	} catch (std::exception &) {
+		// cut short, or no header: more of it may tell
+		return whole || head.size() >= HEADER_MAX ? Refuse(refusal) : true;
+	}
+	decided = true;
+	if (header.type != MessageType::CONNECTION_REQUEST) {
+		if (!known(header.connection_id)) {
+			return Refuse("acl: this connection is not known on this node - connect again");
+		}
+		most = NumericLimits<idx_t>::Maximum(); // the listener's own bound on a request
+	} else if (announced > most) {
+		return Refuse("acl: the request is too large for a client that has not connected");
+	}
+	body = make_shared_ptr<AclQuackBody>(db, announced);
+	body->WriteData(const_cast<data_ptr_t>(bytes), head.size()); // NOLINT: WriteData reads it
+	head = string();
+	return true;
+}
+
+bool AclQuackReceiver::Write(const char *data, idx_t size) {
+	if (!db) {
+		return true;
+	}
+	received += size;
+	if (!decided) {
+		head.append(data, size);
+		if (!ReadHeader(false)) {
+			return false;
+		}
+	} else {
+		body->WriteData(reinterpret_cast<data_ptr_t>(const_cast<char *>(data)), size); // NOLINT: as above
+	}
+	if (received > most) {
+		return Refuse("acl: the request is too large for a client that has not connected");
+	}
+	if (body) {
+		body->CountArrived(*db);
+	}
+	return true;
+}
+
+bool AclQuackReceiver::Seal() {
+	if (!db) {
+		return true;
+	}
+	if (!decided && !ReadHeader(true)) {
+		return false;
+	}
+	body->Sealed();
+	try {
+		// quack's reader takes a string's length for granted and allocates it: the message is read once by one that
+		// does not. A load's rows are read so as they are inserted
+		AclQuackWireReader reader(body->GetData(), body->Size(), 0);
+		reader.Begin();
+		auto type = MessageHeader::Deserialize(reader).type;
+		reader.End();
+		switch (type) {
+		case MessageType::SEND_DATA_REQUEST:
+			reader.Begin();
+			reader.ReadPropertyWithDefault<string>(1, "stream_id");
+			break;
+		case MessageType::CONNECTION_REQUEST:
+		case MessageType::PREPARE_REQUEST:
+		case MessageType::FETCH_REQUEST:
+		case MessageType::DISCONNECT_MESSAGE:
+		case MessageType::CANCEL_REQUEST:
+		case MessageType::ACKNOWLEDGEMENT:
+		case MessageType::HEARTBEAT_REQUEST:
+			reader.Begin();
+			QuackMessage::Deserialize(reader, type);
+			reader.End();
+			break;
+		default:
+			break; // the server refuses it by its type
+		}
+	} catch (std::exception &) {
+		return Refuse("acl: the request is no quack message");
+	}
+	return true;
+}
+
 unique_ptr<QuackMessage> AclQuackReadSendData(MemoryStream &stream, BinaryDeserializer &deserializer,
                                               MessageHeader header) {
 	auto &body = dynamic_cast<AclQuackBody &>(stream);

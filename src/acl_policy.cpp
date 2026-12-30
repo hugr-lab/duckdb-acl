@@ -5,6 +5,7 @@
 
 #include "acl_audit_pipeline.hpp"
 #include "acl_rewriter.hpp"
+#include "acl_share.hpp"
 #include "acl_token.hpp"
 #include "duckdb/common/error_data.hpp"
 
@@ -505,6 +506,20 @@ string PolicyStore::VerifySessionToken(const string &token, Principal &principal
 	return string();
 }
 
+idx_t PolicyStore::QuackSeats() const {
+	auto db = instance.lock();
+	if (!db) {
+		return 0;
+	}
+	auto read = [&](const char *name) -> idx_t {
+		Value value;
+		return DBConfig::GetConfig(*db).TryGetCurrentSetting(name, value) && !value.IsNull() ? value.GetValue<idx_t>()
+		                                                                                     : 0;
+	};
+	auto per_client = read("acl_quack_client_depth");
+	return per_client == 0 ? 0 : MaxValue<idx_t>(1, read("acl_quack_server_max_connections") / per_client);
+}
+
 string PolicyStore::SessionOpenBody(const string &token, const string &door, Principal &principal,
                                     SessionOpenInfo &opened, const string &replacing, string *placement,
                                     vector<string> *placement_groups, bool despite_drain, bool per_call,
@@ -581,6 +596,8 @@ string PolicyStore::SessionOpenBody(const string &token, const string &door, Pri
 	auto exp_binds = SessionExpEveryUse();
 	auto handle = MintHandle();
 	auto id = MintHandle().substr(0, 12);
+	auto quack_seats = door == "quack" ? QuackSeats() : 0;
+	auto identity = PrincipalIdentity(principal);
 	lock_guard<mutex> guard(lock);
 	// Sweep before making room rather than after running out: at most once a minute on a quiet door,
 	// and always when the map is at its cap, so the cost lands on arrivals and never on a reader.
@@ -597,6 +614,31 @@ string PolicyStore::SessionOpenBody(const string &token, const string &door, Pri
 		// (spec 044). The Flight door says the node is full (spec 227), quack refuses as it does any login.
 		return refused(principal, "at_capacity",
 		               "acl: at acl_max_sessions - a new session is refused, never an old one ended");
+	}
+	// spec 269: the last quarter of the node's sessions, and of quack's seats, is for those who hold little of them
+	auto past_share = [&](idx_t most, idx_t held, bool quack_only) {
+		if (most == 0 || !InLastQuarter(most, held)) {
+			return false;
+		}
+		idx_t own = 0;
+		idx_t of_door = 0;
+		for (auto &entry : sessions) {
+			auto &session = entry.second;
+			if (!session.acting_for.empty() || entry.first == replacing || (quack_only && session.door != door)) {
+				continue;
+			}
+			of_door++;
+			own += session.principal.subject == principal.subject && session.principal.issuer == principal.issuer &&
+			               (!principal.subject.empty() || PrincipalIdentity(session.principal) == identity)
+			           ? 1
+			           : 0;
+		}
+		return PastOwnShare(most, of_door, own);
+	};
+	if (past_share(cap > 0 ? static_cast<idx_t>(cap) : 0, occupied, false) || past_share(quack_seats, occupied, true)) {
+		return refused(
+		    principal, "at_capacity",
+		    "acl: the node is nearly full and the principal holds its share of it - a new session is refused");
 	}
 	if (!limits.charged.empty()) {
 		// spec 085: the group's own cap, in the same critical section as the node's

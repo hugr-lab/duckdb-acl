@@ -104,6 +104,12 @@ void RegisterAclQuackEmbed(ExtensionLoader &loader) {
 	                          "stays (0 = as long as the connection)",
 	                          LogicalType::UBIGINT, Value::UBIGINT(acl::ACL_QUACK_UNREAD_SILENCE_MAX_DEFAULT), nullptr,
 	                          SetScope::GLOBAL);
+	// spec 269: the silence a client asks for is its seat's: a client that vanished keeps it for that long
+	config.AddExtensionOption("acl_quack_heartbeat_max",
+	                          "acl embedded door: the longest heartbeat_timeout a quack client gets, in seconds; a "
+	                          "longer one it asks for is lowered to it (0 = whatever it asks for)",
+	                          LogicalType::UBIGINT, Value::UBIGINT(acl::ACL_QUACK_HEARTBEAT_MAX_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
 	config.AddExtensionOption("acl_quack_debug_statement_delay_ms",
 	                          "acl embedded door, for tests: milliseconds a statement waits before it runs, its "
 	                          "connection active meanwhile",

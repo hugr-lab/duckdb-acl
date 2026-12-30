@@ -23,6 +23,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <set>
 
 namespace duckdb {
 namespace acl {
@@ -32,6 +33,9 @@ public:
 	//! One stream's batches admitted and still in its buffer, by index with their bytes: the head rule reads them
 	struct Stream {
 		std::map<idx_t, idx_t> pending;
+		//! The batches taken: all up to `taken_to`, and those beyond it
+		idx_t taken_to = 0;
+		std::set<idx_t> taken;
 		//! The stream's last batch found no room: its fetch window stays at one batch until a batch finds room again
 		bool short_of_room = false;
 		//! A batch of this stream ever found no room: a reconnect cache keeping every payload of it lets them go
@@ -42,6 +46,8 @@ public:
 		std::chrono::steady_clock::time_point moved = std::chrono::steady_clock::now();
 	};
 
+	//! A client sends its batches at once and a little out of order: this many get in before their turn
+	static constexpr idx_t LOAD_AHEAD = 16;
 	enum class Admit : uint8_t {
 		AGAIN,    //! admitted before: a retry after the stream buffer said full - the batch carries its bytes
 		RESERVED, //! the pool gave the bytes (evicting what it could)
@@ -56,10 +62,11 @@ public:
 	//! the stream buffer's own rule. A parked batch has an earlier one pending, whose pop wakes it, so no stream
 	//! deadlocks. What the client holds unacknowledged is bounded by the fetch window, which a stream short of room
 	//! keeps at one batch (the FETCH handler reads `short_of_room`). `retry`: the caller asks again for a batch that
-	//! was parked, and it is one park.
+	//! was parked, and it is one park. `load`: the batches are a client's, who numbers them (spec 269) - sent
+	//! backwards, each would be the head, so past LOAD_AHEAD waiting ones it is only the one after those taken
 	Admit Decide(Stream &stream, idx_t index, idx_t bytes, idx_t budget, const std::function<bool(idx_t)> &reserve,
 	             const std::function<void(idx_t)> &force, optional_ptr<const InterruptState> interrupt,
-	             bool retry = false) {
+	             bool retry = false, bool load = false) {
 		lock_guard<mutex> guard(lock);
 		if (stream.pending.count(index) > 0) {
 			return Admit::AGAIN;
@@ -75,7 +82,9 @@ public:
 		} else {
 			stream.short_of_room = true;
 			stream.pressed = true;
-			bool head = stream.pending.empty() || stream.pending.begin()->first > index;
+			bool head = stream.pending.empty() ||
+			            (stream.pending.begin()->first > index && (!load || stream.pending.size() < LOAD_AHEAD)) ||
+			            (load && index == stream.taken_to + 1);
 			if (!head) {
 				if (interrupt) {
 					waiters.push_back(*interrupt);
@@ -101,6 +110,11 @@ public:
 		{
 			lock_guard<mutex> guard(lock);
 			stream.pending.erase(index);
+			stream.taken.insert(index);
+			while (!stream.taken.empty() && *stream.taken.begin() <= stream.taken_to + 1) {
+				stream.taken_to = MaxValue(stream.taken_to, *stream.taken.begin());
+				stream.taken.erase(stream.taken.begin());
+			}
 			stream.moved = std::chrono::steady_clock::now();
 			wakes = TakeWaitersLocked();
 		}

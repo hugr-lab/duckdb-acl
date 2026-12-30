@@ -32,10 +32,19 @@ public:
 
 	~SignInLimits();
 
-	//! Whether `key` may try now: fewer than FAILURES failures inside its window
-	bool Allowed(const string &key, int64_t now);
-	void Failed(const string &key, int64_t now);
-	void Forget(const string &key);
+	//! spec 269: the failures of a login from everywhere; a door in front of which clients share an address counts them
+	//! all by FAILURES
+	static constexpr int LOGIN_FAILURES = 50;
+
+	enum class Admission : uint8_t { ADMITTED, THROTTLED, BUSY };
+	enum class Outcome : uint8_t { MATCHED, FAILED, NOT_JUDGED };
+
+	//! An attempt at `login` from `address`, counted from here to its End: with those under way it is one of FAILURES
+	//! (or LOGIN_FAILURES) in a window. Where only attempts under way stand before it, it waits for them - they may be
+	//! right - up to `wait_ms`, else BUSY
+	Admission Begin(const string &login, const string &address, int64_t now, int64_t wait_ms = CHECK_WAIT_MS);
+	//! Every ADMITTED attempt ends here
+	void End(const string &login, const string &address, int64_t now, Outcome outcome);
 	//! Runs `check` in one of the CHECKS threads and waits for its end; false when none began it within `wait_ms`
 	bool Run(const std::function<void()> &check, int64_t wait_ms = CHECK_WAIT_MS);
 
@@ -43,8 +52,14 @@ private:
 	struct Window {
 		int64_t start = 0;
 		int failures = 0;
+		int under_way = 0;
 	};
-	mutex lock;
+	//! The window of `key` as of `now`: one that ended begins again
+	Window &WindowOf(const string &key, int64_t now);
+	void EndLocked(const string &key, int64_t now, bool failed);
+
+	std::mutex lock;
+	std::condition_variable ended;
 	std::unordered_map<string, Window> windows;
 
 	struct Check {

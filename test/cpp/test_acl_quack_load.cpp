@@ -662,5 +662,80 @@ int main() {
 			Check(AclQuackBatchCapacity(0, 0) == 65536, "no target: quack's own start");
 			Check(AclQuackBatchCapacity(8 << 20, 8000000) == 9000000, "the batch before says the size, and an eighth");
 		});
+		Scenario("a request is read as far as its header allows (spec 269)", [&] {
+			auto bytes = [](QuackMessage &message) {
+				MemoryStream out;
+				message.ToMemoryStream(out);
+				return std::string(const_char_ptr_cast(out.GetData()), out.GetPosition());
+			};
+			struct Received {
+				std::string said;
+				idx_t read = 0, asked = 0;
+			};
+			auto in_pool = [&] {
+				return BufferManager::GetBufferManager(*db.instance).GetUsedMemory();
+			};
+			//! `request` in pieces of `piece` bytes, `announced` in its Content-Length
+			auto receive = [&](const std::string &request, idx_t piece, idx_t announced) {
+				Received received;
+				AclQuackReceiver receiver(db.instance, announced, [&](const std::string &id) {
+					received.asked++;
+					return id == "known";
+				});
+				for (idx_t at = 0; at < request.size(); at += piece) {
+					auto size = MinValue(piece, request.size() - at);
+					received.read += size;
+					if (!receiver.Write(request.data() + at, size)) {
+						received.said = receiver.Refusal();
+						return received;
+					}
+				}
+				received.said = receiver.Seal() ? "read" : receiver.Refusal();
+				if (received.said == "read") {
+					Check(receiver.Stream().GetPosition() == request.size() &&
+					          memcmp(receiver.Stream().GetData(), request.data(), request.size()) == 0,
+					      "the message is the request's bytes");
+				}
+				return received;
+			};
+			HeartbeatRequestMessage known_message("known"), unknown_message("unknown");
+			auto heartbeat = bytes(known_message);
+			for (idx_t piece : {idx_t(1), idx_t(7), idx_t(4096)}) {
+				Check(receive(heartbeat, piece, heartbeat.size()).said == "read", "a known connection's message");
+			}
+			auto load = heartbeat + std::string(1 << 20, 'x');
+			auto stranger = bytes(unknown_message) + std::string(1 << 20, 'x');
+			auto answer = receive(stranger, 1024, stranger.size());
+			Check(answer.said.find("not known on this node") != std::string::npos && answer.read <= 1024,
+			      "a stranger's is refused by its header, " + std::to_string(answer.read) +
+			          " bytes in: " + answer.said);
+			auto before = in_pool();
+			answer = receive(std::string(1 << 20, char(0xff)), 512, 1 << 20);
+			Check(answer.said != "read" && answer.read <= AclQuackReceiver::HEADER_MAX && answer.asked == 0,
+			      "what is no header is read for " + std::to_string(answer.read) + " bytes");
+
+			ConnectionRequestMessage connect("token", "client", 60);
+			auto small = bytes(connect);
+			Check(receive(small, 16, small.size()).said == "read", "a CONNECT");
+			ConnectionRequestMessage long_token(std::string(1 << 20, 't'), "client", 60);
+			auto large = bytes(long_token);
+			answer = receive(large, 1024, large.size());
+			Check(answer.said != "read" && answer.read <= 4096, "a large one is refused by what it announces");
+			answer = receive(large, 1024, 0);
+			Check(answer.said != "read" && answer.read <= AclQuackReceiver::STRANGER_MAX + 1024,
+			      "or, announcing nothing, at the bound: " + std::to_string(answer.read));
+			Check(in_pool() == before, "a refused request holds nothing");
+
+			SendDataRequestMessage send("known", "stream");
+			send.SetChunkCount(1);
+			send.SetBatchIndex(1);
+			load = bytes(send) + std::string(8 << 20, 'x');
+			AclQuackReceiver receiver(db.instance, load.size(), [](const std::string &) { return true; });
+			for (idx_t at = 0; at < load.size(); at += 16384) {
+				receiver.Write(load.data() + at, MinValue<idx_t>(16384, load.size() - at));
+			}
+			Check(receiver.Seal() && in_pool() - before >= load.size(),
+			      "a load's bytes are the pool's while they are here: " + std::to_string(in_pool() - before));
+		});
 	});
 }
