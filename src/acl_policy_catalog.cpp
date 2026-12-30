@@ -641,6 +641,7 @@ void CatalogBackend::Refresh(bool at_once, const std::function<void()> &landed) 
 					// spec 220: the function model (categories, members, grants) - read again; a role's grants move the
 					// role (its role sets' decisions), every role's (`vname` '') every function's
 					function_model.reset();
+					function_model_drops++;
 					if (change.vname.empty()) {
 						functions_generation++;
 						dropped.Functions();
@@ -722,6 +723,7 @@ void CatalogBackend::Refresh(bool at_once, const std::function<void()> &landed) 
 			functions_generation = 0;
 			held_catalogs.clear();
 			function_model.reset();
+			function_model_drops++;
 			identity_model.reset();
 			fn_grants.clear();
 			fn_grants_loaded.clear();
@@ -3062,11 +3064,13 @@ bool CatalogBackend::HeldSchema(const Principal &principal, const string &writte
 
 shared_ptr<const FunctionCategoryModel> CatalogBackend::FunctionModel() {
 	EnsureFresh();
+	uint64_t drops;
 	{
 		lock_guard<mutex> guard(lock);
 		if (function_model) {
 			return function_model;
 		}
+		drops = function_model_drops;
 	}
 	if (function_mode && !HasSlot("function_categories")) {
 		// a function-driver source without the category slots (spec 072 slice 3): no categories of its
@@ -3139,6 +3143,9 @@ shared_ptr<const FunctionCategoryModel> CatalogBackend::FunctionModel() {
 		model->AddNameGrant(role, key, allowed, user_context);
 	}
 	lock_guard<mutex> guard(lock);
+	if (function_model_drops != drops) {
+		return model; // spec 271: a change was adopted meanwhile - this statement's answer, and nobody's after it
+	}
 	if (!function_model) {
 		function_model = std::move(model);
 	}

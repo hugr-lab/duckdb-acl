@@ -1224,9 +1224,14 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 	}
 	auto &context = *options.context;
 	auto binding = AclBinding::Get(context);
-	if (!binding || binding->Internal() || QueryActive(context)) {
-		// on no bound connection, the door's own statement, or duckdb's own parse inside a statement that runs (a
-		// type, a column list): as duckdb read it
+	if (!binding || binding->Internal()) {
+		return statement; // on no bound connection, or the door's own statement: as duckdb read it
+	}
+	if (QueryActive(context)) {
+		// duckdb's own parse inside a statement that runs (a type, a column list), as duckdb read it - or a client's
+		// text read while a result is open: that one never runs, whatever was decided of the text before (spec 271)
+		auto hash = StatementTextHash(text);
+		binding->NoteUndecided(hash, hash == StatementTextHash(context.GetCurrentQuery()));
 		return statement;
 	}
 	auto store = PolicyStore::Of(DatabaseInstance::GetDatabase(context));

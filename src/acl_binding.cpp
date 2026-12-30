@@ -8,6 +8,8 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/peg/compiled_grammar.hpp"
 
+#include <algorithm>
+
 namespace duckdb {
 namespace acl {
 
@@ -42,6 +44,9 @@ static uint64_t DecidedKey(uint64_t text_hash, const BoundCall &call) {
 
 void AclBinding::NoteDecided(uint64_t text_hash_p) {
 	lock_guard<mutex> guard(lock);
+	if (undecided && *undecided == text_hash_p) {
+		undecided.reset();
+	}
 	auto text_hash = DecidedKey(text_hash_p, call);
 	if (!decided.insert(text_hash).second) {
 		return;
@@ -51,6 +56,22 @@ void AclBinding::NoteDecided(uint64_t text_hash_p) {
 		decided.erase(decided_order.front());
 		decided_order.pop_front();
 	}
+}
+
+void AclBinding::NoteUndecided(uint64_t text_hash_p, bool running) {
+	lock_guard<mutex> guard(lock);
+	if (running) {
+		undecided = make_uniq<uint64_t>(text_hash_p);
+	}
+	auto text_hash = DecidedKey(text_hash_p, call);
+	if (decided.erase(text_hash) > 0) {
+		decided_order.erase(std::find(decided_order.begin(), decided_order.end(), text_hash));
+	}
+}
+
+bool AclBinding::Undecided(uint64_t text_hash) const {
+	lock_guard<mutex> guard(lock);
+	return undecided && *undecided == text_hash;
 }
 
 bool AclBinding::Decided(uint64_t text_hash) const {

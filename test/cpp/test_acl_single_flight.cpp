@@ -2,7 +2,8 @@
 // once - reads of one table, of different tables, listings by one role set and by different ones - load each policy
 // chunk the node keeps no more often than the same statements one after another (`acl.policy.cache_loads`), and each
 // answers what it answers alone; a slow load of one role's chunk holds no other role's read, while a second statement
-// of the slow role waits for that load instead of loading again.
+// of the slow role waits for that load instead of loading again. Spec 271: function grants read before a change are not
+// kept after it.
 
 #include "acl_test_clock.hpp"
 #include "acl_test_util.hpp"
@@ -28,6 +29,17 @@ std::atomic<bool> loading {false}, go_on {false};
 void Gate(DataChunk &args, ExpressionState &, Vector &result) {
 	loading = true;
 	Eventually([] { return go_on.load(); });
+	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
+}
+
+//! Stands once, at the first read after it is armed
+std::atomic<bool> armed {false}, standing {false}, released {false};
+
+void GateOnce(DataChunk &args, ExpressionState &, Vector &result) {
+	if (armed.exchange(false)) {
+		standing = true;
+		Eventually([] { return released.load(); });
+	}
 	result.Reference(Value::BOOLEAN(true), count_t(args.size()));
 }
 
@@ -247,6 +259,41 @@ int main() {
 			Check(slow_answer == "2" && second_answer == "3" && other_answer == "3",
 			      "each answers its own: " + slow_answer + ", " + second_answer + ", " + other_answer);
 			Check(loads["role"] == 2, "the slow role's chunk loaded once, the other role's once: " + Text(loads));
+		});
+
+		Scenario("the function grants read before a change are not kept after it", [&]() {
+			ExtensionLoader loader(*db.instance, "test");
+			ScalarFunction gate("grants_gate", {LogicalType::VARCHAR}, LogicalType::BOOLEAN, GateOnce);
+			gate.SetVolatile();
+			loader.RegisterFunction(gate);
+			auto next_version = [&]() {
+				Exec(con, "UPDATE store.acl.meta SET \"value\" = (CAST(\"value\" AS BIGINT) + 1)::VARCHAR WHERE "
+				          "\"key\" = 'policy_version'");
+			};
+			Exec(con, "CREATE TABLE store.acl.grants_kept AS FROM store.acl.function_grants");
+			Exec(con, "DROP TABLE store.acl.function_grants");
+			Exec(con, "CREATE VIEW store.acl.function_grants AS FROM store.acl.grants_kept WHERE "
+			          "system.main.grants_gate(\"role\")");
+			next_version();
+			armed = true;
+			std::atomic<bool> first_done {false};
+			string first_answer;
+			std::thread first([&]() {
+				Connection own(db);
+				first_answer = Rows(own, "ACL ROLE \"r1\" SELECT upper('a')");
+				first_done = true;
+			});
+			Check(Eventually([&] { return standing || first_done; }) && !first_done, "the grants are being read");
+			Exec(con, "INSERT INTO store.acl.grants_kept (\"role\", \"category\", \"database\", \"schema\", \"name\", "
+			          "\"kind\", \"allowed\") VALUES ('r1', '', 'system', 'main', 'upper', 'scalar', false)");
+			next_version();
+			// a statement that calls nothing adopts the version, and reads no function grants
+			Check(Rows(con, "ACL ROLE \"r1\" SELECT id FROM t0") == "0", "another statement adopts the change");
+			released = true;
+			first.join();
+			Check(first_answer == "A", "the statement that began before the change is answered: " + first_answer);
+			auto after = Rows(con, "ACL ROLE \"r1\" SELECT upper('a')");
+			Check(after.rfind("ERROR", 0) == 0, "the next one is refused what the change took: " + after);
 		});
 	});
 }

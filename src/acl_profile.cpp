@@ -1009,8 +1009,9 @@ public:
 	vector<RecordCall> commit_records;
 
 	//! spec 200 stage 4: what runs on a bound connection is what acl decided - this statement's note, or a text decided
-	//! on it before (a prepared statement's later execution). Anything else - a text another extension's parser took
-	//! after ours refused it, a statement parsed before the binding - is refused before it is planned
+	//! on it before (a prepared statement's later execution), and not read undecided since (spec 271). Anything else -
+	//! a text another extension's parser took after ours refused it, a statement parsed before the binding - is refused
+	//! before it is planned
 	void StatementBegin(ClientContext &context) override {
 		auto binding = AclBinding::Get(context);
 		if (binding && binding->user_call && binding->Internal() && !published_session) {
@@ -1018,10 +1019,11 @@ public:
 			// the node's
 			throw BinderException("acl: the session ended");
 		}
-		if (!binding || binding->Internal() || has_note) {
+		if (!binding || binding->Internal()) {
 			return;
 		}
-		if (binding->Decided(StatementTextHash(context.GetCurrentQuery()))) {
+		auto hash = StatementTextHash(context.GetCurrentQuery());
+		if (!binding->Undecided(hash) && (has_note || binding->Decided(hash))) {
 			return;
 		}
 		throw BinderException(

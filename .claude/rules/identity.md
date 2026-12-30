@@ -119,3 +119,6 @@ the IdP's password grant; an issuer (the door's name in any case, or its URL wit
 longer refused when one is named; a name beside `native` or another value is refused. None = spec 192's order.
 `discover-auth` lists a client's `password` flow (`IsDriverFlow`). The platform's front forwards the headers. Test
 `test/e2e/flight/auth.sh`.
+
+**Spec 271 — a token names its user**: `VerifyJwtPrincipal` refuses an empty subject (`the token names no subject (<paths>)`).
+Test: `test/sql/acl_identity.test`.

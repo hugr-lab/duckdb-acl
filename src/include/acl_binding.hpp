@@ -96,6 +96,11 @@ public:
 	//! the statement whose decision is the connection's note (a prepared statement's later execution)
 	void NoteDecided(uint64_t text_hash);
 	bool Decided(uint64_t text_hash) const;
+	//! spec 271: this text was read again and not decided - what was decided of it before no longer lets it run.
+	//! `running`: it is the text of the statement that runs, whose note the connection keeps - `Undecided` until the
+	//! text is decided again, so the note does not let it run either
+	void NoteUndecided(uint64_t text_hash, bool running);
+	bool Undecided(uint64_t text_hash) const;
 
 	//! The grammar extension a bound connection parses with: duckdb's grammar, ours around each statement
 	static constexpr const char *GRAMMAR = "acl_bound";
@@ -108,6 +113,7 @@ private:
 	static constexpr idx_t MAX_DECIDED = 4096;
 	unordered_set<uint64_t> decided;
 	std::deque<uint64_t> decided_order;
+	unique_ptr<uint64_t> undecided;
 };
 
 //! spec 200 stage 4b: an ordinary connection parses with `acl` - the ACL prefix covering one statement, the management

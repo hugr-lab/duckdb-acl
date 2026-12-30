@@ -530,3 +530,30 @@ query I
 ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwiaXNzIjoidGVzdC9pZHAvdHdvIiwic3ViIjoiZzEiLCJhenAiOiJhY2wtZG9vciIsImdyb3VwcyI6WyJnLWZpbiJdLCJ0ZW5hbnQiOiJhY21lIn0.OiKdrPGSoMfu-fFF91rHlyVMy5hnKsOCwJWLpTCZOV6J0NpDbj4osMYU-KnLV3nBQMSME0c2v5cJKhNFNWBjqKzLB9a3oarhqil-lr2sRlQwoiJYlMT2JvA2enSKwrKlzSjwuk5-VeawlJSMm0Q5RjXlpSUa4YlZ0FhsqStMJFlzRapC_hTnf0iVnAVualhI8b2dqqKiOFxFtgHp6U1KP3kOokyHj6bFaTlmKSmwb5MI3fwoSx_2GXpEZlZUVGNn5kp8grfnyWMICXRVpM5h6Ra4E9RnH7R8ZZX5VsMDHNXZ0bvMby7CIy_Ns8xstvN9o6JikrF4FQe7Mw3Lcf_72Q' SELECT count(*) FROM orders;
 ----
 1
+
+# --- a token names its user (spec 271) --------------------------------------------------------------------
+
+statement ok
+ACL ADMIN ALTER CLIENT door SET SUBJECT 'nosuch';
+
+statement error
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwiaXNzIjoidGVzdC9pZHAvdHdvIiwic3ViIjoiZzEiLCJhenAiOiJhY2wtZG9vciIsImdyb3VwcyI6WyJnLWZpbiJdLCJ0ZW5hbnQiOiJhY21lIn0.OiKdrPGSoMfu-fFF91rHlyVMy5hnKsOCwJWLpTCZOV6J0NpDbj4osMYU-KnLV3nBQMSME0c2v5cJKhNFNWBjqKzLB9a3oarhqil-lr2sRlQwoiJYlMT2JvA2enSKwrKlzSjwuk5-VeawlJSMm0Q5RjXlpSUa4YlZ0FhsqStMJFlzRapC_hTnf0iVnAVualhI8b2dqqKiOFxFtgHp6U1KP3kOokyHj6bFaTlmKSmwb5MI3fwoSx_2GXpEZlZUVGNn5kp8grfnyWMICXRVpM5h6Ra4E9RnH7R8ZZX5VsMDHNXZ0bvMby7CIy_Ns8xstvN9o6JikrF4FQe7Mw3Lcf_72Q' SELECT count(*) FROM orders;
+----
+<REGEX>:.*names no subject.*nosuch.*
+
+# a claim that is a list names nobody either
+statement ok
+ACL ADMIN ALTER CLIENT door SET SUBJECT 'groups';
+
+statement error
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwiaXNzIjoidGVzdC9pZHAvdHdvIiwic3ViIjoiZzEiLCJhenAiOiJhY2wtZG9vciIsImdyb3VwcyI6WyJnLWZpbiJdLCJ0ZW5hbnQiOiJhY21lIn0.OiKdrPGSoMfu-fFF91rHlyVMy5hnKsOCwJWLpTCZOV6J0NpDbj4osMYU-KnLV3nBQMSME0c2v5cJKhNFNWBjqKzLB9a3oarhqil-lr2sRlQwoiJYlMT2JvA2enSKwrKlzSjwuk5-VeawlJSMm0Q5RjXlpSUa4YlZ0FhsqStMJFlzRapC_hTnf0iVnAVualhI8b2dqqKiOFxFtgHp6U1KP3kOokyHj6bFaTlmKSmwb5MI3fwoSx_2GXpEZlZUVGNn5kp8grfnyWMICXRVpM5h6Ra4E9RnH7R8ZZX5VsMDHNXZ0bvMby7CIy_Ns8xstvN9o6JikrF4FQe7Mw3Lcf_72Q' SELECT count(*) FROM orders;
+----
+<REGEX>:.*names no subject.*groups.*
+
+statement ok
+ACL ADMIN ALTER CLIENT door SET SUBJECT ('nosuch', 'sub');
+
+query I
+ACL TOKEN 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0.eyJhdWQiOiJhcGk6Ly9hY2wtdGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwiaXNzIjoidGVzdC9pZHAvdHdvIiwic3ViIjoiZzEiLCJhenAiOiJhY2wtZG9vciIsImdyb3VwcyI6WyJnLWZpbiJdLCJ0ZW5hbnQiOiJhY21lIn0.OiKdrPGSoMfu-fFF91rHlyVMy5hnKsOCwJWLpTCZOV6J0NpDbj4osMYU-KnLV3nBQMSME0c2v5cJKhNFNWBjqKzLB9a3oarhqil-lr2sRlQwoiJYlMT2JvA2enSKwrKlzSjwuk5-VeawlJSMm0Q5RjXlpSUa4YlZ0FhsqStMJFlzRapC_hTnf0iVnAVualhI8b2dqqKiOFxFtgHp6U1KP3kOokyHj6bFaTlmKSmwb5MI3fwoSx_2GXpEZlZUVGNn5kp8grfnyWMICXRVpM5h6Ra4E9RnH7R8ZZX5VsMDHNXZ0bvMby7CIy_Ns8xstvN9o6JikrF4FQe7Mw3Lcf_72Q' SELECT count(*) FROM orders;
+----
+1
