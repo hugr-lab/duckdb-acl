@@ -46,7 +46,7 @@ struct BoundCall {
 	string acting_key;
 };
 
-class PolicyStore;
+struct PolicyStore;
 
 class AclBinding : public ClientContextState {
 public:
