@@ -4,6 +4,7 @@ Thank you for helping with duckdb-acl. Bug reports, questions and pull requests 
 
 ## Before you start
 
+- **A vulnerability is not an issue**: report it privately, as [SECURITY.md](SECURITY.md) says.
 - **Open an issue first** for anything larger than a small fix - a feature, a change in behaviour, a new statement
   or setting - so we agree on the approach before you write the code. A small fix (a typo, a clear bug with its
   test) can go straight to a pull request.

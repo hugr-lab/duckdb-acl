@@ -949,3 +949,10 @@ The deployment invariants and what to check before a node serves anyone:
 - [ ] The accepted risks of section 6 are known to whoever owns the policy: a binder error echoes a
       column name the statement wrote, and a constraint error tells a writer something about rows it
       cannot read - both only to an already-granted principal.
+
+## 10. Reporting a vulnerability
+
+Report a way past the gate privately, not in a public issue:
+[report a vulnerability](https://github.com/hugr-lab/duckdb-acl/security/advisories/new).
+[SECURITY.md](https://github.com/hugr-lab/duckdb-acl/blob/main/SECURITY.md) says what to put in the report and which
+versions get fixes.

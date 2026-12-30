@@ -168,6 +168,7 @@ themselves ([serving clients](website/docs/serving.md)).
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md): issues first for larger changes, and every commit signed off (DCO).
+A vulnerability is reported privately: see [SECURITY.md](SECURITY.md).
 
 ## License
 
