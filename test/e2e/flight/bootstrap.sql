@@ -77,6 +77,8 @@ ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select, insert, temp, ingest) MA
 -- spec 181: what every session of the role runs as the node when it opens - a variable the principal reads back
 -- (getvariable granted by name: the environment category would hand out getenv too)
 ACL ADMIN GRANT FUNCTION getvariable TO ROLE analyst;
+ACL ADMIN GRANT FUNCTION duckdb_variables TABLE TO ROLE analyst;
+ACL ADMIN GRANT FUNCTION duckdb_prepared_statements TABLE TO ROLE analyst;
 ACL ADMIN ALTER ROLE analyst SET SESSION SCRIPT 'SET VARIABLE e2e_region = ''north''';
 -- one role, many tenants: the slice comes from the token's claim
 ACL ADMIN GRANT TABLE c.orders TO ROLE analyst

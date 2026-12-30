@@ -327,6 +327,7 @@ int64_t CatalogBackend::WriteWithReads(
 	}
 	lock_guard<mutex> guard(lock);
 	checked_once = false;
+	must_answer = true;
 	local_writes++;
 	return version;
 }
@@ -429,6 +430,7 @@ void CatalogBackend::Write(const vector<string> &statements) {
 	}
 	lock_guard<mutex> guard(lock);
 	checked_once = false; // force a version re-read on the next resolve
+	must_answer = true;
 	local_writes++;
 }
 
@@ -457,6 +459,11 @@ void CatalogBackend::SweepCaches() {
 	}
 }
 
+bool CatalogBackend::ServesUnanswered(std::chrono::steady_clock::time_point now) {
+	auto since = SettingBool("acl_policy_notices", false) ? MaxValue(last_answered, notified_first) : last_answered;
+	return !must_answer && now - since < std::chrono::seconds(SettingInt64("acl_policy_max_staleness", 60));
+}
+
 void CatalogBackend::EnsureFresh() {
 	Refresh(false, nullptr);
 }
@@ -465,10 +472,22 @@ void CatalogBackend::Refresh(bool at_once, const std::function<void()> &landed) 
 	SweepCaches(); // spec 203: at most once a minute - a resolution is what every node does
 	auto notices = SettingBool("acl_policy_notices", false);
 	auto settle = std::chrono::milliseconds(notices ? SettingInt64("acl_policy_settle", POLICY_SETTLE_MS) : 0);
+	bool must; // spec 272: this check's answer is needed - no statement goes on without it
+	std::chrono::steady_clock::time_point asked;
+	uint64_t writes; // this node's writes the check sees; one made meanwhile waits for the next check
 	{
 		lock_guard<mutex> guard(lock);
 		auto now = clock();
 		auto interval = std::chrono::milliseconds(CheckIntervalMs());
+		must = at_once || must_answer;
+		asked = now;
+		writes = local_writes;
+		bool overdue = unanswered.HasError() && !ServesUnanswered(now);
+		if (overdue && !at_once && checked_once && now - last_check < interval) {
+			// the store did not answer a moment ago: refused without asking it again for each statement
+			NoteDenyReason(Reason::SOURCE_ERROR);
+			unanswered.Throw(); // as it was: the doors know a store's failure by what it carries
+		}
 		if (checked_once && !at_once) {
 			if (notices) {
 				// spec 213 D: told, not polled - the store is read only for a notice past the adopted version, and at
@@ -479,7 +498,7 @@ void CatalogBackend::Refresh(bool at_once, const std::function<void()> &landed) 
 				}
 				// spec 249: a series of writes is waited out - adopted once, not once a write - but never longer
 				// than the interval after its first, the bound a revoke has always had
-				if (now - notified_last < settle && now - notified_first < interval) {
+				if (!overdue && now - notified_last < settle && now - notified_first < interval) {
 					return;
 				}
 			} else if (now - last_check < interval) {
@@ -540,6 +559,7 @@ void CatalogBackend::Refresh(bool at_once, const std::function<void()> &landed) 
 			read = false;
 		}
 	};
+	bool outside = false; // spec 272: the store answered, and its schema is not this build's to read
 	try {
 		if (function_mode) {
 			auto result = Query("SELECT * FROM " + Slot("policy_version") + "()");
@@ -566,23 +586,40 @@ void CatalogBackend::Refresh(bool at_once, const std::function<void()> &landed) 
 					auto value = std::stoll(stamp->Collection().GetValue(1, row).ToString());
 					(key == "schema_version" ? stamped : min_reader) = value;
 				}
+				outside = true;
 				JudgeSchema(stamped, min_reader, "at a freshness check");
+				outside = false;
 				changes.clear(); // a check that starts over reads them again
 				read_changes();
 			});
 		}
 	} catch (std::exception &ex) {
-		// the source did not answer: the statement that asked is refused (fail closed), the refusal
-		// names the source rather than the principal, and the node's counters see it (spec 069)
+		// the source did not answer: the node's counters see it (spec 069), and the rights held serve for a while (spec
+		// 272) - past it, or where the answer is needed, the statement is refused (fail closed) and the refusal names
+		// the source rather than the principal
+		ErrorData error(ex);
+		bool serves;
 		{
 			lock_guard<mutex> guard(lock);
 			suspected = true; // not answered
+			unanswered = error;
+			must_answer = must_answer || outside;
+			serves = !must && ServesUnanswered(clock());
+		}
+		if (on_policy) {
+			on_policy("source_error", error.RawMessage());
+		}
+		if (serves) {
+			return;
 		}
 		NoteDenyReason(Reason::SOURCE_ERROR);
-		if (on_policy) {
-			on_policy("source_error", ErrorData(ex).RawMessage());
-		}
 		throw;
+	}
+	{
+		lock_guard<mutex> guard(lock);
+		last_answered = MaxValue(last_answered, asked);
+		unanswered = ErrorData();
+		must_answer = must_answer && writes != local_writes;
 	}
 	vector<PolicyChange> resets; // spec 214: the sources' rows this node runs a script for
 	bool reset_every = false;
@@ -827,6 +864,9 @@ bool CatalogBackend::ReadingCatalogs(const Principal &principal, const string &s
 		consistent = scope.consistent;
 		if (consistent) {
 			lock_guard<mutex> guard(lock);
+			if (cache_epoch != scope.epoch) {
+				return false; // spec 272: the version was replaced whole meanwhile - the list is the old one's
+			}
 			if (held_catalogs.size() >= 4096) {
 				held_catalogs.clear(); // bounded: entries of role sets whose generations moved are never read again
 			}
@@ -1680,7 +1720,7 @@ bool CatalogBackend::ResolveTable(const Principal &principal, const string &vnam
 	// same leaf in a catalog the set does not read leaves its entries. The catalogs are this version's: read past it,
 	// the answer is computed and not kept
 	vector<string> catalogs;
-	bool keepable = ReadingCatalogs(principal, sig, vname, catalogs);
+	bool keepable = ReadingCatalogs(principal, sig, vname, catalogs) && vname.size() <= MAX_KEPT_NAME;
 	auto key = sig + "\x1f" + StringUtil::Lower(vname) + "\x1f" + (NodeStripsAliases(*instance) ? "b" : "k") +
 	           (NodeEnumsToVarchar(*instance) ? "v" : "k") + "\x1f" + capability + "\x1f" +
 	           std::to_string(NameGeneration(catalogs, vname)); // spec 213: a "not found" too
@@ -2746,7 +2786,7 @@ bool CatalogBackend::ResolveFunction(const Principal &principal, const string &v
 		}
 		FunctionPolicyFrom(result_rows, 0, end, vname, table_kind, policy);
 	}
-	if (!result_rows.from_snapshot) { // spec 205: a snapshot's answer - answered, not kept
+	if (!result_rows.from_snapshot && vname.size() <= MAX_KEPT_NAME) { // spec 205: a snapshot's - answered, not kept
 		Keep("acl_functions", cache_key, read_at, make_shared_ptr<const CachedPolicy>(found, policy),
 		     TextBytes(cache_key) + policy.EstimatedBytes(), CacheTags().Roles(principal.roles).Functions());
 	}
@@ -4549,6 +4589,7 @@ string PolicyStore::CatalogMigrate(DatabaseInstance &db, const string &db_name, 
 	    StringUtil::CIEquals(catalog->schema, schema)) {
 		lock_guard<mutex> catalog_guard(catalog->lock);
 		catalog->checked_once = false; // the next statement re-reads the stamp
+		catalog->must_answer = true;
 	}
 	return answer;
 }

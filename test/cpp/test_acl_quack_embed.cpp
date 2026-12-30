@@ -889,6 +889,7 @@ int main(int argc, char *argv[]) {
 			Exec(con, "SET GLOBAL acl_audit_level='all'");
 			Exec(con, "SET GLOBAL acl_version_check_interval=0");
 			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
+			Exec(con, "SET GLOBAL acl_policy_max_staleness=0"); // spec 272: refused at once
 			// renamed away rather than dropped: the scenarios after this one share the store
 			Exec(con, "ALTER TABLE store.acl.meta RENAME TO meta_gone");
 			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");

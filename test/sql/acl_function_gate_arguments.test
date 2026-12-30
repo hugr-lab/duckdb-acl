@@ -57,7 +57,7 @@ ACL ADMIN GRANT TABLE c.t TO ROLE r WITH (select) COLUMNS (* EXCLUDE (hid));
 
 # --- never a principal's, whatever is granted ---
 
-foreach name json_serialize_plan get_substrait from_substrait json_deserialize_sql index_key emeans_stream emeans_stream_spherical mssql_scan mssql_exec mssql_exec_params mssql_dml mssql_scan_params mssql_scan_unsafe mssql_scan_params_unsafe
+foreach name json_serialize_plan get_substrait from_substrait json_deserialize_sql index_key emeans_stream emeans_stream_spherical reservoir_quantile mssql_scan mssql_exec mssql_exec_params mssql_dml mssql_scan_params mssql_scan_unsafe mssql_scan_params_unsafe
 
 statement error
 SELECT acl_allow_function('{name}');

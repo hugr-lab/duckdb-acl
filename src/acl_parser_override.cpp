@@ -199,7 +199,10 @@ void RefuseConnectionReads(SQLStatement &statement) {
 		    tokens[i + 3].text == ")") {
 			continue; // acl's own listing bound (spec 115), a node setting - never a principal's text
 		}
-		if (tokens[i + 1].text == "(" && (StringUtil::CIEquals(name, "getvariable") || setting)) {
+		// spec 272: and what lists them, the pool's prepared statements with them
+		static const case_insensitive_set_t READS = {"getvariable", "duckdb_variables", "duckdb_settings",
+		                                             "duckdb_prepared_statements", "which_secret"};
+		if (tokens[i + 1].text == "(" && (READS.count(name) || setting)) {
 			NoteDenyReason(Reason::ACT_AS);
 			throw BinderException("acl: act_as - a statement run for a user reads no variable or setting of the "
 			                      "pool's connection (%s)",
@@ -1245,6 +1248,14 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 	    binding->Call().native) {
 		// spec 201: a native connection is the node's own, as its CLI is - a statement naming a principal (`ACL ROLE
 		// "r" …`) is decided under it, read as an ordinary connection reads it
+		// spec 272: the right is asked for now - a text prepared again comes here without the door's own check
+		Principal principal;
+		string reason;
+		if (!store->SessionPrincipal(binding->value, principal, reason) ||
+		    !store->AdminRightsOf(principal).passthrough) {
+			NoteDenyReason(Reason::MGMT_UNAUTHORIZED);
+			throw BinderException("acl admin: native SQL outside the virtual catalog requires a passthrough scope");
+		}
 		auto decided = ParseAsOrdinary(options, text);
 		binding->NoteDecided(StatementTextHash(text), BoundViewAs(*store, *binding));
 		return decided;

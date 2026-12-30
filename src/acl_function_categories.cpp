@@ -103,6 +103,9 @@ bool FunctionNeverCallable(const string &name, const string &database, FunctionK
 	    "mssql_scan",
 	    // spec 267: emeans runs the query it is given as text
 	    "emeans_stream", "emeans_stream_spherical",
+	    // spec 272: takes the size of its sample from the call, beside memory_limit; an allocation the system refuses
+	    // ends the whole database (quantile_cont and approx_quantile stay)
+	    "reservoir_quantile",
 	    // the engine's own: how it invokes, combines and
 	    // finalizes, and what a mask says with error()
 	    "error", "constant_or_null", "create_sort_key", "invoke", "combine", "finalize", "to_aggregate_state"};

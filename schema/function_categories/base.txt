@@ -449,7 +449,6 @@ remap_struct
 repeat
 replace
 replace_type
-reservoir_quantile
 reverse
 right
 right_grapheme

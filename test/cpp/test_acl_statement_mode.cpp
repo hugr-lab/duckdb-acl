@@ -129,6 +129,10 @@ int main(int argc, char *argv[]) {
 			auto by_call = Called(other, true, physical);
 			Check(Has(Answer(*by_call), "administration scope"),
 			      "native by the call needs passthrough - " + Answer(*by_call));
+			// spec 272: naming a principal is the native connection's too, and asks for the same right
+			auto as_role = Called(other, true, "ACL ROLE \"ops\" SELECT count(*) FROM v");
+			Check(as_role->HasError() && Has(as_role->GetError(), "passthrough"),
+			      "ACL ROLE by the call needs passthrough - " + Answer(*as_role));
 			// a call's mode on a connection no door bound means nothing: a gateway's prefixed statement stays data
 			auto prefixed = Called(con, true, "ACL ROLE \"ops\" " + physical);
 			Check(Has(Answer(*prefixed), "no access to object"),

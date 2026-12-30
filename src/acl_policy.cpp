@@ -2990,6 +2990,9 @@ FunctionDecision PolicyStore::ResolveFunction(const Principal &principal, const 
 		}
 	}
 	auto decision = model->Resolve(principal.roles, name, kind);
+	if (cache_key.size() > FunctionDecisionCache::MAX_KEY_BYTES) {
+		return decision;
+	}
 	lock_guard<mutex> guard(lock);
 	if (function_decisions.model != model) {
 		function_decisions.model = model;

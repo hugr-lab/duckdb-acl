@@ -1014,7 +1014,7 @@ void LineageWorker::Process(LineageJob &job, LineageOutcome outcome) {
 	auto client = job.door.empty() ? string("gateway") : job.door;
 	lineage->job_ns = settings.ns + "/client/" + client;
 	auto normalized = NormalizedText(*job.statement);
-	lineage->job_name = job.context.job.empty() ? "sql:" + Hex(StatementTextHash(normalized)) : job.context.job;
+	lineage->job_name = job.context.job.empty() ? "sql:" + Hex(std::hash<string> {}(normalized)) : job.context.job;
 	lineage->parent = ParseLineageRunRef(job.context.parent);
 	lineage->root_parent = ParseLineageRunRef(job.context.root_parent);
 	if (settings.sql) {

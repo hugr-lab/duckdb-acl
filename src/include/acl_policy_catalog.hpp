@@ -525,6 +525,15 @@ struct CatalogBackend {
 	std::function<std::chrono::steady_clock::time_point()> clock {std::chrono::steady_clock::now};
 	std::chrono::steady_clock::time_point last_check;
 	bool checked_once = false;
+	//! spec 272: the last check the store answered, and the error of the one it did not since (none - it answered).
+	//! `must_answer`: no statement runs on the rights held until a check succeeds - none has yet, this node's own write
+	//! is not adopted, or the store's schema is not this build's to read
+	std::chrono::steady_clock::time_point last_answered;
+	ErrorData unanswered;
+	bool must_answer = true;
+	//! Whether the rights held still serve though the store does not answer: `acl_policy_max_staleness` seconds from
+	//! its last answer, or (acl_policy_notices: nothing is asked meanwhile) from what it was told since (under `lock`)
+	bool ServesUnanswered(std::chrono::steady_clock::time_point now);
 	//! spec 096: writes this node committed - a cache of what the catalog says is stale past one
 	std::atomic<uint64_t> local_writes {0};
 	//! spec 094: the catalog is newer than this build, inside the window it declares - served from,
@@ -632,6 +641,9 @@ struct CatalogBackend {
 			on_cache_event("acl.policy.cache_evictions", NumericCast<int64_t>(evicted));
 		}
 	}
+	//! spec 272: an answer about a name longer than this is not kept: the name is the client's, and an entry holds it
+	//! several times
+	static constexpr idx_t MAX_KEPT_NAME = 1024;
 	//! `max_age_ms` 0 or more: an entry built longer ago is not answered (spec 203's TTL - CacheTtlMs())
 	template <class T>
 	shared_ptr<const T> Kept(const char *type, const string &cache_key, int64_t max_age_ms = -1) {

@@ -66,6 +66,9 @@ statement ok
 SET GLOBAL acl_version_check_interval=0;
 
 statement ok
+SET GLOBAL acl_policy_max_staleness = 0;
+
+statement ok
 DROP TABLE store.acl.meta;
 
 # the door's answer: false, not an exception - and no text about the source travels with it
