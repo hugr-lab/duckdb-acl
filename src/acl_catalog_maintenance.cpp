@@ -177,8 +177,9 @@ struct Relation {
 //! holds. Reads through the backend's own query path; probes on fresh connections.
 class CatalogChecker {
 public:
-	CatalogChecker(CatalogBackend &catalog_p, string vcat_p, vector<Finding> &out_p)
-	    : catalog(catalog_p), vcat(std::move(vcat_p)), out(out_p) {
+	CatalogChecker(CatalogBackend &catalog_p, string vcat_p, vector<Finding> &out_p,
+	               optional_ptr<const vector<string>> granted_p)
+	    : catalog(catalog_p), vcat(std::move(vcat_p)), out(out_p), granted(granted_p) {
 	}
 
 	void Run() {
@@ -1138,13 +1139,14 @@ private:
 			for (idx_t i = 0; i < dropped->RowCount(); i++) {
 				dropped_names.insert(dropped_rows.GetValue(0, i).ToString());
 			}
+			auto shown = !granted || SourceGranted(*granted, NamePath::FromKey(phys_path).Parts(), true);
 			auto stored = catalog.NamesUnder(vcat, NamePath::QuotePart(NamePath::FromKey(path).Head()));
 			for (idx_t i = 0; i < listing->RowCount(); i++) {
 				auto name = listing_rows.GetValue(0, i).ToString();
 				source_names.insert(name);
 				if (!recorded_names.count(name) && !dropped_names.count(name)) {
 					auto vname = NamePath::ChildKey(path, name);
-					if (CatalogBackend::CaseSibling(vname, stored)) {
+					if (shown && CatalogBackend::CaseSibling(vname, stored)) {
 						// spec 116: REFRESH never records a second spelling of a held name - the source's
 						// object stays out until it is renamed (or the catalog's is)
 						// the repair drops the catalog's record of the other spelling, so REFRESH records the
@@ -1182,8 +1184,9 @@ private:
 			}
 			vector<string> parts;
 			if (!unrecorded.empty()) {
-				parts.push_back(std::to_string(unrecorded.size()) + " source object(s) not recorded (" +
-				                StringUtil::Join(unrecorded, ", ") + ")");
+				parts.push_back(
+				    std::to_string(unrecorded.size()) + " source object(s) not recorded (" +
+				    (shown ? StringUtil::Join(unrecorded, ", ") : string("named to whom the source is granted")) + ")");
 			}
 			if (!gone.empty()) {
 				parts.push_back(std::to_string(gone.size()) + " recorded object(s) whose source is gone (" +
@@ -1254,12 +1257,15 @@ private:
 	CatalogBackend &catalog;
 	string vcat;
 	vector<Finding> &out;
+	//! spec 264: the sources whose objects the caller is shown by name; none given - every one
+	optional_ptr<const vector<string>> granted;
 	case_insensitive_map_t<Relation> relations;
 };
 
 } // namespace
 
-vector<PolicyStore::CatalogFinding> PolicyStore::CatalogCheck(const string &only) {
+vector<PolicyStore::CatalogFinding> PolicyStore::CatalogCheck(const string &only,
+                                                              optional_ptr<const vector<string>> granted) {
 	if (!catalog) {
 		throw BinderException("acl_check_catalog requires a policy catalog - run acl_use_db() first");
 	}
@@ -1271,7 +1277,7 @@ vector<PolicyStore::CatalogFinding> PolicyStore::CatalogCheck(const string &only
 		throw BinderException("acl admin: catalog \"%s\" does not exist", only);
 	}
 	for (idx_t row = 0; row < catalogs->RowCount(); row++) {
-		CatalogChecker checker(*catalog, catalogs_rows.GetValue(0, row).ToString(), out);
+		CatalogChecker checker(*catalog, catalogs_rows.GetValue(0, row).ToString(), out, granted);
 		checker.Run();
 		SourcesNotGranted(catalogs_rows.GetValue(0, row).ToString(), out);
 	}
@@ -1429,15 +1435,21 @@ void PolicyStore::SourcesNotGranted(const string &vcat, vector<CatalogFinding> &
 		auto granted = GrantedSources(rights);
 		vector<string> missing;
 		for (auto &read : entry.reads) {
-			if (SourceGranted(granted, read.first, read.second)) {
+			// a two-part object as the write's gate reads it: the schema duckdb finds it in (spec 137), none where the
+			// database is not attached here (spec 264)
+			auto parts = read.first;
+			if (!read.second && parts.size() == 2) {
+				auto readings = PhysicalObjectReadings(*catalog->Db(), parts);
+				parts = readings.size() == 1 ? readings[0] : vector<string> {parts[0]};
+			}
+			bool schema_path = read.second || parts.size() == 1;
+			if (SourceGranted(granted, parts, schema_path)) {
 				continue;
 			}
-			// what to grant: the database and the schema it reads in (`db.t` reads main)
-			auto source = NamePath::QuotePart(read.first[0]);
-			if (read.first.size() >= (read.second ? 2 : 3)) {
-				source = NamePath::JoinKeys(source, NamePath::QuotePart(read.first[1]));
-			} else if (!read.second) {
-				source = NamePath::JoinKeys(source, "main");
+			// what to grant: the database and the schema it reads in, the database where that is not known
+			auto source = NamePath::QuotePart(parts[0]);
+			if (parts.size() >= (schema_path ? 2 : 3)) {
+				source = NamePath::JoinKeys(source, NamePath::QuotePart(parts[1]));
 			}
 			if (std::find(missing.begin(), missing.end(), source) == missing.end()) {
 				missing.push_back(source);
@@ -1669,15 +1681,20 @@ struct MaintenanceInfo : TableFunctionInfo {
 
 struct CheckBindData : FunctionData {
 	string vcat;
+	bool judged = false; // spec 264: `granted` holds the caller's sources
+	vector<string> granted;
 	shared_ptr<PolicyStore> store;
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<CheckBindData>();
 		copy->vcat = vcat;
+		copy->judged = judged;
+		copy->granted = granted;
 		copy->store = store;
 		return std::move(copy);
 	}
-	bool Equals(const FunctionData &other) const override {
-		return vcat == other.Cast<CheckBindData>().vcat;
+	bool Equals(const FunctionData &other_p) const override {
+		auto &other = other_p.Cast<CheckBindData>();
+		return vcat == other.vcat && judged == other.judged && granted == other.granted;
 	}
 };
 
@@ -1697,6 +1714,10 @@ unique_ptr<FunctionData> CheckBind(ClientContext &, TableFunctionBindInput &inpu
 	if (!input.inputs.empty() && !input.inputs[0].IsNull()) {
 		bind->vcat = bind->store->SpellCatalog(CatalogKey(input.inputs[0].ToString(), "acl_check_catalog", "catalog"));
 	}
+	if (input.inputs.size() > 1) {
+		bind->judged = true;
+		bind->granted = StringUtil::Split(input.inputs[1].IsNull() ? string() : input.inputs[1].ToString(), "\x1f");
+	}
 	return std::move(bind);
 }
 
@@ -1704,7 +1725,8 @@ unique_ptr<GlobalTableFunctionState> CheckInit(ClientContext &, TableFunctionIni
 	auto &bind = input.bind_data->Cast<CheckBindData>();
 	auto state = make_uniq<CheckState>();
 	WakeLazySources(*bind.store); // spec 177: the check reads every source - the operator's own call too
-	state->rows = bind.store->CatalogCheck(bind.vcat); // the probes run here, once per scan
+	state->rows = bind.store->CatalogCheck(bind.vcat, bind.judged ? optional_ptr<const vector<string>>(&bind.granted)
+	                                                              : nullptr); // the probes run here, once per scan
 	return std::move(state);
 }
 
@@ -1746,7 +1768,9 @@ void RepairRelationFunc(DataChunk &args, ExpressionState &state, Vector &result)
 void RegisterAclMaintenance(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {
 	auto info = make_shared_ptr<MaintenanceInfo>(store);
 	TableFunctionSet check(Identifier("acl_check_catalog"));
-	for (auto &arguments : {vector<LogicalType> {}, vector<LogicalType> {LogicalType::VARCHAR}}) {
+	// the third is AuthorizeSources': the catalog and the sources its caller is granted
+	for (auto &arguments : {vector<LogicalType> {}, vector<LogicalType> {LogicalType::VARCHAR},
+	                        vector<LogicalType> {LogicalType::VARCHAR, LogicalType::VARCHAR}}) {
 		TableFunction function(Identifier("acl_check_catalog"), arguments, CheckScan, CheckBind, CheckInit);
 		function.function_info = info;
 		check.AddFunction(function);

@@ -292,3 +292,27 @@ statement error
 ACL ROLE "root" CREATE ISSUER loc URL 'local';
 ----
 names the node's own users
+
+# spec 264: a role a user holds administers by passthrough only, whichever came first - the user or the grant
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE ROLE held;
+
+statement ok
+ACL ROLE "pol" ACL CREATE USER holder PASSWORD 'pw-h' ROLES (held);
+
+statement error
+ACL ROLE "pol" ACL GRANT CATALOG c TO ROLE held WITH (select, manage);
+----
+user "holder" holds "held"
+
+statement ok
+ACL ROLE "pol" ACL GRANT CATALOG c TO ROLE held WITH (select);
+
+statement ok
+ACL ROLE "root" ACL GRANT CATALOG c TO ROLE held WITH (select, manage);
+
+statement ok
+ACL ADMIN DROP USER holder;

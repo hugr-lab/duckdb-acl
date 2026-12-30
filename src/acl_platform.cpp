@@ -30,10 +30,12 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/call_statement.hpp"
@@ -1998,32 +2000,113 @@ void AuthorizeSetCall(SQLStatement &statement, const PolicyStore::AdminRights &r
 
 namespace {
 
-void WalkBodyNode(QueryNode &node, const std::function<void(const QualifiedName &, FunctionKind)> &callback);
+//! What a walk of a body reports: every call, and - when asked - every type it names
+struct BodyCallbacks {
+	const std::function<void(const QualifiedName &, FunctionKind)> &call;
+	const std::function<void(const TypeExpression &)> &type;
+};
+
+//! The named types of a type as written, at any depth: a STRUCT's fields, a LIST's element (the constructors too)
+void VisitTypeNames(ParsedExpression &expr, const std::function<void(const TypeExpression &)> &callback) {
+	if (expr.GetExpressionClass() == ExpressionClass::TYPE) {
+		auto &type = expr.Cast<TypeExpression>();
+		callback(type);
+		for (auto &child : type.GetChildren()) {
+			if (child) {
+				VisitTypeNames(*child, callback);
+			}
+		}
+		return;
+	}
+	// a modifier, or a STRUCT's field carrying its type
+	ParsedExpressionIterator::EnumerateChildren(expr,
+	                                            [&](ParsedExpression &child) { VisitTypeNames(child, callback); });
+}
+
+//! A type written as text: a parameter's declared one, a leaf of a JSON structure
+void VisitTypeText(const string &text, const std::function<void(const TypeExpression &)> &callback) {
+	auto parsed = Parser(ParserOptions::Builtin()).ParseExpressionList("CAST(NULL AS " + text + ")");
+	if (parsed.size() != 1 || parsed[0]->GetExpressionClass() != ExpressionClass::CAST) {
+		throw BinderException("acl admin: \"%s\" is no type", text);
+	}
+	VisitTypeNames(parsed[0]->Cast<CastExpression>().TargetTypeMutable(), callback);
+}
+
+void VisitStructureTypes(duckdb_yyjson::yyjson_val *value,
+                         const std::function<void(const TypeExpression &)> &callback) {
+	using namespace duckdb_yyjson; // NOLINT
+	size_t index, count;
+	yyjson_val *key, *item;
+	if (yyjson_is_str(value)) {
+		VisitTypeText(string(yyjson_get_str(value), yyjson_get_len(value)), callback);
+	} else if (yyjson_is_arr(value)) {
+		yyjson_arr_foreach(value, index, count, item) {
+			VisitStructureTypes(item, callback);
+		}
+	} else if (yyjson_is_obj(value)) {
+		yyjson_obj_foreach(value, index, count, key, item) {
+			VisitStructureTypes(item, callback);
+		}
+	}
+}
+
+//! spec 099's functions take their result's types as a JSON text: the names in it are the body's as a cast's are
+void TextTypes(FunctionExpression &function, const std::function<void(const TypeExpression &)> &callback) {
+	static const case_insensitive_set_t TYPED = {"from_json", "from_json_strict", "json_transform",
+	                                             "json_transform_strict"};
+	auto &arguments = function.GetArguments();
+	if (!TYPED.count(function.FunctionName().GetIdentifierName()) || arguments.size() < 2) {
+		return;
+	}
+	auto &structure = arguments[1].GetExpression();
+	if (structure.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		throw BinderException("acl admin: the structure of %s names types, so in a catalog admin's definition it is a "
+		                      "constant",
+		                      function.FunctionName().GetIdentifierName());
+	}
+	auto json = structure.Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+	std::unique_ptr<duckdb_yyjson::yyjson_doc, void (*)(duckdb_yyjson::yyjson_doc *)> doc(
+	    duckdb_yyjson::yyjson_read(json.c_str(), json.size(), 0), duckdb_yyjson::yyjson_doc_free);
+	if (doc) { // no JSON: the call itself refuses it
+		VisitStructureTypes(duckdb_yyjson::yyjson_doc_get_root(doc.get()), callback);
+	}
+}
+
+void WalkBodyNode(QueryNode &node, const BodyCallbacks &callback);
 
 void WalkBodyExpr(ParsedExpression &expr, const std::set<const ParsedExpression *> &table_functions,
-                  const std::function<void(const QualifiedName &, FunctionKind)> &callback) {
+                  const BodyCallbacks &callback) {
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
 		auto &function = expr.Cast<FunctionExpression>();
 		auto name = StringUtil::Lower(function.FunctionName().GetIdentifierName());
 		bool marker = function.GetQualifiedName().Path().size() <= 1 &&
 		              (name == "acl_claim" || name == "acl_arg" || name == "acl_has_role");
 		if (!marker) {
-			callback(function.GetQualifiedName(),
-			         table_functions.count(&expr) ? FunctionKind::TABLE : FunctionKind::SCALAR);
+			callback.call(function.GetQualifiedName(),
+			              table_functions.count(&expr) ? FunctionKind::TABLE : FunctionKind::SCALAR);
+		}
+		if (callback.type) {
+			TextTypes(function, callback.type);
 		}
 	} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
-		callback(expr.Cast<WindowExpression>().GetQualifiedName(), FunctionKind::SCALAR);
+		callback.call(expr.Cast<WindowExpression>().GetQualifiedName(), FunctionKind::SCALAR);
 	} else if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 		auto &subquery = expr.Cast<SubqueryExpression>().SubqueryMutable();
 		if (subquery && subquery->node) {
 			WalkBodyNode(*subquery->node, callback);
 		}
 	}
+	if (callback.type && expr.GetExpressionClass() == ExpressionClass::CAST) {
+		VisitTypeNames(expr.Cast<CastExpression>().TargetTypeMutable(), callback.type);
+	} else if (callback.type && expr.GetExpressionClass() == ExpressionClass::TYPE) {
+		VisitTypeNames(expr, callback.type);
+		return;
+	}
 	ParsedExpressionIterator::EnumerateChildren(
 	    expr, [&](ParsedExpression &child) { WalkBodyExpr(child, table_functions, callback); });
 }
 
-void WalkBodyNode(QueryNode &node, const std::function<void(const QualifiedName &, FunctionKind)> &callback) {
+void WalkBodyNode(QueryNode &node, const BodyCallbacks &callback) {
 	std::set<const ParsedExpression *> table_functions;
 	BodyVisitor visitor;
 	visitor.ref = [&](TableRef &ref) {
@@ -2040,7 +2123,9 @@ void WalkBodyNode(QueryNode &node, const std::function<void(const QualifiedName 
 } // namespace
 
 void WalkBodyCalls(const string &text, BodyShape shape,
-                   const std::function<void(const QualifiedName &name, FunctionKind kind)> &callback) {
+                   const std::function<void(const QualifiedName &name, FunctionKind kind)> &call,
+                   const std::function<void(const TypeExpression &type)> &type) {
+	BodyCallbacks callback {call, type};
 	auto trimmed = text;
 	StringUtil::Trim(trimmed);
 	if (trimmed.empty()) {
@@ -2050,7 +2135,7 @@ void WalkBodyCalls(const string &text, BodyShape shape,
 	std::set<const ParsedExpression *> none;
 	switch (shape) {
 	case BodyShape::FUNCTION_NAME:
-		callback(NamePath::KeyToQualified(NameKey(trimmed, "acl admin", "function target")), FunctionKind::SCALAR);
+		call(NamePath::KeyToQualified(NameKey(trimmed, "acl admin", "function target")), FunctionKind::SCALAR);
 		return;
 	case BodyShape::EXPRESSION:
 		for (auto &expr : Parser(options).ParseExpressionList(trimmed)) {
@@ -2227,9 +2312,57 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 		auto db = store.catalog->Db();
 		return db && DatabaseManager::Get(*db).GetDatabase(Identifier(name)) != nullptr;
 	};
+	// spec 264: a type of an attached database is that source's - an ENUM's labels are its data
+	std::function<void(const TypeExpression &)> judge_type = [&](const TypeExpression &type) {
+		auto catalog = type.GetCatalog().GetIdentifierName();
+		auto schema = type.GetSchema().GetIdentifierName();
+		auto name = type.GetTypeName().GetIdentifierName();
+		static const case_insensitive_set_t CONSTRUCTORS = {"struct", "list", "map", "union", "array", "tuple", "row"};
+		if (catalog.empty() ? (schema.empty() || StringUtil::CIEquals(schema, "main")) &&
+		                          (CONSTRUCTORS.count(name) || store.SystemTypeExists(name))
+		                    : StringUtil::CIEquals(catalog, "system")) {
+			return;
+		}
+		if (catalog.empty() || schema.empty() || !SourceGranted(granted, {catalog, schema}, true)) {
+			refuse("the definition", "the type \"" + type.GetQualifiedName().ToString() + "\"");
+		}
+	};
+	auto judge_types = [&](const std::function<void()> &walk) {
+		try {
+			walk();
+		} catch (BinderException &) {
+			throw;
+		} catch (std::exception &ex) {
+			throw BinderException("acl admin: a definition whose types do not parse cannot be judged: %s",
+			                      ErrorData(ex).RawMessage());
+		}
+	};
 	for (auto &statement : statements) {
 		auto &call = CompiledCall(*statement);
 		auto target = StringUtil::Lower(call.FunctionName().GetIdentifierName());
+		if (target == "acl_check_catalog") {
+			// spec 264: the check reads every source of the catalog as the node; what it finds in one the caller is not
+			// granted it counts and does not name
+			auto &arguments = call.GetArgumentsMutable();
+			while (arguments.size() > 1) {
+				arguments.pop_back();
+			}
+			arguments.emplace_back(ConstantExpression::FromValue(Value(StringUtil::Join(granted, "\x1f"))));
+			continue;
+		}
+		if (target == "acl_add_table_function" || target == "acl_add_table_function_alias" ||
+		    target == "acl_add_scalar" || target == "acl_add_scalar_alias") {
+			string params;
+			if (text_of(call, 3, params) && !params.empty()) {
+				judge_types([&]() {
+					for (auto &type : acl_detail::CatalogBackend::DeclaredTypes(params)) {
+						if (!type.empty()) {
+							VisitTypeText(type, judge_type);
+						}
+					}
+				});
+			}
+		}
 		// the physical names a call stores: (argument, a schema path?, a function?)
 		vector<std::tuple<idx_t, bool, bool>> names;
 		if (target == "acl_add_relation") {
@@ -2288,12 +2421,19 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 		}
 		// the tables a stored body reads: bound on the node, every one inside a granted source
 		for (auto &body : BodiesOf(target, call)) {
-			if (body.shape == BodyShape::FUNCTION_NAME || body.shape == BodyShape::SET_ITEMS) {
-				continue; // a function name reads no table, nor does a computed value (no subquery in it, spec 172)
+			if (body.shape == BodyShape::FUNCTION_NAME) {
+				continue; // reads no table
 			}
 			string text;
 			if (!text_of(call, body.index, text) || StringUtil::Replace(text, " ", "").empty()) {
 				continue;
+			}
+			judge_types([&]() {
+				WalkBodyCalls(
+				    text, body.shape, [](const QualifiedName &, FunctionKind) {}, judge_type);
+			});
+			if (body.shape == BodyShape::SET_ITEMS) {
+				continue; // a computed value reads no table (no subquery in it, spec 172)
 			}
 			// a column list (a grant's, a relation's, a REMAP) is checked item by item, each expression as one
 			vector<std::pair<string, bool>> pieces;
@@ -2510,7 +2650,7 @@ void AuthorizeRoleTargets(vector<unique_ptr<SQLStatement>> &statements, const Po
 	// batch holding both refuses too
 	struct Target {
 		string function;
-		bool manage = false;
+		bool manage = false; // makes its role administer: a catalog's manage, or (spec 264) a right to a policy set
 		string manage_role;
 	};
 	vector<Target> targets;
@@ -2527,9 +2667,9 @@ void AuthorizeRoleTargets(vector<unique_ptr<SQLStatement>> &statements, const Po
 			auto value = ConstantArgument(call, 3, "alter_grant");
 			entry.manage = field == "caps" && !value.empty() && acl_detail::ParseCaps(value).count("manage");
 		}
+		entry.manage = entry.manage || entry.function == "acl_grant_policy_set";
 		if (entry.manage) {
-			entry.manage_role =
-			    ConstantArgument(call, 0, entry.function == "acl_grant_catalog" ? "grant_catalog" : "alter_grant");
+			entry.manage_role = ConstantArgument(call, 0, "grant");
 			managed_here.insert(entry.manage_role);
 		}
 		if (entry.function == "acl_map_role") {
@@ -2537,6 +2677,23 @@ void AuthorizeRoleTargets(vector<unique_ptr<SQLStatement>> &statements, const Po
 		}
 		targets.push_back(std::move(entry));
 	}
+	// spec 264: the native user a role is given to (spec 192), whichever came first; users that cannot be read hold it
+	bool users_read = false;
+	vector<NativeUser> users;
+	auto native_user_of = [&](const string &role) {
+		if (!users_read) {
+			users = store.NativeUsers();
+			users_read = true;
+		}
+		for (auto &user : users) {
+			for (auto &held : user.roles) {
+				if (held == role) {
+					return user.login;
+				}
+			}
+		}
+		return string();
+	};
 	for (idx_t index = 0; index < statements.size(); index++) {
 		auto &call = CompiledCall(*statements[index]);
 		auto &target = targets[index];
@@ -2575,9 +2732,17 @@ void AuthorizeRoleTargets(vector<unique_ptr<SQLStatement>> &statements, const Po
 			}
 			if (mapped) {
 				throw BinderException("acl admin: \"%s\" is reached by a role mapping, so granting it a "
-				                      "catalog's manage hands administration to whoever holds the claim - it "
-				                      "requires a passthrough scope, as mapping to an administering role does",
+				                      "catalog's manage or a right to a policy set hands administration to whoever "
+				                      "holds the claim - it requires a passthrough scope, as mapping to an "
+				                      "administering role does",
 				                      target.manage_role);
+			}
+			auto user = native_user_of(target.manage_role);
+			if (!user.empty()) {
+				throw BinderException("acl admin: user \"%s\" holds \"%s\", so granting it a catalog's manage or a "
+				                      "right to a policy set makes an administrator of them - it requires a "
+				                      "passthrough scope, as making such a user does",
+				                      user, target.manage_role);
 			}
 		}
 		// spec 192: a native user holding administration is passthrough's to make, change, give a password or drop -
@@ -2594,7 +2759,7 @@ void AuthorizeRoleTargets(vector<unique_ptr<SQLStatement>> &statements, const Po
 				roles.insert(roles.end(), existing.roles.begin(), existing.roles.end());
 			}
 			for (auto &role : roles) {
-				if (store.RolePrivileged(role)) {
+				if (managed_here.count(role) || store.RolePrivileged(role)) {
 					throw BinderException(
 					    "acl admin: user \"%s\" holds \"%s\", which holds administration - a user who "
 					    "administers is made, changed and dropped by a passthrough scope",

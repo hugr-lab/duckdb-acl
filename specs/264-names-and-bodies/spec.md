@@ -1,6 +1,6 @@
 # Spec 264: a definition's names stay names, and its body is judged whole
 
-- **Status**: draft
+- **Status**: implemented
 - **Date**: 2026-12-30
 - **Author**: hugr-lab
 
@@ -45,23 +45,54 @@ only where the node has no function of that name.
 by name: the script runs as the node. A `passthrough` row written for one catalog grants nothing. The SQL form of a
 platform function (`PlatformReadFunctionSql`) passes `AuthorizeSources` as its statement does.
 
+**Types of a body.** An ENUM's labels are its source's data, so a type a definition names - a cast's, a declared
+parameter's, a leaf of `from_json`'s structure - is judged as a table is: the engine's own, or one inside a source the
+author is granted. `WalkBodyCalls` reports them beside the calls. The structure of `from_json` in such a definition is a
+constant: what a call computes cannot be judged when it is written.
+
+**Sources.** A name of a database the node has not attached has no known schema: only a grant of the whole database
+reaches it. `acl_check_catalog` asked by a principal gets its granted sources from `AuthorizeSources`; what a source it
+is not granted holds beyond the catalog is counted, not named.
+
+**Roles.** A right to a policy set administers, as a catalog's `manage` does: given to a role that a mapping or a native
+user reaches, it is passthrough's. The same holds whichever comes first, the grant or the user, and within one batch.
+
+**The working copy.** The copy of the policy a load keeps is named `acl_load_<uuid>` and counts as the policy store
+itself: no definition names it and no source grant reaches it.
+
+**Policy sets.** Under a right to a set:
+
+- a catalog's grant gives or takes data capabilities alone (`HandsOutMore`, a list of what is allowed): `manage` and
+  `secrets` are the policy bundle's;
+- a body's functions are judged by the node's policy as it stood, never by what the same document grants;
+- a set is planned by the policy bundle, a right to it, or an administrator of a catalog; its repository is said, and a
+  thing released from it, by the bundle or `SYNC`;
+- a refusal to someone else names only an object, and that a role administers is said after the entry's own statements
+  are judged;
+- a catalog's grant whose capabilities are not stated grants them all, so a sync that would take it away shows it.
+
 ## Enforcement & security
 
 Every rule fails closed: an unknown node kind, a name that cannot be looked up, a probe that is not one SELECT are
 refusals. No parameters are added.
 
 **Cost.** The checks of a body run where a definition is written. On the path of a client's statement only the baking of
-markers changed its walk; `test/bench/rewrite_cost.py` before and after is in Testing.
+markers changed its walk. `test/bench/rewrite_cost.py -n 2000`, best of three runs each, before and after, under a
+policy: a point read 340 and 320 µs, a scan 388 and 370, four references 1158 and 1234 - within the spread of one build.
 
 ## Testing
 
-`test/sql/acl_names_and_bodies.test`: a negative test for each rule, and the forms that must keep working.
+A negative test for each rule, and the forms that must keep working: `acl_names_and_bodies.test` (names, bodies,
+probes), `acl_rights_and_sources.test` (types, sources, roles, the check), `acl_policy_set_limits.test` (policy sets), and
+the native user's part in `acl_native_users.test`.
 
 ## Alternatives considered
 
 - Quoting each part of every stored key: changes every stored policy, and SQL text would still be built from keys.
 - Extending duckdb's iterator: not ours to change, and its callers rely on what it skips.
 
+- Attaching the working copy `HIDDEN`: the loader lists its tables through `duckdb_tables()`, which leaves it out.
+
 ## Follow-ups
 
-- The roles a definition or a grant may reach, and the policy sets' rights: the next stages of this spec.
+- None.

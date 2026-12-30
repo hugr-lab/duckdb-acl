@@ -1,0 +1,133 @@
+# name: test/sql/acl_rights_and_sources.test
+# description: spec 264 - administration is handed out by passthrough in whatever order, and a catalog admin learns of a
+#   source only what it is granted
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.t AS SELECT 1 AS id;
+
+statement ok
+ATTACH ':memory:' AS other;
+
+statement ok
+CREATE TYPE other.main.mood AS ENUM ('calm', 'busy');
+
+statement ok
+CREATE SCHEMA other.hr;
+
+statement ok
+CREATE TABLE other.hr.first_one AS SELECT 1 AS id;
+
+statement ok
+ATTACH ':memory:' AS aclcat;
+
+statement ok
+SELECT acl_use_db('aclcat', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+SELECT acl_grant_catalog('mgr', 'c', '{"manage": true, "select": true}', true);
+
+statement ok
+SELECT acl_grant_source('mgr', 'phys');
+
+statement ok
+ACL ADMIN CREATE ROLE pol;
+
+statement ok
+ACL ADMIN GRANT ADMIN policy TO ROLE pol;
+
+statement ok
+ACL ADMIN CREATE ROLE mapped;
+
+statement ok
+ACL ADMIN CREATE POLICY SET people CONTAINS (roles);
+
+# --- a right to a policy set administers: to a mapped role it is passthrough's, as a catalog's manage is -------------
+
+statement ok
+SELECT acl_define_issuer('idp', '{"url": "test/idp/s", "client": {"audiences": ["api://acl-test"], "roles_from": ["roles"]}}');
+
+statement ok
+SELECT acl_map_role('issuer', 'idp', 'group', 'g1', 'mapped');
+
+statement error
+ACL ROLE "pol" ACL GRANT SYNC ON POLICY SET people TO ROLE mapped;
+----
+is reached by a role mapping
+
+# --- a type of an attached database is that source's -----------------------------------------------------------------
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.v AS SELECT unnest(enum_range(NULL::other.main.mood)) AS v;
+----
+names the type
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL SCALAR c.f(m other.main.mood) AS enum_range(acl_arg(1));
+----
+names the type
+
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.v AS SELECT NULL::STRUCT(a INTEGER[], b DECIMAL(10, 2)) AS v, id FROM phys.main.t;
+
+statement ok
+SELECT acl_grant_source('mgr', 'other.main');
+
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.w AS SELECT unnest(enum_range(NULL::other.main.mood)) AS v;
+
+# --- a short name of a database that is not attached lands in a schema nobody here knows ------------------------------
+
+statement ok
+ATTACH ':memory:' AS away;
+
+statement ok
+SELECT acl_grant_source('mgr', 'away.main');
+
+statement ok
+DETACH away;
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL TABLE c.far AS away.t;
+----
+outside the sources granted to the principal
+
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL TABLE c.far AS away.main.t;
+
+# --- the check counts what a source holds beyond the catalog, and names it to whom the source is granted -------------
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.raw FROM other.hr;
+
+statement ok
+CREATE TABLE other.hr.salaries AS SELECT 1 AS id;
+
+query T
+ACL ROLE "mgr" SELECT detail FROM platform.check_catalog('c') WHERE problem = 'expansion_stale';
+----
+1 source object(s) not recorded (named to whom the source is granted)
+
+query T
+ACL ROLE "pol" SELECT detail FROM platform.check_catalog('c') WHERE problem = 'expansion_stale';
+----
+1 source object(s) not recorded (salaries)
+
+statement ok
+SELECT acl_grant_source('mgr', 'other.hr');
+
+query T
+ACL ROLE "mgr" SELECT detail FROM platform.check_catalog('c') WHERE problem = 'expansion_stale';
+----
+1 source object(s) not recorded (salaries)

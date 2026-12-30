@@ -1407,8 +1407,9 @@ physical sources (`platform.attached.<alias>.<schema>`, metadata only) and the o
 build over: a table, a schema alias / expansion, a function alias, the tables and views a view / macro / RLS /
 mask body names - each judged by the object it resolves to (spec 138: a physical view by its own database, `t`
 alone in the node's default database, a name of no object refused; what a granted view or function reads inside
-is not judged). `policy` and `passthrough` build over every source; `cluster` sees every
-source but, holding a catalog's manage too, builds only over granted ones (it hands out no data). Never
+is not judged). A type of a source's (an ENUM) that a definition casts to is judged the same way, and a name in a
+database the node has not attached needs a grant of the whole database. `policy` and `passthrough` build over every
+source; `cluster` sees every source but, holding a catalog's manage too, builds only over granted ones (it hands out no data). Never
 the policy store's database, a secrets service or a hidden database (another catalog's internals, ducklake's
 metadata). A revoke takes back nothing already built; `REVOKE ADMIN FROM ROLE r` removes its source grants
 with its other administration. Functions:
@@ -1944,8 +1945,8 @@ and changes the sets and gives the rights. `DROP POLICY SET` takes the rights to
 | Under the right alone | |
 | --- | --- |
 | Sources | only those granted to the role: `GRANT SOURCE sales_pg TO ROLE sales_policy_ci`. For tables, for `GRANT SCHEMA … INTO`, and to grant one on |
-| A view's or a mask's functions | only those the role may call |
-| `manage` on a catalog | refused: neither given, nor taken from a role that has it |
+| A view's or a mask's functions | only those the role may call already - not what the same files grant it |
+| `manage` and `secrets` on a catalog | refused: neither given, nor taken from a role that has it |
 | `ACT FOR`, a role's doors | refused |
 | Mapping to a role that administers | refused, as for the `policy` bundle |
 | The role itself | not in the files: a role with a right to a set administers |
@@ -1953,6 +1954,10 @@ and changes the sets and gives the rights. `DROP POLICY SET` takes the rights to
 - **The right is as wide as the set.** A set of `grants` may open its catalogs to any role. A set of `roles` may bind any
   role that does not administer to anybody. A set of `scripts` runs SQL as the node, as passthrough does.
 - `SET CONTAINS` changes what the holders may write, at once.
+- The right is administration: a role that a mapping or a native user already reaches is given it by `passthrough` alone,
+  as a catalog's `manage` is.
+- A set is planned by the `policy` bundle, by a right to it, and by who administers a catalog. Its repository, and what
+  it holds no more, is said by the bundle or `SYNC`.
 - A plan shows the predicates and masks of what it changes. A script's text it shows to who may sync the set.
 
 `platform.policy_sets` and `platform.policy_set_items` show the sets and what each wrote; `platform.platform_grants`, who may plan and
@@ -2009,7 +2014,7 @@ against the source and answers **one row per finding** - `vcat`, `kind` (`table`
 | `body_table_unqualified` | a stored body (an RLS, a view, a template, a declared column, a grant's RLS or list) names a table without its database - a principal's CTE or temp table of that name would stand in for it (spec 160) | redefine it; a write through the grammar stores the table whole |
 | `mask_broken` | an object grant's `MASK` names a column the object does not expose, or its expression does not bind - every read of that object by that role refuses (spec 038) | `acl_grant_object(…)` without it |
 | `schema_missing` | a schema alias's or expansion's physical schema has no schema behind it | `ALTER VIRTUAL SCHEMA … SET PHYS` / `DROP VIRTUAL SCHEMA` |
-| `expansion_stale` | an expansion's source has tables it did not record (and did not exclude), or records whose source is gone | `ALTER VIRTUAL SCHEMA … REFRESH [PRUNE]` |
+| `expansion_stale` | an expansion's source has tables it did not record (and did not exclude; named to who is granted the source, else counted), or records whose source is gone | `ALTER VIRTUAL SCHEMA … REFRESH [PRUNE]` |
 | `reference_dangling` | a reference's end object, or a column it names, is not in the catalog (catalog facts only) | `DROP VIRTUAL REFERENCE` |
 | `types_stale` | the source's column types differ from the type facts stored with the object (spec 099) - a retyped column, or a source that did not exist when the object was written | `ANALYZE VIRTUAL TABLE …` / `… VIEW …` |
 | `enum_domain_exposed` | an object with an ENUM column whose labels are exposed (`enums = keep`) while a predicate - the object's or a grant's - narrows its rows (a view's own `WHERE` is not seen) | `ALTER VIRTUAL TABLE … SET TYPES (enums = varchar)` |

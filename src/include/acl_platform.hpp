@@ -21,6 +21,8 @@
 #include <functional>
 
 namespace duckdb {
+
+class TypeExpression;
 class SQLStatement;
 class ExtensionLoader;
 class ParsedExpression;
@@ -160,9 +162,11 @@ void AuthorizeRoleTargets(vector<unique_ptr<SQLStatement>> &statements, const Po
 //! SET_ITEMS: an object's ON INSERT / ON UPDATE items (spec 172, `ReadWriteValues`)
 enum class BodyShape : uint8_t { SELECT, EXPRESSION, COLUMNS, DECLARED_COLUMNS, FUNCTION_NAME, SET_ITEMS };
 //! Every function a stored body calls, as written (a table function's kind TABLE) - the markers acl_claim /
-//! acl_arg left out. Throws when the body does not parse (a body nobody can judge is refused).
+//! acl_arg left out; with `type` every type it names too, as written (a cast's, a JSON structure's leaf - spec 264).
+//! Throws when the body does not parse (a body nobody can judge is refused).
 void WalkBodyCalls(const string &text, BodyShape shape,
-                   const std::function<void(const QualifiedName &name, FunctionKind kind)> &callback);
+                   const std::function<void(const QualifiedName &name, FunctionKind kind)> &call,
+                   const std::function<void(const TypeExpression &type)> &type = nullptr);
 //! spec 117 review D1: the bodies a compiled management call stores (a view, a macro template, an alias
 //! target, an RLS, a column / mask expression, a remap) run as the node when read - so a principal who is
 //! not passthrough may store only what its OWN function gate admits (spec 072: its roles' categories and

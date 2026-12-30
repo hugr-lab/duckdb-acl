@@ -1148,7 +1148,9 @@ struct PolicyStore {
 	};
 	//! spec 039: probe every stored fact of a catalog (every catalog when `only` is empty) against
 	//! the source, off the query path, and answer what no longer holds; writes nothing
-	vector<CatalogFinding> CatalogCheck(const string &only);
+	//! `granted` (spec 264): the sources whose unrecorded objects the caller is told by name; none given - every one
+	vector<CatalogFinding> CatalogCheck(const string &vcat = string(),
+	                                    optional_ptr<const vector<string>> granted = nullptr);
 	//! spec 120.5: source_not_granted - appended to a catalog's findings
 	void SourcesNotGranted(const string &vcat, vector<CatalogFinding> &out);
 	//! spec 039: mend a declared COLUMNS list on purpose - `remap` (spec: "name = expression, ..."),

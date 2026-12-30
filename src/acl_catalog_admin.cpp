@@ -1230,8 +1230,18 @@ bool NamesPolicyStore(CatalogBackend &catalog, const string &policy_db, const st
 	return is(default_db, policy_db) && is(default_schema, policy_schema);
 }
 
+//! The database a load, a check or an export keeps its copy of the policy in (spec 234)
+bool InWorkingCopy(CatalogBackend &catalog, const string &database) {
+	auto instance = catalog.Db();
+	auto store = instance ? PolicyStore::Of(*instance) : nullptr;
+	return store && store->IsWorkingCopy(database);
+}
+
 //! This store - and, on a load's copy (spec 234), the store it is a copy of
 bool NamesPolicyStore(CatalogBackend &catalog, const vector<string> &parts, bool schema_path) {
+	if (!parts.empty() && InWorkingCopy(catalog, parts[0])) {
+		return true; // spec 264: what a load holds of the policy is the policy
+	}
 	return NamesPolicyStore(catalog, catalog.db_name, catalog.schema, parts, schema_path) ||
 	       (!catalog.origin_db_name.empty() &&
 	        NamesPolicyStore(catalog, catalog.origin_db_name, catalog.origin_schema, parts, schema_path));
@@ -1370,8 +1380,9 @@ void RequireNotPolicyStore(CatalogBackend &catalog, const char *what, const stri
 		} catch (std::exception &) { // NOLINT: an ambiguous name binds to nothing - the read fails
 			continue;
 		}
-		if (entry.size() == 3 && StringUtil::CIEquals(entry[0], catalog.db_name) &&
-		    StringUtil::CIEquals(entry[1], catalog.schema)) {
+		if (entry.size() == 3 &&
+		    ((StringUtil::CIEquals(entry[0], catalog.db_name) && StringUtil::CIEquals(entry[1], catalog.schema)) ||
+		     InWorkingCopy(catalog, entry[0]))) {
 			RefusePolicyStore(what);
 		}
 	}

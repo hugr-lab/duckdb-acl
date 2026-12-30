@@ -212,7 +212,11 @@ on a `ProbeConnection` (`acl_probe.hpp`): one SELECT, and every `MarkAclScalar` 
 plain `Connection` for a text an author wrote. SQL over a stored name is `NamePath::KeyToSql(key)`. `AuthorizeBodies`
 refuses a function its author holds `AS USER`, and reads `x.f()` as a method call only for a scalar the node has no
 function of that name for. `set_ / drop_source_cache_reset` are `PolicyBundleOnly`; a `passthrough` row with a catalog
-grants nothing. Test `acl_names_and_bodies.test`.
+grants nothing. A type a body names is judged as a table (`WalkBodyCalls`' second callback, `judge_type`); a name of a
+database not attached needs a grant of the whole database; `acl_check_catalog`'s second argument is `AuthorizeSources`'
+(the caller's sources: others' unrecorded objects are counted, not named); a right to a policy set given to a role a
+mapping or a native user reaches is passthrough's, as `manage` is (`AuthorizeRoleTargets`). Tests
+`acl_names_and_bodies.test`, `acl_rights_and_sources.test`.
 
 **Spec 160 — a policy's tables are written whole**: `QualifyBodies` (acl_platform.cpp, before the authorizers) has
 `QualifiedBodyTables` (acl_platform_rights.cpp) rewrite each table a stored body names (RLS, mask, computed column, view

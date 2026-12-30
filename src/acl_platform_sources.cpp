@@ -116,8 +116,8 @@ vector<shared_ptr<AttachedDatabase>> SourceDatabases(ClientContext &context, Pol
 			continue; // a hidden database is another catalog's internals (ducklake's metadata), never a source
 		}
 		auto name = db->GetName().GetIdentifierName();
-		if (store.catalog && StringUtil::CIEquals(name, store.catalog->db_name)) {
-			continue;
+		if (store.catalog && (StringUtil::CIEquals(name, store.catalog->db_name) || store.IsWorkingCopy(name))) {
+			continue; // the policy, or what a load holds of it (spec 264)
 		}
 		if (StringUtil::CIEquals(db->GetCatalog().GetCatalogType(), "tresor")) {
 			continue;
@@ -1216,7 +1216,12 @@ bool SourceGranted(DatabaseInstance &db, const vector<string> &sources, const ve
 		ThrowAmbiguousPhysical(NamePath(parts).ToKey()); // duckdb refuses it at read; neither reading is named
 	}
 	// a definition's name: as the write stores it (spec 137)
-	return readings.empty() ? SourceGranted(sources, parts, false) : SourceGranted(sources, readings[0], false);
+	if (readings.empty()) {
+		// spec 264: a database this node has not attached: which schema the name lands in is not known, so only a grant
+		// of the whole database reaches it
+		return SourceGranted(sources, {parts[0]}, true);
+	}
+	return SourceGranted(sources, readings[0], false);
 }
 
 vector<string> ResolvedReference(DatabaseInstance &db, const vector<string> &parts) {

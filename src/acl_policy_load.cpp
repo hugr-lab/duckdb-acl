@@ -17,6 +17,7 @@
 
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
@@ -1300,8 +1301,8 @@ struct UnnamedThing {
 class PolicyWorkingCopy {
 public:
 	PolicyWorkingCopy(DatabaseInstance &db_p, PolicyStore &store_p) : db(db_p), store(store_p) {
-		static std::atomic<uint64_t> next {1};
-		database = "acl_load_" + std::to_string(next.fetch_add(1));
+		// a name nobody can write a definition over beforehand (spec 264)
+		database = "acl_load_" + StringUtil::Replace(UUID::ToString(UUID::GenerateRandomUUID()), "-", "");
 		store.NoteWorkingCopy(database, true);
 		try {
 			Run(*Open(), "ATTACH ':memory:' AS " + Ident(database));
@@ -1755,7 +1756,8 @@ void PolicyWorkingCopy::TakeFacts(bool after) {
 	    [&](const string &name) { return At(after ? COPY_SCHEMA : BEFORE, name); });
 	Run(*con, "CREATE SCHEMA IF NOT EXISTS " + Ident(database) + "." + Ident(FACTS));
 	Run(*con, "CREATE TABLE " + At(FACTS, "facts" + suffix) + " AS " + facts);
-	// `bare`: a catalog's grant of nothing, made for a grant on something in it (EnsureGrantSql)
+	// `bare`: a catalog's grant of nothing, made for a grant on something in it (EnsureGrantSql). One whose caps are
+	// not stated grants every data capability (spec 012): no fact says them, and it is none of those (spec 264)
 	Run(*con,
 	    "CREATE TABLE " + At(FACTS, "things" + suffix) +
 	        " AS SELECT \"key\", any_value(\"space\") AS \"space\", any_value(\"id\") AS \"id\", "
@@ -1763,7 +1765,8 @@ void PolicyWorkingCopy::TakeFacts(bool after) {
 	        "\"role\", any_value(\"pieces\") AS \"pieces\", coalesce(bool_or(\"label\" = 'form' AND \"value\" = "
 	        "'view'), false) AS \"is_view\", md5(coalesce(string_agg(\"label\" || '=' || \"value\", chr(10) ORDER "
 	        "BY \"label\", \"value\") FILTER (NOT \"probed\"), '')) AS \"state\", any_value(\"space\") = "
-	        "'catalog_grant' AND bool_and(\"label\" = '' OR \"label\" = 'caps' AND \"value\" = '{}' OR "
+	        "'catalog_grant' AND bool_or(\"label\" = 'caps') AND bool_and(\"label\" = '' OR \"label\" = 'caps' AND "
+	        "\"value\" = '{}' OR "
 	        "\"label\" = 'is_main' AND \"value\" = 'false') AS \"bare\", coalesce(max(\"value\") FILTER "
 	        "(\"space\" = 'catalog_grant' AND \"label\" = 'caps'), '') AS \"caps\" FROM " +
 	        At(FACTS, "facts" + suffix) + " GROUP BY \"key\"");
@@ -1789,9 +1792,20 @@ string SetList(const PolicySets &sets) {
 	return "(" + StringUtil::Join(names, ", ") + ")";
 }
 
-//! A catalog's grant that lets its role administer the catalog
-bool HandsOutManage(const string &caps) {
-	return !caps.empty() && acl_detail::ParseCaps(caps).count("manage") > 0;
+//! A catalog's grant of more than the catalog's data: it administers the catalog (`manage`) or the node's secrets
+//! (`secrets`, spec 264), or holds a capability this list does not know
+bool HandsOutMore(const string &caps) {
+	static const case_insensitive_set_t DATA = {"select", "insert", "update", "delete",  "merge",   "create",
+	                                            "drop",   "ingest", "temp",   "explain", "lineage", "trace"};
+	if (caps.empty()) {
+		return false;
+	}
+	for (auto &cap : acl_detail::ParseCaps(caps)) {
+		if (!DATA.count(cap)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 //! The line's set, or any of the plan's when it is of none, is written by a right to it
@@ -2158,10 +2172,10 @@ vector<PlanRow> PolicyWorkingCopy::PlanOf(const PolicySets &sets, const NamedThi
 		if (line.action == "create" || line.action == "change" || line.action == "adopt" || line.action == "remove") {
 			// spec 239: under a right to a set the difference itself is judged, whatever statement made it
 			string why;
-			if (HandsOutManage(cell(14)) || HandsOutManage(cell(15))) {
+			if (HandsOutMore(cell(14)) || HandsOutMore(cell(15))) {
 				if (ByRight(sets, judge)) {
-					why = "it is of a role that administers the catalog: that needs the policy bundle, not a right to "
-					      "the set";
+					why = "it is of a role that administers the catalog or the node's secrets: that needs the policy "
+					      "bundle, not a right to the set";
 				}
 			} else if (!judge && ByRight(sets, judge) && !AnyHolds(sets, cell(16), cell(17), cell(4))) {
 				why = "it comes with another line, and no set of this plan may hold it";
@@ -2659,7 +2673,9 @@ private:
 		AuthorizeRoleTargets(statements, rights, copy);
 		WakeLazySourcesForCalls(statements, copy);
 		QualifyBodies(statements, copy);
-		AuthorizeBodies(statements, rights, copy, principal);
+		// spec 264: what the author may call is the node's policy, never what the same document grants - but to who may
+		// grant it by a statement of its own
+		AuthorizeBodies(statements, rights, rights.Policy() ? copy : *store, principal);
 		AuthorizeSources(statements, rights, copy);
 		auto result = con.Query(std::move(statements[0]));
 		if (result->HasError()) {
@@ -2699,8 +2715,16 @@ private:
 				set = &of->second;
 			}
 			try {
-				if (item.defines_role && working.Administers(item.role.empty() ? item.name : item.role)) {
-					throw BinderException("the role holds administration, and who administers is not a file's to say");
+				bool of_role = item.defines_role;
+				auto refuse_administering = [&]() {
+					if (of_role && working.Administers(item.role.empty() ? item.name : item.role)) {
+						throw BinderException("the role holds administration, and who administers is not a file's to "
+						                      "say");
+					}
+				};
+				bool told = rights.Policy() || (set && set->by_right);
+				if (told) {
+					refuse_administering();
 				}
 				auto run = [&](const vector<string> &made) {
 					for (auto &sql : made) {
@@ -2714,6 +2738,9 @@ private:
 				}
 				run(kept);
 				run(item.later ? item.later(read) : vector<string>());
+				if (!told) {
+					refuse_administering(); // spec 264: said to who may write the role, after its statements are judged
+				}
 			} catch (std::exception &ex) {
 				return ErrorData(ex).RawMessage();
 			}
@@ -2872,6 +2899,20 @@ private:
 				    "POLICY SET … SET REPOSITORY moves it",
 				    set.name, set.repository, request.repository);
 			}
+			// spec 264: a set is read by the policy bundle, by a right to it, and by who administers a catalog (whose
+			// own objects it may hold)
+			if (!rights.Policy() && !rights.PolicySetRight(set.name, false) && rights.catalogs.empty()) {
+				throw BinderException(
+				    "acl admin: the policy set \"%s\" is planned and synced by the policy bundle, by a "
+				    "right to it, or by an administrator of a catalog",
+				    set.name);
+			}
+			if (!check && set.repository.empty() && !request.repository.empty() && !Keeps(set)) {
+				throw BinderException(
+				    "acl admin: the repository of the policy set \"%s\" is said by the policy bundle or "
+				    "a right to SYNC it",
+				    set.name);
+			}
 			// the policy bundle needs no right to a set; without one, each statement needs its own
 			set.by_right = !rights.Policy() && rights.PolicySetRight(set.name, !check);
 			spelled[name] = set.name;
@@ -2881,6 +2922,20 @@ private:
 			item.set = request.several ? spelled[item.set] : sets.begin()->first;
 		}
 		return sets;
+	}
+
+	bool AdministersCatalog(const string &vcat) const {
+		for (auto &catalog : rights.catalogs) {
+			if (NamePath::KeyEquals(catalog, vcat)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//! The caller may say what the set is of: its repository, what it holds no more (a plan writes neither)
+	bool Keeps(const PolicySet &set) const {
+		return rights.Policy() || rights.PolicySetRight(set.name, !check);
 	}
 
 	//! What a set wrote and its files no longer state, taken away on the copy
@@ -2907,6 +2962,11 @@ private:
 				row.name =
 				    gone.thing.vcat.empty() ? gone.thing.vname : NamePath::JoinKeys(gone.thing.vcat, gone.thing.vname);
 				row.role = gone.thing.role;
+				if (!Keeps(sets.at(gone.set)) && !AdministersCatalog(gone.thing.vcat)) {
+					// spec 264: not the caller's - an object of another catalog is named, whose grant or role it is not
+					row.role = string();
+					row.name = gone.thing.vcat.empty() ? string() : row.name;
+				}
 				row.set = gone.set;
 				row.message = "the files no longer hold it, and it is not removed: " + why;
 				if (gone.thing.space == "source") {
@@ -2932,15 +2992,26 @@ private:
 		auto &thing = gone.thing;
 		string why;
 		if (!set.Holds(thing.space, gone.id, thing.role, why)) {
-			return string(); // released (PlanOf)
+			// released (PlanOf) - by who keeps the set (spec 264)
+			return Keeps(set) ? string()
+			                  : "it is outside what the set may hold now, and the set is not the caller's to "
+			                    "release it from";
 		}
 		try {
 			auto role = thing.space == "role" ? thing.vname : thing.role;
-			if (thing.space.find("grant") == string::npos && !role.empty() && working.Administers(role)) {
-				throw BinderException("the role holds administration, and who administers is not a file's to say");
+			auto refuse_administering = [&]() {
+				if (thing.space.find("grant") == string::npos && !role.empty() && working.Administers(role)) {
+					throw BinderException("the role holds administration, and who administers is not a file's to say");
+				}
+			};
+			if (Keeps(set)) {
+				refuse_administering();
 			}
 			if (!none) {
 				Execute(con, working.Copy(), ReadOne(RemovalOf(thing)), set);
+			}
+			if (!Keeps(set)) {
+				refuse_administering(); // spec 264: after the removal itself is judged
 			}
 		} catch (std::exception &ex) {
 			return ErrorData(ex).RawMessage();
