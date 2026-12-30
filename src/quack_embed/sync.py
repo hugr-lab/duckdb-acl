@@ -101,6 +101,18 @@ PATCHES = {
         ),
     ],
     "quack_server.cpp": [
+        # spec 269: a connection taken out while its PREPARE was starting: whoever took it out stopped what it saw
+        (
+            "\t\tAbortDetachedStatement(connection, std::move(superseded), \"superseded by a new query\");\n"
+            "\n"
+            "\t\tif (!stream->WaitBound()) {\n",
+            "\t\tAbortDetachedStatement(connection, std::move(superseded), \"superseded by a new query\");\n"
+            "\t\tif (GetConnection(connection.connection_id).get() != connection_p.get()) {\n"
+            "\t\t\tCleanupExpiredConnection(connection);\n"
+            "\t\t}\n"
+            "\n"
+            "\t\tif (!stream->WaitBound()) {\n",
+        ),
         # spec 266: a client's numbers are its word - its inline rows are at most the server's, its index does not wrap
         (
             "\t\t        ? prepare_request_message.InlineRows().GetIndex()\n"
@@ -367,6 +379,8 @@ PATCHES = {
         (
             "\t\tstring connection_id = GenerateConnectionId();\n"
             "\t\tauto auth = EvaluateAuthQuery(\n",
+            "\t\t// acl (spec 269): a silence of any length would keep the seat for that long\n"
+            "\t\theartbeat_timeout_seconds = acl::AclQuackHeartbeatSeconds(db, heartbeat_timeout_seconds);\n"
             "\t\t// acl (spec 079): the node's seats, decided before a session is opened\n"
             "\t\tidx_t acl_seated = 0;\n"
             "\t\t{\n"
@@ -519,6 +533,14 @@ PATCHES = {
             "\t\t    !RenewConnectionLease(header.connection_id, connection)) {\n"
             "\t\t\treturn make_uniq<ErrorResponse>(\"acl: this connection's lease ran out on this node - connect "
             "again\");\n"
+            "\t\t}\n"
+            "\t\t// acl (spec 269): a result is read, and a load sent, while the session lives - and is its activity\n"
+            "\t\tif ((header.type == MessageType::FETCH_REQUEST || header.type == MessageType::SEND_DATA_REQUEST) &&\n"
+            "\t\t    !acl::AclQuackSessionLives(*connection, true)) {\n"
+            "\t\t\tif (DisconnectConnection(header.connection_id)) {\n"
+            "\t\t\t\tCleanupExpiredConnection(*connection);\n"
+            "\t\t\t}\n"
+            "\t\t\treturn make_uniq<ErrorResponse>(\"acl: the session has ended on this node - connect again\");\n"
             "\t\t}\n",
         ),
         # spec 217: a request counts as a sign of life as it ends too - the client waited for it, so a long one is not
@@ -565,6 +587,8 @@ PATCHES = {
             "\t\tif (!DisconnectConnection(connection.connection_id)) {\n"
             "\t\t\treturn make_uniq<ErrorResponse>(\"Connection does not exist / already disconnected\");\n"
             "\t\t}\n"
+            "\t\t// acl (spec 269): and its statement, which a request still in its handler would keep running\n"
+            "\t\tCleanupExpiredConnection(connection);\n"
             "\t\t// acl (spec 079): the session bound to the connection ends with it\n"
             "\t\tacl::AclQuackConnectionGone(db, connection.connection_id, \"client\");\n",
         ),

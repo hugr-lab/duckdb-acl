@@ -4,6 +4,7 @@
 
 #include "acl_test_util.hpp"
 
+#include "acl_share.hpp"
 #include "acl_sign_in_limits.hpp"
 
 #include <atomic>
@@ -85,6 +86,104 @@ int main() {
 			Check(said == "no memory", "said: " + said);
 			bool ran = false;
 			Check(limits.Run([&] { ran = true; }) && ran, "the thread goes on");
+		});
+
+		using Admission = SignInLimits::Admission;
+		using Outcome = SignInLimits::Outcome;
+		auto fail = [](SignInLimits &limits, const string &address, int64_t now) {
+			auto admitted = limits.Begin("ann", address, now, 0) == Admission::ADMITTED;
+			if (admitted) {
+				limits.End("ann", address, now, Outcome::FAILED);
+			}
+			return admitted;
+		};
+
+		Scenario("spec 269: failures from one address keep out that address", [&] {
+			SignInLimits limits;
+			for (int i = 0; i < SignInLimits::FAILURES; i++) {
+				Check(fail(limits, "a", 100), "failure " + std::to_string(i));
+			}
+			Check(limits.Begin("ann", "a", 101, 0) == Admission::THROTTLED, "a is refused");
+			Check(limits.Begin("ann", "b", 101, 0) == Admission::ADMITTED, "b is not");
+			limits.End("ann", "b", 101, Outcome::MATCHED);
+			Check(limits.Begin("ann", "a", 102, 0) == Admission::THROTTLED, "b's success is not a's");
+			Check(limits.Begin("ann", "a", 100 + SignInLimits::WINDOW_SECONDS, 0) == Admission::ADMITTED,
+			      "the window ends");
+		});
+
+		Scenario("spec 269: many addresses are one login", [&] {
+			SignInLimits limits;
+			int admitted = 0;
+			for (int i = 0; i < SignInLimits::LOGIN_FAILURES * 2; i++) {
+				admitted += fail(limits, std::to_string(i), 100) ? 1 : 0;
+			}
+			Check(admitted == SignInLimits::LOGIN_FAILURES, "admitted: " + std::to_string(admitted));
+		});
+
+		Scenario("spec 269: attempts at once count as attempts one by one", [&] {
+			SignInLimits limits;
+			std::atomic<int> judged {0}, refused {0};
+			std::vector<std::thread> callers;
+			for (int i = 0; i < 40; i++) {
+				callers.emplace_back([&] {
+					if (limits.Begin("ann", "a", 100, 5000) != Admission::ADMITTED) {
+						refused++;
+						return;
+					}
+					judged++;
+					std::this_thread::sleep_for(std::chrono::milliseconds(20));
+					limits.End("ann", "a", 100, Outcome::FAILED);
+				});
+			}
+			for (auto &caller : callers) {
+				caller.join();
+			}
+			Check(judged == SignInLimits::FAILURES, "judged: " + std::to_string(judged));
+			Check(refused == 40 - SignInLimits::FAILURES, "refused: " + std::to_string(refused));
+		});
+
+		Scenario("spec 269: one user's many connections at once all sign in", [&] {
+			SignInLimits limits;
+			std::atomic<int> in {0};
+			std::vector<std::thread> callers;
+			for (int i = 0; i < 40; i++) {
+				callers.emplace_back([&] {
+					if (limits.Begin("ann", "a", 100, 5000) == Admission::ADMITTED) {
+						in++;
+						limits.End("ann", "a", 100, Outcome::MATCHED);
+					}
+				});
+			}
+			for (auto &caller : callers) {
+				caller.join();
+			}
+			Check(in == 40, "in: " + std::to_string(in));
+		});
+
+		Scenario("spec 269: an attempt nobody judged is no failure, and one that cannot wait is told so", [&] {
+			SignInLimits limits;
+			for (int i = 0; i < SignInLimits::FAILURES; i++) {
+				Check(limits.Begin("ann", "a", 100, 0) == Admission::ADMITTED, "under way");
+			}
+			Check(limits.Begin("ann", "a", 100, 10) == Admission::BUSY, "no room to wait");
+			for (int i = 0; i < SignInLimits::FAILURES; i++) {
+				limits.End("ann", "a", 100, Outcome::NOT_JUDGED);
+			}
+			Check(limits.Begin("ann", "a", 100, 0) == Admission::ADMITTED, "none of them counts");
+		});
+
+		Scenario("spec 269: the last quarter is for those who hold little", [] {
+			using duckdb::acl::PastOwnShare;
+			for (idx_t cap : {16, 32, 1024}) {
+				idx_t one = 0;
+				while (one < cap && !PastOwnShare(cap, one, one)) {
+					one++;
+				}
+				Check(one == cap - cap / 4, "one principal alone takes " + std::to_string(one));
+				Check(!PastOwnShare(cap, one, 0), "another one gets in");
+				Check(!PastOwnShare(cap, cap / 2, cap / 2), "a node with room asks nobody");
+			}
+			Check(!PastOwnShare(3, 2, 2), "no share of a cap this small");
 		});
 	});
 }

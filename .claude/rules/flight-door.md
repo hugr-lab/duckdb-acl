@@ -225,6 +225,11 @@ made (`BoundBytes`), refused past the session's `operator_memory_limit`. A numbe
 122,880 rows (`IngestNumberedPart`), the numbers in duckdb's memory. The check runs under the scan's lock, so its cost
 is the load's: measure with non-ASCII text. e2e `checked.sh`.
 
+**Spec 269 - a call's first message**: a Handshake, DoPut or DoExchange holds a thread until it comes, so
+`FlightFirstMessages` (`acl_flight_first_message.hpp`: a gRPC interceptor for bidirectional calls, one thread per door) ends
+the call after 10 s without it; `PasswordHandshakeFactory` refuses a DoPut / DoExchange without a token before the wait.
+Reservations: one principal's share (sessions.md). e2e `checked.sh` (`silent_calls`).
+
 **Spec 201 - a native connection**: `x-acl-statement-mode: native` on a Flight connection's calls
 (`StatementModeOfCall`; the JDBC driver's `acl.mode=native`) - judged per call by `DeclaredNative` (passthrough, else
 the call and so the connect refused); every statement its client wrote no marker before becomes `ACL NATIVE`

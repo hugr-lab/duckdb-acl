@@ -323,6 +323,132 @@ int main(int argc, char *argv[]) {
 			con.Query("DETACH silence_idle");
 		});
 
+		Scenario("the silence a client asks for is lowered to the node's (spec 269)", [&] {
+			Exec(con, "SET GLOBAL acl_quack_heartbeat_max = 1");
+			Exec(con, "ATTACH 'quack:localhost:31975' AS long_silence (TYPE quack, TOKEN '" + std::string(TOKEN) +
+			              "', HEARTBEAT_TIMEOUT 3600)");
+			std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+			auto kept = con.Query("SELECT count(*) FROM long_silence.main.orders");
+			Check(!kept->HasError(), "the client was told, and keeps to it: " +
+			                             (kept->HasError() ? kept->GetError() : std::string("read")));
+			Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = true");
+			std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+			auto idle = con.Query("SELECT count(*) FROM long_silence.main.orders");
+			Exec(con, "SET GLOBAL acl_quack_debug_heartbeats_ignored = false");
+			Exec(con, "RESET GLOBAL acl_quack_heartbeat_max");
+			Check(idle->HasError() && idle->GetError().find("lease ran out") != std::string::npos,
+			      "a silent one is closed after the node's: " +
+			          (idle->HasError() ? idle->GetError() : std::string("answered")));
+			con.Query("DETACH long_silence");
+		});
+
+		Scenario("a session that ended takes its connection and its statement with it (spec 269)", [&] {
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
+			Exec(con, "ATTACH 'quack:localhost:31975' AS killed (TYPE quack, TOKEN '" + std::string(TOKEN) + "')");
+			auto one = con.Query("SELECT unnest(json_extract_string(acl_sessions(), '$[*].id'))");
+			Check(!one->HasError(), one->HasError() ? one->GetError() : "listed");
+			Check(one->RowCount() == 1, "one session: " + std::to_string(one->RowCount()));
+			auto id = one->Collection().GetValue(0, 0).ToString();
+			// the statement is held before it runs, its client waiting for it
+			Exec(con, "SET GLOBAL acl_quack_debug_statement_delay_ms = 8000");
+			std::string error;
+			auto began = std::chrono::steady_clock::now();
+			std::thread reader([&] {
+				Connection reading(db);
+				auto result = reading.Query("SELECT count(*) FROM killed.main.orders");
+				error = result->HasError() ? result->GetError() : "it read";
+			});
+			std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+			Exec(con, "SELECT acl_session_kill('" + id + "')");
+			reader.join();
+			Exec(con, "SET GLOBAL acl_quack_debug_statement_delay_ms = 0");
+			auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began);
+			Check(error.find("session has ended") != std::string::npos, "the statement ends: " + error);
+			std::cout << "    answered after " << took.count() << " ms\n";
+			auto after = con.Query("SELECT count(*) FROM killed.main.orders");
+			Check(after->HasError() && after->GetError().find("not known on this node") != std::string::npos,
+			      "the connection is gone: " + (after->HasError() ? after->GetError() : std::string("it read")));
+			auto loads = con.Query("SELECT acl_node_load()");
+			Check(!loads->HasError() &&
+			          loads->Collection().GetValue(0, 0).ToString().find("\"seated\":0") != std::string::npos,
+			      "and its seat is free");
+			con.Query("DETACH killed");
+			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=false");
+		});
+
+		Scenario("one principal does not take the last seats (spec 269)", [&] {
+			Exec(con, "SET GLOBAL acl_quack_client_depth = 128"); // 1024 / 128: 8 seats, 6 of them anybody's
+			idx_t seated = 0;
+			std::string refusal;
+			for (; seated < 8; seated++) {
+				auto name = "share_" + std::to_string(seated);
+				auto attached = con.Query("ATTACH 'quack:localhost:31975' AS " + name + " (TYPE quack, TOKEN '" +
+				                          std::string(TOKEN) + "')");
+				if (attached->HasError()) {
+					refusal = attached->GetError();
+					break;
+				}
+			}
+			Check(seated == 6, "one principal's: " + std::to_string(seated) + " " + refusal);
+			auto other = con.Query("ATTACH 'quack:localhost:31975' AS share_other (TYPE quack, TOKEN '" +
+			                       std::string(OBSERVER_TOKEN) + "')");
+			Check(!other->HasError(),
+			      "another one gets in: " + (other->HasError() ? other->GetError() : std::string()));
+			con.Query("DETACH share_other");
+			for (idx_t i = 0; i < seated; i++) {
+				Exec(con, "DETACH share_" + std::to_string(i));
+			}
+			Exec(con, "RESET GLOBAL acl_quack_client_depth");
+		});
+
+		Scenario("a client the door does not know has little of it (spec 269)", [&] {
+			auto post = [&](const std::string &path, const std::string &body, const char *type) {
+				duckdb_httplib::Client client("localhost", 31975);
+				auto response = client.Post(path, body, type);
+				return response ? std::to_string(response->status) + " " + response->body : std::string("no response");
+			};
+			auto large = std::string(32 << 20, 'x');
+			auto said = post("/quack", large, "application/vnd.duckdb");
+			Check(said == "no response" || said.find("no quack message") != std::string::npos,
+			      "a large body that is no message: " + said.substr(0, 200));
+			said = post("/acl/token", "grant_type=password&username=a&password=" + large,
+			            "application/x-www-form-urlencoded");
+			Check(said == "no response" || said.compare(0, 3, "400") == 0 || said.compare(0, 3, "404") == 0,
+			      "a large sign-in form: " + said.substr(0, 200));
+			said = post("/nothing", large, "text/plain");
+			Check(said == "no response" || said.compare(0, 3, "404") == 0, "a large body to nowhere: " + said);
+			auto answer = duckdb::acl::oidc::HttpGet("http://localhost:31975/.well-known/quack-auth");
+			Check(answer.Ok(), "the door serves on");
+		});
+
+		Scenario("a connection nobody is known on waits 10 s for a request (spec 269)", [&] {
+			// one says nothing, one a byte a second; a client at work is silent for as long and keeps its own
+			Exec(con, "ATTACH 'quack:localhost:31975' AS at_work (TYPE quack, TOKEN '" + std::string(TOKEN) + "')");
+			auto ended = [&](bool drips) {
+				auto script = std::string("python3 -c \"import socket,time,sys\n"
+				                          "s=socket.create_connection(('localhost',31975));t=time.time()\n"
+				                          "s.settimeout(1)\n"
+				                          "while time.time()-t<25:\n"
+				                          "  try:\n") +
+				              (drips ? "    s.sendall(b'P')\n" : "") +
+				              "    if s.recv(1)==b'': break\n"
+				              "  except socket.timeout: pass\n"
+				              "  except OSError: break\n"
+				              "print(int(time.time()-t))\"";
+				return std::atoi(Shell(script).c_str());
+			};
+			int silent = 0, dripping = 0;
+			std::thread first([&] { silent = ended(false); });
+			std::thread second([&] { dripping = ended(true); });
+			first.join();
+			second.join();
+			Check(silent >= 8 && silent <= 14, "the silent one: " + std::to_string(silent) + " s");
+			Check(dripping >= 8 && dripping <= 14, "the slow one: " + std::to_string(dripping) + " s");
+			auto rows = con.Query("SELECT count(*) FROM at_work.main.orders");
+			CheckOk(*rows, "the client at work");
+			Exec(con, "DETACH at_work");
+		});
+
 		Scenario("a batch's memory is the database's allocator's (spec 244)", [&] {
 			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
 			// generated rows: nothing else frees much through the database's allocator while they are read

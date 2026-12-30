@@ -549,7 +549,8 @@ So the door seats `acl_quack_server_max_connections / acl_quack_client_depth` cl
 The next client is refused at connect with the reason: `acl: node at capacity - 16 of 16 quack
 clients seated (...); try another node`. A client that disconnects, or stays silent too long, frees its seat, and
 its session ends with it. How long a client may stay silent is its own timeout (60 s by default - quack calls it a
-heartbeat lease; the client sends a heartbeat every third of it), and every message counts: a heartbeat, a request as
+heartbeat lease; the client sends a heartbeat every third of it) up to `acl_quack_heartbeat_max` (300 s, the node lowers
+a longer one), and every message counts: a heartbeat, a request as
 it arrives and as its answer goes. A client silent longer is taken as gone: its next message is answered `acl: this
 connection's lease ran out on this node - connect again`, and another client's connect closes it meanwhile (a running
 statement ends `connection heartbeat lease expired`). While the connection's statement runs - from its PREPARE until the client fetches the stream's
@@ -562,6 +563,19 @@ that result (`acl.streams.released` counts them). Only the read ends: the sessio
 would have (`acl_quack_running_silence_max`). A client that comes back reads `acl: the client was silent for 300 s, so the
 rest of its result was released` and may run its next statement. A client that reads slowly is not affected: its heartbeats
 arrive while it pauses. One that asked for a longer timeout of its own is given that long.
+
+**One principal's share** (spec 269). While a node has room nobody is limited: a service opens as many sessions as it
+needs. The last quarter of the quack seats, and of `acl_max_sessions`, goes only to principals who hold less than a quarter
+themselves - of 16 seats, one principal alone takes 12. It reads `acl: the node is nearly full and the principal holds its
+share of it - a new session is refused` in the audit (`at_capacity`), and its client is refused as at a full node. The
+Flight door keeps the last quarter of its records of statements to be fetched in the same way.
+
+A quack connection ends with its session: `acl_session_kill`, a dropped user, the idle timeout, or under
+`acl_session_token_binding = 'every_use'` the token's end stop its statement and free its seat within seconds. Reading a
+result and sending a load count as using the session.
+
+**Before a client is known** the door gives it little: 10 seconds for a request, on Flight for the first message of a
+call too, and 64 KiB of a quack connect or a password sign-in.
 
 Clients that set `quack_fetch_read_ahead = 8` let a node seat eight times as many. Setting
 `acl_quack_client_depth = 8` to match makes the door count them that way.

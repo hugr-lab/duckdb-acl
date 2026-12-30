@@ -103,8 +103,8 @@ provider signs in unchanged -, `acl_user_sign_in`) answers a ticket `acl1.<paylo
 key) that `VerifyPrincipal` / `SessionOpenBody` take as a token (issuer `local`); the key cached 60 s
 (`acl_native_user`); a new password / DROP USER replace the key and end the user's sessions here
 (`SessionKillPrincipal`); `acl_user_ticket_lifetime` (12 h); `SignInLimits` (`acl_sign_in_limits.hpp`: 5
-failures / 5 min per login, 4 checks at once in threads of its own - glibc keeps a check's 19 MiB for the thread that
-filled it, and a door has a thread per connection; `test_acl_sign_in_limits.cpp`). `platform.users`, `acl_users()`. **Spec 208**: a user kept in a secrets service is read by every node as itself by the
+failures / 5 min per login and address, 50 per login (spec 269: `Begin` / `End`, attempts under way counted), 4 checks at
+once in threads of its own - glibc keeps a check's 19 MiB for the thread that filled it, and a door has a thread per connection; `test_acl_sign_in_limits.cpp`). `platform.users`, `acl_users()`. **Spec 208**: a user kept in a secrets service is read by every node as itself by the
 service's own rule (tresor-server v0.10.0: the nodes an administrator of the type `acl_user`, and the standing rule
 "the nodes use every `acl_user` secret"); acl grants nothing - `WriteNativeUser` writes, then reads the user back as a
 node (`GetSecretByName` on its own connection, the caller's trace on) and refuses a user the nodes cannot read, naming

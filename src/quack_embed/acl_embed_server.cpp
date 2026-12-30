@@ -673,6 +673,14 @@ unique_ptr<QuackMessage> QuackServer::DispatchMessage(DatabaseInstance &db, Memo
 		    !RenewConnectionLease(header.connection_id, connection)) {
 			return make_uniq<ErrorResponse>("acl: this connection's lease ran out on this node - connect again");
 		}
+		// acl (spec 269): a result is read, and a load sent, while the session lives - and is its activity
+		if ((header.type == MessageType::FETCH_REQUEST || header.type == MessageType::SEND_DATA_REQUEST) &&
+		    !acl::AclQuackSessionLives(*connection, true)) {
+			if (DisconnectConnection(header.connection_id)) {
+				CleanupExpiredConnection(*connection);
+			}
+			return make_uniq<ErrorResponse>("acl: the session has ended on this node - connect again");
+		}
 	}
 
 	// an exception raised while handling the message becomes the response, so it reaches the client with the
@@ -710,6 +718,8 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 			return make_uniq<ErrorResponse>(StringUtil::Format(
 			    "heartbeat_timeout out of range - must be between 1 and %llu seconds", MAX_HEARTBEAT_TIMEOUT_SECONDS));
 		}
+		// acl (spec 269): a silence of any length would keep the seat for that long
+		heartbeat_timeout_seconds = acl::AclQuackHeartbeatSeconds(db, heartbeat_timeout_seconds);
 		// acl (spec 079): the node's seats, decided before a session is opened
 		idx_t acl_seated = 0;
 		{
@@ -772,6 +782,8 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		if (!DisconnectConnection(connection.connection_id)) {
 			return make_uniq<ErrorResponse>("Connection does not exist / already disconnected");
 		}
+		// acl (spec 269): and its statement, which a request still in its handler would keep running
+		CleanupExpiredConnection(connection);
 		// acl (spec 079): the session bound to the connection ends with it
 		acl::AclQuackConnectionGone(db, connection.connection_id, "client");
 		return make_uniq<SuccessResponse>();
@@ -830,6 +842,9 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 			connection.statement.thread = std::thread(DriveQuery, std::ref(connection), stream, effective_sql);
 		}
 		AbortDetachedStatement(connection, std::move(superseded), "superseded by a new query");
+		if (GetConnection(connection.connection_id).get() != connection_p.get()) {
+			CleanupExpiredConnection(connection);
+		}
 
 		if (!stream->WaitBound()) {
 			// planning failed before a collector existed

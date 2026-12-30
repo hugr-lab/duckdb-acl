@@ -123,11 +123,23 @@ them. Test knobs (GLOBAL): `acl_quack_debug_heartbeats_ignored` (a heartbeat cou
 `test_acl_quack_embed.cpp` (a 1 s timeout, sweeps during a 3 s statement: closed with the bound at 1, completed with the
 default; an idle connection still closes).
 
+**Spec 269 - before a client is known, and after its session**: the listeners (`acl_quack_door_http.hpp`:
+`AclQuackHttpListener` / `AclQuackHttpsListener`) run httplib's connection loop themselves - a connection waits 10 s for a
+whole request, TLS handshake included, until a request of a seated connection was read on it (`AclQuackStrangers`, ended by
+a timer of their own); `AclQuackReceiver` (`acl_quack_load.hpp`) reads a request's header first (4 KiB), refuses an unknown
+connection by it, bounds a CONNECT and `/acl/token` at 64 KiB, counts the body in the pool as it comes and reads the
+message once with 266's bounded reader before quack's own. A refusal answers 200 with an `ErrorResponse`: the client reads
+no other status. `acl_quack_heartbeat_max` (GLOBAL, 300 s) lowers what a client asks for. The door's timer
+(`AclQuackServer::Sweep`, each second at most) takes out a connection whose acl session is gone (`AclQuackSessionLives`,
+`AclQuackEndStatement`); FETCH / SEND_DATA touch the session, a running statement whose rows are taken does too;
+DISCONNECT stops the statement. A load's batches without room: `StreamPool::Decide(..., load)`, `LOAD_AHEAD`. Tests
+`test_acl_quack_embed.cpp`, `test_acl_quack_load.cpp`, `test_acl_stream_pool.cpp`.
+
 **Spec 230 - parked producers wait**: a batch steps aside from its own build account for the pool's decision without
 waking anybody (`StreamPool::StepAside`, `AclQuackPoolGrowth::StepAside`), so producers without room do not wake each
 other; an abort closes the stream for the pool (`StreamPool::Close` by `AclQuackPoolClosed`, a `sync.py` patch of
 `AbortDetachedStatement`), its producers woken and their batches dropped (`Admit::CLOSED`). A client silent (no message, no heartbeat) for
 `acl_quack_unread_silence_max` (GLOBAL, 300 s, 0 = off; never sooner than the client's own timeout) loses its unread
-result, not its connection: the door's own timer (`AclQuackServer::ReleaseUnread`, `AclQuackReleaseUnread`) aborts that
+result, not its connection: the door's own timer (`AclQuackServer::Sweep`, `AclQuackReleaseUnread`) aborts that
 stream by name (`AclQuackAbortStream`), the statement still counting as `ACTIVE` for spec 217's bound; counted by
 `acl.streams.released`; a result kept for a reconnect is left to its TTL. Test `test_acl_stream_pool.cpp`.

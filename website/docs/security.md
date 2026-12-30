@@ -925,8 +925,9 @@ The deployment invariants and what to check before a node serves anyone:
       proxy on purpose: a cleartext door binds loopback only, and the password handshake exists only on a TLS
       Flight door. The quack server token is set explicitly.
 - [ ] Session bounds fit the deployment: keep the idle reaper on (`acl_session_idle_timeout` > 0 is mandatory under
-      `connect` binding); size `acl_max_sessions` for held connections, knowing the cap refuses rather than evicts -
-      an authenticated attacker can fill it until idle drains it; `acl_max_ingest_rows` where a ceiling is wanted.
+      `connect` binding); size `acl_max_sessions` for held connections, knowing the cap refuses rather than evicts,
+      and that its last quarter is not for a principal who holds a quarter of it already; `acl_max_ingest_rows` where a
+      ceiling is wanted.
 - [ ] The token binding is chosen knowingly: `connect` (default) means disabling a user at the IdP ends new
       sessions, not open ones; `every_use` ends them at the next statement at the price of long tokens or
       reconnects - choose it where revocation latency matters.

@@ -77,6 +77,8 @@
 #include "acl_parser_override.hpp"
 #include "acl_admin_sql.hpp"
 #include "acl_platform.hpp"
+#include "acl_share.hpp"
+#include "acl_flight_first_message.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/query_result_stream.hpp"
@@ -685,11 +687,23 @@ struct FlightDoorState {
 		// the id is redeemed whole: the label is a routing hint, never an authority
 		auto id = NodeLabelIdPrefix(NodeLabel(db)) + MintId();
 		std::lock_guard<std::mutex> guard(lock);
-		if (reservations.size() >= MAX_RESERVATIONS) {
+		if (InLastQuarter(MAX_RESERVATIONS, reservations.size())) {
 			SweepReservationsLocked(idle_seconds);
 		}
 		if (reservations.size() >= MAX_RESERVATIONS) {
 			return string();
+		}
+		// spec 269: the last quarter is for those who hold little
+		auto who = reservation->owner.substr(0, reservation->owner.rfind('\x1c'));
+		if (InLastQuarter(MAX_RESERVATIONS, reservations.size())) {
+			idx_t own = 0;
+			for (auto &entry : reservations) {
+				auto &owner = entry.second->owner;
+				own += owner.compare(0, owner.rfind('\x1c'), who) == 0 ? 1 : 0;
+			}
+			if (PastOwnShare(MAX_RESERVATIONS, reservations.size(), own)) {
+				return string();
+			}
 		}
 		reservation->last_used = NowSeconds();
 		reservations[id] = std::move(reservation);
@@ -1733,6 +1747,13 @@ private:
 	shared_ptr<FlightDoorState> state;
 };
 
+//! The address in gRPC's name of a peer: `ipv4:192.0.2.1:50000`, `ipv6:%5B2001:db8::1%5D:50000`, `unix:...`
+string PeerHost(const string &peer) {
+	auto scheme = peer.find(':');
+	auto port = peer.rfind(':');
+	return scheme == string::npos || port <= scheme ? peer : peer.substr(scheme + 1, port - scheme - 1);
+}
+
 //! `authorization: Basic <base64 user:password>` on the Handshake, or false. Anywhere else the
 //! header is ignored: the exchange runs once per connection, where the drivers send it.
 bool BasicFromHeaders(const flight::ServerCallContext &context, string &user, string &password) {
@@ -1805,6 +1826,12 @@ public:
 	arrow::Status StartCall(const flight::CallInfo &info, const flight::ServerCallContext &context,
 	                        std::shared_ptr<flight::ServerMiddleware> *middleware) override {
 		if (info.method != flight::FlightMethod::Handshake) {
+			// spec 269: such a call holds a thread until its first message comes. Without a token it is refused as its
+			// handler refuses it, and before the wait
+			if ((info.method == flight::FlightMethod::DoPut || info.method == flight::FlightMethod::DoExchange) &&
+			    TokenFromHeaders(context).empty()) {
+				return SessionRefused("principal");
+			}
 			return arrow::Status::OK();
 		}
 		string user, password;
@@ -1870,7 +1897,7 @@ public:
 			PolicyStore::SignInResult native;
 			native.outcome = "unknown";
 			if (account.kind != SignInAccount::Kind::IDP) {
-				native = state->store->NativeSignIn(user, password, "flight",
+				native = state->store->NativeSignIn(user, password, "flight", PeerHost(context.peer()),
 				                                    account.kind == SignInAccount::Kind::ANY && !candidates.empty());
 			}
 			if (!native.ticket.empty()) {
@@ -5431,9 +5458,14 @@ void AclFlightServeFunc(DataChunk &args, ExpressionState &state, Vector &result)
 		    !max_message_value.IsNull() && max_message_value.GetValue<int64_t>() > 0) {
 			max_message = NumericCast<int>(max_message_value.GetValue<int64_t>());
 		}
-		auto bound_messages = [max_message](std::function<void(void *)> then) {
-			return [max_message, then](void *raw) {
-				static_cast<grpc::ServerBuilder *>(raw)->SetMaxReceiveMessageSize(max_message);
+		auto first_messages = std::make_shared<FlightFirstMessages>(); // spec 269
+		auto bound_messages = [max_message, first_messages](std::function<void(void *)> then) {
+			return [max_message, first_messages, then](void *raw) {
+				auto &builder = *static_cast<grpc::ServerBuilder *>(raw);
+				builder.SetMaxReceiveMessageSize(max_message);
+				std::vector<std::unique_ptr<grpc::experimental::ServerInterceptorFactoryInterface>> interceptors;
+				interceptors.push_back(std::make_unique<FlightFirstMessageFactory>(first_messages));
+				builder.experimental().SetInterceptorCreators(std::move(interceptors));
 				if (then) {
 					then(raw);
 				}

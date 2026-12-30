@@ -1781,7 +1781,8 @@ struct PolicyStore {
 		string outcome;
 		string refusal;
 	};
-	SignInResult NativeSignIn(const string &login, const string &password, const string &door,
+	//! `address`: the client's, as the door saw it (spec 269: failures count by it too)
+	SignInResult NativeSignIn(const string &login, const string &password, const string &door, const string &address,
 	                          bool unknown_falls_through = false, int64_t check_wait_ms = SignInLimits::CHECK_WAIT_MS);
 	void AuditSignInRefused(const string &door, const string &login, const char *reason_code, const string &reason);
 	//! Ends this node's sessions of one principal (a native user whose password changed or who was dropped)
@@ -2025,6 +2026,8 @@ struct PolicyStore {
 	void EditMemoryFunctions(const std::function<void(FunctionCategoryModel &)> &edit);
 
 private:
+	//! spec 269: how many quack clients the node seats (0 = the door counts none)
+	idx_t QuackSeats() const;
 	//! Everything SessionOpen does, including what can throw against the policy source. Split out so
 	//! the caller is one try and this stays readable; `principal` is filled as far as verification
 	//! got, so a refusal event can still name who was trying. PRIVATE on purpose: calling it

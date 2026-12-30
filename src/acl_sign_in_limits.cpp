@@ -11,28 +11,23 @@
 namespace duckdb {
 namespace acl {
 
-bool SignInLimits::Allowed(const string &key, int64_t now) {
-	lock_guard<mutex> guard(lock);
-	auto entry = windows.find(key);
-	if (entry == windows.end()) {
-		return true;
-	}
-	if (now - entry->second.start >= WINDOW_SECONDS) {
-		windows.erase(entry);
-		return true;
-	}
-	return entry->second.failures < FAILURES;
+namespace {
+
+string AddressKey(const string &login, const string &address) {
+	return login + "\x1f" + address;
 }
 
-void SignInLimits::Failed(const string &key, int64_t now) {
-	lock_guard<mutex> guard(lock);
+} // namespace
+
+SignInLimits::Window &SignInLimits::WindowOf(const string &key, int64_t now) {
 	if (windows.size() >= MAX_KEYS && windows.find(key) == windows.end()) {
-		// bounded: windows that ended go first; a map still full forgets its first entry
+		// bounded: windows that ended go first; a map still full forgets one nobody is waiting on
 		for (auto entry = windows.begin(); entry != windows.end();) {
-			entry = now - entry->second.start >= WINDOW_SECONDS ? windows.erase(entry) : std::next(entry);
+			auto over = entry->second.under_way == 0 && now - entry->second.start >= WINDOW_SECONDS;
+			entry = over ? windows.erase(entry) : std::next(entry);
 		}
-		if (windows.size() >= MAX_KEYS) {
-			windows.erase(windows.begin());
+		for (auto entry = windows.begin(); windows.size() >= MAX_KEYS && entry != windows.end();) {
+			entry = entry->second.under_way == 0 ? windows.erase(entry) : std::next(entry);
 		}
 	}
 	auto &window = windows[key];
@@ -40,12 +35,52 @@ void SignInLimits::Failed(const string &key, int64_t now) {
 		window.start = now;
 		window.failures = 0;
 	}
-	window.failures++;
+	return window;
 }
 
-void SignInLimits::Forget(const string &key) {
-	lock_guard<mutex> guard(lock);
-	windows.erase(key);
+SignInLimits::Admission SignInLimits::Begin(const string &login, const string &address, int64_t now, int64_t wait_ms) {
+	auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+	std::unique_lock<std::mutex> guard(lock);
+	while (true) {
+		// by key each time: the map may have changed while this waited, and making one window may drop another
+		auto from_here = WindowOf(AddressKey(login, address), now);
+		auto from_all = WindowOf(login, now);
+		if (from_here.failures >= FAILURES || from_all.failures >= LOGIN_FAILURES) {
+			return Admission::THROTTLED;
+		}
+		if (from_here.failures + from_here.under_way < FAILURES &&
+		    from_all.failures + from_all.under_way < LOGIN_FAILURES) {
+			windows[AddressKey(login, address)].under_way++;
+			windows[login].under_way++;
+			return Admission::ADMITTED;
+		}
+		if (ended.wait_until(guard, until) == std::cv_status::timeout) {
+			return Admission::BUSY;
+		}
+	}
+}
+
+void SignInLimits::EndLocked(const string &key, int64_t now, bool failed) {
+	auto &window = WindowOf(key, now);
+	window.under_way -= window.under_way > 0 ? 1 : 0;
+	window.failures += failed ? 1 : 0;
+	if (window.failures == 0 && window.under_way == 0) {
+		windows.erase(key);
+	}
+}
+
+void SignInLimits::End(const string &login, const string &address, int64_t now, Outcome outcome) {
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		auto here = AddressKey(login, address);
+		if (outcome == Outcome::MATCHED) {
+			// whoever knows the password is forgiven what they mistyped - here: what others tried elsewhere stays
+			WindowOf(here, now).failures = 0;
+		}
+		EndLocked(here, now, outcome == Outcome::FAILED);
+		EndLocked(login, now, outcome == Outcome::FAILED);
+	}
+	ended.notify_all();
 }
 
 SignInLimits::~SignInLimits() {

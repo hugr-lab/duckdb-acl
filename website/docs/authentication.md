@@ -553,8 +553,10 @@ cluster refuses its Flight calls within a minute (it keeps a user's key for 60 s
 **A move to another node** (spec 135) works as with a JWT: the other node reads the user's key from the cluster's
 secrets service and verifies the ticket.
 
-**The limits.** Five failed sign-ins of one login within five minutes refuse that login for the rest of the window (a
-front or a NAT gives every client one address, so nothing is counted per address). At most four
+**The limits.** Five failed sign-ins of one login from one address within five minutes refuse that login from there for
+the rest of the window; fifty, from wherever they come, refuse it from everywhere. A front or a NAT gives its clients one
+address, so behind it five failures refuse the login for all of them; `acl_user_sign_in` counts as one address. Attempts
+at once count as attempts one by one: past five the next waits for them. At most four
 argon2id checks run at once per node, in four threads of the node's own that keep their memory (19 MiB each, or what
 a verifier states); the next waits up to 10 s.
 An unknown login and a wrong password get one answer. A refusal is a `session` event (refused, `principal` /

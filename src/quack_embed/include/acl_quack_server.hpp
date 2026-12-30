@@ -55,7 +55,7 @@ struct AclQuackServeConfig {
 	//! spec 192: a native user's sign-in for the door's token endpoint (`POST /acl/token`, the OAuth password grant
 	//! only) - the answer's status and JSON body, given the form's username and password. Served with its discovery
 	//! document on a TLS door that advertises discovery. Unset = no route.
-	std::function<AclQuackObserveAnswer(const string &username, const string &password)> sign_in;
+	std::function<AclQuackObserveAnswer(const string &username, const string &password, const string &address)> sign_in;
 	//! Default (true): advertise /.well-known/quack-auth so an acl-aware client discovers the issuers.
 	//! `mode := 'plain'` sets false - a bare quack server (no discovery route), for a stock client or
 	//! when TLS is terminated by a reverse proxy upstream. Still acl-gated; still cleartext-only here.

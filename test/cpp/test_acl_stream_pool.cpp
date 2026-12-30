@@ -91,6 +91,28 @@ int main(int argc, char *argv[]) {
 			Check(pool.Pressed(stream), "the stream is marked: a cache keeping its payloads lets them go");
 		});
 
+		Scenario("spec 269: a load's client numbers its batches - sent backwards, few get in before their turn", [] {
+			StreamPool pool;
+			StreamPool::Stream stream;
+			FakePool fake;
+			auto decide = [&](idx_t index) {
+				return pool.Decide(stream, index, 40, 0, fake.Reserve(), fake.Force(), nullptr, false, true);
+			};
+			idx_t in = 0;
+			for (idx_t index = 1000; index > 1; index--) {
+				in += decide(index) == Admit::FORCED ? 1 : 0;
+			}
+			Check(in == StreamPool::LOAD_AHEAD, "in: " + std::to_string(in));
+			Check(decide(1) == Admit::FORCED, "the one the statement waits for gets in");
+			pool.Popped(stream, 1);
+			Check(decide(3) == Admit::PARKED, "3 is not the next");
+			Check(decide(2) == Admit::FORCED, "2 is");
+			// taken out of order, as a scan without an order takes them
+			pool.Popped(stream, 1000);
+			pool.Popped(stream, 2);
+			Check(decide(3) == Admit::FORCED, "3 now");
+		});
+
 		Scenario("a stream short of room is told so until a batch of it finds room again", [] {
 			StreamPool pool;
 			StreamPool::Stream stream;

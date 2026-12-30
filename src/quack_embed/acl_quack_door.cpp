@@ -177,9 +177,10 @@ void AclQuackServeFunc(DataChunk &args, ExpressionState &state, Vector &result) 
 		};
 		// spec 192: the door's token endpoint signs a native user in - the ticket as an OAuth answer; every refusal is
 		// invalid_grant (the audit says why), a storage that did not answer 503
-		cfg.sign_in = [shared_store](const string &username, const string &password) -> AclQuackObserveAnswer {
+		cfg.sign_in = [shared_store](const string &username, const string &password,
+		                             const string &address) -> AclQuackObserveAnswer {
 			AclQuackObserveAnswer answer;
-			auto signed_in = shared_store->NativeSignIn(username, password, "quack");
+			auto signed_in = shared_store->NativeSignIn(username, password, "quack", address);
 			if (signed_in.ticket.empty()) {
 				answer.status = signed_in.outcome == "source_error" ? 503 : 400;
 				auto said = signed_in.outcome == "throttled" || signed_in.outcome == "at_capacity"
@@ -573,9 +574,10 @@ void AclQuackLoadAdmit(ClientContext &context, const shared_ptr<QuackInsertStrea
 	auto index = message.BatchIndex().GetIndex();
 	auto bytes = message.body->GetCapacity();
 	for (bool retry = false; !stream->buffer.HasError(); retry = true) {
+		message.body->ForgetArrived(); // judged by its own bytes once
 		auto answer = store->stream_pool->Decide(
 		    *ledger, index, bytes, AclNodeStreamBudget(db), [&db](idx_t n) { return PoolReserve(db, n); },
-		    [&db](idx_t n) { PoolForce(db, n); }, nullptr, retry);
+		    [&db](idx_t n) { PoolForce(db, n); }, nullptr, retry, true);
 		if (answer == StreamPool::Admit::RESERVED || answer == StreamPool::Admit::FORCED) {
 			message.body->SetAccount(
 			    make_uniq<AclPooledBatch>(store->stream_pool, std::move(ledger), db.shared_from_this(), index, bytes));
@@ -584,6 +586,7 @@ void AclQuackLoadAdmit(ClientContext &context, const shared_ptr<QuackInsertStrea
 		if (answer != StreamPool::Admit::PARKED) {
 			return; // a transport retry of a batch that is here: the buffer drops it
 		}
+		message.body->CountArrived(db, false); // the pool was asked just now
 		// a load that fails wakes nobody here, so the wait looks for itself
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
@@ -617,7 +620,7 @@ void AclQuackPoolClosed(ClientContext &context, const shared_ptr<QuackResultStre
 }
 
 idx_t AclQuackUnreadSweepMs(const weak_ptr<DatabaseInstance> &db) {
-	static constexpr idx_t LONGEST_MS = 5000;
+	static constexpr idx_t LONGEST_MS = 1000; // spec 269: an ended session's statement stops within it
 	try {
 		auto instance = db.lock();
 		auto bound =
@@ -669,6 +672,52 @@ void AclQuackReleaseUnread(DatabaseInstance &db, QuackConnection &connection) {
 		}
 	} catch (...) { // the next sweep judges it again
 	}
+}
+
+bool AclQuackSessionLives(QuackConnection &connection, bool used) {
+	try {
+		if (!connection.duckdb_connection) {
+			return true;
+		}
+		auto &context = *connection.duckdb_connection->context;
+		auto store = PolicyStore::Of(*context.db);
+		auto binding = AclBinding::Get(context);
+		if (!store || !binding || binding->kind != AclBinding::Kind::SESSION) {
+			return true; // no session was opened for it: every statement of it is refused by the authorization
+		}
+		if (!used && connection.query_state.load() == QuackQueryState::ACTIVE) {
+			// a statement at work is the client's work, whatever its client asks meanwhile - unless its result waits,
+			// and nobody takes it
+			shared_ptr<QuackResultStream> stream;
+			{
+				annotated_lock_guard<annotated_mutex> guard(connection.statement.lock);
+				stream = connection.statement.stream;
+			}
+			used = stream && !store->stream_pool->Unread(*LedgerOf(context, stream));
+		}
+		return used ? store->SessionTouch(binding->value) : store->SessionAlive(binding->value);
+	} catch (...) {
+		return true; // the next look judges it
+	}
+}
+
+void AclQuackEndStatement(QuackConnection &connection, const string &reason) {
+	if (connection.duckdb_connection) {
+		connection.duckdb_connection->Interrupt();
+	}
+	shared_ptr<QuackResultStream> stream;
+	{
+		annotated_lock_guard<annotated_mutex> guard(connection.statement.lock);
+		stream = connection.statement.stream;
+	}
+	if (stream) {
+		AclQuackAbortStream(connection, *stream, reason);
+	}
+}
+
+idx_t AclQuackHeartbeatSeconds(DatabaseInstance &db, idx_t asked) {
+	auto most = SettingOr(db, "acl_quack_heartbeat_max", ACL_QUACK_HEARTBEAT_MAX_DEFAULT);
+	return most == 0 ? asked : MinValue(asked, most);
 }
 
 AclQuackPoolGrowth::AclQuackPoolGrowth(shared_ptr<StreamPool> pool_p, weak_ptr<DatabaseInstance> db_p)
