@@ -179,6 +179,42 @@ int main(int argc, char *argv[]) {
 			}
 			Check(!acl::CarriesCredential("SELECT 'acl_create_user'"), "a value is no call");
 		});
+		Scenario("spec 281: what a trace keeps of a statement that carries a credential", [&] {
+			const std::vector<std::pair<std::string, std::string>> kept {
+			    {"CREATE SECRET s (TYPE s3, KEY_ID \"PW\", SECRET PW)", "CREATE SECRET s (redacted)"},
+			    {"CREATE SECRET (TYPE s3, SECRET (PW, PW))", "CREATE SECRET (redacted)"},
+			    {"CREATE SECRET 'PW'", "CREATE SECRET (redacted)"},
+			    {"CREATE OR REPLACE PERSISTENT SECRET IF NOT EXISTS \"a b\" IN PW (TYPE http, BEARER_TOKEN `PW`)",
+			     "CREATE OR REPLACE PERSISTENT SECRET IF NOT EXISTS \"a b\" (redacted)"},
+			    {"CREATE SECRET /* PW */ s (TYPE http, EXTRA_HTTP_HEADERS MAP {a: PW})", "CREATE SECRET s (redacted)"},
+			    {"CREATE SECRET s (TYPE s3, SECRET 'PW", "CREATE SECRET s (redacted)"},
+			    {"EXPLAIN CREATE SECRET s (TYPE s3, SECRET 'PW')", "EXPLAIN CREATE SECRET s (redacted)"},
+			    {"ACL NATIVE EXPLAIN (FORMAT json) ATTACH 'password=PW' AS x (TYPE postgres, PASSWORD PW)",
+			     "ACL NATIVE EXPLAIN (FORMAT json) ATTACH (redacted) AS x"},
+			    {"ATTACH IF NOT EXISTS \"password=PW\" AS x", "ATTACH (redacted) AS x"},
+			    {"ATTACH 'PW'", "ATTACH (redacted)"},
+			    {"PREPARE p AS SET GLOBAL s3_secret_access_key = PW",
+			     "PREPARE p AS SET GLOBAL s3_secret_access_key (redacted)"},
+			    {"SET \"s3_secret_access_key\" = \"PW\"", "SET \"s3_secret_access_key\" (redacted)"},
+			    {"SET some_setting = PW_key", "SET some_setting (redacted)"},
+			    {"ACL CREATE USER zed PASSWORD \"PW\" ROLES (plain)", "ACL CREATE USER zed (redacted)"},
+			    {"ACL ALTER USER zed SET PASSWORD PW", "ACL ALTER USER zed (redacted)"},
+			    {"CALL platform.`reset_user_password`('bob', 'PW')", "CALL platform.`reset_user_password` (redacted)"},
+			    {"SELECT 'PW', platform.\"create_user\"(bob, \"PW\")", "SELECT ?, platform.\"create_user\" (redacted)"},
+			    {"SELECT acl_quack_serve('quack:h:1', 'PW')", "SELECT acl_quack_serve (redacted)"},
+			    {"SELECT a FROM t; ATTACH 'PW' AS x; SELECT 2", "SELECT a FROM t; ATTACH (redacted) AS x; SELECT ?"}};
+			for (auto &text : kept) {
+				Check(acl::CarriesCredential(text.first), "is known: " + text.first);
+				auto made = acl::RedactCredentials(text.first);
+				Check(made == text.second, "is kept as: " + made);
+				Check(acl::RedactLiterals(made) == made, "and stays so when read");
+			}
+			for (auto text : {"SELECT \"a b\", token FROM t WHERE (key = x)", "UPDATE t SET token = other WHERE id = i",
+			                  "SELECT attach FROM t", "RESET s3_secret_access_key"}) {
+				Check(!acl::CarriesCredential(text), std::string("carries none: ") + text);
+				Check(acl::RedactCredentials(text) == text, std::string("and is kept: ") + text);
+			}
+		});
 		Scenario("whose words a refused load's reason is", [&] {
 			auto reason = [&](const std::string &error) {
 				store->AuditIngest("none", 0, error, nullptr);

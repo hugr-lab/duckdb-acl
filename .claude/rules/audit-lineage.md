@@ -191,15 +191,16 @@ on the store - pool-held, `acl_trace_keep_minutes` / `_max_records` per session 
 `AclProfileState::RecordTrace` after the scrub (the note carries `client_text`, `trace_until_us`, `rewrite_us`,
 `params`, `physical_virtual` from `NotePhysical(…, canonical)`; Flight refreshes the deadline), a refusal's in
 `StatementAudit::RecordRefusal`; with `explain` the plan / objects profile by `TraceWalk` (a scan named by its virtual
-object, else `policy`); a credential statement's literals replaced (`CarriesCredential`, `RedactLiterals` on
-`SqlTokens`); the read of `platform.main.traces` none. Read by `platform.traces` (`PlatformTracesSql`, the rewriter's
+object, else `policy`); of a credential statement only its head and the object's
+name are kept, `CREATE SECRET s (redacted)` (`CredentialStatements` on `SqlTokens`, spec 281: behind `ACL`, `EXPLAIN`,
+`PREPARE … AS` too); the read of `platform.main.traces` none. Read by `platform.traces` (`PlatformTracesSql`, the rewriter's
 `BuildPlatformView`): observe (never on quack) every record redacted, a principal holding `trace` its own by
 `TraceIdentity` (`<iss>|<sub>`; none = its session), through `acl_traces('<key>')` (`NoteScope`); `acl_traces()` is the
 operator's unredacted read. A traced session's statements are profiled whatever the level (`ProfileConnectionFor(…,
 traced)`; `QueryBegin` now switches every non-Flight, non-quack door - a gateway's `ACL SESSION` statements were never
 profiled). Audit: `session` `trace_on` / `trace_off` (DECISIONS), `acl.trace.switched{door,to}`, gauges
 `acl.trace.held_bytes|records|dropped`. Tests `acl_trace.test` (refusals, readers, limits, operator form),
-`test_acl_trace.cpp` (executions, prepared, explain's plan, observe).
+`test_acl_trace.cpp` (executions, prepared, explain's plan, observe), `test_acl_errors_and_records.cpp` (the texts).
 
 **Spec 267 — the lineage walk is bounded by its work**: `Afford` counts the entries read from bindings and merged, at most
 `max(max_edges, 4096) * READS_PER_EDGE`; past it `truncated` is set and nothing more is read; one binding keeps at most
