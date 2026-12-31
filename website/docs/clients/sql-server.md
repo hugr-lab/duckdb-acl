@@ -36,6 +36,14 @@ that was made before has no such category, and its clients are refused at functi
 with `acl_create_function_category`, fill it with the names of `schema/function_categories/tsql.txt` and grant it to
 the role `''` (see [Functions](../functions.md)).
 
+A door reads these settings when it starts (`SET GLOBAL` before `acl_tds_serve`):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `tsql_max_logins` | `100` | connections that may be before their sign-in at once; the next ones wait. One that has sent nothing gives its place to a new one |
+| `tsql_max_logins_per_address` | `0` | the same for one address; `0` is no limit. Set it where clients come to the door directly: behind a front, a NAT or a linked server many of them share one address |
+| `tsql_max_token_waits` | `0` | clients that may fetch a token at once, after the door told them where; `0` is half of `tsql_max_connections` |
+
 ## Signing in
 
 - **A login and a password** are those of a [native user](../authentication.md). A password is never passed on to an
@@ -132,6 +140,23 @@ EXEC sp_addlinkedsrvlogin 'acl', 'false', 'nightly_job', 'reports', '<password>'
 `User ID=none` in `@provstr` is no user of the node: without a `User ID` there SQL Server refuses a mapped login that is no
 administrator of it (7416, `no login-mapping exists`). The login and the password of the mapping are the ones sent.
 
+### Several statements, all or none
+
+A transaction ends with its call, so a job that has to do two things sends them in one text that begins with `ATOMIC`:
+
+```sql
+EXEC ('ATOMIC DELETE FROM sales.totals WHERE day = ?;
+       INSERT INTO sales.totals SELECT day, sum(amount) FROM sales.orders WHERE day = ? GROUP BY day', @day, @day) AT acl;
+```
+
+- The policy is asked about every statement before the first one runs. If one is refused, none runs; if one fails, what the
+  others did is rolled back.
+- It takes `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE` and options as `SET NOCOUNT ON`, at most 1000 statements. `USE`,
+  `CREATE`, `DROP` and management statements go alone.
+- `ATOMIC QUACK ...` is the same with DuckDB's SQL.
+- DuckDB writes to one attached database in a transaction: a text that writes to two fails, and writes to neither.
+- A client reads the answers to the end: the error of a later statement comes after the answer of an earlier one.
+
 ### Joining on text
 
 Text comes as UTF-8 and compares byte by byte, `A` is not `a`. Its collation is `Latin1_General_100_BIN2_UTF8`, and SQL
@@ -177,7 +202,8 @@ Clients do not sign in again by themselves after these: `sqlcmd`, go-mssqldb, Fr
 
 ## What to know
 
-- One statement a text. Only options may stand before it: `SET NOCOUNT ON; SELECT ...`.
+- One statement a text. Only options may stand before it: `SET NOCOUNT ON; SELECT ...`. More of them take
+  [`ATOMIC`](#several-statements-all-or-none).
 - `#t` needs the capability `temp` on the main catalog's grant.
 - A text that begins with `QUACK` is DuckDB's SQL instead of T-SQL, under the same policy.
 - A statement waits for memory in the same line as those of the other doors

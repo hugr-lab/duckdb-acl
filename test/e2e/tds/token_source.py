@@ -1,6 +1,8 @@
-"""A sign-in written out, for what the drivers do not show: <port> [<file with a token>] | <port> --as <user> <password>.
+"""A sign-in written out, for what the drivers do not show: <port> [<file with a token>] | <port> --as <user> <password>
+| <port> --wait.
 
---as signs in with a password and prints the numbers and the states of a refusal, which a front goes by.
+--as signs in with a password and prints the numbers and the states of a refusal, which a front goes by. --wait
+asks where to get a token, says "waits" and brings none until its input ends.
 
 Otherwise it is a driver that signs in through Entra and brings no token.
 
@@ -87,6 +89,10 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10) as pl
             print(refusal(body))
             sys.exit(0)
         assert body[0] == FEDAUTHINFO, f"token {body[0]:#x}"
+        if sys.argv[2:3] == ["--wait"]:
+            print("waits", flush=True)
+            sys.stdin.read()
+            sys.exit(0)
         info = body[5:]
         for at in (4, 13):
             _, size, offset = struct.unpack_from("<BII", info, at)

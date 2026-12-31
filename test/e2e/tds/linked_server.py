@@ -88,9 +88,22 @@ try:
     check("a write", ask(write.format(50, "acme", "acl_writer")), [])
     check("written", ask("SELECT COUNT(*) FROM acl_nat.c.main.orders WHERE id = 50"), [(1,)])
     check("another tenant's", ask(write.format(51, "globex", "acl_writer")), refused)
+    # several statements in one text, all of them or none (spec 276)
+    atomic = "EXEC ('ATOMIC {}', {}) AT acl_writer"
+    insert = "INSERT INTO work.main.notes (id, tenant) VALUES (?, ''acme'')"
+    notes = "SELECT COUNT(*) FROM acl_writer.work.main.notes WHERE id >= 60"
+    check("ATOMIC", ask(atomic.format(f"{insert}; {insert}", "60, 61")), [])
+    check("... is kept", ask(notes), [(2,)])
+    check("ATOMIC QUACK", ask(atomic.format(f"QUACK {insert}; DELETE FROM work.main.notes WHERE id = ?", "62, 60")), [])
+    check("... is kept", ask(notes), [(2,)])
+    check("ATOMIC, a refusal", ask(atomic.format(f"{insert}; SELECT * FROM hidden.main.secret", "63")), refused)
+    check("ATOMIC, another tenant's", ask(atomic.format(
+        f"{insert}; INSERT INTO work.main.notes (id, tenant) VALUES (?, ''globex'')", "63, 64")), refused)
+    check("... nothing is kept", ask(notes), [(2,)])
     names = ask("EXEC sp_tables_ex acl_nat, @table_catalog = 'c'")
     check("the tables", sorted(row[2] for row in names) if not refused(names) else names,
           ["numbers", "orders", "people"])
+    check("their schema", sorted({row[1] for row in names}) if not refused(names) else names, ["main"])
     columns = ask("EXEC sp_columns_ex acl_nat, 'people', 'main', 'c'")
     check("the columns", [row[3] for row in columns] if not refused(columns) else columns, ["id", "ssn"])
     catalogs = ask("EXEC sp_catalogs acl_nat")

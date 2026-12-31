@@ -14,6 +14,7 @@
 namespace duckdb {
 class DatabaseInstance;
 class ExtensionLoader;
+class SQLStatement;
 
 namespace acl {
 struct PolicyStore;
@@ -40,6 +41,9 @@ TdsLoad TdsLoadOf(const PolicyStore &store);
 
 //! Throws when the database has tsql already, loaded by itself: two of them do not fit into one
 void RefuseBesideTsql(DatabaseInstance &db);
+
+//! spec 276: whether tsql itself put this BEGIN before a text of the client's (`ATOMIC ...`) - never one a client wrote
+bool BeginsAtomicText(const SQLStatement &statement);
 
 //! tsql with acl as its platform, and acl_tds_serve / acl_tds_stop
 void RegisterAclTdsDoor(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store);

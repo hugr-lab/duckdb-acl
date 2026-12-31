@@ -28,6 +28,12 @@ have="$(echo "LOAD '$ACL_EXT'; SELECT count(*) FROM duckdb_functions() WHERE fun
 "$PYTHON" -c "import mssql_python, pymssql" 2>/dev/null || { echo "SKIP: the clients of $HERE/requirements.txt are not installed"; exit 0; }
 command -v openssl >/dev/null 2>&1 || { echo "SKIP: openssl is not installed"; exit 0; }
 
+# every function T-SQL is translated to is in the category every role has, but the five that are nobody's
+missing="$(echo "LOAD '$ACL_EXT'; SELECT DISTINCT function_name FROM duckdb_functions() WHERE function_name LIKE 'tsql_%';" |
+	"$DUCKDB" -unsigned -noheader -list 2>/dev/null | grep '^tsql_' | sort |
+	grep -vxF -f "$ROOT/schema/function_categories/tsql.txt" | grep -vxE 'tsql_(serve|stop|doors|connections|transpile)' || true)"
+[ -z "$missing" ] || fail "in no category: $missing"
+
 TMP="$(mktemp -d)"
 SERVER_PID=""
 CLIENT_PID=""
@@ -58,6 +64,7 @@ CREATE TABLE orders AS SELECT i AS id, CASE WHEN i % 2 = 0 THEN 'acme' ELSE 'glo
 CREATE TABLE people AS SELECT i AS id, 'ssn-' || i AS ssn, i * 1000 AS salary FROM range(3) t(i);
 CREATE TABLE secret AS SELECT 42 AS answer;
 CREATE TABLE numbers AS SELECT i::INTEGER AS i FROM range(300000) t(i);
+CREATE TABLE notes (id INTEGER, tenant VARCHAR);
 ATTACH ':memory:' AS store;
 SELECT acl_use_db('store', 'acl', true);
 SET GLOBAL acl_allow_anonymous_admin = true;
@@ -70,10 +77,14 @@ ACL ADMIN CREATE VIRTUAL TABLE c.people AS memory.main.people;
 ACL ADMIN CREATE VIRTUAL TABLE c.numbers AS memory.main.numbers;
 ACL ADMIN CREATE VIRTUAL CATALOG hidden;
 ACL ADMIN CREATE VIRTUAL TABLE hidden.secret AS memory.main.secret;
+ACL ADMIN CREATE VIRTUAL CATALOG work;
+ACL ADMIN CREATE VIRTUAL TABLE work.notes AS memory.main.notes;
 ACL ADMIN CREATE ROLE analyst;
 ACL ADMIN CREATE ROLE writer;
 ACL ADMIN GRANT CATALOG c TO ROLE analyst WITH (select) MAIN;
 ACL ADMIN GRANT CATALOG c TO ROLE writer WITH (select, insert, temp) MAIN;
+ACL ADMIN GRANT CATALOG work TO ROLE writer WITH (select, insert, delete);
+ACL ADMIN GRANT TABLE work.notes TO ROLE writer RLS 'tenant = acl_claim(''tenant'')';
 ACL ADMIN GRANT TABLE c.orders TO ROLE analyst RLS 'tenant = acl_claim(''tenant'')';
 ACL ADMIN GRANT TABLE c.orders TO ROLE writer RLS 'tenant = acl_claim(''tenant'')';
 ACL ADMIN GRANT TABLE c.people TO ROLE analyst COLUMNS (id, ssn) MASK (ssn AS '***');
@@ -83,9 +94,16 @@ ACL ADMIN GRANT CATALOG c TO ROLE elsewhere WITH (select) MAIN;
 ACL ADMIN CREATE USER unstated PASSWORD 'native-pw' ROLES (elsewhere);
 ACL ADMIN ALTER ROLE analyst SET DOORS (tds);
 ACL ADMIN ALTER ROLE writer SET DOORS (flight, tds);
+ACL ADMIN CREATE ROLE boss;
+ACL ADMIN GRANT ADMIN policy TO ROLE boss;
+ACL ADMIN GRANT CATALOG c TO ROLE boss WITH (select) MAIN;
+ACL ADMIN ALTER ROLE boss SET DOORS (tds);
+ACL ADMIN CREATE USER boss PASSWORD 'boss-pw' ROLES (boss);
 ACL ADMIN CREATE USER writer PASSWORD 'writer-pw' ROLES (writer) CLAIMS (tenant = 'acme');
 SET GLOBAL acl_allow_anonymous_admin = false;
 SELECT 'pem: ' || acl_tds_serve('tds://127.0.0.1:0', '-----BEGIN', '-----BEGIN');
+SET GLOBAL tsql_max_logins = 8;
+SET GLOBAL tsql_max_token_waits = 2;
 SELECT 'open: ' || acl_tds_serve('tds://127.0.0.1:0', '$TMP/cert.pem', '$TMP/key.pem');
 SQL
 port=""
@@ -143,6 +161,7 @@ got="$(sends_to '"tds"' '')"
 [ "$got" = "https://login.example/tenant api://door-app who=u " ] || { tail -20 "$TMP/server.log" >&2; fail "a driver without a token: $got"; }
 got="$(sends_to '' '"tds"')"
 [ "$got" = "test/idp/s api://acl-test who=u " ] || fail "a driver without a token, another issuer: $got"
+python3 "$HERE/crowd_client.py" "$port" 8 2 || { tail -20 "$TMP/server.log" >&2; fail "clients that do not sign in"; }
 for flows in ' ' '"tds" "tds"'; do
 	got="$(sends_to "${flows% *}" "${flows#* }")"
 	case "$got" in "refused: "*) ;; *) fail "no client or two of them is no answer: $got" ;; esac

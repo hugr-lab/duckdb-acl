@@ -9,6 +9,7 @@
 #include "acl_session_scripts.hpp"
 #include "acl_stream_place.hpp"
 
+#include "tsql_dialect.hpp"
 #include "tsql_embedding.hpp"
 
 #include "duckdb/common/error_data.hpp"
@@ -631,6 +632,14 @@ void RefuseBesideTsql(DatabaseInstance &db) {
 	if (tsql::IsLoaded(db)) {
 		throw InvalidInputException("acl: the extension tsql is loaded already, and acl has it built in");
 	}
+}
+
+bool BeginsAtomicText(const SQLStatement &statement) {
+	if (statement.type != StatementType::TRANSACTION_STATEMENT) {
+		return false;
+	}
+	auto begin = dynamic_cast<const tsql::parser::TsqlTransactionStatement *>(&statement);
+	return begin && begin->of_text;
 }
 
 void RegisterAclTdsDoor(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {

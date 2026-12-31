@@ -15,6 +15,9 @@
 #include "acl_scan_util.hpp"
 #include "acl_session_hooks.hpp"
 #include "acl_statement_depth.hpp"
+#ifdef ACL_TSQL_ENABLED
+#include "acl_tds_door.hpp"
+#endif
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
@@ -1220,6 +1223,57 @@ unique_ptr<SQLStatement> RouteManagement(PolicyStore &store, const ParserOptions
 	return ParseOneStatement(options, text, native);
 }
 
+//! spec 276: how many statements an ATOMIC text may have - fewer than the decided texts a connection remembers, or its
+//! first ones would be forgotten before they run
+constexpr idx_t MAX_ATOMIC_STATEMENTS = 1000;
+
+//! spec 276: the client's statements of an ATOMIC text, which tsql hands over between a BEGIN and a COMMIT of its own;
+//! none when the statement is no such text. Each is decided by itself and before the first one runs, so none may make
+//! what a later one names. Each gets a text of its own: its decision is found by it
+vector<unique_ptr<SQLStatement>> TakeAtomicText(SQLStatement &statement) {
+	vector<unique_ptr<SQLStatement>> result;
+#ifdef ACL_TSQL_ENABLED
+	if (statement.type != StatementType::MULTI_STATEMENT) {
+		return result;
+	}
+	auto &parts = statement.Cast<MultiStatement>().statements;
+	if (parts.size() < 3 || !BeginsAtomicText(*parts.front())) {
+		return result;
+	}
+	if (parts.size() - 2 > MAX_ATOMIC_STATEMENTS) {
+		NoteDenyReason(Reason::STATEMENT_TYPE);
+		throw BinderException("acl: an ATOMIC text has at most %llu statements", MAX_ATOMIC_STATEMENTS);
+	}
+	for (idx_t i = 1; i + 1 < parts.size(); i++) {
+		auto &part = *parts[i];
+		switch (part.type) {
+		case StatementType::SELECT_STATEMENT:
+		case StatementType::INSERT_STATEMENT:
+		case StatementType::UPDATE_STATEMENT:
+		case StatementType::DELETE_STATEMENT:
+		case StatementType::MERGE_INTO_STATEMENT:
+			break;
+		case StatementType::SET_STATEMENT:
+			if (part.Cast<SetStatement>().scope == SetScope::VARIABLE) {
+				break; // T-SQL's options (SET NOCOUNT ON); the rewriter refuses any other variable
+			}
+			DUCKDB_EXPLICIT_FALLTHROUGH;
+		default:
+			NoteDenyReason(Reason::STATEMENT_TYPE);
+			throw BinderException("acl: an ATOMIC text takes SELECT, INSERT, UPDATE, DELETE, MERGE and options, as SET "
+			                      "NOCOUNT ON - send a %s statement alone",
+			                      StatementTypeToString(part.type));
+		}
+		part.query = part.ToString();
+		part.stmt_location = QueryLocation(0, part.query.size());
+	}
+	for (idx_t i = 1; i + 1 < parts.size(); i++) {
+		result.push_back(std::move(parts[i]));
+	}
+#endif
+	return result;
+}
+
 } // namespace
 
 unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr<SQLStatement> statement,
@@ -1276,19 +1330,36 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 	}
 	// what duckdb will give the statement once it is decided: its decision's note is found by it
 	statement->query = text;
-	vector<unique_ptr<SQLStatement>> statements;
-	statements.push_back(std::move(statement));
 	auto mode = BoundViewAs(*store, *binding);
 	audit.view_as = mode;
 	try {
+		auto statements = TakeAtomicText(*statement);
+		const auto atomic = statements.size(); // spec 276
+		if (atomic == 0) {
+			statements.push_back(std::move(statement));
+		}
 		auto result = Bound(*store, *binding, std::move(statements), text, options, audit);
-		if (result.statements.size() != 1) {
+		if (atomic > 0 && audit.proto.kind == "admin") {
+			NoteDenyReason(Reason::STATEMENT_TYPE);
+			throw BinderException("acl: an ATOMIC text takes no management statement - send it alone");
+		}
+		if (result.statements.size() != MaxValue<idx_t>(atomic, 1)) {
 			throw InternalException("acl: a bound statement was decided into %llu statements",
 			                        result.statements.size());
 		}
 		auto hash = StatementTextHash(text);
-		for (auto &entry : audit.trail.statements) {
-			entry.text_hash = hash;
+		if (atomic == 0) {
+			for (auto &entry : audit.trail.statements) {
+				entry.text_hash = hash;
+			}
+		} else {
+			// between tsql's BEGIN and COMMIT again
+			auto &parts = statement->Cast<MultiStatement>().statements;
+			for (idx_t i = 0; i < atomic; i++) {
+				parts[i + 1] = std::move(result.statements[i]);
+			}
+			result.statements.clear();
+			result.statements.push_back(std::move(statement));
 		}
 		audit.Allowed();
 		if (BoundViewAs(*store, *binding) != mode) {
@@ -1299,7 +1370,11 @@ unique_ptr<SQLStatement> DecideBoundStatement(ParserOptions &options, unique_ptr
 		binding->NoteDecided(hash, mode);
 		if (result.statements[0]->type == StatementType::MULTI_STATEMENT) {
 			// spec 250: the TDS door runs the parts by themselves, and an option before a statement has its own text
+			// - spec 276: as each statement of an ATOMIC one has; its BEGIN and COMMIT run under the whole text
 			for (auto &part : result.statements[0]->Cast<MultiStatement>().statements) {
+				if (part->query.empty()) {
+					continue;
+				}
 				binding->NoteDecided(StatementTextHash(part->query), mode);
 			}
 		}
