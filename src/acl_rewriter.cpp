@@ -2393,6 +2393,14 @@ private:
 		// which rows it may update at all, and what they may become
 		ConfineCondition(conflict.set_info->condition, WritePredicate(policy));
 		ApplyUpdateCheck(*conflict.set_info, policy, vname, Identifier());
+		if (auto predicate = WritePredicate(policy)) {
+			// spec 277: duckdb computes the SET over every row that conflicts, those its WHERE refuses too
+			for (auto &expr : conflict.set_info->expressions) {
+				if (!IsGiven(*expr)) {
+					expr = WhereAdmitted(std::move(expr), predicate->Copy());
+				}
+			}
+		}
 	}
 
 	//! `RETURNING vname.col` -> `RETURNING <physical table>.col`: only for INSERT, where the target is
@@ -4970,10 +4978,12 @@ private:
 
 	//! spec 265: `<name>.x`, the name another relation's or the target's own alias: duckdb reads it as a field of the
 	//! target's column `<name>` where that relation has no column x - so the target has none the role does not read
-	void RequireNoHiddenColumn(const TablePolicy &policy, const string &name, const string &vname) {
-		auto why = "\"" + name + "\" in a write to \"" + vname +
-		           "\" is a relation's name and a column's the role does not read as stored - give the relation "
-		           "another alias";
+	void RequireNoHiddenColumn(const TablePolicy &policy, const string &name, const string &vname,
+	                           bool parameter = false) {
+		auto why = "\"" + name + "\" in a write to \"" + vname + "\" is a " +
+		           (parameter ? "lambda parameter's" : "relation's") +
+		           " name and a column's the role does not read as stored - give the " +
+		           (parameter ? "parameter another name" : "relation another alias");
 		if (MaskOf(policy, name) || (policy.columns_excluded && policy.excluded_columns.count(name))) {
 			Deny(Reason::WRITE_POLICY, why);
 		}
@@ -5025,6 +5035,14 @@ private:
 			CollectColumnNames(lambda.Left(), names);
 			auto inner = scope;
 			for (auto &name : names) {
+				// spec 277: duckdb reads `p.x` as a relation's column, or a column's field, before the parameter's
+				if (StringUtil::CIEquals(name, scope.alias.GetIdentifierName()) || scope.others.count(name) ||
+				    scope.inner.count(name)) {
+					Deny(Reason::WRITE_POLICY,
+					     "the lambda's parameter \"" + name + "\" in a write to \"" + scope.vname +
+					         "\" has the name of a relation of the statement - give it another one");
+				}
+				RequireNoHiddenColumn(scope.policy, name, scope.vname, true);
 				inner.lambda_params.insert(name);
 			}
 			MapReadable(lambda.RightMutable(), inner);
@@ -5068,11 +5086,14 @@ private:
 		auto &policy = scope.policy;
 		auto &vname = scope.vname;
 		auto &names = expr->Cast<ColumnRefExpression>().ColumnNames();
-		if (names.empty() || scope.lambda_params.count(names[0].GetIdentifierName())) {
+		if (names.empty()) {
 			return;
 		}
 		auto head = names[0].GetIdentifierName();
 		bool qualified = names.size() >= 2 && StringUtil::CIEquals(head, scope.alias.GetIdentifierName());
+		if (scope.lambda_params.count(head)) {
+			return; // no relation's name and no hidden column's (the lambda was asked)
+		}
 		if (!qualified && names.size() >= 2 && (scope.others.count(head) || scope.inner.count(head))) {
 			RequireNoHiddenColumn(policy, head, vname);
 			return; // `other.x`: qualified by another relation in scope - not the target's
@@ -5266,14 +5287,38 @@ private:
 	}
 
 	static unique_ptr<ParsedExpression> WhereAdmitted(unique_ptr<ParsedExpression> value,
-	                                                  unique_ptr<ParsedExpression> predicate) {
+	                                                  unique_ptr<ParsedExpression> predicate,
+	                                                  unique_ptr<ParsedExpression> otherwise = nullptr) {
 		auto guard = make_uniq<CaseExpression>();
 		CaseCheck check;
 		check.when_expr = std::move(predicate);
 		check.then_expr = std::move(value);
 		guard->CaseChecksMutable().push_back(std::move(check));
-		guard->ElseMutable() = ConstantExpression::FromValue(Value());
+		guard->ElseMutable() = otherwise ? std::move(otherwise) : ConstantExpression::FromValue(Value());
 		return std::move(guard);
+	}
+
+	//! A condition no row can make fail: a column beside a quoted constant (the constant is what is cast, once), or
+	//! asked whether it is NULL
+	static bool NeverFails(const ParsedExpression &expr) {
+		auto column = [](const ParsedExpression &side) {
+			return side.GetExpressionClass() == ExpressionClass::COLUMN_REF;
+		};
+		auto quoted = [](const ParsedExpression &side) {
+			return side.GetExpressionClass() == ExpressionClass::CONSTANT &&
+			       side.Cast<ConstantExpression>().GetLiteral().ToValue().type().id() == LogicalTypeId::VARCHAR;
+		};
+		if (expr.GetExpressionClass() == ExpressionClass::COMPARISON) {
+			auto &comparison = expr.Cast<ComparisonExpression>();
+			return (column(comparison.Left()) && quoted(comparison.Right())) ||
+			       (quoted(comparison.Left()) && column(comparison.Right()));
+		}
+		if (expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
+		    expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
+			auto &children = expr.Cast<OperatorExpression>().GetChildren();
+			return children.size() == 1 && column(*children[0]);
+		}
+		return false;
 	}
 
 	//! spec 265: the row filter decides before anything of the client's looks at a row - its own conditions behind
@@ -5281,7 +5326,9 @@ private:
 	//! A plain comparison stands as it is, after the filter: a source takes it, a join finds its keys. `others`: the
 	//! statement's other relations - a computed side of a comparison stays a join key, the target's side read as
 	//! NULL where the filter refuses the row. `every_row`: the filter does not stop the row from being computed (an
-	//! outer join's side), so no comparison is plain
+	//! outer join's side), so no comparison is plain. spec 277: a filter with a subquery is a join, and what stands
+	//! beside it is computed below that join, the barrier too - there the client's part is computed only where the
+	//! filter holds
 	void ConfineCondition(unique_ptr<ParsedExpression> &condition, unique_ptr<ParsedExpression> predicate,
 	                      const case_insensitive_set_t &others = {}, bool every_row = false) {
 		if (!predicate) {
@@ -5297,15 +5344,19 @@ private:
 		all.push_back(predicate->Copy());
 		bool subquery = ContainsSubquery(*predicate);
 		for (auto &part : parts) {
-			if (every_row || !PlainCondition(*part)) {
-				if (!others.empty() && !subquery && part->GetExpressionType() == ExpressionType::COMPARE_EQUAL &&
+			bool any_row = every_row || (subquery && !NeverFails(*part));
+			if (any_row || (!subquery && !PlainCondition(*part))) {
+				if (!others.empty() && part->GetExpressionType() == ExpressionType::COMPARE_EQUAL &&
 				    !ContainsSubquery(*part)) {
 					auto &comparison = part->Cast<ComparisonExpression>();
 					for (auto side : {&comparison.LeftMutable(), &comparison.RightMutable()}) {
-						if ((every_row ? !IsGiven(**side) : !PlainCondition(**side)) && !ReadsOnly(**side, others)) {
+						if ((any_row ? !IsGiven(**side) : !PlainCondition(**side)) && !ReadsOnly(**side, others)) {
 							*side = WhereAdmitted(std::move(*side), predicate->Copy());
 						}
 					}
+				} else if (subquery) {
+					part =
+					    WhereAdmitted(std::move(part), predicate->Copy(), ConstantExpression::FromValue(Value(false)));
 				} else {
 					vector<unique_ptr<ParsedExpression>> arguments;
 					arguments.push_back(std::move(part));
@@ -5366,24 +5417,78 @@ private:
 				                               "written");
 			}
 		}
-		vector<unique_ptr<ParsedExpression>> items;
+		// spec 277: what is judged is what is stored - the value already of its column's type. The source's width stays
+		// its own (`*`), so duckdb refuses a value no column is named for
+		vector<string> judged;
+		CollectAllNames(*predicate, judged);
+		identifier_map_t<unique_ptr<ParsedExpression>> typed;
 		for (auto &column : node.columns) {
-			items.push_back(make_uniq<ColumnRefExpression>(column));
-		}
-		// the guard rides the first column: one CASE per row, judged before anything is written
-		if (!items.empty()) {
-			QualifyWithTarget(predicate, Identifier("__acl_check"), policy, true);
-			BindBodyNames(*predicate, policy, Identifier("__acl_check"), {}, vname);
-			items[0] = GuardedValue(std::move(items[0]), std::move(predicate), vname);
+			for (auto &name : judged) {
+				if (StringUtil::CIEquals(column.GetIdentifierName(), name)) {
+					typed[column] = AsStored(make_uniq<ColumnRefExpression>(column), column, policy, nullptr);
+				}
+			}
 		}
 		auto source = make_uniq<SubqueryRef>(std::move(node.select_statement), Identifier("__acl_check"));
 		source->column_name_alias = node.columns;
+		if (!typed.empty()) {
+			source =
+			    make_uniq<SubqueryRef>(EveryColumnOf(std::move(source), std::move(typed)), Identifier("__acl_check"));
+		}
+		// the guard rides the first column: one CASE per row, judged before anything is written
+		QualifyWithTarget(predicate, Identifier("__acl_check"), policy, true);
+		BindBodyNames(*predicate, policy, Identifier("__acl_check"), {}, vname);
+		identifier_map_t<unique_ptr<ParsedExpression>> guarded;
+		guarded[node.columns[0]] =
+		    GuardedValue(make_uniq<ColumnRefExpression>(node.columns[0]), std::move(predicate), vname);
+		node.select_statement = EveryColumnOf(std::move(source), std::move(guarded));
+	}
+
+	//! `SELECT * REPLACE (…) FROM <source>`
+	static unique_ptr<SelectStatement> EveryColumnOf(unique_ptr<TableRef> source,
+	                                                 identifier_map_t<unique_ptr<ParsedExpression>> replaced) {
+		auto star = make_uniq<StarExpression>();
+		star->ReplaceListMutable() = std::move(replaced);
 		auto select = make_uniq<SelectNode>();
 		select->from_table = std::move(source);
-		select->select_list = std::move(items);
+		select->select_list.push_back(std::move(star));
 		auto statement = make_uniq<SelectStatement>();
 		statement->node = std::move(select);
-		node.select_statement = std::move(statement);
+		return statement;
+	}
+
+	//! spec 277: a value as the target's column stores it. `row`: the name the target has where the value stands
+	//! (empty: its columns stand bare); none where the target is not in scope - its column is asked for no row then
+	static unique_ptr<ParsedExpression> AsStored(unique_ptr<ParsedExpression> value, const Identifier &column,
+	                                             const TablePolicy &policy, optional_ptr<const Identifier> row) {
+		if (value->GetExpressionClass() == ExpressionClass::DEFAULT) {
+			return value;
+		}
+		unique_ptr<ParsedExpression> like;
+		if (row) {
+			like = row->empty() ? make_uniq<ColumnRefExpression>(column) : make_uniq<ColumnRefExpression>(column, *row);
+		} else {
+			auto table = make_uniq<BaseTableRef>();
+			table->SetQualifiedName(NamePath::KeyToQualified(policy.phys));
+			auto select = make_uniq<SelectNode>();
+			select->from_table = std::move(table);
+			select->select_list.push_back(make_uniq<ColumnRefExpression>(column));
+			auto none = make_uniq<LimitModifier>();
+			none->limit = ConstantExpression::Integer(0);
+			select->modifiers.push_back(std::move(none));
+			auto statement = make_uniq<SelectStatement>();
+			statement->node = std::move(select);
+			auto subquery = make_uniq<SubqueryExpression>();
+			subquery->GetSubqueryTypeMutable() = SubqueryType::SCALAR;
+			subquery->SubqueryMutable() = std::move(statement);
+			like = std::move(subquery);
+		}
+		vector<unique_ptr<ParsedExpression>> arguments;
+		arguments.push_back(std::move(value));
+		arguments.push_back(std::move(like));
+		return make_uniq<FunctionExpression>(
+		    QualifiedName::FromPath({Identifier("system"), Identifier("main"), Identifier("cast_to_type")}),
+		    std::move(arguments));
 	}
 
 	//! spec 024: the insert branch of a merge writes a new row, so the grant's predicate judges it like
@@ -5438,7 +5543,7 @@ private:
 				}
 			}
 		}
-		JudgeNewRow(predicate, as_row, policy, Identifier(), vname);
+		JudgeNewRow(predicate, as_row, policy, Identifier(), vname, false);
 		action.expressions[0] = GuardedValue(std::move(action.expressions[0]), std::move(predicate), vname);
 	}
 
@@ -5474,8 +5579,14 @@ private:
 
 	//! spec 265: the grant's predicate over the row a write leaves: a column it writes is the value written - read
 	//! once more, so that value is one that answers the same twice - every other column the target's own
-	void JudgeNewRow(unique_ptr<ParsedExpression> &predicate, const UpdateSetInfo &row, const TablePolicy &policy,
-	                 const Identifier &target, const string &vname) {
+	//! `in_scope`: the row it starts from is there to read (none of an insert's)
+	void JudgeNewRow(unique_ptr<ParsedExpression> &predicate, const UpdateSetInfo &written, const TablePolicy &policy,
+	                 const Identifier &target, const string &vname, bool in_scope = true) {
+		UpdateSetInfo row;
+		row.columns = written.columns;
+		for (idx_t i = 0; i < written.columns.size() && i < written.expressions.size(); i++) {
+			row.expressions.push_back(written.expressions[i]->Copy());
+		}
 		vector<string> read;
 		CollectAllNames(*predicate, read);
 		vector<unique_ptr<ParsedExpression>> items;
@@ -5489,6 +5600,8 @@ private:
 				continue;
 			}
 			RequireStableValue(*row.expressions[i], name, vname);
+			row.expressions[i] = AsStored(std::move(row.expressions[i]), row.columns[i], policy,
+			                              in_scope ? optional_ptr<const Identifier>(target) : nullptr);
 			items.push_back(row.expressions[i]->Copy());
 			items.back()->SetAlias(row.columns[i]);
 		}
@@ -5900,6 +6013,14 @@ private:
 				if (policy.columns_excluded) {
 					RequireNoHiddenColumn(policy, head, vname); // spec 265: else `alias.x` may be a field of it
 				}
+			} else if (policy.columns_excluded &&
+			           (StringUtil::CIEquals(names.back().GetIdentifierName(), PhysicalLeaf(policy)) ||
+			            StringUtil::CIEquals(names.back().GetIdentifierName(), leaf) ||
+			            StringUtil::CIEquals(names.back().GetIdentifierName(), target.GetIdentifierName())) &&
+			           names.size() >= 2) {
+				// spec 277: `schema.table`, the whole row by its path
+				Deny(Reason::WRITE_POLICY, "RETURNING " + expr.ToString() + " on \"" + vname +
+				                               "\" is its whole row, which the grant narrows - name the columns");
 			} else if (names.size() > 2) {
 				// `schema.table.column`: which part is the column is not known, so none may be hidden
 				for (idx_t part = 2; part < names.size() && policy.columns_excluded; part++) {

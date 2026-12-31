@@ -268,3 +268,142 @@ query I
 SELECT note FROM phys.main.js;
 ----
 "v"
+
+# --- spec 277: duckdb reads `p.x` in a lambda as a relation's column or a column's field before the parameter's: a
+# parameter has neither the name of a relation of the statement nor of a column the role does not read as stored
+statement ok
+CREATE TABLE phys.main.lm(id INT, note VARCHAR, hid VARCHAR, secret STRUCT(f VARCHAR));
+
+statement ok
+INSERT INTO phys.main.lm VALUES (1, 'n', 'HID', {'f': 'SECRET'});
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.lm AS phys.main.lm;
+
+statement ok
+ACL ADMIN GRANT TABLE c.lm TO ROLE r WITH (select, insert, update, delete, merge) COLUMNS (* EXCLUDE (hid, secret));
+
+statement ok
+ACL ADMIN GRANT TABLE c.lm TO ROLE l WITH (select, insert, update, delete, merge) COLUMNS (id, note);
+
+statement ok
+ACL ADMIN CREATE ROLE m;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE m CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT TABLE c.src TO ROLE m WITH (select);
+
+statement ok
+ACL ADMIN GRANT TABLE c.lm TO ROLE m WITH (select, insert, update, delete, merge) MASK (hid AS '***', secret AS NULL);
+
+foreach role r l m
+
+statement error
+ACL ROLE "{role}" UPDATE lm SET note = list_transform([1], lambda lm: lm.hid)::VARCHAR;
+----
+has the name of a relation of the statement
+
+statement error
+ACL ROLE "{role}" UPDATE lm AS a SET note = list_transform([1], lambda A: a.hid)::VARCHAR;
+----
+has the name of a relation of the statement
+
+statement error
+ACL ROLE "{role}" UPDATE lm SET note = list_reduce([1, 2], lambda x, lm: lm.hid)::VARCHAR;
+----
+has the name of a relation of the statement
+
+statement error
+ACL ROLE "{role}" UPDATE lm SET note = list_transform([1], lambda x: list_transform([1], lambda lm: lm.hid))::VARCHAR;
+----
+has the name of a relation of the statement
+
+statement error
+ACL ROLE "{role}" DELETE FROM lm WHERE list_transform([1], lambda lm: lm.hid)[1] = 'HID';
+----
+has the name of a relation of the statement
+
+statement error
+ACL ROLE "{role}" UPDATE lm SET note = (SELECT list_transform([1], lambda lm: lm.hid)::VARCHAR);
+----
+has the name of a relation of the statement
+
+statement error
+ACL ROLE "{role}" MERGE INTO lm USING src ON lm.id = src.id WHEN MATCHED THEN UPDATE SET note = list_transform([1], lambda lm: lm.hid)::VARCHAR;
+----
+has the name of a relation of the statement
+
+statement error
+ACL ROLE "{role}" UPDATE lm SET note = list_transform([1], lambda src: src.id)::VARCHAR FROM src WHERE lm.id = src.id;
+----
+has the name of a relation of the statement
+
+statement error
+ACL ROLE "{role}" DELETE FROM lm WHERE list_transform([1], lambda secret: secret.f)[1] = 'SECRET';
+----
+<REGEX>:.*(give the parameter another name|Cannot extract field 'f').*
+
+query II
+SELECT id, note FROM phys.main.lm;
+----
+1	n
+
+# any other name is the parameter's, its fields too
+statement ok
+ACL ROLE "{role}" UPDATE lm SET note = list_transform([{'f': 'P'}], lambda x: x.f)[1];
+
+query I
+SELECT note FROM phys.main.lm;
+----
+P
+
+statement ok
+UPDATE phys.main.lm SET note = 'n';
+
+endloop
+
+# what is read by a table made of a query, or by an INSERT, is a read: there the role's own columns are all there is
+statement ok
+CREATE SCHEMA phys.raw;
+
+statement ok
+CREATE TABLE phys.raw.o(v VARCHAR);
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.raw AS phys.raw;
+
+foreach role r l m
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.raw TO ROLE {role} WITH (select, insert, create, drop);
+
+endloop
+
+foreach role r l
+
+statement error
+ACL ROLE "{role}" CREATE TABLE raw.made AS SELECT list_transform([1], lambda lm: lm.hid) AS v FROM lm;
+----
+Cannot extract field 'hid'
+
+statement error
+ACL ROLE "{role}" CREATE TABLE raw.made AS SELECT id FROM lm WHERE list_transform([1], lambda lm: lm.hid)[1] = 'HID';
+----
+Cannot extract field 'hid'
+
+statement error
+ACL ROLE "{role}" INSERT INTO raw.o SELECT list_transform([1], lambda lm: lm.hid)[1] FROM lm;
+----
+Cannot extract field 'hid'
+
+endloop
+
+statement ok
+ACL ROLE "m" CREATE TABLE raw.made AS SELECT list_transform([1], lambda lm: lm.hid)[1] AS v FROM lm;
+
+query I
+FROM phys.raw.made;
+----
+***

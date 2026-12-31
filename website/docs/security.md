@@ -121,12 +121,17 @@ share sessions" (spec 040).
   four paths (spec 027) - "Fail closed on the unknown".
 - **The predicate decides first** (spec 265): the writer's own conditions are evaluated only over rows the
   predicate admits. A computed condition (`lower(name) = 'x'`) is therefore not sent to the source when the target
-  has a predicate; a plain comparison is.
+  has a predicate; a plain comparison is. When the predicate holds a subquery, only a comparison of a column with a
+  quoted constant (`id = '5'`) or `IS NULL` is sent: with a number duckdb may convert the column, so such a condition is
+  computed only over the admitted rows (spec 277).
 - **A write reads the target as the role reads it** (specs 145, 265): naming a hidden column is refused in every
   form - by position, as a part of the whole row, in a `MERGE`'s `USING (…)` - and a masked one reads as its mask. A
-  relation in the statement may not have the name of a column the role does not read: give it another alias.
+  relation in the statement may not have the name of a column the role does not read: give it another alias. In a
+  lambda the parameter may have neither such a name nor the name of a relation of the statement: duckdb reads `t.x` in
+  `lambda t: t.x` as a column of the table `t` first (spec 277).
 - **The new row is judged with the values written.** In an `UPDATE` and a `MERGE`, a value of a column the predicate
   reads may hold no subquery, no macro and no function that may answer differently on a second call (`random()`).
+  A value is judged as its column stores it: 1.6 written to an `INTEGER` column is 2 (spec 277).
 - **A `MERGE` that deletes needs `delete`** beside `merge`, and deletes only in the slice of the grants that hold
   `delete` (spec 265).
 
@@ -733,6 +738,11 @@ confirms a name to an already-granted principal.
   principal cannot see; where a unique constraint exists "the failure does disclose that *some* row
   with that key exists outside the principal's slice … a deployment that cares should not grant
   `merge` on a table whose key space is shared across tenants".
+- **A very long chain of set operations in a few places ends the process.** duckdb's parser copies the query a named
+  `WINDOW`, a new column's `DEFAULT` or an index's expression holds, and the copy recurses once per link, before duckdb or
+  this extension can count them. Tens of thousands of `EXCEPT` or `INTERSECT` in one statement can exhaust the stack.
+  Reported as [duckdb#31102](https://github.com/duckdb/duckdb/issues/31102). A gateway can limit the length of the text
+  it accepts.
 - **Concurrency under load is proven the way spec 043 asked for.**
   Isolation is by construction - identity rides in the statement's prefix or in the connection's binding (a
   door's session, `acl_bind_role`; spec 200), never in state another principal shares; each session executes under

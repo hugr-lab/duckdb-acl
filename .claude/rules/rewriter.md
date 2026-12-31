@@ -260,6 +260,14 @@ once. A stored predicate's `meta.x` is a field of the column meta (`ColumnPart`)
 temp table's, no `WITH (…)`, partition / sort keys walked. Tests `acl_write_columns.test`, `acl_write_rows.test`,
 `acl_create_table_limits.test`.
 
+**Spec 277 — a write is judged by what it stores**: under a row filter with a subquery `ConfineCondition` puts the
+client's condition under `CASE WHEN <filter>` (duckdb computes what stands beside such a filter below its join), unless
+no row can make it fail (`NeverFails`: a column beside a quoted constant, IS NULL); an upsert's SET stands under the same
+CASE. The value judged is the column's own (`AsStored`: `cast_to_type`, the column asked with `LIMIT 0` where the target
+is not in scope); an INSERT's judging projection is `* REPLACE` (`EveryColumnOf`), so the width stays duckdb's to check.
+Under a column grant a lambda's parameter named as a relation of the statement or a hidden column is refused
+(`MapReadable`); RETURNING refuses `schema.table`. Tests `acl_write_stored.test`, `acl_write_columns.test`.
+
 **Spec 267 — a statement's depth and growth**: `RequireStatementDepth` / `RequireExpressionDepth`
 (`acl_statement_depth.hpp`) refuse a tree deeper than `max_expression_depth` with a stack of their own, before anything
 recursive reads it: right after the parse of a prefixed and a bound statement, and wherever a stored body or a template is

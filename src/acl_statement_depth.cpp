@@ -9,7 +9,11 @@
 
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
+#include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
+#include "duckdb/parser/parsed_data/create_index_info.hpp"
+#include "duckdb/parser/parsed_data/create_secret_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_type_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
@@ -22,9 +26,13 @@
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/statement/alter_statement.hpp"
+#include "duckdb/parser/statement/attach_statement.hpp"
+#include "duckdb/parser/statement/call_statement.hpp"
 #include "duckdb/parser/statement/copy_statement.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/execute_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/merge_into_statement.hpp"
@@ -130,6 +138,62 @@ private:
 	void Push(vector<unique_ptr<ParsedExpression>> &exprs, idx_t depth) {
 		for (auto &expr : exprs) {
 			Push(expr, depth);
+		}
+	}
+	template <class MAP>
+	void PushOptions(MAP &options) {
+		for (auto &option : options) {
+			Push(option.second, 0);
+		}
+	}
+	//! An expression that is only shown (a column's DEFAULT): the parser bounds its own nesting, so what matters is the
+	//! queries it holds
+	void Held(const ParsedExpression &expr, idx_t depth) {
+		deepest = MaxValue(deepest, depth);
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY && expr.Cast<SubqueryExpression>().Subquery()) {
+			Push(expr.Cast<SubqueryExpression>().Subquery()->node, depth);
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr,
+		                                            [&](const ParsedExpression &child) { Held(child, depth + 1); });
+	}
+	void Push(ColumnDefinition &column) {
+		// a generated column's or a CHECK's query duckdb refuses as it parses
+		if (!column.Generated() && column.HasDefaultValue()) {
+			Held(column.DefaultValue(), 1);
+		}
+	}
+	void Inside(CreateTableInfo &info) {
+		Push(info.query, 0);
+		for (idx_t i = 0; i < info.columns.LogicalColumnCount(); i++) {
+			Push(info.columns.GetColumnMutable(LogicalIndex(i)));
+		}
+		Push(info.partition_keys, 0);
+		Push(info.sort_keys, 0);
+		PushOptions(info.options);
+	}
+	void Inside(AlterInfo &info) {
+		if (info.type != AlterType::ALTER_TABLE) {
+			return;
+		}
+		auto &alter = info.Cast<AlterTableInfo>();
+		switch (alter.alter_table_type) {
+		case AlterTableType::ADD_COLUMN:
+			Push(alter.Cast<AddColumnInfo>().new_column);
+			break;
+		case AlterTableType::ALTER_COLUMN_TYPE:
+			Push(alter.Cast<ChangeColumnTypeInfo>().expression, 0);
+			break;
+		case AlterTableType::SET_DEFAULT:
+			Push(alter.Cast<SetDefaultInfo>().expression, 0);
+			break;
+		case AlterTableType::SET_PARTITIONED_BY:
+			Push(alter.Cast<SetPartitionedByInfo>().partition_keys, 0);
+			break;
+		case AlterTableType::SET_TABLE_OPTIONS:
+			PushOptions(alter.Cast<SetTableOptionsInfo>().table_options);
+			break;
+		default:
+			break; // names only
 		}
 	}
 	void Push(unique_ptr<UpdateSetInfo> &set, idx_t depth) {
@@ -293,6 +357,21 @@ private:
 			break;
 		case StatementType::COPY_STATEMENT:
 			Push(statement.Cast<CopyStatement>().info->select_statement, 0);
+			Push(statement.Cast<CopyStatement>().info->file_path_expression, 0);
+			PushOptions(statement.Cast<CopyStatement>().info->parsed_options);
+			break;
+		case StatementType::ALTER_STATEMENT:
+			Inside(*statement.Cast<AlterStatement>().info);
+			break;
+		case StatementType::ATTACH_STATEMENT:
+			Push(statement.Cast<AttachStatement>().info->parsed_path, 0);
+			PushOptions(statement.Cast<AttachStatement>().info->parsed_options);
+			break;
+		case StatementType::EXECUTE_STATEMENT:
+			PushOptions(statement.Cast<ExecuteStatement>().named_values);
+			break;
+		case StatementType::CALL_STATEMENT:
+			Push(statement.Cast<CallStatement>().function, 0);
 			break;
 		case StatementType::EXPLAIN_STATEMENT:
 			statements.push_back(*statement.Cast<ExplainStatement>().stmt);
@@ -308,7 +387,16 @@ private:
 		case StatementType::CREATE_STATEMENT: {
 			auto &info = *statement.Cast<CreateStatement>().info;
 			if (info.type == CatalogType::TABLE_ENTRY) {
-				Push(info.Cast<CreateTableInfo>().query, 0);
+				Inside(info.Cast<CreateTableInfo>());
+			} else if (info.type == CatalogType::INDEX_ENTRY) {
+				Push(info.Cast<CreateIndexInfo>().expressions, 0);
+				Push(info.Cast<CreateIndexInfo>().parsed_expressions, 0);
+			} else if (info.type == CatalogType::SECRET_ENTRY) {
+				auto &secret = info.Cast<CreateSecretInfo>();
+				Push(secret.type, 0);
+				Push(secret.provider, 0);
+				Push(secret.scope, 0);
+				PushOptions(secret.options);
 			} else if (info.type == CatalogType::VIEW_ENTRY) {
 				Push(info.Cast<CreateViewInfo>().query, 0);
 			} else if (info.type == CatalogType::TYPE_ENTRY && info.Cast<CreateTypeInfo>().query) {
