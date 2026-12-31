@@ -411,7 +411,7 @@ static string TooLarge() {
 //! MAX_ISSUER_DOCUMENT. A redirect is not followed: acl_jwks_locations judged this location, not where it leads
 static bool ReadHttpDocument(Connection &con, const string &uri, string &out, string &error) {
 	string body;
-	bool too_large = false;
+	bool too_large = false, too_slow = false;
 	auto status = 0;
 	auto send = [&]() {
 		auto &http = HTTPUtil::Get(*con.context->db);
@@ -419,6 +419,8 @@ static bool ReadHttpDocument(Connection &con, const string &uri, string &out, st
 		params->follow_location = false;
 		params->timeout = MinValue(params->timeout, DOCUMENT_TIMEOUT_SECONDS);
 		params->retries = MinValue<uint64_t>(params->retries, 1);
+		// the client's timeout ends a read that stands still: one that trickles ends here (spec 279)
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2 * DOCUMENT_TIMEOUT_SECONDS);
 		HTTPHeaders headers(*con.context->db);
 		GetRequestInfo request(
 		    uri, headers, *params,
@@ -429,6 +431,10 @@ static bool ReadHttpDocument(Connection &con, const string &uri, string &out, st
 		    [&](const_data_ptr_t data, idx_t size) {
 			    if (body.size() + size > MAX_ISSUER_DOCUMENT) {
 				    too_large = true;
+				    return false;
+			    }
+			    if (std::chrono::steady_clock::now() > deadline) {
+				    too_slow = true;
 				    return false;
 			    }
 			    body.append(const_char_ptr_cast(data), size);
@@ -448,6 +454,10 @@ static bool ReadHttpDocument(Connection &con, const string &uri, string &out, st
 	}
 	if (too_large) {
 		error = TooLarge();
+		return false;
+	}
+	if (too_slow) {
+		error = "the server took too long to send the document";
 		return false;
 	}
 	if (status >= 300 && status < 400) {
@@ -627,6 +637,8 @@ shared_ptr<const string> PolicyStore::CachedDocument(const string &location, con
 	auto max_stale = JwksMaxStale();
 	JwksEntry entry;
 	bool reads = false;
+	// spec 279: who waits for another's read holds a door's place meanwhile
+	auto patience = std::chrono::steady_clock::now() + std::chrono::seconds(DOCUMENT_TIMEOUT_SECONDS);
 	{
 		std::unique_lock<mutex> guard(lock);
 		while (true) {
@@ -650,6 +662,11 @@ shared_ptr<const string> PolicyStore::CachedDocument(const string &location, con
 			// at hand, waits for that read
 			if (!rotated && entry.document && now - entry.fetched_at <= max_stale) {
 				break;
+			}
+			if (std::chrono::steady_clock::now() >= patience) {
+				guard.unlock();
+				NoteDenyReason(Reason::SOURCE_ERROR);
+				Reject("issuer \"" + issuer + "\": \"" + location + "\" is still being read - try again");
 			}
 			jwks_read.wait_for(guard, std::chrono::seconds(1));
 		}

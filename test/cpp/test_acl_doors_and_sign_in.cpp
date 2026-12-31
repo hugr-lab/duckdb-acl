@@ -3,6 +3,7 @@
 // prepared in one view-as mode. Build + run via `GEN=ninja make test-cpp`.
 
 #include "acl_binding.hpp"
+#include "acl_door_auth.hpp"
 #include "acl_policy.hpp"
 #include "acl_test_util.hpp"
 #include "acl_users.hpp"
@@ -116,26 +117,31 @@ struct Issuer {
 	std::thread thread;
 	int port = 0;
 	std::atomic<int> discoveries {0}, elsewhere {0}, delay_ms {0};
+	std::atomic<bool> hold {false}; // an answer waits for as long as this says
 	std::string Url(const std::string &name) const {
 		return "http://127.0.0.1:" + std::to_string(port) + "/" + name;
 	}
 	Issuer() {
-		server.Get(R"(/(\w+)/\.well-known/openid-configuration)", [this](const duckdb_httplib::Request &req,
-		                                                                 duckdb_httplib::Response &res) {
-			discoveries++;
-			std::string name = req.matches.groups[1].text;
-			std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms.load()));
-			if (name == "moved") {
-				res.status = 302;
-				res.set_header("Location", "/elsewhere");
-			} else if (name == "broken") {
-				res.status = 500;
-			} else {
-				res.set_content("{\"issuer\":\"" + Url(name) + "\",\"jwks_uri\":\"" + Url(name) + "/jwks\",\"pad\":\"" +
-				                    std::string(name == "large" ? (2 << 20) : 1, 'x') + "\"}",
-				                "application/json");
-			}
-		});
+		server.Get(R"(/(\w+)/\.well-known/openid-configuration)",
+		           [this](const duckdb_httplib::Request &req, duckdb_httplib::Response &res) {
+			           discoveries++;
+			           std::string name = req.matches.groups[1].text;
+			           std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms.load()));
+			           while (hold) {
+				           std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			           }
+			           if (name == "moved") {
+				           res.status = 302;
+				           res.set_header("Location", "/elsewhere");
+			           } else if (name == "broken") {
+				           res.status = 500;
+			           } else {
+				           res.set_content("{\"issuer\":\"" + Url(name) + "\",\"token_endpoint\":\"" + Url(name) +
+				                               "/token\",\"jwks_uri\":\"" + Url(name) + "/jwks\",\"pad\":\"" +
+				                               std::string(name == "large" ? (2 << 20) : 1, 'x') + "\"}",
+				                           "application/json");
+			           }
+		           });
 		server.Get("/elsewhere", [this](const duckdb_httplib::Request &, duckdb_httplib::Response &res) {
 			elsewhere++;
 			res.set_content("{}", "application/json");
@@ -239,6 +245,28 @@ int main(int argc, char *argv[]) {
 			Check(issuer.discoveries == 1, "read once: " + std::to_string(issuer.discoveries));
 		});
 
+		Scenario("many callers nobody knows, one read of an issuer's discovery (spec 279)", [&] {
+			issuer.discoveries = 0;
+			issuer.hold = true;
+			std::vector<std::thread> callers;
+			std::atomic<int> found {0};
+			for (int i = 0; i < 8; i++) {
+				callers.emplace_back([&] {
+					auto endpoints = acl::DiscoverEndpointsCached(*store, issuer.Url("asked"));
+					found += endpoints.Ok() ? 1 : 0;
+				});
+			}
+			while (issuer.discoveries == 0) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			issuer.hold = false;
+			for (auto &caller : callers) {
+				caller.join();
+			}
+			Check(found == 8 && issuer.discoveries == 1,
+			      std::to_string(found) + " answered of " + std::to_string(issuer.discoveries) + " reads");
+		});
+
 		Scenario("a location is a key as it is written", [&] {
 			store->jwks_cache["http://Idp/A"].error = "one";
 			store->jwks_cache["http://Idp/a"].error = "another";
@@ -340,13 +368,17 @@ int main(int argc, char *argv[]) {
 			};
 			later();
 			Check(store->SessionUse(ann) && store->SessionUse(ben), "both live while nothing changed");
+			later();
+			Check(store->SessionTouch(ann) && store->SessionTouch(ben), "... and as their clients read");
 			// as another node writes them: the secrets alone, nothing told to this one
 			Exec(con, "CREATE OR REPLACE PERSISTENT SECRET acl_user_ann IN local_file (TYPE acl_user, LOGIN 'ann', "
 			          "PASSWORD 'two', ROLES ['analyst'])");
 			Exec(con, "DROP PERSISTENT SECRET acl_user_ben");
 			later();
 			Check(!store->SessionUse(ann) && store->SessionKilled(ann), "a new password ended ann's session");
-			Check(!store->SessionUse(ben) && store->SessionKilled(ben), "ben is no user any more, nor is his session");
+			// spec 279: a client that only reads a long result starts no statement
+			Check(!store->SessionTouch(ben) && store->SessionKilled(ben),
+			      "ben is no user any more, nor is that session");
 			auto again = Ask(con, "SELECT acl_session_open(acl_user_sign_in('ann', 'two'))");
 			later();
 			Check(store->SessionUse(again), "ann signs in with the new one and stays");

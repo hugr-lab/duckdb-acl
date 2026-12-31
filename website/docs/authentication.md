@@ -559,7 +559,8 @@ secrets service and verifies the ticket.
 
 **The limits.** Five failed sign-ins of one login from one address within five minutes refuse that login from there for
 the rest of the window; fifty, from wherever they come, refuse it from everywhere. A front or a NAT gives its clients one
-address, so behind it five failures refuse the login for all of them; `acl_user_sign_in` counts as one address. Attempts
+address, so behind it five failures refuse the login for all of them; `acl_user_sign_in` counts as one address. An IPv6
+address counts by its /64 network. Attempts
 at once count as attempts one by one: past five the next waits for them. At most four
 argon2id checks run at once per node, in four threads of the node's own that keep their memory (19 MiB each, or what
 a verifier states); the next waits up to 10 s.

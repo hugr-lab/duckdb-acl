@@ -777,6 +777,18 @@ int main(int argc, char *argv[]) {
 			if (CheckOk(*rows, "a labelled connection reads")) {
 				Check(rows->Collection().GetValue(0, 0).GetValue<int64_t>() == 2, "...its own slice");
 			}
+			// spec 279: an error of duckdb's quotes the statement
+			for (auto text : {"SELECT * FRM orders WHERE tenant = quoted_7", "SELECT quoted_7 FROM orders"}) {
+				Check(con.Query("SELECT * FROM labelled.query('" + std::string(text) + "')")->HasError(), text);
+			}
+			auto quoted =
+			    con.Query("SELECT count(*) FILTER (WHERE message ILIKE '%LINE 1%' OR message ILIKE '%FRM%'), "
+			              "count(*) FILTER (WHERE message LIKE '%did not parse%') FROM duckdb_logs WHERE type "
+			              "= 'Quack' AND message NOT LIKE '%client_address'': NULL%'");
+			if (CheckOk(*quoted, "the log of errors")) {
+				Check(quoted->Collection().GetValue(0, 0).GetValue<int64_t>() == 0, "no statement stands in an error");
+				Check(quoted->Collection().GetValue(1, 0).GetValue<int64_t>() > 0, "... which is still told");
+			}
 			auto named = con.Query("SELECT count(*) FILTER (WHERE regexp_matches(message, "
 			                       "'quack_connection_id'': node-134\\.#[0-9a-f]{16}[,}]')), count(*) FILTER "
 			                       "(WHERE message LIKE '%PREPARE_REQUEST%') FROM duckdb_logs WHERE type = 'Quack' AND "

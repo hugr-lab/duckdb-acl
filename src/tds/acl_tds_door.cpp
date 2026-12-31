@@ -54,6 +54,18 @@ struct TdsRuns {
 	static constexpr std::chrono::milliseconds PATIENCE {1000};
 	std::atomic<int64_t> looked {0};
 	std::atomic<int64_t> judged {0};
+	//! spec 279: by user, the statement that runs beyond the node's room
+	unordered_map<string, weak_ptr<MemoryPlace>> beyond;
+
+	//! A statement beside another must not wait for room, and may go beyond it (spec 273) - one of a user at a time,
+	//! however many sessions the user has
+	bool TakeBeyond(const string &user, const shared_ptr<MemoryPlace> &place) {
+		lock_guard<mutex> guard(lock);
+		for (auto entry = beyond.begin(); entry != beyond.end();) {
+			entry = entry->second.expired() ? beyond.erase(entry) : std::next(entry);
+		}
+		return beyond.emplace(user, place).second;
+	}
 
 	//! Each session's Ended asks, several times a second; one of them looks, for all. A read whose client takes nothing
 	//! for `acl_flight_stream_idle` s is no demand, and gives way when a statement waits for its memory: the longest
@@ -236,9 +248,12 @@ private:
 		if (!place) {
 			bool fits = true;
 			place = MemoryPlace::Join(db, held, ask, fits);
-			if (!fits && !TakeBeyond(place)) {
+			Principal user;
+			string reason;
+			if (!fits &&
+			    !(held->SessionPrincipal(handle, user, reason) && runs->TakeBeyond(PrincipalIdentity(user), place))) {
 				place.reset();
-				const string refusal = "acl: node at capacity - this session has a statement beyond the node's room "
+				const string refusal = "acl: node at capacity - this user has a statement beyond the node's room "
 				                       "already, beside another; take that one's rows, or try again";
 				held->AuditDoor(DOOR, "stream_refused", false, "at_capacity", refusal, handle);
 				ticket->Refuse(refusal);
@@ -259,19 +274,7 @@ private:
 		}
 	}
 
-	//! spec 273: a statement beside another must not wait for room, and may go beyond it - one of the session at a time
-	bool TakeBeyond(const shared_ptr<MemoryPlace> &place) {
-		lock_guard<mutex> guard(beyond_lock);
-		if (!beyond.expired()) {
-			return false;
-		}
-		beyond = place;
-		return true;
-	}
-
 	weak_ptr<PolicyStore> store;
-	mutex beyond_lock;
-	weak_ptr<MemoryPlace> beyond;
 	const shared_ptr<TdsRuns> runs;
 	const string handle;
 	const string name;

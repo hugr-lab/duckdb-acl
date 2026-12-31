@@ -573,7 +573,7 @@ static void WriteRequestLog(DatabaseInstance &db, const QuackRequestLogRecord &r
 	try {
 		string error;
 		if (response.Type() == MessageType::ERROR_RESPONSE) {
-			error = response.Cast<ErrorResponse>().ErrorMessage();
+			error = acl::AclQuackLogError(response.Cast<ErrorResponse>().ErrorMessage());
 		}
 		auto msg = QuackLogType::ConstructLogMessage(record.message_type, record.connection_id, record.client_id_hash,
 		                                             record.client_query_id, record.query, "", duration_ms,

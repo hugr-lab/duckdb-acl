@@ -53,8 +53,8 @@ has tsql loaded by itself; `RegisterAclTdsDoor` loads it with `AclTdsPlatform`, 
   `test_acl_memory_line.cpp`, `acl_function_categories.test`, `acl_identity.test`; `test/bench/tds_memory.py` (Linux).
 
 **Spec 273 — beside another statement**: `Planned` takes a place at once for a statement beside another of its session
-(`MemoryPlace::Join`, which says whether it fits); one of a session at a time may go beyond the node's room
-(`AclTdsSession::beyond`), a further one is refused with 40501. A text is decided for the view-as mode it was read in
+(`MemoryPlace::Join`, which says whether it fits); one of a user at a time may go beyond the node's room
+(`TdsRuns::TakeBeyond`, spec 279), a further one is refused with 40501. A text is decided for the view-as mode it was read in
 (`AclBinding::NoteDecided` / `Decided` take `BoundViewAs`), on every bound connection: a statement prepared in another mode
 is refused by `StatementBegin`, which judges the right to the mode again; a kept or a door's note says its mode
 (`ProfileNote::view_as`). Tests `test/e2e/tds/memory.sh`, `test_acl_doors_and_sign_in.cpp`.
