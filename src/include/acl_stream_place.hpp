@@ -36,18 +36,19 @@ private:
 	bool refused = false;
 };
 
-//! A statement's place in the line, held until it ends (a Flight result: until its stream is closed)
+//! A running statement as the node counts it, until it ends (a Flight result: until its stream is closed): its place in
+//! the line for memory, when it asked for some, and how the guard ends it (spec 275: whatever it asked)
 class MemoryPlace {
 public:
 	enum class Outcome : uint8_t { TAKEN, REFUSED, INTERRUPTED };
 
-	//! Waits until `deadline`, by `priority` then arrival; `interrupted` is asked meanwhile. `place` stays null for a
-	//! statement that asks nothing; `refusal` says why there was no room
+	//! Waits until `deadline`, by `priority` then arrival; `interrupted` is asked meanwhile. A statement that
+	//! asks nothing does not wait; `refusal` says why there was no room
 	static Outcome Take(DatabaseInstance &db, const shared_ptr<PolicyStore> &store, MemoryAsk ask, int64_t priority,
 	                    std::chrono::steady_clock::time_point deadline, const std::function<bool()> &interrupted,
 	                    shared_ptr<MemoryPlace> &place, string &refusal);
 
-	//! ... and takes it without waiting, for a statement that must not. Null when it asks nothing
+	//! ... and takes it without waiting, for a statement that must not
 	static shared_ptr<MemoryPlace> Join(DatabaseInstance &db, const shared_ptr<PolicyStore> &store, MemoryAsk ask,
 	                                    bool &fits);
 
@@ -56,6 +57,10 @@ public:
 	MemoryPlace(const MemoryPlace &) = delete;
 	MemoryPlace &operator=(const MemoryPlace &) = delete;
 
+	//! Whether it holds a part of the line: without one, ending it gives nobody the memory they wait for
+	bool InLine() const {
+		return ask.Any();
+	}
 	//! How many threads its read may use
 	idx_t Threads() const {
 		return ask.threads;

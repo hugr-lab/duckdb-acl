@@ -77,6 +77,7 @@ private:
 		if (!held || !instance) {
 			return;
 		}
+		held->memory_places.Look();
 		auto &state = held->node_memory;
 		auto &buffers = BufferManager::GetBufferManager(*instance);
 		NodeMemory now;

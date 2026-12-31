@@ -156,9 +156,8 @@ int main(int argc, char *argv[]) {
 		{
 			MemoryPlaces places;
 			std::string order;
-			auto add = [&](const char *name, uint64_t asked, bool writes) {
+			auto add = [&](const char *name, bool writes) {
 				MemoryPlaces::Statement statement;
-				statement.asked = asked;
 				statement.writes = writes;
 				statement.end = [&order, name]() -> duckdb::shared_ptr<void> {
 					order += name;
@@ -167,15 +166,24 @@ int main(int argc, char *argv[]) {
 				return places.Add(std::move(statement));
 			};
 			Check(!places.EndOne(), "nobody runs");
-			add("w", 900, true);
-			add("a", 100, false);
-			auto over = add("x", 500, false);
-			add("b", 300, false);
-			add("c", 300, false);
+			add("a", false);
+			add("b", false);
+			add("w", true);
+			auto over = add("x", false);
+			add("c", false);
 			places.Remove(over);
+			Check(!places.EndOne(), "the guard has not looked at them yet");
+			places.Look();
+			Check(!places.EndOne(), "they may be over by its next look");
+			add("n", false);
+			places.Look();
 			while (places.EndOne()) {
 			}
-			Check(order == "cbaw", "by what it asked, the youngest first, a write last, each once: " + order);
+			Check(order == "cbaw", "the last to start first, a write last, a new one not yet, each once: " + order);
+			places.Look();
+			while (places.EndOne()) {
+			}
+			Check(order == "cbawn", "the new one at the look after: " + order);
 		}
 	});
 }

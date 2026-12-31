@@ -977,6 +977,9 @@ struct FlightDoorState {
 				conn.EndStreamLocked();
 				continue;
 			}
+			if (!conn.stream->place->InLine()) {
+				continue;
+			}
 			bool forgotten = idle > 0 && NowMillis() - conn.stream_last_pull.load() >= idle * 1000;
 			conn.stream->place->SetForgotten(forgotten);
 			if (forgotten && stuck) {

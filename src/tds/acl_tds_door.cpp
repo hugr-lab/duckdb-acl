@@ -39,7 +39,7 @@ namespace acl {
 struct TdsRuns {
 	struct Run {
 		shared_ptr<tsql::door::TdsTicket> ticket;
-		//! In the line for memory; null for a statement that asks none, or that has not been planned
+		//! What the node counts it as; null until it is planned
 		shared_ptr<MemoryPlace> place;
 	};
 
@@ -594,7 +594,7 @@ void TdsRuns::JudgeForgotten(DatabaseInstance &db, PolicyStore &store) {
 	{
 		lock_guard<mutex> guard(lock);
 		for (auto &entry : runs) {
-			if (entry.second.place) {
+			if (entry.second.place && entry.second.place->InLine()) {
 				placed.push_back(entry.second);
 			}
 		}

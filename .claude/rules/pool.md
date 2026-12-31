@@ -49,12 +49,17 @@ step, >= a quarter of the operator's (`options.maximum_memory`, which `BufferMan
 after 10 s of room. Past limit - reserve: `node_memory.closed` (`SessionOpenBody` refuses `at_capacity`; not `replacing`,
 not `MayOperateNode`). Past it, and as long as the limit is lowered, the same limit is set again each 5 s, which makes
 duckdb's allocator return freed pages: an idle one returns none, and they would count as beside the pool. Past
-limit - reserve / 2: `MemoryPlaces::EndOne` - what `MemoryPlace::EndBy` was given, run under the registry's lock, so it
-must neither wait nor drop the place; largest ask, youngest, writes (`MemoryAsk::writes`) last. Judged by the container:
+limit - reserve / 2: `MemoryPlaces::EndOne` (spec 275) - the statement that started last, then the one before it, writes
+last; one that started after the guard's previous look (`Look()`) not yet. Every principal's statement counts, whatever it
+asked the line: from `AclProfileState::QueryBegin` to its `QueryEnd`, which gives its client the text; where a door's
+collector hook is set, from `MemoryPlace::EndBy` instead (after the line, with the door's own way to end it - a place that
+asked nothing has `InLine()` false and is no result to forget). `end` runs under the registry's lock, so it must neither
+wait nor drop the place. Judged by the container:
 < a quarter of what the pool gave back = the limit goes no lower before the line; past it (another may have grown) it does,
 and after two statements ended for nothing the next end one each 3 s (`stuck`). `acl_node_admit_memory` = 0 is off.
 Load report: `memory.limit_set`, `memory.stuck`; gauges `acl.memory.gave_way`, `.statements_ended`. Tests:
-`test/cpp/test_acl_memory_guard.cpp`, `test/e2e/memory/run.sh` (a container of 2 GiB; `ACL_MEMORY_CONTROL=1` without it),
+`test/cpp/test_acl_memory_guard.cpp`, `test_acl_running_statements.cpp`, `test/e2e/memory/run.sh` (a container of 2 GiB;
+`ACL_MEMORY_CONTROL=1` without it),
 `idle.sh` (the limit comes back on a node that does nothing).
 
 **Spec 187 - the streams in duckdb's pool**: a quack batch's bytes are the buffer pool's (tag `EXTENSION`) - accounted
