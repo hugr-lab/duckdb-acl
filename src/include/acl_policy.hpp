@@ -961,9 +961,16 @@ struct PolicyStore {
 	                           optional_ptr<RecordWrite> write = nullptr);
 	//! spec 268: the operator gave the relation a predicate or a column list - what a CREATE OR REPLACE would take away
 	bool CatalogRelationShaped(const string &vcat, const string &vname);
+	//! spec 278: whether the record of that name is a view's
+	bool CatalogRelationIsView(const string &vcat, const string &vname);
 	//! spec 268: a live schema alias holds an object under `vname` - as `context`'s own transaction sees it, if one
 	//! runs
 	bool LiveAliasHolds(const string &vcat, const string &vname, optional_ptr<ClientContext> context);
+	//! spec 278: whether the relation stands over a physical object: its live alias's, or `home_object` where a role
+	//! registers what its schema holds (VIRTUAL ONLY). As the client's transaction sees it, or as it is committed: the
+	//! record goes at once, and what the transaction dropped is back when it rolls back
+	bool RelationCovers(const string &vcat, const string &vname, const string &home_object,
+	                    optional_ptr<ClientContext> context);
 	//! spec 113: the object carries the operator's own declarations - a predicate, a column list, keys,
 	//! references, or a grant on it by name: its name is what they are tied to, so no principal renames it
 	bool CatalogRelationDeclared(const string &vcat, const string &vname);
@@ -1464,7 +1471,10 @@ struct PolicyStore {
 	//! Instantiate a SELECT template: a fresh SelectStatement whose node is a copy of the cached
 	//! prototype (parsed once). The caller bakes markers into the copy.
 	//! `cached` false: parse once, outside the template cache (a one-off text it must not fill up with)
-	unique_ptr<SelectStatement> InstantiateSelect(const string &sql, const ParserOptions &options, bool cached = true);
+	//! Its calls of the system's functions are written whole (spec 278), but in a text a principal wrote
+	//! (`principals`): the rewriter reads that one, its names virtual first
+	unique_ptr<SelectStatement> InstantiateSelect(const string &sql, const ParserOptions &options, bool cached = true,
+	                                              bool principals = false);
 	//! Instantiate an expression template: a fresh copy of the cached parsed prototype.
 	unique_ptr<ParsedExpression> InstantiateExpr(const string &expr, const ParserOptions &options);
 

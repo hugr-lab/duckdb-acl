@@ -476,6 +476,9 @@ combined with a certificate. Both doors require cert **and** key together.
   template, an alias target, an RLS, a column or mask expression, a grant's policy runs as the node when
   read, so an author who is not `passthrough` may store only calls its own function gate admits (its
   roles' categories and grants by name; the never set always refused) - judged where it is written.
+  A bare call of a system function in a stored body is always that function, whatever macros the node's databases have.
+  Such an author writes a function of another database whole (`<db>.<schema>.<name>`) and a column's method call as a
+  plain one (`upper(t.name)`, not `t.name.upper()`).
   `acl_check_catalog` names a body stored before (`body_function_denied`). No definition names the
   policy catalog's own tables, under any reading of the name. A change to an issuer or a client behind
   a mapping to an administering role, a mapping to such a role, and a catalog's `manage` for a role a

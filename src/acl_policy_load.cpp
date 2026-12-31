@@ -2893,12 +2893,6 @@ private:
 				                      "files may hold",
 				                      name);
 			}
-			if (!set.repository.empty() && !request.repository.empty() && set.repository != request.repository) {
-				throw BinderException(
-				    "acl admin: policy set \"%s\" is kept in the repository \"%s\", not \"%s\" - ALTER "
-				    "POLICY SET … SET REPOSITORY moves it",
-				    set.name, set.repository, request.repository);
-			}
 			// spec 264: a set is read by the policy bundle, by a right to it, and by who administers a catalog (whose
 			// own objects it may hold)
 			if (!rights.Policy() && !rights.PolicySetRight(set.name, false) && rights.catalogs.empty()) {
@@ -2906,6 +2900,12 @@ private:
 				    "acl admin: the policy set \"%s\" is planned and synced by the policy bundle, by a "
 				    "right to it, or by an administrator of a catalog",
 				    set.name);
+			}
+			if (!set.repository.empty() && !request.repository.empty() && set.repository != request.repository) {
+				throw BinderException(
+				    "acl admin: policy set \"%s\" is kept in the repository \"%s\", not \"%s\" - ALTER "
+				    "POLICY SET … SET REPOSITORY moves it",
+				    set.name, set.repository, request.repository);
 			}
 			if (!check && set.repository.empty() && !request.repository.empty() && !Keeps(set)) {
 				throw BinderException(

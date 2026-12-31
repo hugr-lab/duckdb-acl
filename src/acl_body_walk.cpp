@@ -4,6 +4,9 @@
 
 #include "acl_body_walk.hpp"
 
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/query_node/cte_node.hpp"
 #include "duckdb/parser/query_node/recursive_cte_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -116,6 +119,9 @@ void VisitRef(TableRef &ref, const BodyVisitor &visitor) {
 } // namespace
 
 void VisitBodyNode(QueryNode &node, const BodyVisitor &visitor) {
+	if (visitor.node) {
+		visitor.node(node);
+	}
 	auto each = [&](unique_ptr<ParsedExpression> &child) {
 		if (child) {
 			visitor.expr(child);
@@ -179,6 +185,54 @@ void VisitBodyNode(QueryNode &node, const BodyVisitor &visitor) {
 		if (entry.second->query_node) {
 			VisitBodyNode(*entry.second->query_node, visitor);
 		}
+	}
+}
+
+namespace {
+
+//! spec 144: an item duckdb expands into several columns - one with a star anywhere in it (`* LIKE '…'`, which it
+//! turns into COLUMNS(), `1 + COLUMNS('a|b')`, `min(COLUMNS(*))`) but the argument of COUNT(tbl.*), which it
+//! rewrites into one count (FindStarExpression's own walk). duckdb names each column - and an alias it carries
+//! over onto every one of them
+bool ExpandsStar(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::STAR) {
+		return true;
+	}
+	// COUNT(tbl.*) [OVER ...]: its star is one count, not columns
+	bool count_star = false;
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &function = expr.Cast<FunctionExpression>();
+		count_star = StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "count") &&
+		             function.GetArguments().size() == 1;
+	} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		count_star = StringUtil::CIEquals(expr.Cast<WindowExpression>().FunctionName().GetIdentifierName(), "count");
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		if (found || (count_star && child.GetExpressionClass() == ExpressionClass::STAR)) {
+			return;
+		}
+		found = ExpandsStar(child);
+	});
+	return found;
+}
+
+} // namespace
+
+void KeepItemNames(vector<unique_ptr<ParsedExpression>> &items) {
+	for (auto &item : items) {
+		if (!item || !item->GetAlias().empty()) {
+			continue;
+		}
+		auto expression_class = item->GetExpressionClass();
+		if (expression_class == ExpressionClass::STAR || expression_class == ExpressionClass::COLUMN_REF ||
+		    expression_class == ExpressionClass::CONSTANT || ExpandsStar(*item)) {
+			// a star expands, a column or a constant is its own name - and a bare column reference
+			// aliased to itself is a self-reference to the binder when it is a keyword it resolves
+			// late (`SELECT current_date`)
+			continue;
+		}
+		item->SetAlias(item->GetName());
 	}
 }
 

@@ -1504,11 +1504,21 @@ string CatalogBackend::MainCatalog(const Principal &principal) {
 	return main;
 }
 
+//! spec 278: rows of exactly these roles. The store may compare names in a collation of its own (an `IN` is pushed to
+//! it as written), so the bytes are compared here as well: roles compare exactly
+static string RoleIn(const vector<string> &roles) {
+	string bytes;
+	for (auto &role : roles) {
+		bytes += (bytes.empty() ? "" : ", ") + string("system.main.encode(") + Lit(role) + ")";
+	}
+	return "\"role\" IN (" + LitList(roles) + ") AND system.main.encode(\"role\") IN (" + bytes + ")";
+}
+
 string CatalogBackend::GrantsCte(const Principal &principal) {
 	string grants;
 	if (!function_mode) {
 		grants = "SELECT \"role\", \"vcat\", \"is_main\", \"caps\", \"rls\", \"columns\", \"rls_checked\" FROM " +
-		         Tbl("role_catalogs") + " WHERE \"role\" IN (" + LitList(principal.roles) + ")";
+		         Tbl("role_catalogs") + " WHERE " + RoleIn(principal.roles);
 	} else {
 		string values;
 		for (auto &grant : Grants(principal.roles)) {
@@ -3468,8 +3478,7 @@ void CatalogBackend::ManageCatalogs(const Principal &principal, std::set<string>
 		}
 		return;
 	}
-	auto result = Query("SELECT \"vcat\", \"caps\" FROM " + Tbl("role_catalogs") + " WHERE \"role\" IN (" +
-	                    LitList(principal.roles) + ")");
+	auto result = Query("SELECT \"vcat\", \"caps\" FROM " + Tbl("role_catalogs") + " WHERE " + RoleIn(principal.roles));
 	ResultRows result_rows(*result);
 	for (idx_t row = 0; row < result->RowCount(); row++) {
 		auto caps = result_rows.GetValue(1, row);
@@ -3494,8 +3503,8 @@ void CatalogBackend::AdminScopes(const Principal &principal, vector<std::pair<st
 		// positional contract: (role, scope, vcat)
 		result = Query("SELECT * FROM " + Slot("admin_scopes") + "(" + ListLit(principal.roles) + ")");
 	} else {
-		result = Query("SELECT \"role\", \"scope\", \"vcat\" FROM " + Tbl("admins") + " WHERE \"role\" IN (" +
-		               LitList(principal.roles) + ")");
+		result =
+		    Query("SELECT \"role\", \"scope\", \"vcat\" FROM " + Tbl("admins") + " WHERE " + RoleIn(principal.roles));
 	}
 	ResultRows result_rows(*result);
 	for (idx_t row = 0; row < result->RowCount(); row++) {

@@ -211,13 +211,20 @@ tree by one walk (`acl_body_walk.hpp`: `VisitBodyNode`, `VisitRefExpressions`) -
 NEAREST included; a kind of node it does not know throws, so a pin bump adds the new one there. A definition is probed
 on a `ProbeConnection` (`acl_probe.hpp`): one SELECT, and every `MarkAclScalar` function refuses under its mark - never a
 plain `Connection` for a text an author wrote. SQL over a stored name is `NamePath::KeyToSql(key)`. `AuthorizeBodies`
-refuses a function its author holds `AS USER`, and reads `x.f()` as a method call only for a scalar the node has no
-function of that name for. `set_ / drop_source_cache_reset` are `PolicyBundleOnly`; a `passthrough` row with a catalog
+refuses a function its author holds `AS USER`. `set_ / drop_source_cache_reset` are `PolicyBundleOnly`; a `passthrough` row with a catalog
 grants nothing. A type a body names is judged as a table (`WalkBodyCalls`' second callback, `judge_type`); a name of a
 database not attached needs a grant of the whole database; `acl_check_catalog`'s second argument is `AuthorizeSources`'
 (the caller's sources: others' unrecorded objects are counted, not named); a right to a policy set given to a role a
 mapping or a native user reaches is passthrough's, as `manage` is (`AuthorizeRoleTargets`). Tests
 `acl_names_and_bodies.test`, `acl_rights_and_sources.test`.
+
+**Spec 278 — a stored body calls what it was judged by**: `InstantiateSelect` / `InstantiateExpr` write a template's bare
+(or `main.`) call of a system function whole when they parse it (`SystemCalls`, acl_policy.cpp), its column names kept
+(`KeepItemNames`); a principal's own view is parsed with `principals` and left to the rewriter. `AuthorizeBodies` refuses
+`x.f()` (write `f(x)`) and a bare name of a function that is not the system's (write its key). `TextTypes` /
+`NamedAggregate` / a PIVOT's enum: what the live gate judges by text, a body's check does too - a new function of that
+kind goes into both. A `platform` call is judged by the names as it reads them (`SpellCatalog`, `SpellName`). Tests
+`acl_bodies_calls.test`, `acl_names_and_bodies.test`.
 
 **Spec 160 — a policy's tables are written whole**: `QualifyBodies` (acl_platform.cpp, before the authorizers) has
 `QualifiedBodyTables` (acl_platform_rights.cpp) rewrite each table a stored body names (RLS, mask, computed column, view

@@ -284,4 +284,6 @@ a relation's readings are the qualified name, the whole name, then the bare one 
 `DdlTarget`). DDL: `LiveAliasHolds` (through the client's own transaction, if one runs) refuses a view renamed onto an
 alias's object and the drop / rename of a view over one (`RequireNothingUncovered`); `CatalogRelationShaped` refuses a
 REPLACE of a record with a predicate or columns; the rights of a REPLACE / RENAME must name one `phys_schema`. Test
-`acl_names_and_grants.test`.
+`acl_names_and_grants.test`. Spec 278: a REPLACE keeps the record's form (`CatalogRelationIsView`), and
+`RequireNothingUncovered` asks `RelationCovers`: the alias's object or, under VIRTUAL ONLY, the home's, in the client's
+transaction or committed. Test `acl_covering_views.test`.

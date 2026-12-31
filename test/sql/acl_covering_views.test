@@ -1,0 +1,115 @@
+# name: test/sql/acl_covering_views.test
+# description: spec 278 - an operator's view over an object of a role's home stays, whatever the role's DDL there
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE SCHEMA phys.home;
+
+statement ok
+CREATE TABLE phys.home.people AS SELECT 1 AS id, 'x' AS hidden;
+
+statement ok
+ATTACH ':memory:' AS aclcat;
+
+statement ok
+SELECT acl_use_db('aclcat', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+ACL ADMIN CREATE ROLE r;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE r CAPS '{}' MAIN;
+
+# a live alias, an expansion, a second alias of the same source
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.live AS phys.home;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.listed FROM phys.home;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL SCHEMA c.alt AS phys.home;
+
+foreach home live listed
+
+statement ok
+ACL ADMIN CREATE OR REPLACE VIRTUAL VIEW c.{home}.people AS SELECT id FROM phys.home.people;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.{home} TO ROLE r WITH (select, create, drop) VIRTUAL ONLY;
+
+statement error
+ACL ROLE "r" CREATE OR REPLACE TABLE {home}.people(x INT);
+----
+is a view - a table does not replace it
+
+statement error
+ACL ROLE "r" DROP VIEW {home}.people;
+----
+stands over an object of its schema's source
+
+query I
+ACL ROLE "r" SELECT * FROM {home}.people;
+----
+1
+
+# the same of a view the role may not read
+statement ok
+ACL ADMIN GRANT TABLE c.{home}.people TO ROLE r CAPS '{}';
+
+statement error
+ACL ROLE "r" CREATE OR REPLACE TABLE {home}.people(x INT);
+----
+is a view - a table does not replace it
+
+endloop
+
+# a view of the role's own, over nothing, is its to drop
+statement ok
+ACL ROLE "r" CREATE VIEW listed.mine AS SELECT 1 AS x;
+
+statement ok
+ACL ROLE "r" DROP VIEW listed.mine;
+
+# what a transaction dropped is back when it rolls back: the view over it stays through it
+statement ok
+ACL ADMIN CREATE ROLE w;
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE w CAPS '{}' MAIN;
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.live TO ROLE w WITH (select, create, drop);
+
+statement ok
+ACL ADMIN GRANT SCHEMA c.alt TO ROLE w WITH (create, drop);
+
+statement ok
+BEGIN;
+
+statement ok
+ACL ROLE "w" DROP TABLE alt.people;
+
+statement error
+ACL ROLE "w" DROP VIEW live.people;
+----
+stands over an object of its schema's source
+
+statement ok
+ROLLBACK;
+
+query I
+ACL ROLE "w" SELECT * FROM live.people;
+----
+1

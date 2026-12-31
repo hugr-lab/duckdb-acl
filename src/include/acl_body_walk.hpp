@@ -22,12 +22,21 @@ struct BodyVisitor {
 	std::function<void(unique_ptr<ParsedExpression> &)> expr;
 	//! A table reference, before what is under it; may be empty
 	std::function<void(TableRef &)> ref;
+	//! A query node, before what is under it; may be empty
+	std::function<void(QueryNode &)> node;
 };
 
 //! The expressions a table reference holds itself: not those of the references under it
 void VisitRefExpressions(TableRef &ref, const std::function<void(unique_ptr<ParsedExpression> &)> &expr);
 //! The node and every node under it that is no expression's subquery: a FROM's, a PIVOT's, a CTE's, a set operation's
 void VisitBodyNode(QueryNode &node, const BodyVisitor &visitor);
+
+//! A result column keeps the name duckdb would give it as written. The gate qualifies every
+//! admitted call (spec 072), and a header of `"system".main.lower(x)` where the principal wrote
+//! `lower(x)` is a wrong answer to a client that reads column names - so an item without an alias
+//! is given the name it has now, before the rewrite touches it. What duckdb names a column is the
+//! item's own GetName(), so this reproduces the header exactly.
+void KeepItemNames(vector<unique_ptr<ParsedExpression>> &items);
 
 } // namespace acl
 } // namespace duckdb

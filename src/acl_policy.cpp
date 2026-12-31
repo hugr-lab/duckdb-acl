@@ -4,6 +4,7 @@
 #include "acl_platform.hpp"
 
 #include "acl_audit_pipeline.hpp"
+#include "acl_body_walk.hpp"
 #include "acl_rewriter.hpp"
 #include "acl_share.hpp"
 #include "acl_statement_depth.hpp"
@@ -32,6 +33,12 @@
 #include <set>
 #include <random>
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/expression/window_expression.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/tableref/pivotref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/parser.hpp"
 
 namespace duckdb {
@@ -134,8 +141,99 @@ bool RenameOnlyColumns(const vector<std::pair<string, string>> &columns) {
 	return true;
 }
 
-unique_ptr<SelectStatement> PolicyStore::InstantiateSelect(const string &sql, const ParserOptions &options,
-                                                           bool cached) {
+namespace {
+
+//! spec 278: a call of the system catalog's function, written bare (or `main.`) in a stored body, written whole - as a
+//! principal's own is: duckdb looks in the node's default database first, where a macro may have its name
+class SystemCalls {
+public:
+	explicit SystemCalls(DatabaseInstance &db)
+	    : transaction(CatalogTransaction::GetSystemTransaction(db)), system(Catalog::GetSystemCatalog(db)) {
+	}
+
+	void Pin(QueryNode &node) {
+		std::set<const ParsedExpression *> table_calls;
+		std::set<const ParsedExpression *> done; // walked once: a second walk per level doubles with each nested query
+		BodyVisitor visitor;
+		visitor.node = [&](QueryNode &each) {
+			if (each.type == QueryNodeType::SELECT_NODE) {
+				PinItems(each.Cast<SelectNode>().select_list, done);
+			}
+		};
+		visitor.ref = [&](TableRef &ref) {
+			if (ref.type == TableReferenceType::TABLE_FUNCTION) {
+				table_calls.insert(ref.Cast<TableFunctionRef>().function.get());
+			} else if (ref.type == TableReferenceType::PIVOT && ref.Cast<PivotRef>().aggregates.size() > 1) {
+				PinItems(ref.Cast<PivotRef>().aggregates, done); // one alone names no column
+			}
+		};
+		visitor.expr = [&](unique_ptr<ParsedExpression> &expr) {
+			if (!done.count(expr.get())) {
+				Pin(*expr, table_calls.count(expr.get()) > 0);
+			}
+		};
+		VisitBodyNode(node, visitor);
+	}
+
+	//! Whether a name in it changed
+	bool Pin(ParsedExpression &expr, bool table = false) {
+		bool pinned = false;
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			pinned = Pin(expr.Cast<FunctionExpression>().GetQualifiedNameMutable(), table);
+		} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+			pinned = Pin(expr.Cast<WindowExpression>().GetQualifiedNameMutable(), false);
+		} else if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr.Cast<SubqueryExpression>().SubqueryMutable();
+			if (subquery && subquery->node) {
+				Pin(*subquery->node);
+				pinned = true;
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](unique_ptr<ParsedExpression> &child) { pinned = Pin(*child) || pinned; });
+		return pinned;
+	}
+
+private:
+	//! What names a column keeps the name its text gives it; an item with nothing to pin is left alone (a marker is
+	//! named by what replaces it)
+	void PinItems(vector<unique_ptr<ParsedExpression>> &items, std::set<const ParsedExpression *> &done) {
+		for (auto &item : items) {
+			done.insert(item.get());
+			vector<unique_ptr<ParsedExpression>> written;
+			written.push_back(item->Copy());
+			if (Pin(*item)) {
+				KeepItemNames(written);
+				item->SetAlias(written[0]->GetAlias());
+			}
+		}
+	}
+
+	bool Pin(QualifiedName &name, bool table) {
+		auto &path = name.Path();
+		if (path.size() > 2 || (path.size() == 2 && !StringUtil::CIEquals(path[0].GetIdentifierName(), "main"))) {
+			return false;
+		}
+		auto type = table ? CatalogType::TABLE_FUNCTION_ENTRY : CatalogType::SCALAR_FUNCTION_ENTRY;
+		for (auto schema : {"main", "pg_catalog"}) {
+			auto entry = system.GetSchema(transaction, Identifier(schema), OnEntryNotFound::RETURN_NULL);
+			if (entry && entry->GetEntry(transaction, type, name.Name())) {
+				name = QualifiedName(Identifier("system"), Identifier(schema), name.Name());
+				return true;
+			}
+		}
+		return false;
+	}
+
+	CatalogTransaction transaction;
+	Catalog &system;
+};
+
+} // namespace
+
+unique_ptr<SelectStatement> PolicyStore::InstantiateSelect(const string &sql, const ParserOptions &options, bool cached,
+                                                           bool principals) {
+	auto db = instance.lock();
 	auto parse = [&]() -> unique_ptr<QueryNode> {
 		Parser parser(options);
 		parser.ParseQuery(sql);
@@ -143,10 +241,13 @@ unique_ptr<SelectStatement> PolicyStore::InstantiateSelect(const string &sql, co
 			throw BinderException("acl_rewrite: rewrite template is not a single SELECT");
 		}
 		RequireStatementDepth(*parser.statements[0], options);
-		return std::move(parser.statements[0]->Cast<SelectStatement>().node);
+		auto &node = parser.statements[0]->Cast<SelectStatement>().node;
+		if (db && !principals) {
+			SystemCalls(*db).Pin(*node);
+		}
+		return std::move(node);
 	};
-	auto db = instance.lock();
-	auto node = cached ? select_cache.GetCopy(db.get(), sql, parse) : parse();
+	auto node = cached ? select_cache.GetCopy(db.get(), principals ? "principal's " + sql : sql, parse) : parse();
 	auto statement = make_uniq<SelectStatement>();
 	statement->node = std::move(node);
 	return statement;
@@ -160,6 +261,9 @@ unique_ptr<ParsedExpression> PolicyStore::InstantiateExpr(const string &expr, co
 			throw BinderException("acl_rewrite: scalar template must be a single expression");
 		}
 		RequireExpressionDepth(*expressions[0], options);
+		if (db) {
+			SystemCalls(*db).Pin(*expressions[0]);
+		}
 		return std::move(expressions[0]);
 	});
 }
