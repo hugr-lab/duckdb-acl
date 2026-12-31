@@ -178,9 +178,19 @@ int64_t AuditPipeline::Emit(AuditEvent event) {
 	OpenFileIfNeeded(Setting("acl_audit_sink", ""));
 	// what a caller could have made long is bounded here, once, for every sink: a refusal's text
 	// and the trace ids (the reason's content was already decided by its code, AuditReasonText)
-	event.reason = TruncateUtf8(event.reason, 512);
-	event.correlation_id = BoundTrace(event.correlation_id);
-	event.traceparent = BoundTrace(event.traceparent);
+	// (spec 274: and a text a caller sent is made a text, or no reader could show the record)
+	event.reason = TruncateUtf8(ValidUtf8(std::move(event.reason)), 512);
+	event.principal.subject = TruncateUtf8(ValidUtf8(std::move(event.principal.subject)), 512);
+	event.principal.issuer = TruncateUtf8(ValidUtf8(std::move(event.principal.issuer)), 512);
+	for (auto &role : event.principal.roles) {
+		role = ValidUtf8(std::move(role));
+	}
+	event.detail = ValidUtf8(std::move(event.detail));
+	for (auto &object : event.objects) {
+		object.name = ValidUtf8(std::move(object.name));
+	}
+	event.correlation_id = ValidUtf8(BoundTrace(event.correlation_id));
+	event.traceparent = ValidUtf8(BoundTrace(event.traceparent));
 	if (!event.allowed && event.recorded && !AdmitDenial(event, SettingInt("acl_audit_denials_per_second", 100))) {
 		event.recorded = false; // counted below like any other, recorded nowhere
 		dropped++;
@@ -255,7 +265,9 @@ bool AuditPipeline::AdmitDenial(const AuditEvent &event, int64_t per_second) {
 	string source;
 	if (!event.session.empty()) {
 		source = "session:" + event.session;
-	} else if (!event.principal.subject.empty() || !event.principal.roles.empty()) {
+	} else if ((!event.principal.subject.empty() || !event.principal.roles.empty()) &&
+	           !(event.kind == "session" && event.detail == "refused" && event.principal.roles.empty())) {
+		// (spec 274: a refused sign-in whose name nobody verified has no roles, and the name is the client's to vary)
 		source = "principal:" + event.principal.issuer + "|" + event.principal.subject + "|" +
 		         StringUtil::Join(event.principal.roles, ",");
 	} else {
@@ -273,7 +285,13 @@ bool AuditPipeline::AdmitDenial(const AuditEvent &event, int64_t per_second) {
 	auto second = NowMicros() / 1000000;
 	std::lock_guard<std::mutex> guard(rate_lock);
 	if (denial_buckets.size() > 4096) {
-		denial_buckets.clear(); // bounded: a flood of sources is a flood too, and a reset is cheap
+		// bounded: the seconds that are over go; more sources than that in one second share a bucket (spec 274)
+		for (auto it = denial_buckets.begin(); it != denial_buckets.end();) {
+			it = it->second.first != second ? denial_buckets.erase(it) : std::next(it);
+		}
+		if (denial_buckets.size() > 4096 && !denial_buckets.count(source)) {
+			source = "others";
+		}
 	}
 	auto &bucket = denial_buckets[source];
 	if (bucket.first != second) {
@@ -613,22 +631,13 @@ string AuditReasonText(const string &reason_code, const string &text) {
 	if (reason_code == "principal") {
 		// "unknown issuer \"...\"", "algorithm \"...\" is not allowed": the quoted value is a claim of
 		// a token nobody verified, and it is the caller's to make as long as they like
-		string out;
-		bool quoted = false;
-		char quote = 0;
-		for (auto c : text) {
-			if (!quoted && (c == '"' || c == '\'')) {
-				quoted = true;
-				quote = c;
-				out += c;
-			} else if (quoted && c == quote) {
-				quoted = false;
-				out += c;
-			} else if (!quoted) {
-				out += c;
-			}
+		// - with quotes in it as they like: all from the first quote to the last goes (spec 274)
+		auto first = text.find_first_of("\"'");
+		auto last = text.find_last_of("\"'");
+		if (first == string::npos) {
+			return text;
 		}
-		return out;
+		return text.substr(0, first + 1) + (last > first ? text.substr(last) : string());
 	}
 	return text;
 }

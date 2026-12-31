@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include "duckdb/parser/sql_statement.hpp"
 #include "acl_audit.hpp"
 #include "acl_principal.hpp"
 #include "acl_lineage_walker.hpp"
@@ -135,6 +136,15 @@ inline const char *LineageRunEventType(LineageOutcome outcome) {
 }
 
 void EnqueueLineageRun(const shared_ptr<LineageJob> &job, LineageOutcome outcome);
+//! A job kept no longer, counted as the full queue's are
+void CountLineageDropped(const LineageJob &job);
+//! What a job weighs: its statement's AST, some times its text
+inline idx_t LineageJobBytes(const LineageJob &job) {
+	return job.statement ? job.statement->query.size() * 16 + 1024 : 1024;
+}
+//! How many runs, and of what weight, wait - in the worker's queue, and on a connection for its transaction's end
+static constexpr idx_t LINEAGE_QUEUE_CAPACITY = 1000;
+static constexpr idx_t LINEAGE_QUEUE_BYTES = 64 * 1024 * 1024;
 //! The store's worker: started at load, stopped by the store's teardown (from any thread, its own too).
 shared_ptr<LineageWorker> StartLineageWorker(const shared_ptr<PolicyStore> &store,
                                              const shared_ptr<AuditPipeline> &pipeline, DatabaseInstance &db);
