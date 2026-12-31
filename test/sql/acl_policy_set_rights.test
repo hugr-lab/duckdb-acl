@@ -218,7 +218,7 @@ plan	NULL	NULL	<REGEX>:[0-9a-f]{16}	NULL	NULL	NULL	1 to create
 statement error
 ACL ROLE "looker" SYNC POLICY SET access '{"kind": "sql", "sql": "GRANT TABLE sales.orders TO ROLE boss WITH (select)"}';
 ----
-requires an unrestricted manage
+the policy set "access" is synced by
 
 # --- a set of roles: no administration, no source the role was not given
 
@@ -359,7 +359,7 @@ plan	NULL	NULL	<REGEX>:[0-9a-f]{16}	NULL	NULL	NULL	1 to change, 1 to remove
 statement error
 ACL ROLE "looker" SYNC POLICY SET jobs '{"kind": "sql", "sql": "ALTER ROLE analyst SET SESSION SCRIPT $$SELECT 3$$"}';
 ----
-needs the policy bundle
+the policy set "jobs" is synced by
 
 statement ok
 ACL ADMIN GRANT SYNC ON POLICY SET jobs TO ROLE ci;

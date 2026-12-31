@@ -68,6 +68,7 @@
 #include "acl_session_scripts.hpp"
 #include "acl_placement.hpp"
 #include "acl_session_state.hpp"
+#include "acl_stranger_count.hpp"
 #include "acl_stream_place.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/setting_info.hpp"
@@ -1599,6 +1600,13 @@ string StateCookieFromHeaders(const vector<string> &cookies) {
 	return string();
 }
 
+//! The address in gRPC's name of a peer: `ipv4:192.0.2.1:50000`, `ipv6:%5B2001:db8::1%5D:50000`, `unix:...`
+string PeerHost(const string &peer) {
+	auto scheme = peer.find(':');
+	auto port = peer.rfind(':');
+	return scheme == string::npos || port <= scheme ? peer : peer.substr(scheme + 1, port - scheme - 1);
+}
+
 //! Carries the connection's cookie id for one call and, when it was minted this call, emits it - and
 //! (spec 134) the node's label cookie when the request did not carry it already.
 class CookieMiddleware : public flight::ServerMiddleware {
@@ -1623,7 +1631,10 @@ public:
 		}
 	}
 	void CallCompleted(const arrow::Status &) override {
+		stranger.Leave();
 	}
+	//! spec 280: the call's place among those of its address, until its token was judged good or it ends
+	StrangerCount::Place stranger;
 	shared_ptr<DatabaseInstance> db; // spec 273: the call's instance does not close under it
 	string id;
 	bool fresh;         // minted this call (client sent none) -> set-cookie, and this call is transient
@@ -1643,6 +1654,15 @@ public:
 		if (!instance) {
 			return flight::MakeFlightError(flight::FlightStatusCode::Unavailable, "acl: the database is closed");
 		}
+		StrangerCount::Place place;
+		auto address = PeerHost(context.peer());
+		if (!strangers->Take(place, address, MostUnidentifiedPerAddress(*instance))) {
+			if (store && strangers->Tells()) {
+				store->AuditDoor("flight", "connect_refused", false, "at_capacity", UnidentifiedRefusal(address));
+			}
+			return flight::MakeFlightError(flight::FlightStatusCode::Unavailable,
+			                               "acl: too many calls from this address before a sign-in - try again");
+		}
 		auto cookies = CookieHeadersOf(context);
 		auto incoming = CookieFromHeaders(cookies);
 		bool fresh = incoming.empty();
@@ -1652,8 +1672,10 @@ public:
 		// twice)
 		bool emit = !store || !store->Draining();
 		auto node_cookie = NodeCookie(*instance, cookies);
-		*middleware = std::make_shared<CookieMiddleware>(std::move(instance), fresh ? MintCookieId() : incoming, fresh,
-		                                                 emit, std::move(node_cookie));
+		auto call = std::make_shared<CookieMiddleware>(std::move(instance), fresh ? MintCookieId() : incoming, fresh,
+		                                               emit, std::move(node_cookie));
+		call->stranger.TakeOver(place);
+		*middleware = std::move(call);
 		return arrow::Status::OK();
 	}
 
@@ -1670,6 +1692,7 @@ public:
 private:
 	weak_ptr<DatabaseInstance> db; // the door's instance: a door nobody stopped outlives it
 	shared_ptr<PolicyStore> store; // whether it drains (the session cookie is not handed out then)
+	shared_ptr<StrangerCount> strangers = make_shared_ptr<StrangerCount>();
 };
 
 //! --- spec 064: auth discovery + the password handshake --------------------------------------------
@@ -1755,13 +1778,6 @@ public:
 private:
 	shared_ptr<FlightDoorState> state;
 };
-
-//! The address in gRPC's name of a peer: `ipv4:192.0.2.1:50000`, `ipv6:%5B2001:db8::1%5D:50000`, `unix:...`
-string PeerHost(const string &peer) {
-	auto scheme = peer.find(':');
-	auto port = peer.rfind(':');
-	return scheme == string::npos || port <= scheme ? peer : peer.substr(scheme + 1, port - scheme - 1);
-}
 
 //! `authorization: Basic <base64 user:password>` on the Handshake, or false. Anywhere else the
 //! header is ignored: the exchange runs once per connection, where the drivers send it.
@@ -4757,6 +4773,12 @@ private:
 		state->DropConn(handle);
 	}
 
+	//! spec 280: the call's token was judged good
+	static void Identified(const flight::ServerCallContext &context) {
+		if (auto *raw = context.GetMiddleware(COOKIE_MIDDLEWARE_KEY)) {
+			static_cast<CookieMiddleware *>(raw)->stranger.Leave();
+		}
+	}
 	//! The connection's cookie id, from our own middleware (empty if unavailable).
 	string CookieOf(const flight::ServerCallContext &context) {
 		auto *raw = context.GetMiddleware(COOKIE_MIDDLEWARE_KEY);
@@ -4885,6 +4907,7 @@ private:
 					state->store->AuditSessionRefused("flight", refused.c_str(), why);
 					return SessionRefused(refused);
 				}
+				Identified(context);
 				Principal current;
 				string reason;
 				if (state->store->SessionPrincipal(handle, current, reason)) {
@@ -4985,6 +5008,7 @@ private:
 			}
 			return SessionRefused(refusal);
 		}
+		Identified(context);
 		// until the session is bound, a throw (ConnFor, the scripts, the bind) or a refusal leaves no session behind -
 		// nobody else holds the handle, and the idle sweep would be its only end
 		OpeningSession opening(*state, handle);

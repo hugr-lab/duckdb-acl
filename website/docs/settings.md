@@ -59,6 +59,7 @@ Byte values are written as the node shows them, with the size in parentheses.
 | setting | type | default | scope | profile | what it does | explained in |
 | --- | --- | --- | --- | --- | --- | --- |
 | `acl_door_certificate_refresh` | BIGINT | `60` | global | — | seconds between a door's re-reads of its certificate and key when they were given as local files; a renewed pair that checks serves the new connections; `0` = read once, at serve | [Serving: the Flight SQL door](serving.md#the-flight-sql-door) |
+| `acl_max_unidentified_per_address` | BIGINT | `0` | global | cluster | quack connections, and Flight calls, of one address (an IPv6 one by its /64) that may be open at once before the door knows whose they are; past it a new one is refused; `0` = no limit | [Serving: seats](serving.md#seats-and-the-load-report) |
 
 ### The Flight SQL door
 

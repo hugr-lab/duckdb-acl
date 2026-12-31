@@ -131,12 +131,45 @@ ACL ADMIN CREATE POLICY SET untold CONTAINS (objects) IN (CATALOG sales);
 statement error
 ACL ROLE "keeper" SYNC POLICY SET untold EMPTY REPOSITORY 'corp/mine';
 ----
-the repository of the policy set "untold" is said by
+the policy set "untold" is synced by
 
 query I
 SELECT count(*) FROM store.acl.policy_sets WHERE repository = 'corp/mine';
 ----
 0
+
+# --- what a set wrote is its own: who administers the catalog plans it, and adds nothing to it -------------------------
+
+statement ok
+ACL ADMIN GRANT SOURCE phys TO ROLE keeper;
+
+query TTTTTTTT
+ACL ROLE "keeper" PLAN POLICY SET untold '{"kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.mine AS phys.main.orders"}';
+----
+create	table	sales	mine	NULL	NULL	<REGEX>:.*	NULL
+plan	NULL	NULL	<REGEX>:[0-9a-f]{16}	NULL	NULL	NULL	1 to create
+
+statement error
+ACL ROLE "keeper" SYNC POLICY SET untold '{"kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.mine AS phys.main.orders"}';
+----
+the policy set "untold" is synced by
+
+query I
+SELECT count(*) FROM store.acl.policy_set_items WHERE "set" = 'untold';
+----
+0
+
+# the right to the set is what it takes
+statement ok
+ACL ADMIN GRANT SYNC ON POLICY SET untold TO ROLE keeper;
+
+statement ok
+ACL ROLE "keeper" SYNC POLICY SET untold '{"kind": "sql", "sql": "CREATE VIRTUAL TABLE sales.mine AS phys.main.orders"}';
+
+query I
+SELECT count(*) > 0 FROM store.acl.policy_set_items WHERE "set" = 'untold';
+----
+true
 
 # --- a grant whose capabilities are not stated grants them all: it does not go unsaid ----------------------------------
 

@@ -178,6 +178,18 @@ string LocalCertificatePath(const string &arg) {
 	return trimmed;
 }
 
+int64_t MostUnidentifiedPerAddress(DatabaseInstance &db) {
+	Value value;
+	if (!DBConfig::GetConfig(db).TryGetCurrentSetting("acl_max_unidentified_per_address", value) || value.IsNull()) {
+		return 0;
+	}
+	return value.GetValue<int64_t>();
+}
+
+string UnidentifiedRefusal(const string &address) {
+	return "acl: " + address + " has as many clients the door does not know as acl_max_unidentified_per_address allows";
+}
+
 idx_t DoorCertificateRefresh(DatabaseInstance &db) {
 	Value value;
 	if (!DBConfig::GetConfig(db).TryGetCurrentSetting("acl_door_certificate_refresh", value) || value.IsNull()) {

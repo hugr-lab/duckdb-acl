@@ -449,6 +449,45 @@ int main(int argc, char *argv[]) {
 			Exec(con, "DETACH at_work");
 		});
 
+		Scenario("an address has few connections nobody is known on, when so set (spec 280)", [&] {
+			auto token = std::string(TOKEN);
+			// five connections at once, each then asks for the door's document and stays: how many are answered
+			auto answered = [&] {
+				return std::atoi(
+				    Shell("python3 -c \"import socket\n"
+				          "s=[socket.create_connection(('localhost',31975),10) for _ in range(5)]\n"
+				          "def ask(c):\n"
+				          "  try:\n"
+				          "    c.sendall(b'GET /.well-known/quack-auth HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n')\n"
+				          "    return c.recv(4)==b'HTTP'\n"
+				          "  except OSError: return False\n"
+				          "print(sum([ask(c) for c in s]))\"")
+				        .c_str());
+			};
+			auto many = answered();
+			Check(many == 5, "no limit unless set: " + std::to_string(many));
+			Exec(con, "SET GLOBAL acl_max_unidentified_per_address = 2");
+			// those before are gone when the door read their end
+			int few = 0;
+			Check(Eventually([&] { return (few = answered()) == 2; }), "two of five: " + std::to_string(few));
+			// clients that signed in are no strangers, however many
+			for (int i = 0; i < 4; i++) {
+				auto name = "known_" + std::to_string(i);
+				Check(Eventually([&] {
+					      return !con.Query("ATTACH 'quack:localhost:31975' AS " + name + " (TYPE quack, TOKEN '" +
+					                        token + "')")
+					                  ->HasError();
+				      }),
+				      "client " + std::to_string(i) + " gets in");
+			}
+			for (int i = 0; i < 4; i++) {
+				auto rows = con.Query("SELECT count(*) FROM known_" + std::to_string(i) + ".main.orders");
+				CheckOk(*rows, "and works");
+				Exec(con, "DETACH known_" + std::to_string(i));
+			}
+			Exec(con, "RESET GLOBAL acl_max_unidentified_per_address");
+		});
+
 		Scenario("a batch's memory is the database's allocator's (spec 244)", [&] {
 			Exec(con, "SET GLOBAL acl_allow_anonymous_admin=true");
 			// generated rows: nothing else frees much through the database's allocator while they are read

@@ -6,6 +6,7 @@
 
 #include "acl_share.hpp"
 #include "acl_sign_in_limits.hpp"
+#include "acl_stranger_count.hpp"
 
 #include <atomic>
 #include <set>
@@ -229,6 +230,33 @@ int main() {
 				Check(!PastOwnShare(cap, cap / 2, cap / 2), "a node with room asks nobody");
 			}
 			Check(!PastOwnShare(3, 2, 2), "no share of a cap this small");
+		});
+
+		Scenario("spec 280: clients of one address nobody is known on", [] {
+			using duckdb::acl::StrangerCount;
+			auto count = duckdb::make_shared_ptr<StrangerCount>();
+			StrangerCount::Place first, second, third, other, free;
+			Check(count->Take(first, "192.0.2.1", 2) && count->Take(second, "192.0.2.1", 2), "two of an address");
+			Check(!count->Take(third, "192.0.2.1", 2), "not a third");
+			Check(count->Take(other, "192.0.2.2", 2), "another address has its own");
+			Check(count->Take(free, "192.0.2.1", 0), "no limit, no count");
+			second.Leave(); // known now
+			second.Leave();
+			Check(count->Take(third, "192.0.2.1", 2), "a place is free once");
+			{
+				StrangerCount::Place fourth;
+				Check(!count->Take(fourth, "192.0.2.1", 2), "and only once");
+			}
+			{
+				StrangerCount::Place moved;
+				moved.TakeOver(first);
+				first.Leave();
+				Check(!count->Take(second, "192.0.2.1", 2), "a place taken over is still held");
+			}
+			Check(count->Take(second, "192.0.2.1", 2), "and goes with its holder");
+			StrangerCount::Place v6, v6_too;
+			Check(count->Take(v6, "2001:db8::1", 1) && !count->Take(v6_too, "2001:db8::2", 1), "a /64 is one address");
+			Check(count->Tells() && !count->Tells(), "the audit hears one of many");
 		});
 	});
 }

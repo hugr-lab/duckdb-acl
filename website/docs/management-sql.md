@@ -1972,8 +1972,9 @@ and changes the sets and gives the rights. `DROP POLICY SET` takes the rights to
 - `SET CONTAINS` changes what the holders may write, at once.
 - The right is administration: a role that a mapping or a native user already reaches is given it by `passthrough` alone,
   as a catalog's `manage` is.
-- A set is planned by the `policy` bundle, by a right to it, and by who administers a catalog. Its repository, and what
-  it holds no more, is said by the bundle or `SYNC`.
+- A set is planned by the `policy` bundle, by a right to it, and by who administers a catalog. It is synced by the bundle
+  or a right to `SYNC` it alone: who administers a catalog writes its objects with single statements or `LOAD POLICY`, or
+  is given `SYNC` on a set of the catalog.
 - A plan shows the predicates and masks of what it changes. A script's text it shows to who may sync the set.
 
 `platform.policy_sets` and `platform.policy_set_items` show the sets and what each wrote; `platform.platform_grants`, who may plan and

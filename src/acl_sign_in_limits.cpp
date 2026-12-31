@@ -3,6 +3,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "acl_sign_in_limits.hpp"
+#include "acl_stranger_count.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/hash.hpp"
@@ -65,6 +66,44 @@ string SignInLimits::NetworkOf(const string &address) {
 	}
 	head.resize(4);
 	return StringUtil::Join(head, ":") + "::/64";
+}
+
+bool StrangerCount::Take(Place &place, const string &address, int64_t most) {
+	if (most <= 0) {
+		return true;
+	}
+	auto network = SignInLimits::NetworkOf(address);
+	{
+		lock_guard<mutex> guard(lock);
+		auto &now = open[network];
+		if (now >= most) {
+			return false;
+		}
+		now++;
+	}
+	lock_guard<mutex> guard(place.lock);
+	place.network = std::move(network);
+	place.count = shared_from_this();
+	return true;
+}
+
+void StrangerCount::Remove(const string &network) {
+	lock_guard<mutex> guard(lock);
+	auto entry = open.find(network);
+	if (entry != open.end() && --entry->second <= 0) {
+		open.erase(entry);
+	}
+}
+
+bool StrangerCount::Tells() {
+	lock_guard<mutex> guard(lock);
+	auto now = std::chrono::steady_clock::now();
+	if (told_once && now - told < std::chrono::seconds(1)) {
+		return false;
+	}
+	told = now;
+	told_once = true;
+	return true;
 }
 
 SignInLimits::Window &SignInLimits::WindowOf(const string &key, int64_t now) {

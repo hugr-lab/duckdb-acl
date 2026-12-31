@@ -302,7 +302,45 @@ def memory_held():
     check("nothing stays counted", after - before < 60_000_000, f"{before} -> {after}")
 
 
-for part in (values_checked, rows_numbered, memory_held, silent_calls):
+def strangers():
+    """Spec 280: with acl_max_unidentified_per_address = 2, a third call of the address before a sign-in is refused."""
+    leave = threading.Event()
+
+    class Waits(flight.ClientAuthHandler):
+        def authenticate(self, outgoing, incoming):
+            leave.wait(8)
+            outgoing.write(b"discover-auth")
+            incoming.read()
+
+        def get_token(self):
+            return b""
+
+    def read():
+        return said(lambda: list(client.list_flights(options=options)) and None)
+
+    def until(what, good):
+        end = time.time() + 7
+        while True:
+            answer = read()
+            if good(str(answer)):
+                return check(what, True)
+            if time.time() > end:
+                return check(what, False, answer)
+            time.sleep(0.05)
+
+    before = str(read())
+    server("SET GLOBAL acl_max_unidentified_per_address = 2", "SELECT 1 AS a")
+    held = [threading.Thread(target=lambda: said(lambda: flight.FlightClient(uri).authenticate(Waits())))
+            for _ in range(2)]
+    [t.start() for t in held]
+    until("a third call beside two unknown ones is refused", lambda answer: "too many calls from this address" in answer)
+    leave.set()
+    [t.join() for t in held]
+    until("and served once they are gone", lambda answer: answer == before)
+    server("RESET GLOBAL acl_max_unidentified_per_address", "SELECT 1 AS a")
+
+
+for part in (values_checked, rows_numbered, memory_held, silent_calls, strangers):
     if not only or part is values_checked:
         print(part.__name__)
         part()
