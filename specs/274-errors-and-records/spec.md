@@ -24,7 +24,9 @@ runs of an open transaction without a bound.
 **Errors** (`ScrubPrincipalError`).
 - `SourceErrorText`: IO, HTTP, network, connection and permission errors become "a source of this statement failed
   (IO)", of an HTTP answer only the status (`HTTP 401`); a commit that fails says a conflict, a constraint's kind, or a failed source; a CSV reader's text goes. A path
-  the client wrote itself is said back. What is wrong with a value stays.
+  the client wrote itself is said back. What is wrong with a value stays. A permission error that asks to "connect again" -
+  a secrets service whose grant for the session has ended - becomes "a source of this statement no longer accepts this
+  session - connect again": clients open a new session at these words.
 - `TakeLocation`: the location is the last mark, ends the text, and its line is one of the client's statement. A
   constraint's error carries it only then.
 - `OnlyDescribed`: a bind outside a query, on a principal's connection, is judged like the rest.
