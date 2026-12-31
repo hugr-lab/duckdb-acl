@@ -1,0 +1,284 @@
+# name: test/sql/acl_write_stored.test
+# description: spec 277 - a row filter with a subquery decides before the client's conditions look at a row, the SET of
+#   an upsert reads no row the filter refuses, and a new row is judged as it is stored
+# group: [sql]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.mem(region VARCHAR, org INT, usr VARCHAR);
+
+statement ok
+INSERT INTO phys.main.mem VALUES ('eu', 1, 'u'), ('us', 2, 'w');
+
+statement ok
+CREATE TABLE phys.main.o(id INT PRIMARY KEY, region VARCHAR, owner VARCHAR, note VARCHAR NOT NULL);
+
+statement ok
+INSERT INTO phys.main.o VALUES (1, 'eu', 'me', '10'), (2, 'xx', 'you', 'HIDDEN'), (3, 'us', 'you', '30');
+
+statement ok
+CREATE TABLE phys.main.n(id INT, w VARCHAR);
+
+statement ok
+CREATE TABLE phys.main.docs(id INT, note VARCHAR, org_id INT);
+
+statement ok
+CREATE TABLE phys.main.pd(id INT, org_id INT, sec VARCHAR DEFAULT 'SECDEF');
+
+statement ok
+ATTACH ':memory:' AS aclcat;
+
+statement ok
+SELECT acl_use_db('aclcat', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+foreach t o n docs pd
+
+statement ok
+ACL ADMIN CREATE VIRTUAL TABLE c.{t} AS phys.main.{t};
+
+endloop
+
+foreach role plain ex isin
+
+statement ok
+ACL ADMIN CREATE ROLE {role};
+
+statement ok
+ACL ADMIN GRANT CATALOG c TO ROLE {role} CAPS '{}' MAIN;
+
+endloop
+
+statement ok
+ACL ADMIN GRANT TABLE c.o TO ROLE plain WITH (select, insert, update, delete, merge) RLS (region <> 'xx');
+
+statement ok
+ACL ADMIN GRANT TABLE c.o TO ROLE ex WITH (select, insert, update, delete, merge) RLS (EXISTS (SELECT 1 FROM phys.main.mem m WHERE m.region = o.region));
+
+statement ok
+ACL ADMIN GRANT TABLE c.o TO ROLE isin WITH (select, insert, update, delete, merge) RLS (region IN (SELECT region FROM phys.main.mem));
+
+# --- no condition of the client's is computed over the row the filter refuses: its value would be in the error
+foreach role plain ex isin
+
+query I
+ACL ROLE "{role}" DELETE FROM o WHERE note = 77;
+----
+0
+
+query I
+ACL ROLE "{role}" DELETE FROM o WHERE note::INT = 77;
+----
+0
+
+query I
+ACL ROLE "{role}" UPDATE o SET owner = owner WHERE note IN (77, 78);
+----
+0
+
+query I
+ACL ROLE "{role}" UPDATE o SET owner = owner WHERE note::INT BETWEEN 77 AND 78 OR (note = 77) IS NULL;
+----
+0
+
+query I
+ACL ROLE "{role}" UPDATE o SET owner = o.owner FROM (SELECT 77 AS n) s WHERE o.note = s.n;
+----
+0
+
+query I
+ACL ROLE "{role}" UPDATE o SET owner = o.owner FROM (SELECT 77 AS n) s WHERE o.note::INT > s.n;
+----
+0
+
+query I
+ACL ROLE "{role}" DELETE FROM o USING (SELECT 77 AS n) s WHERE s.n = o.note::INT;
+----
+0
+
+query I
+ACL ROLE "{role}" DELETE FROM o WHERE note::INT IN (SELECT 77);
+----
+0
+
+query I
+ACL ROLE "{role}" MERGE INTO o USING (SELECT 77 AS n) s ON o.note = s.n WHEN MATCHED THEN UPDATE SET owner = 'q';
+----
+0
+
+query I
+ACL ROLE "{role}" MERGE INTO o USING (SELECT 77 AS n) s ON o.note::INT > s.n WHEN MATCHED THEN UPDATE SET owner = 'q';
+----
+0
+
+query I
+ACL ROLE "{role}" MERGE INTO o USING (SELECT 77 AS n) s ON o.note = s.n WHEN NOT MATCHED BY SOURCE AND o.note = 5 THEN DELETE;
+----
+0
+
+# ... and what it may reach it finds, by a number, a quoted constant, a join
+query I
+ACL ROLE "{role}" UPDATE o SET owner = 'a' WHERE id = 1;
+----
+1
+
+query I
+ACL ROLE "{role}" UPDATE o SET owner = 'b' WHERE id = '1' AND owner IS NOT NULL AND note = 10;
+----
+1
+
+query I
+ACL ROLE "{role}" UPDATE o SET owner = 'me' FROM (SELECT 10 AS n) s WHERE o.note = s.n;
+----
+1
+
+query I
+ACL ROLE "{role}" UPDATE o SET owner = 'x' WHERE id = 2;
+----
+0
+
+endloop
+
+# --- an upsert's SET is computed for every row that conflicts
+query I
+ACL ROLE "plain" INSERT INTO o(id, region, owner, note) VALUES (2, 'eu', 'me', 'q') ON CONFLICT (id) DO UPDATE SET owner = (o.note::INT)::VARCHAR;
+----
+0
+
+query I
+ACL ROLE "plain" INSERT INTO o(id, region, owner, note) VALUES (2, 'eu', 'me', 'q') ON CONFLICT (id) DO UPDATE SET note = (note::INT)::VARCHAR, region = 'eu';
+----
+0
+
+query I
+ACL ROLE "plain" INSERT INTO o(id, region, owner, note) VALUES (1, 'eu', 'me', 'q') ON CONFLICT (id) DO UPDATE SET owner = (o.note::INT + 1)::VARCHAR, region = 'us';
+----
+1
+
+query IIII
+SELECT * FROM phys.main.o ORDER BY id;
+----
+1	us	11	10
+2	xx	you	HIDDEN
+3	us	you	30
+
+# --- a new row is judged as it is stored: 1.6 is 2 in an INTEGER column
+statement ok
+INSERT INTO phys.main.n VALUES (0, 'w');
+
+statement ok
+ACL ADMIN GRANT TABLE c.n TO ROLE plain WITH (select, insert, update, delete, merge) RLS (id < 2);
+
+statement ok
+ACL ADMIN GRANT TABLE c.n TO ROLE ex WITH (select, insert, update, delete, merge) RLS (NOT EXISTS (SELECT 1 FROM phys.main.mem m WHERE m.org = 2 AND m.org = n.id));
+
+foreach role plain ex
+
+statement error
+ACL ROLE "{role}" UPDATE n SET id = 1.6;
+----
+the row does not satisfy the grant
+
+statement error
+ACL ROLE "{role}" UPDATE n SET id = s.v FROM (SELECT 1.6 AS v) s;
+----
+the row does not satisfy the grant
+
+statement error
+ACL ROLE "{role}" INSERT INTO n(id, w) VALUES (1.6, 'a');
+----
+the row does not satisfy the grant
+
+statement error
+ACL ROLE "{role}" INSERT INTO n(w, id) SELECT 'a', 1.6;
+----
+the row does not satisfy the grant
+
+statement error
+ACL ROLE "{role}" MERGE INTO n USING (SELECT 1.6 AS v) s ON n.id = s.v WHEN NOT MATCHED THEN INSERT (id, w) VALUES (s.v, 'm');
+----
+the row does not satisfy the grant
+
+query I
+ACL ROLE "{role}" INSERT INTO n(w, id) VALUES ('ok', 1.4), ('ok', '1');
+----
+2
+
+query I
+ACL ROLE "{role}" UPDATE n SET id = 1.4 WHERE w = 'ok';
+----
+2
+
+query I
+ACL ROLE "{role}" MERGE INTO n USING (SELECT 0.7 AS v) s ON n.w = 'none' WHEN NOT MATCHED THEN INSERT (w, id) VALUES ('ok', s.v);
+----
+1
+
+query II
+SELECT * FROM phys.main.n WHERE w <> 'w';
+----
+1	ok
+1	ok
+1	ok
+
+statement ok
+DELETE FROM phys.main.n WHERE w <> 'w';
+
+endloop
+
+# --- the source carries what its columns name, no more: a column of the filter's name stands for nothing
+foreach filter org_id docs.org_id
+
+statement ok
+ACL ADMIN GRANT TABLE c.docs TO ROLE ex WITH (select, insert) RLS (EXISTS (SELECT 1 FROM phys.main.mem m WHERE m.org = {filter} AND m.usr = 'u'));
+
+statement error
+ACL ROLE "ex" INSERT INTO docs(id, note) SELECT 10, 'z', 1 AS org_id;
+----
+
+statement error
+ACL ROLE "ex" INSERT INTO docs(id, note, org_id) SELECT 10, 'z', 1, 1 AS org_id;
+----
+
+statement error
+ACL ROLE "ex" INSERT INTO docs(id, note) SELECT 10, 'z';
+----
+
+query I
+ACL ROLE "ex" INSERT INTO docs(id, note, org_id) SELECT 10, 'z', 1;
+----
+1
+
+endloop
+
+query III
+SELECT DISTINCT * FROM phys.main.docs;
+----
+10	z	1
+
+# --- RETURNING the whole row by its path
+statement ok
+ACL ADMIN GRANT TABLE c.pd TO ROLE plain WITH (select, insert, update, delete, merge) COLUMNS (* EXCLUDE (sec));
+
+foreach row main.pd phys.main.pd pd
+
+statement error
+ACL ROLE "plain" INSERT INTO pd(id, org_id) VALUES (66, 1) RETURNING {row};
+----
+whole row
+
+endloop
+
+query II
+ACL ROLE "plain" INSERT INTO pd(id, org_id) VALUES (66, 1) RETURNING id, pd.org_id;
+----
+66	1

@@ -91,6 +91,18 @@ const vector<Shape> SHAPES = {
      [](idx_t n) {
 	     return "CREATE TEMP TABLE v AS SELECT 1 AS a" + Times(" EXCEPT SELECT 1", n);
      }},
+    {"a chain a DEFAULT holds",
+     [](idx_t n) {
+	     return "CREATE TEMP TABLE v(a INT DEFAULT ((SELECT 1" + Times(" EXCEPT SELECT 1", n) + ")))";
+     }},
+    {"a chain a partition's key holds",
+     [](idx_t n) {
+	     return "CREATE TABLE v(a INT) PARTITIONED BY (((SELECT 1" + Times(" EXCEPT SELECT 1", n) + ")))";
+     }},
+    {"a chain an ALTER's DEFAULT holds",
+     [](idx_t n) {
+	     return "ALTER TABLE t ALTER id SET DEFAULT ((SELECT 1" + Times(" EXCEPT SELECT 1", n) + "))";
+     }},
 };
 
 //! Runs `body` on a thread with a stack of `size` bytes
