@@ -192,6 +192,8 @@ void PushProfileBoundary();
 //! its text is the prepared one. `false` when the Prepare left none.
 bool TakeConnectionProfileNote(ClientContext &context, ProfileNote &out);
 void SetConnectionProfileNote(ClientContext &context, ProfileNote note);
+//! spec 271: the text was read on the connection and not decided - a note given back for it lets nothing run any more
+void DistrustGivenNote(ClientContext &context, uint64_t text_hash);
 
 //! A door, before a statement on a connection it owns: decides from the level in force (see
 //! ProfileLevelFor) and the caller's trace context whether the statement is profiled, and sets the

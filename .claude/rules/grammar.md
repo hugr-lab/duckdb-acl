@@ -162,7 +162,9 @@ connection of its own after an autocommit (a failure is the statement's error); 
 record alone. Stage 4a: a bound connection parses with `acl_bound` (`AclBoundGrammar`; switched on by the binding):
 `TopLevelStatement <- AclBoundStatement? …`, its transform (`FinalizeBoundStatement`: PIVOT steps first,
 `StatementSlice`) calls `DecideBoundStatement` - one statement decided when duckdb reaches it, its note found by its
-slice; the gate `AclProfileState::StatementBegin` refuses what acl did not decide there. Stage 4b: an ordinary
+slice; the gate `AclProfileState::StatementBegin` refuses what acl did not decide there, and a text
+read while a result is open is undecided again (`NoteUndecided`, spec 271; a profile note is no proof but one a door
+gives back, `note_given`; `test_acl_bound_reads.cpp`). Stage 4b: an ordinary
 connection's `acl` (`AclOrdinaryGrammar`, `ActivateAclGrammar`; both grammars compiled when the load of the extension
 loading acl ends - `OnExtensionLoaded`, after a module's rules), the override gone: `AclTopStatement <- AclPrefixedTop /
 AclAttachLineage / Statement`; a prefix covers ONE statement, the last of its text (`DecidePrefixedStatement` -

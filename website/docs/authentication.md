@@ -305,7 +305,8 @@ The order of the checks, and what each refuses with (every message is prefixed
    `TOKEN TYPE`), as above.
 9. **Subject** - the client's subject paths; with the issuer it is part of who the Flight door takes a
    caller for, so two users who share roles and claims are not one principal (spec 050), nor two providers' users
-   with one subject (spec 227).
+   with one subject (spec 227). A token without one is refused, *"the token names no subject"*: no path is there, or
+   its value is a list or an object. State the claim that names the user in the client's `SUBJECT`.
 10. **Roles** - the client's roles; groups overage and zero roles refuse as above.
 11. **Attributes** - the client's attributes become the principal's claims.
 

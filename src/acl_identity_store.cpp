@@ -853,6 +853,11 @@ void PolicyStore::VerifyJwtPrincipal(const string &token, const string &iss, Pri
 	}
 	auto &client = *candidates[NumericCast<idx_t>(chosen)];
 	out.subject = SubjectFor(client, claims);
+	if (out.subject.empty()) {
+		// spec 271: users nobody can tell apart would be one principal - to the audit, a secrets service, a door
+		auto paths = client.subject.empty() ? vector<string> {"sub"} : client.subject;
+		Reject("the token names no subject (" + StringUtil::Join(paths, ", ") + ") - state the client's SUBJECT");
+	}
 	// the IdP's URL, not the issuer's name: what the audit and a secrets service key a user's identity
 	// by must change when the name is pointed at another IdP
 	out.issuer = resolved.url;

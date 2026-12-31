@@ -638,10 +638,10 @@ public:
 	//! PREPARE's (whose own tree is skipped) and each EXECUTE of the prepared statement carry the
 	//! text that was prepared - and dropped by the next parse on the thread or a text that differs.
 	bool has_note = false;
-	//! The running statement was decided for this execution: its note came with it, and is none kept from an earlier
-	//! one
-	bool decided_now = false;
 	ProfileNote note;
+	//! spec 271: a door gave the note back for the executions of a statement it prepared here, and its text was not
+	//! read undecided since
+	bool note_given = false;
 	//! Whether this module switched the profiler on for this connection - the only case it may
 	//! switch it off again - and the format and coverage it found, given back then.
 	bool we_enabled = false;
@@ -744,12 +744,11 @@ public:
 		// note kept past its statement serves the executions of that very text alone
 		auto &query = context.GetCurrentQuery();
 		auto current = StatementTextHash(query);
-		decided_now = false;
 		if (!batch.empty() && batch.front().text_hash == current) {
 			note = std::move(batch.front());
 			batch.pop_front();
 			has_note = true;
-			decided_now = true;
+			note_given = false; // another note than the one a door gave
 		} else if (has_note && note.text_hash != current) {
 			has_note = false;
 		}
@@ -1013,9 +1012,10 @@ public:
 	idx_t secret_lines = 0;
 	vector<RecordCall> commit_records;
 
-	//! spec 200 stage 4: what runs on a bound connection is what acl decided - this statement's note, or a text decided
-	//! on it before (a prepared statement's later execution). Anything else - a text another extension's parser took
-	//! after ours refused it, a statement parsed before the binding - is refused before it is planned
+	//! spec 200 stage 4: what runs on a bound connection is what acl decided on it - a text decided there and not read
+	//! undecided since (spec 271), or a statement the door that bound it prepared. The note alone says nothing: it may
+	//! wait for a text read again since, or be another connection's. Anything else - a text another extension's parser
+	//! took after ours refused it, a statement parsed before the binding - is refused before it is planned
 	void StatementBegin(ClientContext &context) override {
 		auto binding = AclBinding::Get(context);
 		if (binding && binding->user_call && binding->Internal() && !published_session) {
@@ -1023,14 +1023,13 @@ public:
 			// the node's
 			throw BinderException("acl: the session ended");
 		}
-		if (!binding || binding->Internal() || decided_now) {
+		if (!binding || binding->Internal()) {
 			return;
 		}
 		// spec 273: in the view-as mode it was decided in, and with the right to it still held
 		auto store = binding->kind == AclBinding::Kind::SESSION ? PolicyStore::Of(*context.db) : nullptr;
 		auto mode = store ? BoundViewAs(*store, *binding) : string();
-		// the note kept from an earlier run, or put by the door with what it held, says it as well as the text does
-		if ((has_note && StringUtil::CIEquals(note.view_as, mode)) ||
+		if ((has_note && note_given && StringUtil::CIEquals(note.view_as, mode)) ||
 		    binding->Decided(StatementTextHash(context.GetCurrentQuery()), mode)) {
 			Principal viewer;
 			string reason;
@@ -1740,6 +1739,7 @@ bool TakeConnectionProfileNote(ClientContext &context, ProfileNote &out) {
 	}
 	out = std::move(state->note);
 	state->has_note = false;
+	state->note_given = false;
 	return true;
 }
 
@@ -1750,6 +1750,14 @@ void SetConnectionProfileNote(ClientContext &context, ProfileNote note) {
 	}
 	state->note = std::move(note);
 	state->has_note = true;
+	state->note_given = true;
+}
+
+void DistrustGivenNote(ClientContext &context, uint64_t text_hash) {
+	auto state = context.registered_state->Get<AclProfileState>(STATE_KEY);
+	if (state && state->note.text_hash == text_hash) {
+		state->note_given = false;
+	}
 }
 
 bool TraceSampled(const string &traceparent) {

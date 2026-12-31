@@ -94,12 +94,14 @@ public:
 	//! The connection's binding, if it has one
 	static shared_ptr<AclBinding> Get(ClientContext &context);
 
-	//! spec 200 stage 4: the texts acl decided on this connection (by StatementTextHash) - what may run on it besides
-	//! the statement whose decision is the connection's note (a prepared statement's later execution)
-	//! `mode`: the role the session views the catalog as, or "" - a text decided in one mode is not decided in another
-	//! (spec 273)
+	//! spec 200 stage 4: the texts acl decided on this connection (by StatementTextHash) - what may run on it. `mode`:
+	//! the role the session views the catalog as, or "" - a text decided in one mode is not decided in another (spec
+	//! 273)
 	void NoteDecided(uint64_t text_hash, const string &mode);
 	bool Decided(uint64_t text_hash, const string &mode) const;
+	//! spec 271: this text was read again and not decided - what was decided of it before, for whichever user and mode,
+	//! no longer lets it run
+	void NoteUndecided(uint64_t text_hash);
 
 	//! The grammar extension a bound connection parses with: duckdb's grammar, ours around each statement
 	static constexpr const char *GRAMMAR = "acl_bound";
@@ -111,7 +113,11 @@ private:
 	//! bounded: the oldest decided text goes first
 	static constexpr idx_t MAX_DECIDED = 4096;
 	unordered_set<uint64_t> decided;
-	std::deque<uint64_t> decided_order;
+	struct DecidedText {
+		uint64_t text;
+		uint64_t key; // in `decided`: the text, the user and the mode it was decided for
+	};
+	std::deque<DecidedText> decided_order;
 };
 
 //! The role the session bound here views the catalog as (spec 120.3), or ""

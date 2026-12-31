@@ -788,6 +788,8 @@ struct CatalogBackend {
 	//! spec 072: the function categories of this policy version, built from the three tables on first
 	//! use and dropped on a version bump; nullptr until then (and always in function mode, for now)
 	shared_ptr<const FunctionCategoryModel> function_model;
+	//! spec 271: how many times the model was dropped - what was read before a drop is not kept after it
+	uint64_t function_model_drops = 0;
 	//! spec 095: the identity model of this policy version (issuers, clients, role mappings), read
 	//! whole on first use and dropped on a version bump; nullptr until then
 	shared_ptr<const IdentityModel> identity_model;
