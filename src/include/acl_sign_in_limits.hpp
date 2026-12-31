@@ -57,6 +57,8 @@ public:
 	};
 	//! What a login is counted by: in any case, and what is kept of a client's text is small
 	static string KeyOf(const string &login);
+	//! spec 279: what an address is counted by: IPv6 by its /64, the least a host is given
+	static string NetworkOf(const string &address);
 	static constexpr const char *THROTTLED_TEXT = "acl: too many failed sign-ins - try again later";
 	//! Runs `check` in one of the CHECKS threads and waits for its end; false when none began it within `wait_ms`
 	bool Run(const std::function<void()> &check, int64_t wait_ms = CHECK_WAIT_MS);

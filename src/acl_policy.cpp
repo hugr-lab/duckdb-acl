@@ -1240,6 +1240,7 @@ bool PolicyStore::SessionAlive(const string &handle) {
 }
 
 bool PolicyStore::SessionTouch(const string &handle) {
+	JudgeNativeSession(handle); // spec 279: a long result is a use as well
 	// SessionAlive with the bump: a reader pulling a stream is a client at work, and its session must
 	// not die of idleness under it (spec 070). The three judgements are the same.
 	auto now = NowSeconds();

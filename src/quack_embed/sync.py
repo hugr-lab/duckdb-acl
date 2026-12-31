@@ -111,6 +111,11 @@ PATCHES = {
             "\t\trecord->query = ExtractQuery(*received_message);\n",
             "\t\trecord->query = acl::AclQuackLogText(ExtractQuery(*received_message));\n",
         ),
+        # spec 279: an error of duckdb's quotes the statement it is about
+        (
+            "\t\t\terror = response.Cast<ErrorResponse>().ErrorMessage();\n",
+            "\t\t\terror = acl::AclQuackLogError(response.Cast<ErrorResponse>().ErrorMessage());\n",
+        ),
         # spec 273: what broke the database is the operator's to read (the log, the audit), not a client's
         (
             "\t\t                                \"restarted before it can be used again. Original error: \\\"%s\\\"\",\n"

@@ -186,6 +186,9 @@ bool AclQuackSessionLives(QuackConnection &connection, bool used = false);
 string AclQuackLogId(const string &connection_id);
 //! ... and a statement in it: a hash of its text - the same text, the same hash
 string AclQuackLogText(const string &query);
+//! ... and an error in it: without the lines of the statement duckdb puts under its message, a parser's error only as
+//! one
+string AclQuackLogError(const string &error);
 //! spec 269: stop the connection's statement, whoever waits for it answered with `reason`
 void AclQuackEndStatement(QuackConnection &connection, const string &reason);
 //! spec 269: the heartbeat_timeout a client gets for the one it asked for (`acl_quack_heartbeat_max`)

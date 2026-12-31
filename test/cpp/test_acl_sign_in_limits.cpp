@@ -47,6 +47,34 @@ int main() {
 			Check(most > 1, "several at once: " + std::to_string(most));
 		});
 
+		Scenario("an address is counted as the network a host is given (spec 279)", [] {
+			auto of = [](const char *address) {
+				return SignInLimits::NetworkOf(address);
+			};
+			Check(of("2001:db8:1:2:3:4:5:6") == "2001:db8:1:2::/64" && of("2001:DB8:0001:2::9") == "2001:db8:1:2::/64",
+			      "an IPv6 address by its /64: " + of("2001:DB8:0001:2::9"));
+			Check(of("%5B2001:db8:1:2::9%5D") == "2001:db8:1:2::/64" && of("[2001:db8:1:2::9]") == "2001:db8:1:2::/64",
+			      "as a door writes a peer");
+			Check(of("fe80::1%en0") == of("fe80::2"), "a link's zone is no part of it");
+			Check(of("2001:db8:1:3::9") != of("2001:db8:1:2::9"), "another network is another");
+			Check(of("::1") != of("::2") && of("[::1]") == of("::1"), "the host itself is one address");
+			Check(of("10.0.0.1") == "10.0.0.1" && of("::ffff:10.0.0.1") != of("::ffff:10.0.0.2"), "IPv4 as it is");
+			Check(of("::ffff:a00:1") != of("::ffff:a00:2"), "in hexadecimal too");
+			Check(of("") == "" && of("a:b") == "a:b" && of("1::2::3") == "1::2::3" && of("host") == "host",
+			      "what is no address is itself");
+			SignInLimits limits;
+			for (int i = 0; i < SignInLimits::FAILURES; i++) {
+				auto from = "2001:db8:1:2::" + std::to_string(i + 1);
+				Check(limits.Begin("ann", from, 100, 0) == SignInLimits::Admission::ADMITTED, "a guess is judged");
+				limits.End("ann", from, 100, SignInLimits::Outcome::FAILED);
+			}
+			Check(limits.Begin("ann", "2001:db8:1:2::99", 100, 0) == SignInLimits::Admission::THROTTLED,
+			      "one host's many addresses are one");
+			Check(limits.Begin("ann", "2001:db8:1:3::1", 100, 0) == SignInLimits::Admission::ADMITTED,
+			      "another host is not kept out");
+			limits.End("ann", "2001:db8:1:3::1", 100, SignInLimits::Outcome::MATCHED);
+		});
+
 		Scenario("a caller that cannot wait is told so, and its check never runs", [] {
 			SignInLimits limits;
 			std::atomic<bool> go {false}, late {false};

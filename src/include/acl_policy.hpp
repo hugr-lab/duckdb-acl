@@ -851,6 +851,10 @@ struct PolicyStore {
 	//! spec 273: the locations being read now (one read each), and that one of them ended. Under `lock`
 	unordered_set<string> jwks_reading;
 	std::condition_variable jwks_read;
+	//! spec 279: the issuers whose discovery a door reads now, one read each (DiscoverEndpointsCached)
+	mutex discovery_lock;
+	unordered_set<string> discovery_reading;
+	std::condition_variable discovery_read;
 	//! spec 072: what a principal may call in memory mode - the shipped categories and their auto
 	//! grants, edited by the legacy acl_deny_function / acl_allow_function and the category admin
 	//! functions. Immutable once built; a writer copies, edits and swaps (EditMemoryFunctions).

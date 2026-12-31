@@ -48,21 +48,60 @@ oidc::Endpoints DiscoverEndpointsCached(PolicyStore &store, const string &issuer
 	}
 	auto bundle = store.CaBundle();
 	auto key = issuer + '\n' + bundle;
-	auto now = std::chrono::steady_clock::now();
 	auto instance = store.instance.lock();
-	if (instance) {
-		auto kept = PoolCacheGet<KeptEndpoints>(instance->GetObjectCache(), "acl_door_discovery", key);
-		if (kept && now - kept->read < std::chrono::seconds(kept->endpoints.Ok() ? 300 : 30)) {
-			return kept->endpoints;
+	auto kept_now = [&](oidc::Endpoints &endpoints) {
+		auto kept =
+		    instance ? PoolCacheGet<KeptEndpoints>(instance->GetObjectCache(), "acl_door_discovery", key) : nullptr;
+		if (!kept ||
+		    std::chrono::steady_clock::now() - kept->read >= std::chrono::seconds(kept->endpoints.Ok() ? 300 : 30)) {
+			return false;
 		}
+		endpoints = kept->endpoints;
+		return true;
+	};
+	oidc::Endpoints known;
+	if (kept_now(known)) {
+		return known;
+	}
+	// spec 279: callers nobody knows come here, so one of them reads an issuer at a time, and the others wait for it
+	struct Reading {
+		PolicyStore &store;
+		const string &key;
+		bool mine = false;
+		~Reading() {
+			if (mine) {
+				{
+					lock_guard<mutex> guard(store.discovery_lock);
+					store.discovery_reading.erase(key);
+				}
+				store.discovery_read.notify_all();
+			}
+		}
+	} reading {store, key};
+	{
+		std::unique_lock<mutex> guard(store.discovery_lock);
+		auto free = [&]() {
+			return store.discovery_reading.count(key) == 0;
+		};
+		if (!store.discovery_read.wait_for(guard, std::chrono::seconds(10), free)) {
+			known.issuer = issuer;
+			known.error = "the issuer's discovery is still being read - try again";
+			return known;
+		}
+		store.discovery_reading.insert(key);
+		reading.mine = true;
+	}
+	if (kept_now(known)) {
+		return known; // what the one before read
 	}
 	// spec 130: the OIDC core's own client trusts ca_cert_file beside the system's roots, for this call only
 	oidc::CaBundleScope trust(bundle);
 	auto ep = oidc::Discover(issuer);
 	if (instance) {
-		PoolCachePut<KeptEndpoints>(instance->GetObjectCache(), "acl_door_discovery", key,
-		                            make_shared_ptr<const KeptEndpoints>(KeptEndpoints {ep, now}),
-		                            TextBytes(key) + EndpointsBytes(ep));
+		PoolCachePut<KeptEndpoints>(
+		    instance->GetObjectCache(), "acl_door_discovery", key,
+		    make_shared_ptr<const KeptEndpoints>(KeptEndpoints {ep, std::chrono::steady_clock::now()}),
+		    TextBytes(key) + EndpointsBytes(ep));
 	}
 	return ep;
 }

@@ -14,9 +14,9 @@
 namespace duckdb {
 namespace acl {
 
-//! An issuer's OIDC endpoints through a process-wide TTL cache: public metadata keyed by issuer
-//! URL, so instances sharing a process share it safely. 300 s; a failed read 30 s — discovery
-//! answers unauthenticated callers, and a dead IdP must not turn every probe into a network wait.
+//! An issuer's OIDC endpoints as the instance keeps them (spec 191): 300 s; a failed read 30 s — discovery
+//! answers unauthenticated callers, and a dead IdP must not turn every probe into a network wait. One caller
+//! reads an issuer at a time (spec 279).
 oidc::Endpoints DiscoverEndpointsCached(PolicyStore &store, const string &issuer);
 
 //! The discovery document: {"issuers":[{"issuer":…,"client_id":…,"token_endpoint":…,

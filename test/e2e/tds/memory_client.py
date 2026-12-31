@@ -189,7 +189,7 @@ check("it has one thread, the other its four", (report("reading"), report("promi
 got = len(second.fetchall())
 check("beside its own session's read", (got, time.monotonic() - begun < 10), (100000, True))
 check("... which goes on", len(first.fetchmany(10)), 10)
-# spec 273: one statement of a session at a time goes beyond the node's room; the next one is told
+# spec 273: one statement of a user at a time goes beyond the node's room; the next one is told
 second.execute(BIG)
 second.fetchmany(10)
 check("a second one beyond the room", rows(mars, MID), lambda got: "beyond the node's room" in str(got))
@@ -202,6 +202,40 @@ for _ in range(100):
     time.sleep(0.05)
 check("once it is closed the next one runs", got, 100000)
 mars.close()
+
+# spec 279: ... however many sessions the user has. Each has a read of one thread; one of them opens more beside its own
+for _ in range(100):
+    if report("reading") == "0":
+        break
+    time.sleep(0.05)
+
+
+def share(percent):  # what a session's reads may take of the pool
+    tell("SET GLOBAL acl_allow_anonymous_admin = true")
+    tell(f"ACL ADMIN ALTER ROLE reader SET SESSION SCRIPT 'SET acl_read_max_percent = {percent}'")
+    tell("SET GLOBAL acl_allow_anonymous_admin = false")  # the node seats nobody while it is on
+
+
+share(30)  # room for both to begin
+FEW = "SELECT i FROM range(10000000) t(i)"
+sessions = [odbc(mars=True), odbc(mars=True)]
+reads = [connection.cursor() for connection in sessions]
+for cursor in reads:
+    cursor.execute(FEW)
+    cursor.fetchmany(10)
+refused = ""
+while not refused and len(reads) < 20:
+    reads.append(sessions[0].cursor())
+    try:
+        reads[-1].execute(FEW)
+        reads[-1].fetchmany(10)
+    except mssql_python.Error as ex:
+        refused = str(ex)
+check("one session fills the room, and goes beyond it once", refused, lambda got: "beyond the node's room" in got)
+check("the user's other session does not", rows(sessions[1], MID), lambda got: "beyond the node's room" in str(got))
+for connection in sessions:
+    connection.close()
+share(10)
 
 # --- the operators' limit that the node works out: 4 GB over 4 threads (spec 254) ---------------------------------------
 for _ in range(100):

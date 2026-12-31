@@ -17,7 +17,22 @@ namespace acl {
 namespace {
 
 string AddressKey(const string &login, const string &address) {
-	return login + "\x1f" + address;
+	return login + "\x1f" + SignInLimits::NetworkOf(address);
+}
+
+//! The 16-bit groups of one side of an IPv6 address's `::`, in lower case without leading zeros
+bool Groups(const string &text, vector<string> &out) {
+	if (text.empty()) {
+		return true;
+	}
+	for (auto &group : StringUtil::Split(text, ':')) {
+		if (group.empty() || group.size() > 4 || group.find_first_not_of("0123456789abcdef") != string::npos) {
+			return false;
+		}
+		auto digit = group.find_first_not_of('0');
+		out.push_back(digit == string::npos ? "0" : group.substr(digit));
+	}
+	return true;
 }
 
 } // namespace
@@ -25,6 +40,31 @@ string AddressKey(const string &login, const string &address) {
 string SignInLimits::KeyOf(const string &login) {
 	auto key = StringUtil::Lower(login);
 	return key.size() > 256 ? std::to_string(Hash(key.c_str(), key.size())) : key;
+}
+
+string SignInLimits::NetworkOf(const string &address) {
+	auto text = StringUtil::Lower(address);
+	text = StringUtil::Replace(StringUtil::Replace(text, "%5b", ""), "%5d", ""); // as gRPC writes a peer
+	text = StringUtil::Replace(StringUtil::Replace(text, "[", ""), "]", "");
+	text = text.substr(0, text.find('%')); // a link's zone
+	if (text.find(':') == string::npos || text.find('.') != string::npos) {
+		return text; // IPv4, or one in IPv6's clothes (::ffff:10.0.0.1)
+	}
+	auto gap = text.find("::");
+	vector<string> head, tail;
+	if (!Groups(text.substr(0, gap), head) || (gap != string::npos && !Groups(text.substr(gap + 2), tail)) ||
+	    head.size() + tail.size() > 8 || (gap == string::npos && head.size() != 8)) {
+		return address;
+	}
+	while (head.size() + tail.size() < 8) {
+		head.push_back("0");
+	}
+	head.insert(head.end(), tail.begin(), tail.end());
+	if (head[0] == "0" && head[1] == "0" && head[2] == "0" && head[3] == "0") {
+		return StringUtil::Join(head, ":"); // the host itself (::1), an IPv4 address in hexadecimal
+	}
+	head.resize(4);
+	return StringUtil::Join(head, ":") + "::/64";
 }
 
 SignInLimits::Window &SignInLimits::WindowOf(const string &key, int64_t now) {

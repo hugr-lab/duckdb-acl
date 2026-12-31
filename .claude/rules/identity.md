@@ -64,10 +64,10 @@ and cached by location: `acl_jwks_refresh_interval` (300s), a re-read when a tok
 `acl_jwks_max_stale` (3600s; `0` = a failed read is fatal at once).
 
 **Spec 273 — what an issuer's document may cost**: `ReadDocumentText` reads an http(s) location by duckdb's `HTTPUtil`
-(`ReadHttpDocument`: no redirect, 10 s, `MAX_ISSUER_DOCUMENT` = 1 MiB; http's settings and secrets reach it by
+(`ReadHttpDocument`: no redirect, 10 s of silence, 20 s in all, `MAX_ISSUER_DOCUMENT` = 1 MiB; http's settings and secrets reach it by
 `InitializeParameters`), any other by `read_text` with the same cap, the cluster's documents too. `CachedDocument` answers
 the kept text by pointer: one token reads a location at a time (`jwks_reading` / `jwks_read`), the others take a copy no
-older than `acl_jwks_max_stale` or wait; a failed read is not repeated for 2 s, a kid not found for 10 s. `jwks_cache` is
+older than `acl_jwks_max_stale` or wait, 10 s at most (spec 279; so do the callers of `DiscoverEndpointsCached`); a failed read is not repeated for 2 s, a kid not found for 10 s. `jwks_cache` is
 keyed by the exact location. `IssuerUrl` resolves no issuer to `local`. A `PROVIDER oidc` secret that sends a password or a
 client secret needs `ISSUER` (`SendsSecret`), prints an issuer's text by `Shown`, and is refused under a principal
 (`RefuseNodeCredentials`). Tests `test_acl_doors_and_sign_in.cpp`, `test_acl_quack_embed.cpp`, `acl_secrets.test`.
@@ -121,13 +121,14 @@ the rule (the user stays written; it signs in once the rule is set). `acl_nodes_
 `test_acl_secrets.cpp`.
 
 **Spec 273 — a native user's session follows the user, and a refused password says one thing**: `Session::native_key` is a
-hash of the ticket key the session was opened under; `SessionUse` -> `JudgeNativeSession` compares it with
+hash of the ticket key the session was opened under; `SessionUse` / `SessionTouch` -> `JudgeNativeSession` compares it with
 `NativeUserKey` (by `CachedNativeUser`, 60 s) at most every 10 s, outside the store's lock - another key or no user ends
 the session as killed, a storage that throws ends nothing. `ReadTicket` takes only a login a user may have; logins not
 found are kept apart (`native_misses`, 1024). The Flight handshake answers `SessionRefused` for every judged password, the
 reason in the audit; unknown logins fall through to the IdP only when exactly one client would take them; with none named
 and several clients every login hears the several-clients text. `idp_sign_in_limits` counts an IdP's refusals (4xx or an
-OAuth error; no answer and 5xx count nothing). A full `SignInLimits` forgets the login with the fewest failures. Tests
+OAuth error; no answer and 5xx count nothing). A full `SignInLimits` forgets the login with the fewest failures;
+an IPv6 address counts by its /64 (`NetworkOf`). Tests
 `test_acl_doors_and_sign_in.cpp`, `test_acl_sign_in_limits.cpp`, `test/e2e/flight/auth.sh`, `ca_bundle.sh`.
 
 **Spec 206 - the account a password sign-in names**: the Flight Handshake reads `x-acl-sign-in: native | idp` and

@@ -687,6 +687,14 @@ string AclQuackLogText(const string &query) {
 	return query.empty() ? query : ShortHash(query);
 }
 
+string AclQuackLogError(const string &error) {
+	static constexpr const char *PARSER = "Parser Error";
+	if (StringUtil::StartsWith(error, PARSER) || error.find("syntax error at or near") != string::npos) {
+		return string(PARSER) + ": the statement did not parse (its text is not recorded)";
+	}
+	return error.substr(0, error.find("\n\nLINE "));
+}
+
 string AclQuackLogId(const string &connection_id) {
 	if (connection_id.empty()) {
 		return connection_id;
