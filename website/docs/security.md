@@ -767,6 +767,11 @@ confirms a name to an already-granted principal.
 - **The function gate is default-deny by category** (spec 072): a newly loaded extension's functions
   are refused until the operator puts them in a category; quack's functions and `arrow_scan` are in
   the never set, which no grant re-opens.
+- **`memory_limit` does not bound everything a function takes.** Long values made inside an expression, and the
+  libraries of extensions such as `spatial`, take memory duckdb does not count. A node short of memory ends
+  statements, the one that started last first: it cannot tell which one holds such memory, so one that holds little may
+  be ended before it. Leave room for it when you size a node, and grant heavy functions by name: see
+  [memory that functions take](serving.md#memory-that-functions-take).
 - **The listing marks a declared object that is dead (spec 039).** After the source drops a mapped column, a
   read of it fails with the refusal above, the tables listings mark the object in its comment (`acl: broken -
   declared column(s) … no longer exist in the source`) and `information_schema.columns` keeps the contract as
