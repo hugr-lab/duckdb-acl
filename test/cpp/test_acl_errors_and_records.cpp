@@ -8,7 +8,9 @@
 #include "acl_audit_pipeline.hpp"
 #include "acl_policy.hpp"
 #include "acl_trace.hpp"
+#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 
 #include <cstdio>
 
@@ -32,6 +34,12 @@ std::string One(Connection &con, const std::string &sql) {
 		return "error: " + result->GetError();
 	}
 	return result->RowCount() == 0 ? "none" : result->Collection().GetValue(0, 0).ToString();
+}
+
+//! a source that refuses: `place_of_secrets` stands for what its words name
+void Refuse(DataChunk &args, ExpressionState &, Vector &) {
+	auto why = args.data[0].GetValue(0).ToString();
+	throw PermissionException("service: place_of_secrets: %s", why);
 }
 
 } // namespace
@@ -76,6 +84,24 @@ int main(int argc, char *argv[]) {
 			Check(Has(own, "Could not convert string 'a'"), "what is wrong with its own data is said: " + own);
 			auto native = ErrorOf(con, "SELECT * FROM lake.files");
 			Check(Has(native, "hidden_place"), "the operator reads duckdb's words: " + native);
+		});
+		Scenario("a source that asks for a new session", [&] {
+			ExtensionLoader loader(*db.instance, "test");
+			ScalarFunction refuse("refuse_with", {LogicalType::VARCHAR}, LogicalType::BOOLEAN, Refuse);
+			refuse.SetVolatile();
+			loader.RegisterFunction(refuse);
+			Exec(con, "CREATE VIEW lake.expired AS SELECT refuse_with('the grant has expired - connect again') AS a");
+			Exec(con, "CREATE VIEW lake.refused AS SELECT refuse_with('it may not be read') AS a");
+			Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE c.expired AS lake.main.expired");
+			Exec(con, "ACL ADMIN CREATE VIRTUAL TABLE c.refused AS lake.main.refused");
+			auto expired = ErrorOf(con, as_role + "SELECT * FROM expired");
+			Check(Has(expired, "acl: a source of this statement") && Has(expired, " - connect again"),
+			      "the client is told to connect again: " + expired);
+			Check(!Has(expired, "place_of_secrets"), "it names nothing of the source: " + expired);
+			auto refused = ErrorOf(con, as_role + "SELECT * FROM refused");
+			Check(Has(refused, "acl: a source of this statement failed (Permission)") &&
+			          !Has(refused, "connect again") && !Has(refused, "place_of_secrets"),
+			      "another refusal is not: " + refused);
 		});
 		Scenario("a file that does not read as it is declared", [&] {
 			Exec(con, "COPY (SELECT 'word' AS a) TO '" + file + "' (FORMAT csv)");

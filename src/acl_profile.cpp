@@ -581,6 +581,12 @@ bool SourceErrorText(ExceptionType type, const string &query, string &text) {
 		    (StringUtil::StartsWith(text, "Cannot open file \"") && written("file \"", '"'))) {
 			return false;
 		}
+		if (type == ExceptionType::PERMISSION && StringUtil::Contains(text, "- connect again")) {
+			// a secrets service whose grant for this session has ended: what the client has to do is said, and clients
+			// look for these two words
+			text = "acl: a source of this statement no longer accepts this session - connect again";
+			return true;
+		}
 		text = "acl: a source of this statement failed (" + Exception::ExceptionTypeToString(type) + ")";
 		return true;
 	case ExceptionType::FATAL:

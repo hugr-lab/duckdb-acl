@@ -871,7 +871,8 @@ Every refusal the extension raises carries a prefix that names its subsystem, th
 names **virtual facts only**: "every message a principal can provoke names only what the principal's
 own catalog shows - virtual names, virtual columns, the acl prefix" (spec 065). duckdb's own errors under a
 principal are rewritten to the same rule (specs 155, 274): a file, a host or a remote database that fails is
-"a source of this statement failed" (with the status of an HTTP answer), and the operator reads the cause with `ACL NATIVE`. What remains is the
+"a source of this statement failed" (with the status of an HTTP answer), and the operator reads the cause with `ACL NATIVE`.
+A secrets service that no longer accepts the session says "... - connect again": a new session helps. What remains is the
 accepted-risk cases in section 6, where duckdb's binder error echoes a name the statement wrote to an already-granted principal.
 
 Prefixes in use, and what each marks:
