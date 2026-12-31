@@ -9,6 +9,7 @@
 #include "acl_session_scripts.hpp"
 #include "acl_stream_place.hpp"
 
+#include "tsql_dialect.hpp"
 #include "tsql_embedding.hpp"
 
 #include "duckdb/common/error_data.hpp"
@@ -159,26 +160,6 @@ public:
 		if (auto binding = AclBinding::Get(context)) {
 			binding->LeaveInternal();
 		}
-	}
-
-	bool DboSchema(ClientContext &, const string &database, string &schema) override {
-		auto held = store.lock();
-		if (!held) {
-			return false;
-		}
-		Principal principal;
-		string reason;
-		if (!held->SessionPrincipal(handle, principal, reason)) {
-			return false;
-		}
-		// a schema of that name is meant by it; a catalog without one has its objects in `main`
-		auto written = NamePath::ChildKey(database.empty() ? string() : NamePath::ChildKey(string(), database), "dbo");
-		string vcat, path;
-		if (held->ResolveHeldSchema(principal, written, vcat, path)) {
-			return false;
-		}
-		schema = "main";
-		return true;
 	}
 
 	bool Ended(string &why) override {
@@ -651,6 +632,14 @@ void RefuseBesideTsql(DatabaseInstance &db) {
 	if (tsql::IsLoaded(db)) {
 		throw InvalidInputException("acl: the extension tsql is loaded already, and acl has it built in");
 	}
+}
+
+bool BeginsAtomicText(const SQLStatement &statement) {
+	if (statement.type != StatementType::TRANSACTION_STATEMENT) {
+		return false;
+	}
+	auto begin = dynamic_cast<const tsql::parser::TsqlTransactionStatement *>(&statement);
+	return begin && begin->of_text;
 }
 
 void RegisterAclTdsDoor(ExtensionLoader &loader, const shared_ptr<PolicyStore> &store) {

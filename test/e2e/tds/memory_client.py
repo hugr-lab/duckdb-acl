@@ -96,6 +96,17 @@ check("inside a transaction it waits too", rows(transaction, MID), lambda got: "
 check("... and its transaction lives on", rows(transaction, "SELECT count(*) AS n FROM big"), 1)
 transaction.commit()
 transaction.close()
+atomic = odbc()
+cursor = atomic.cursor()
+try:
+    cursor.execute("ATOMIC SELECT 1 AS one; " + MID)
+    cursor.nextset()  # the error of the second statement comes after the first one's answer
+    got = len(cursor.fetchall())
+except mssql_python.Error as ex:
+    got = "error: " + str(ex)
+check("inside an ATOMIC text too", got, lambda text: "no room for another" in str(text))
+check("... whose connection goes on", rows(atomic, "SELECT 1 AS one"), 1)
+atomic.close()
 
 # --- the door in the load report ---------------------------------------------------------------------------------------
 check("its connections", int(server("acl_node_load()::JSON->'tds'->'doors'->0->>'connections'")), lambda got: got >= 2)

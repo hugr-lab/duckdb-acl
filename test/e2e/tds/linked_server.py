@@ -66,17 +66,18 @@ try:
         )
         run("EXEC sp_addlinkedsrvlogin %s, 'false', NULL, %s, %s", name, login, password)
         run("EXEC sp_serveroption %s, 'rpc out', 'true'", name)
-    check("the tenant's rows", ask("SELECT id, tenant FROM acl_nat.c.dbo.orders ORDER BY id"),
+    check("the tenant's rows", ask("SELECT id, tenant FROM acl_nat.c.main.orders ORDER BY id"),
           [(0, "acme"), (2, "acme"), (4, "acme")])
-    check("a filter", ask("SELECT id FROM acl_nat.c.dbo.orders WHERE id > 2"), [(4,)])
-    check("an aggregate", ask("SELECT COUNT(*), SUM(id) FROM acl_nat.c.dbo.orders"), [(3, 6)])
-    check("a mask", ask("SELECT ssn FROM acl_nat.c.dbo.people WHERE id = 1"), [("***",)])
-    check("a hidden column", ask("SELECT salary FROM acl_nat.c.dbo.people"), refused)
-    check("a table without a grant", ask("SELECT * FROM acl_nat.hidden.dbo.secret"), refused)
-    check("the physical table", ask("SELECT * FROM acl_nat.memory.dbo.orders"), refused)
-    check("a join", ask("SELECT COUNT(*) FROM acl_nat.c.dbo.orders o JOIN acl_nat.c.dbo.people p ON o.id = p.id"),
+    check("a schema that is not there", ask("SELECT id FROM acl_nat.c.dbo.orders"), refused)
+    check("a filter", ask("SELECT id FROM acl_nat.c.main.orders WHERE id > 2"), [(4,)])
+    check("an aggregate", ask("SELECT COUNT(*), SUM(id) FROM acl_nat.c.main.orders"), [(3, 6)])
+    check("a mask", ask("SELECT ssn FROM acl_nat.c.main.people WHERE id = 1"), [("***",)])
+    check("a hidden column", ask("SELECT salary FROM acl_nat.c.main.people"), refused)
+    check("a table without a grant", ask("SELECT * FROM acl_nat.hidden.main.secret"), refused)
+    check("the physical table", ask("SELECT * FROM acl_nat.memory.main.orders"), refused)
+    check("a join", ask("SELECT COUNT(*) FROM acl_nat.c.main.orders o JOIN acl_nat.c.main.people p ON o.id = p.id"),
           [(2,)])
-    check("many rows", ask("SELECT COUNT_BIG(*), MAX(i) FROM (SELECT TOP 200000 i FROM acl_nat.c.dbo.numbers) n"),
+    check("many rows", ask("SELECT COUNT_BIG(*), MAX(i) FROM (SELECT TOP 200000 i FROM acl_nat.c.main.numbers) n"),
           lambda got: not refused(got) and got[0][0] == 200000)
     check("OPENQUERY", ask("SELECT * FROM OPENQUERY(acl_nat, 'SELECT count(*) AS n FROM orders')"), [(3,)])
     check("EXEC AT", ask("EXEC ('SELECT count(*) AS n FROM orders WHERE id >= ?', 2) AT acl_nat"), [(2,)])
@@ -85,20 +86,33 @@ try:
     write = "EXEC ('INSERT INTO orders (id, tenant) VALUES (?, ?)', {}, '{}') AT {}"
     check("a write without the right", ask(write.format(50, "acme", "acl_nat")), refused)
     check("a write", ask(write.format(50, "acme", "acl_writer")), [])
-    check("written", ask("SELECT COUNT(*) FROM acl_nat.c.dbo.orders WHERE id = 50"), [(1,)])
+    check("written", ask("SELECT COUNT(*) FROM acl_nat.c.main.orders WHERE id = 50"), [(1,)])
     check("another tenant's", ask(write.format(51, "globex", "acl_writer")), refused)
+    # several statements in one text, all of them or none (spec 276)
+    atomic = "EXEC ('ATOMIC {}', {}) AT acl_writer"
+    insert = "INSERT INTO work.main.notes (id, tenant) VALUES (?, ''acme'')"
+    notes = "SELECT COUNT(*) FROM acl_writer.work.main.notes WHERE id >= 60"
+    check("ATOMIC", ask(atomic.format(f"{insert}; {insert}", "60, 61")), [])
+    check("... is kept", ask(notes), [(2,)])
+    check("ATOMIC QUACK", ask(atomic.format(f"QUACK {insert}; DELETE FROM work.main.notes WHERE id = ?", "62, 60")), [])
+    check("... is kept", ask(notes), [(2,)])
+    check("ATOMIC, a refusal", ask(atomic.format(f"{insert}; SELECT * FROM hidden.main.secret", "63")), refused)
+    check("ATOMIC, another tenant's", ask(atomic.format(
+        f"{insert}; INSERT INTO work.main.notes (id, tenant) VALUES (?, ''globex'')", "63, 64")), refused)
+    check("... nothing is kept", ask(notes), [(2,)])
     names = ask("EXEC sp_tables_ex acl_nat, @table_catalog = 'c'")
     check("the tables", sorted(row[2] for row in names) if not refused(names) else names,
           ["numbers", "orders", "people"])
-    columns = ask("EXEC sp_columns_ex acl_nat, 'people', 'dbo', 'c'")
+    check("their schema", sorted({row[1] for row in names}) if not refused(names) else names, ["main"])
+    columns = ask("EXEC sp_columns_ex acl_nat, 'people', 'main', 'c'")
     check("the columns", [row[3] for row in columns] if not refused(columns) else columns, ["id", "ssn"])
     catalogs = ask("EXEC sp_catalogs acl_nat")
     check("the catalogs", [row[0] for row in catalogs] if not refused(catalogs) else catalogs,
           lambda got: "c" in got and "hidden" not in got and "memory" not in got and "store" not in got)
-    check("another tenant's rows, asked for", ask("SELECT id FROM acl_nat.c.dbo.orders WHERE tenant = 'globex'"), [])
+    check("another tenant's rows, asked for", ask("SELECT id FROM acl_nat.c.main.orders WHERE tenant = 'globex'"), [])
     # the texts that go to the door as they are, DuckDB's own SQL among them
     for name, text, reason in (
-        ("a table without a grant", "SELECT * FROM hidden.dbo.secret", "no access to object"),
+        ("a table without a grant", "SELECT * FROM hidden.main.secret", "no access to object"),
         ("a physical table", "SELECT * FROM memory.main.secret", "no access to object"),
         ("a physical table, QUACK", "QUACK SELECT * FROM memory.main.secret", "no access to object"),
         ("the policy store, QUACK", "QUACK SELECT * FROM store.acl.roles", "no access to object"),
@@ -111,7 +125,7 @@ try:
         check(f"EXEC AT, {name}", ask(f"EXEC ('{text}') AT acl_nat"), refused_with(reason))
     check("a listing, QUACK", ask("EXEC ('QUACK SELECT DISTINCT table_catalog FROM information_schema.tables') AT acl_nat"),
           [("c",)])
-    check("a role without the door", ask("SELECT * FROM acl_unstated.c.dbo.orders"),
+    check("a role without the door", ask("SELECT * FROM acl_unstated.c.main.orders"),
           lambda got: isinstance(got, str) and "Login failed" in got)
 finally:
     drop()

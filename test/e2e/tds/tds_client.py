@@ -84,12 +84,13 @@ for name, connection, subject in (("native", native, "nat"), ("token", bearer, "
     check(f"{name}: a mask", ask(connection, "SELECT TOP 1 ssn FROM people ORDER BY id"), [("***",)])
     check(f"{name}: a hidden column", ask(connection, "SELECT salary FROM people"), refused("column"))
     check(f"{name}: a table without a grant", ask(connection, "SELECT * FROM secret"), refused())
-check("three-part names", ask(native, "SELECT count(*) FROM c.dbo.orders"), [(3,)])
-check("bracketed names", ask(native, "SELECT count(*) FROM [c].[dbo].[orders]"), [(3,)])
+check("three-part names", ask(native, "SELECT count(*) FROM c.main.orders"), [(3,)])
+check("bracketed names", ask(native, "SELECT count(*) FROM [c].[main].[orders]"), [(3,)])
 check("the physical name", ask(native, "SELECT count(*) FROM memory.main.orders"), refused())
-check("the physical name through dbo", ask(native, "SELECT count(*) FROM memory.dbo.orders"), refused())
+check("a schema that is not there", ask(native, "SELECT count(*) FROM c.dbo.orders"), refused())
 check("a parameter", ask(native, "SELECT count(*) FROM orders WHERE id >= ?", 2), [(2,)])
 check("T-SQL's functions", ask(native, "SELECT LEN(N'abc') + 1, ISNULL(NULL, N'x'), N'a' + N'b'"), [(4, "x", "ab")])
+check("texts", ask(native, "SELECT CHARINDEX('b', 'abcb', 3), STUFF('abcd', 2, 2, 'x'), LEFT('abc', 2)"), [(4, "axd", "ab")])
 check("an aggregate", ask(native, "SELECT SUM(id), AVG(id) FROM orders"), [(6, 2)])
 
 # --- what it may not ------------------------------------------------------------------------------------------------
@@ -135,6 +136,74 @@ check("a temporary table", ask(writer, "CREATE TABLE #t (id int)"), lambda got: 
 check("written", ask(writer, "INSERT INTO #t VALUES (1), (2)"), 2)
 check("read", ask(writer, "SELECT count(*) FROM #t"), [(2,)])
 check("another client's", ask(native, "SELECT count(*) FROM #t"), refused())
+# --- ATOMIC: several statements in one text, each decided before the first one runs (spec 276) ------------------------
+def notes():
+    return ask(writer, "SELECT id FROM work.main.notes ORDER BY id")
+
+
+def whole(connection, query, *values):
+    """As ask, to the end of every result: an error of a later statement comes after the first one's answer"""
+    try:
+        cursor = connection.cursor()
+        cursor.execute(query, *values)
+        while cursor.nextset():
+            pass
+        return "done"
+    except mssql_python.Error as ex:
+        return "error: " + str(ex)
+
+
+add = "INSERT INTO work.main.notes (id, tenant) VALUES "
+check("ATOMIC: all of it", whole(writer, f"ATOMIC {add}(1, 'acme'); {add}(2, 'acme')"), "done")
+check("... is kept", notes(), [(1,), (2,)])
+check("ATOMIC QUACK", whole(writer, f"ATOMIC QUACK {add}(3, 'acme'); DELETE FROM work.main.notes WHERE id < 3"),
+      "done")
+check("... is kept", notes(), [(3,)])
+check("ATOMIC with a parameter", whole(writer, f"ATOMIC {add}(?, 'acme'); DELETE FROM work.main.notes WHERE id < ?", 4, 4),
+      "done")
+check("... is kept", notes(), [(4,)])
+check("ATOMIC with an option", whole(writer, f"ATOMIC SET NOCOUNT ON; {add}(5, 'acme'); SET NOCOUNT OFF"),
+      "done")
+check("... is kept", notes(), [(4,), (5,)])
+check("ATOMIC: many statements", whole(writer, "ATOMIC " + "; ".join(["SELECT 1"] * 1000)), "done")
+check("a computed variable", ask(writer, "QUACK SET VARIABLE x = (SELECT 1)"), refused())
+for name, text, words in (
+    ("a refusal at its end", f"{add}(6, 'acme'); SELECT * FROM hidden.main.secret", "no access"),
+    ("a refusal at its beginning", f"SELECT * FROM hidden.main.secret; {add}(6, 'acme')", "no access"),
+    ("a refusal, QUACK", f"QUACK {add}(6, 'acme'); FROM memory.main.secret", "no access"),
+    ("a capability", f"{add}(6, 'acme'); UPDATE work.main.notes SET id = 7", ""),
+    ("another tenant's row", f"{add}(6, 'acme'); {add}(7, 'globex')", ""),
+    ("an error as it runs", f"{add}(6, 'acme'); SELECT CAST(tenant AS int) FROM work.main.notes", ""),
+    ("a function that is never called", f"{add}(6, 'acme'); SELECT * FROM tsql_doors()", ""),
+    ("a prefix", f"QUACK {add}(6, 'acme'); ACL ROLE 'admin' SELECT 1", ""),
+    ("administration", f"QUACK {add}(6, 'acme'); CREATE ROLE x", ""),
+    ("a setting", f"QUACK {add}(6, 'acme'); SET memory_limit = '1GB'", ""),
+    ("a variable that is computed", f"QUACK {add}(6, 'acme'); SET VARIABLE x = (SELECT 1)", ""),
+    ("a transaction of its own", f"{add}(6, 'acme'); COMMIT; {add}(7, 'acme')", ""),
+    ("management", "SELECT platform.create_role('x'); SELECT platform.create_role('y')", ""),
+    ("more statements than it takes", "; ".join(["SELECT 1"] * 1001), "at most"),
+    ("a table it makes", f"CREATE TABLE #n (id int); {add}(6, 'acme')", "ATOMIC"),
+    ("another catalog", f"USE work; {add}(6, 'acme')", "ATOMIC"),
+):
+    check(f"ATOMIC: {name}", whole(writer, "ATOMIC " + text), refused(words))
+    check("... nothing is kept", notes(), [(4,), (5,)])
+check("not ATOMIC: a batch", ask(writer, f"{add}(6, 'acme'); {add}(7, 'acme')"), refused("several statements"))
+check("not ATOMIC: its own BEGIN", ask(writer, f"BEGIN TRAN; {add}(6, 'acme'); COMMIT"), refused("several statements"))
+check("... nothing is kept", notes(), [(4,), (5,)])
+boss = odbc(user="boss", password="boss-pw")
+check("management alone", ask(boss, "SELECT platform.create_role('made')"), lambda got: not isinstance(got, str))
+check("ATOMIC: management", whole(boss, "ATOMIC SELECT platform.create_role('x'); SELECT platform.create_role('y')"),
+      refused("management"))
+check("ATOMIC: management beside a query", whole(boss, "ATOMIC SELECT 1; SELECT platform.create_role('x')"), refused())
+check("... nothing is made", ask(boss, "SELECT count(*) FROM platform.roles WHERE role IN ('x', 'y')"), [(0,)])
+boss.close()
+writer.autocommit = False
+check("ATOMIC in a transaction", whole(writer, f"ATOMIC {add}(8, 'acme'); {add}(9, 'acme')"), "done")
+check("... is seen inside", notes(), [(4,), (5,), (8,), (9,)])
+writer.rollback()
+writer.autocommit = True
+check("... is rolled back with it", notes(), [(4,), (5,)])
+
 # a table a call makes ends with the call
 def calls(connection, text):
     try:

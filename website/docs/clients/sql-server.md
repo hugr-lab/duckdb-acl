@@ -36,6 +36,14 @@ that was made before has no such category, and its clients are refused at functi
 with `acl_create_function_category`, fill it with the names of `schema/function_categories/tsql.txt` and grant it to
 the role `''` (see [Functions](../functions.md)).
 
+A door reads these settings when it starts (`SET GLOBAL` before `acl_tds_serve`):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `tsql_max_logins` | `100` | connections that may be before their sign-in at once; the next ones wait. One that has sent nothing gives its place to a new one |
+| `tsql_max_logins_per_address` | `0` | the same for one address; `0` is no limit. Set it where clients come to the door directly: behind a front, a NAT or a linked server many of them share one address |
+| `tsql_max_token_waits` | `0` | clients that may fetch a token at once, after the door told them where; `0` is half of `tsql_max_connections` |
+
 ## Signing in
 
 - **A login and a password** are those of a [native user](../authentication.md). A password is never passed on to an
@@ -44,8 +52,8 @@ the role `''` (see [Functions](../functions.md)).
   for an audience of the policy. A token for Azure SQL is refused unless a client of the policy names its audience, which
   only [a managed identity](#entra-id) needs.
 
-`Database` names a catalog the principal holds; without one it is the main catalog. `dbo` is the catalog's schema
-`main`, unless it has a schema `dbo`.
+`Database` names a catalog the principal holds; without one it is the main catalog. A schema is the one you write:
+objects without a schema of their own are in `main`, and `dbo` is there only if the catalog has a schema of that name.
 
 ### Entra ID
 
@@ -108,12 +116,12 @@ EXEC sp_addlinkedsrvlogin 'acl', 'false', NULL, 'reports', '<password>';
 EXEC sp_serveroption 'acl', 'rpc out', 'true';
 EXEC sp_serveroption 'acl', 'remote proc transaction promotion', 'false';
 
-SELECT * FROM acl.sales.dbo.orders WHERE id > 100;
+SELECT * FROM acl.sales.main.orders WHERE id > 100;
 SELECT * FROM OPENQUERY(acl, 'SELECT region, sum(amount) AS amount FROM orders GROUP BY region');
 EXEC ('INSERT INTO orders (id, tenant) VALUES (?, ?)', 7, 'acme') AT acl;
 ```
 
-A write goes by `EXEC (...) AT`: `INSERT INTO acl.sales.dbo.orders` opens a server cursor, which the door does not
+A write goes by `EXEC (...) AT`: `INSERT INTO acl.sales.main.orders` opens a server cursor, which the door does not
 have.
 
 `INSERT INTO #t EXEC (...) AT acl` needs `remote proc transaction promotion` off: the door takes no part in a distributed
@@ -132,6 +140,23 @@ EXEC sp_addlinkedsrvlogin 'acl', 'false', 'nightly_job', 'reports', '<password>'
 `User ID=none` in `@provstr` is no user of the node: without a `User ID` there SQL Server refuses a mapped login that is no
 administrator of it (7416, `no login-mapping exists`). The login and the password of the mapping are the ones sent.
 
+### Several statements, all or none
+
+A transaction ends with its call, so a job that has to do two things sends them in one text that begins with `ATOMIC`:
+
+```sql
+EXEC ('ATOMIC DELETE FROM sales.totals WHERE day = ?;
+       INSERT INTO sales.totals SELECT day, sum(amount) FROM sales.orders WHERE day = ? GROUP BY day', @day, @day) AT acl;
+```
+
+- The policy is asked about every statement before the first one runs. If one is refused, none runs; if one fails, what the
+  others did is rolled back.
+- It takes `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE` and options as `SET NOCOUNT ON`, at most 1000 statements. `USE`,
+  `CREATE`, `DROP` and management statements go alone.
+- `ATOMIC QUACK ...` is the same with DuckDB's SQL.
+- DuckDB writes to one attached database in a transaction: a text that writes to two fails, and writes to neither.
+- A client reads the answers to the end: the error of a later statement comes after the answer of an earlier one.
+
 ### Joining on text
 
 Text comes as UTF-8 and compares byte by byte, `A` is not `a`. Its collation is `Latin1_General_100_BIN2_UTF8`, and SQL
@@ -139,7 +164,7 @@ Server does not compare it with a column of another one: name the collation at y
 
 ```sql
 SELECT r.name, s.amount FROM dbo.regions r
-JOIN acl.sales.dbo.sales s ON r.region COLLATE Latin1_General_100_BIN2_UTF8 = s.region;
+JOIN acl.sales.main.sales s ON r.region COLLATE Latin1_General_100_BIN2_UTF8 = s.region;
 ```
 
 SQL Server sends the whole text to the node when all of its tables are there. In a `UNION ALL` of a column and a text of
@@ -177,7 +202,8 @@ Clients do not sign in again by themselves after these: `sqlcmd`, go-mssqldb, Fr
 
 ## What to know
 
-- One statement a text. Only options may stand before it: `SET NOCOUNT ON; SELECT ...`.
+- One statement a text. Only options may stand before it: `SET NOCOUNT ON; SELECT ...`. More of them take
+  [`ATOMIC`](#several-statements-all-or-none).
 - `#t` needs the capability `temp` on the main catalog's grant.
 - A text that begins with `QUACK` is DuckDB's SQL instead of T-SQL, under the same policy.
 - A statement waits for memory in the same line as those of the other doors

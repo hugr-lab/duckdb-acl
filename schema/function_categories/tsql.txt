@@ -4,6 +4,7 @@ tsql_average_decimal
 tsql_average_int
 tsql_avg
 tsql_bytes
+tsql_charindex
 tsql_count
 tsql_date_text
 tsql_datetime
@@ -17,6 +18,7 @@ tsql_money_text
 tsql_number_text
 tsql_order
 tsql_soundex
+tsql_stuff
 tsql_sum
 tsql_text
 tsql_time
