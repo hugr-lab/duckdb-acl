@@ -1154,9 +1154,12 @@ private:
 			                           " carries the operator's declarations (a predicate or columns), which are tied "
 			                           "to its definition - it is not replaced");
 		}
-		TablePolicy existing;
-		if (view && store.ResolveTable(principal, NamePath::JoinKeys(vcat, key), existing) && !existing.is_view) {
-			Deny(Reason::DDL_HOME, "" + Shown(key) + " is a table - a view does not replace it");
+		if (store.CatalogRelationIsView(vcat, key) != view) {
+			// spec 278: a view replaced by a table would open what the view is written over. Asked of the record: the
+			// role may not read it at all
+			Deny(Reason::DDL_HOME,
+			     "" + Shown(key) +
+			         (view ? " is a table - a view does not replace it" : " is a view - a table does not replace it"));
 		}
 		if (store.CatalogHasWriteValues(vcat, key)) {
 			// spec 172: judged before the DDL runs - its record would keep the operator's values over a new shape
@@ -1804,7 +1807,7 @@ private:
 		};
 		string read;
 		try {
-			auto select = store.InstantiateSelect(query, template_options);
+			auto select = store.InstantiateSelect(query, template_options, true, true);
 			RewriteQueryNode(*select->node);
 			read = select->ToString();
 		} catch (BinderException &) {
@@ -1832,12 +1835,19 @@ private:
 	}
 
 	//! spec 268: a view that stands over an object of its live schema alias is the operator's cover of it (a
-	//! principal's view never takes such a name): taken away, the object would be read in its place
+	//! principal's view never takes such a name): taken away, the object would be read in its place. Spec 278: under
+	//! VIRTUAL ONLY too, where the role's next CREATE TABLE registers that object
 	void RequireNothingUncovered(const DdlTarget &target, const string &key) {
-		if (store.LiveAliasHolds(target.vcat, target.vname, client_context)) {
+		string home_object;
+		if (target.virtual_only) {
+			string parent, leaf;
+			NamePath::SplitLeaf(target.vname, parent, leaf);
+			home_object = NamePath::ChildKey(target.phys_schema, leaf);
+		}
+		if (store.RelationCovers(target.vcat, target.vname, home_object, client_context)) {
 			Deny(Reason::DDL_HOME, "" + Shown(key) +
-			                           " stands over an object of its live schema alias - it is the "
-			                           "operator's to drop or rename");
+			                           " stands over an object of its schema's source - it is the operator's to drop "
+			                           "or rename");
 		}
 	}
 
@@ -2102,56 +2112,6 @@ private:
 			}
 		}
 		return true;
-	}
-
-	//! spec 144: an item duckdb expands into several columns - one with a star anywhere in it (`* LIKE '…'`, which it
-	//! turns into COLUMNS(), `1 + COLUMNS('a|b')`, `min(COLUMNS(*))`) but the argument of COUNT(tbl.*), which it
-	//! rewrites into one count (FindStarExpression's own walk). duckdb names each column - and an alias it carries
-	//! over onto every one of them
-	static bool ExpandsStar(const ParsedExpression &expr) {
-		if (expr.GetExpressionClass() == ExpressionClass::STAR) {
-			return true;
-		}
-		// COUNT(tbl.*) [OVER ...]: its star is one count, not columns
-		bool count_star = false;
-		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
-			auto &function = expr.Cast<FunctionExpression>();
-			count_star = StringUtil::CIEquals(function.FunctionName().GetIdentifierName(), "count") &&
-			             function.GetArguments().size() == 1;
-		} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
-			count_star =
-			    StringUtil::CIEquals(expr.Cast<WindowExpression>().FunctionName().GetIdentifierName(), "count");
-		}
-		bool found = false;
-		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
-			if (found || (count_star && child.GetExpressionClass() == ExpressionClass::STAR)) {
-				return;
-			}
-			found = ExpandsStar(child);
-		});
-		return found;
-	}
-
-	//! A result column keeps the name duckdb would give it as written. The gate qualifies every
-	//! admitted call (spec 072), and a header of `"system".main.lower(x)` where the principal wrote
-	//! `lower(x)` is a wrong answer to a client that reads column names - so an item without an alias
-	//! is given the name it has now, before the rewrite touches it. What duckdb names a column is the
-	//! item's own GetName(), so this reproduces the header exactly.
-	void KeepItemNames(vector<unique_ptr<ParsedExpression>> &items) {
-		for (auto &item : items) {
-			if (!item || !item->GetAlias().empty()) {
-				continue;
-			}
-			auto expression_class = item->GetExpressionClass();
-			if (expression_class == ExpressionClass::STAR || expression_class == ExpressionClass::COLUMN_REF ||
-			    expression_class == ExpressionClass::CONSTANT || ExpandsStar(*item)) {
-				// a star expands, a column or a constant is its own name - and a bare column reference
-				// aliased to itself is a self-reference to the binder when it is a keyword it resolves
-				// late (`SELECT current_date`)
-				continue;
-			}
-			item->SetAlias(item->GetName());
-		}
 	}
 
 	void RewriteSelectNode(SelectNode &node) {

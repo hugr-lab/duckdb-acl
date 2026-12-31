@@ -828,7 +828,8 @@ quack batch (`CREATE TABLE …; SELECT …`) the `SELECT` answers. Over Flight t
 on an expansion, a `DROP` or `CREATE OR REPLACE` acts on the physical table, one the expansion does not
 show included. In an expansion, `CREATE TABLE IF NOT EXISTS` of a name with
 no record is refused when a physical table holds it - it would adopt a table the expansion does not
-show (`VIRTUAL ONLY` registers what exists, by design). An `EXPLAIN` of a DDL that writes a record (any
+show (`VIRTUAL ONLY` registers what exists, by design). A table does not replace a view, nor a view a table, and
+a view that stands over a physical object of the schema's source is the operator's to drop or rename. An `EXPLAIN` of a DDL that writes a record (any
 `RENAME` among them) is refused; one in a live alias's schema explains, and a no-op answers the empty
 `Success` it always did.
 

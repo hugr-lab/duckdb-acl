@@ -110,12 +110,12 @@ ACL ADMIN CREATE VIRTUAL VIEW c.home.people AS SELECT id, NULL AS ssn FROM phys.
 statement error
 ACL ROLE "r" DROP VIEW home.people;
 ----
-<REGEX>:.*stands over an object of its live schema alias.*
+<REGEX>:.*stands over an object of its schema's source.*
 
 statement error
 ACL ROLE "r" ALTER VIEW home.people RENAME TO people2;
 ----
-<REGEX>:.*stands over an object of its live schema alias.*
+<REGEX>:.*stands over an object of its schema's source.*
 
 query II
 ACL ROLE "r" SELECT * FROM home.people;

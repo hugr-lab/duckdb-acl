@@ -2051,26 +2051,71 @@ void VisitStructureTypes(duckdb_yyjson::yyjson_val *value,
 	}
 }
 
-//! spec 099's functions take their result's types as a JSON text: the names in it are the body's as a cast's are
+//! What a function takes by a name in a text - a type, an aggregate - is a constant given by position, as the gate of a
+//! principal's own statement asks (spec 267): anything else cannot be judged
+string NamedByText(FunctionExpression &function, idx_t index, const char *what) {
+	auto name = function.FunctionName().GetIdentifierName();
+	for (auto &argument : function.GetArguments()) {
+		if (argument.HasName()) {
+			throw BinderException("acl admin: %s takes its arguments by position in a catalog admin's definition",
+			                      name);
+		}
+	}
+	auto &argument = function.GetArguments()[index].GetExpression();
+	if (argument.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		throw BinderException("acl admin: %s of %s names types or a function, so in a catalog admin's definition it is "
+		                      "a constant",
+		                      what, name);
+	}
+	return argument.Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+}
+
+//! Specs 099, 267: the functions that take a type as a text - the names in it are the body's as a cast's are
 void TextTypes(FunctionExpression &function, const std::function<void(const TypeExpression &)> &callback) {
 	static const case_insensitive_set_t TYPED = {"from_json", "from_json_strict", "json_transform",
 	                                             "json_transform_strict"};
+	auto name = function.FunctionName().GetIdentifierName();
 	auto &arguments = function.GetArguments();
-	if (!TYPED.count(function.FunctionName().GetIdentifierName()) || arguments.size() < 2) {
+	if (StringUtil::CIEquals(name, "make_type") && !arguments.empty()) {
+		// the name alone; what follows are its modifiers, a STRUCT's fields by their names
+		auto &type = arguments[0].GetExpression();
+		QualifiedName named;
+		string error;
+		if (arguments[0].HasName() || type.GetExpressionClass() != ExpressionClass::CONSTANT ||
+		    !QualifiedName::TryParse(type.Cast<ConstantExpression>().GetLiteral().ToValue().ToString(), named, error)) {
+			throw BinderException("acl admin: make_type takes the type's name first, a constant, in a catalog admin's "
+			                      "definition");
+		}
+		callback(TypeExpression(std::move(named), {}));
 		return;
 	}
-	auto &structure = arguments[1].GetExpression();
-	if (structure.GetExpressionClass() != ExpressionClass::CONSTANT) {
-		throw BinderException("acl admin: the structure of %s names types, so in a catalog admin's definition it is a "
-		                      "constant",
-		                      function.FunctionName().GetIdentifierName());
+	if (arguments.size() < 2) {
+		return;
 	}
-	auto json = structure.Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+	if (StringUtil::CIEquals(name, "variant_to_parquet_variant")) {
+		VisitTypeText(NamedByText(function, 1, "the type"), callback);
+		return;
+	}
+	if (!TYPED.count(name)) {
+		return;
+	}
+	auto json = NamedByText(function, 1, "the structure");
 	std::unique_ptr<duckdb_yyjson::yyjson_doc, void (*)(duckdb_yyjson::yyjson_doc *)> doc(
 	    duckdb_yyjson::yyjson_read(json.c_str(), json.size(), 0), duckdb_yyjson::yyjson_doc_free);
 	if (doc) { // no JSON: the call itself refuses it
 		VisitStructureTypes(duckdb_yyjson::yyjson_doc_get_root(doc.get()), callback);
 	}
+}
+
+//! The aggregate a list function is told by name - `list_aggregate(l, 'string_agg')` - is a call of it (spec 267)
+bool NamedAggregate(FunctionExpression &function, QualifiedName &aggregate) {
+	static const case_insensitive_set_t BY_NAME = {"list_aggregate", "list_aggr", "array_aggregate", "array_aggr",
+	                                               "aggregate"};
+	if (!BY_NAME.count(function.FunctionName().GetIdentifierName()) || function.GetArguments().size() < 2) {
+		return false;
+	}
+	aggregate = QualifiedName(Identifier(NamedByText(function, 1, "the aggregate")));
+	return true;
 }
 
 void WalkBodyNode(QueryNode &node, const BodyCallbacks &callback);
@@ -2085,6 +2130,10 @@ void WalkBodyExpr(ParsedExpression &expr, const std::set<const ParsedExpression 
 		if (!marker) {
 			callback.call(function.GetQualifiedName(),
 			              table_functions.count(&expr) ? FunctionKind::TABLE : FunctionKind::SCALAR);
+			QualifiedName aggregate;
+			if (NamedAggregate(function, aggregate)) {
+				callback.call(aggregate, FunctionKind::SCALAR);
+			}
 		}
 		if (callback.type) {
 			TextTypes(function, callback.type);
@@ -2113,6 +2162,12 @@ void WalkBodyNode(QueryNode &node, const BodyCallbacks &callback) {
 	visitor.ref = [&](TableRef &ref) {
 		if (ref.type == TableReferenceType::TABLE_FUNCTION) {
 			table_functions.insert(ref.Cast<TableFunctionRef>().function.get());
+		} else if (callback.type && ref.type == TableReferenceType::PIVOT) {
+			for (auto &column : ref.Cast<PivotRef>().pivots) {
+				if (!column.pivot_enum.empty()) { // `FOR a IN <enum>`: its labels are what it holds
+					callback.type(TypeExpression(QualifiedName(column.pivot_enum), {}));
+				}
+			}
 		}
 	};
 	visitor.expr = [&](unique_ptr<ParsedExpression> &child) {
@@ -2353,6 +2408,10 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 			while (arguments.size() > 1) {
 				arguments.pop_back();
 			}
+			if (arguments.empty()) {
+				arguments.emplace_back(
+				    ConstantExpression::Null()); // every catalog: the sources stand second (spec 278)
+			}
 			arguments.emplace_back(ConstantExpression::FromValue(Value(StringUtil::Join(granted, "\x1f"))));
 			continue;
 		}
@@ -2398,11 +2457,16 @@ void AuthorizeSources(vector<unique_ptr<SQLStatement>> &statements, const Policy
 			// is the expansion's stored origin, judged like the schema path it was created over
 			string vcat, path;
 			if (text_of(call, 0, vcat) && text_of(call, 1, path)) {
-				path = NameKey(path, "acl admin", "schema path"); // as the call reads it, whatever the spelling (264)
+				// as the call reads them, whatever the spelling (specs 264, 278)
+				vcat = store.SpellCatalog(NameKey(vcat, "acl admin", "catalog"));
+				path = store.SpellName(vcat, NameKey(path, "acl admin", "schema path"));
 				auto origin = store.catalog->Query("SELECT \"origin\" FROM " + store.catalog->Tbl("schemas") +
 				                                   " WHERE " + KeyEqSql("\"vcat\"", acl_detail::Lit(vcat)) + " AND " +
 				                                   KeyEqSql("\"path\"", acl_detail::Lit(path)));
-				if (origin->RowCount() > 0 && !origin->Collection().GetValue(0, 0).IsNull()) {
+				if (origin->RowCount() == 0) {
+					refuse("the refresh", "a schema the catalog does not have"); // nothing to judge it by
+				}
+				if (!origin->Collection().GetValue(0, 0).IsNull()) {
 					auto source = origin->Collection().GetValue(0, 0).ToString();
 					if (!SourceGranted(granted, parts_of(source), true)) {
 						refuse("the refresh", "\"" + source + "\"");
@@ -2542,24 +2606,6 @@ void QualifyBodies(vector<unique_ptr<SQLStatement>> &statements, PolicyStore &st
 	}
 }
 
-//! Whether the node has a function of this qualified name (a scalar, an aggregate, a macro - duckdb keeps them in one
-//! set). What cannot be told is one: the call is then judged by the name as written
-static bool NamesFunction(DatabaseInstance &db, const QualifiedName &name) {
-	bool found = true;
-	try {
-		Connection con(db);
-		con.context->RunFunctionInTransaction([&]() {
-			auto resolved = name;
-			Binder::BindSchemaOrCatalog(*con.context, resolved);
-			EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, resolved);
-			found = Catalog::GetEntry(*con.context, lookup, OnEntryNotFound::RETURN_NULL) != nullptr;
-		});
-	} catch (std::exception &) {
-		found = true;
-	}
-	return found;
-}
-
 void AuthorizeBodies(vector<unique_ptr<SQLStatement>> &statements, const PolicyStore::AdminRights &rights,
                      PolicyStore &store, const Principal &author) {
 	if (rights.passthrough) {
@@ -2585,12 +2631,30 @@ void AuthorizeBodies(vector<unique_ptr<SQLStatement>> &statements, const PolicyS
 			auto judge = [&](const QualifiedName &name, FunctionKind kind) {
 				auto kind_here = body.shape == BodyShape::FUNCTION_NAME ? body.kind : kind;
 				auto decision = store.ResolveFunction(author, name, kind_here);
-				if (decision.verdict == FunctionVerdict::UNKNOWN_QUALIFIED && name.Path().size() >= 2 &&
-				    body.shape != BodyShape::FUNCTION_NAME && kind_here != FunctionKind::TABLE &&
-				    !NamesFunction(*store.catalog->Db(), name)) {
-					// duckdb's method-call spelling: `x.lower()` is `lower(x)` - where no function is named so: duckdb
-					// looks for that one first (spec 264)
-					decision = store.ResolveFunction(author, QualifiedName(name.Name()), kind_here);
+				if (decision.verdict == FunctionVerdict::UNKNOWN_QUALIFIED && body.shape != BodyShape::FUNCTION_NAME &&
+				    kind_here != FunctionKind::TABLE &&
+				    store.ResolveFunction(author, QualifiedName(name.Name()), kind_here).verdict ==
+				        FunctionVerdict::ADMITTED) {
+					// spec 278: duckdb's method call of a column (`x.lower()`) is, in a stored text, the call of
+					// whatever function a schema or a database named `x` has when it is read
+					NoteDenyReason(Reason::FUNCTION_DENIED);
+					auto &path = name.Path();
+					vector<string> column;
+					for (idx_t i = 0; i + 1 < path.size(); i++) {
+						column.push_back(SQLIdentifier::ToString(path[i]));
+					}
+					throw BinderException("acl admin: the definition calls \"%s\" of \"%s\", which its author may not "
+					                      "call - a column's method call is written %s(%s, ...) in a stored body",
+					                      name.Name().GetIdentifierName(), StringUtil::Join(column, "."),
+					                      name.Name().GetIdentifierName(), StringUtil::Join(column, "."));
+				}
+				if (decision.verdict == FunctionVerdict::ADMITTED && name.Path().size() == 1 &&
+				    !StringUtil::CIEquals(decision.key.database, "system")) {
+					// ... and a bare name is what the node's default database has by then, not the function granted
+					throw BinderException(
+					    "acl admin: the definition calls \"%s\" - a function that is not the system's "
+					    "is written whole in a stored body: %s",
+					    name.Name().GetIdentifierName(), decision.key.ToString());
 				}
 				if (decision.verdict == FunctionVerdict::ADMITTED && decision.user_context) {
 					// spec 264: granted AS USER, it runs in the caller's context - a stored body runs in the node's

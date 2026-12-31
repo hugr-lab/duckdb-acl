@@ -133,9 +133,14 @@ ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.m AS SELECT other.main.upper('a') AS v;
 ----
 which its author may not call
 
-# ... while duckdb's method call of a column stays the function's
-statement ok
+# ... and so is a column's method call: what it calls is known only when the body is read (spec 278)
+statement error
 ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.m AS SELECT t.name.upper() AS v FROM phys.main.t AS t;
+----
+a column's method call is written upper(t."name", ...) in a stored body
+
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.m AS SELECT upper(t.name) AS v FROM phys.main.t AS t;
 
 query T
 ACL ROLE "mgr" SELECT v FROM m;
@@ -170,3 +175,110 @@ statement error
 ACL ROLE "scoped" ACL NATIVE SELECT 1;
 ----
 has no ACL administration scope
+
+# --- spec 278 ---
+
+# a type, an aggregate named by a text, an ENUM a PIVOT reads: the body's as any other
+statement ok
+CREATE TYPE other.main.mood AS ENUM ('calm', 'busy');
+
+statement ok
+CREATE TYPE nodemood AS ENUM ('one', 'two');
+
+foreach body make_type('other.main.mood') from_json('1','"other.main.mood"') variant_to_parquet_variant(1::VARIANT,'other.main.mood')
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.ty AS SELECT {body} AS v;
+----
+outside the sources granted to the principal
+
+endloop
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.ty AS SELECT from_json(structure := '"other.main.mood"', json := '1') AS v;
+----
+takes its arguments by position
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.ty AS SELECT * FROM (SELECT 'one' AS a, 2 AS b) PIVOT (max(b) FOR a IN nodemood);
+----
+outside the sources granted to the principal
+
+statement ok
+ACL ADMIN DENY FUNCTION string_agg TO ROLE mgr;
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.ag AS SELECT list_aggregate(['a', 'b'], 'string_agg', ',') AS v;
+----
+"string_agg", which its author may not call
+
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.ag AS SELECT list_aggregate([1, 2], 'sum') AS v, make_type('INTEGER')::VARCHAR AS j;
+
+query II
+ACL ROLE "mgr" SELECT * FROM ag;
+----
+3	INTEGER
+
+# a point grant on the refresh or the check reaches no source the role is not granted, however the call is written
+statement ok
+ACL ADMIN GRANT FUNCTION platform.refresh_schema_objects TO ROLE pointed;
+
+statement ok
+ACL ADMIN GRANT FUNCTION platform.check_catalog TO ROLE pointed;
+
+statement ok
+CREATE TABLE other.hr.unlisted AS SELECT 1 AS x;
+
+foreach name c "c" C
+
+statement error
+ACL ROLE "pointed" SELECT platform.refresh_schema_objects('{name}', 'raw');
+----
+outside the sources granted to the principal
+
+endloop
+
+statement error
+ACL ROLE "pointed" SELECT platform.refresh_schema_objects('c', 'nowhere');
+----
+outside the sources granted to the principal
+
+query I
+ACL ROLE "pointed" SELECT count(*) FROM platform.check_catalog() WHERE detail LIKE '%unlisted%' OR object LIKE '%unlisted%';
+----
+0
+
+query I
+ACL ROLE "pointed" SELECT count(*) > 0 FROM platform.check_catalog();
+----
+true
+
+# roles compare exactly, whatever collation the store keeps them in
+statement ok
+SELECT acl_grant_admin('boss', 'policy');
+
+foreach kept role_catalogs admins
+
+statement ok
+ALTER TABLE aclcat.acl.{kept} RENAME TO {kept}_rows;
+
+statement ok
+CREATE VIEW aclcat.acl.{kept} AS SELECT * REPLACE ("role" COLLATE NOCASE AS "role") FROM aclcat.acl.{kept}_rows;
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM aclcat.acl.role_catalogs WHERE "role" IN ('MGR')), (SELECT count(*) FROM aclcat.acl.admins WHERE "role" IN ('BOSS'));
+----
+1	1
+
+statement error
+ACL ROLE "BOSS" ACL CREATE VIRTUAL CATALOG c2;
+----
+<REGEX>:.*(administ|manage).*
+
+statement error
+ACL ROLE "MGR" ACL CREATE VIRTUAL VIEW c.other_case AS SELECT 1 AS x;
+----
+<REGEX>:.*(administ|manage).*

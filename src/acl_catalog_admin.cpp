@@ -2544,6 +2544,12 @@ bool PolicyStore::CatalogRelationShaped(const string &vcat, const string &vname)
 	                          ->RowCount() > 0;
 }
 
+bool PolicyStore::CatalogRelationIsView(const string &vcat, const string &vname) {
+	return catalog && catalog->Query("SELECT 1 FROM " + catalog->Tbl("relations") + " WHERE \"vcat\" = " + Lit(vcat) +
+	                                 " AND " + KeyEqSql("\"vname\"", Lit(vname)) + " AND \"form\" = 'view' LIMIT 1")
+	                          ->RowCount() > 0;
+}
+
 bool PolicyStore::LiveAliasHolds(const string &vcat, const string &vname, optional_ptr<ClientContext> context) {
 	if (!catalog) {
 		return false;
@@ -2559,6 +2565,34 @@ bool PolicyStore::LiveAliasHolds(const string &vcat, const string &vname, option
 	return !phys.empty() &&
 	       Catalog::GetEntry(*context, EntryLookupInfo(CatalogType::TABLE_ENTRY, NamePath::KeyToQualified(phys)),
 	                         OnEntryNotFound::RETURN_NULL) != nullptr;
+}
+
+bool PolicyStore::RelationCovers(const string &vcat, const string &vname, const string &home_object,
+                                 optional_ptr<ClientContext> context) {
+	if (LiveAliasHolds(vcat, vname, context)) {
+		return true;
+	}
+	auto phys = home_object;
+	if (phys.empty() && catalog) {
+		phys = AliasPhysAt(
+		    *catalog, [&](const string &sql) { return catalog->Query(sql); }, vcat, vname);
+	}
+	if (phys.empty()) {
+		return false;
+	}
+	// looked up, never read: a remote table the client's transaction dropped is locked for a reader
+	bool held = true; // what cannot be told is held
+	try {
+		ProbeConnection con(*catalog->Db());
+		con.context->RunFunctionInTransaction([&]() {
+			held = Catalog::GetEntry(*con.context,
+			                         EntryLookupInfo(CatalogType::TABLE_ENTRY, NamePath::KeyToQualified(phys)),
+			                         OnEntryNotFound::RETURN_NULL) != nullptr;
+		});
+	} catch (std::exception &) {
+		held = true;
+	}
+	return held;
 }
 
 bool PolicyStore::CatalogRenameRelation(const string &vcat, const string &vname, const string &new_vname,

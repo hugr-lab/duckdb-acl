@@ -1,0 +1,137 @@
+# name: test/sql/acl_bodies_calls.test
+# description: spec 278 - a stored body calls what it was judged by, whatever the node's databases hold when it is read
+# group: [acl]
+
+require acl
+
+statement ok
+ATTACH ':memory:' AS phys;
+
+statement ok
+CREATE TABLE phys.main.t AS SELECT 1 AS id, 'a' AS name;
+
+statement ok
+ATTACH ':memory:' AS aclcat;
+
+statement ok
+SELECT acl_use_db('aclcat', 'acl', true);
+
+statement ok
+SET GLOBAL acl_allow_anonymous_admin=true;
+
+statement ok
+ACL ADMIN CREATE VIRTUAL CATALOG c;
+
+statement ok
+SELECT acl_grant_catalog('mgr', 'c', '{"manage": true, "select": true}', true);
+
+statement ok
+SELECT acl_grant_source('mgr', 'phys');
+
+# a view, a computed column, a predicate, a table function's body, a scalar's, a PIVOT: each with the system's functions
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.v AS SELECT upper(name), count(*) AS n, max(name) OVER () AS w FROM phys.main.t GROUP BY name ORDER BY upper(name);
+
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL TABLE c.t AS phys.main.t COLUMNS (id, upper(name) AS big) RLS (lower(name) = 'a');
+
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL TABLE FUNCTION c.f(x VARCHAR) AS SELECT upper(acl_arg(1)) AS v, i FROM range(2) AS r(i);
+
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL SCALAR c.s(x VARCHAR) RETURNS VARCHAR AS (upper(acl_arg(1)));
+
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.p AS SELECT * FROM (SELECT 'x' AS a, 'x' AS b) PIVOT (max(b), min(b) FOR a IN ('x'));
+
+loop shadowed 0 2
+
+query TIT
+ACL ROLE "mgr" SELECT * FROM v;
+----
+A	1	a
+
+query IT
+ACL ROLE "mgr" SELECT * FROM t;
+----
+1	A
+
+query TI
+ACL ROLE "mgr" SELECT * FROM f('q') ORDER BY i;
+----
+Q	0
+Q	1
+
+query T
+ACL ROLE "mgr" SELECT s('q');
+----
+Q
+
+query TT
+ACL ROLE "mgr" SELECT * FROM p;
+----
+x	x
+
+# ... and a column keeps the name the text gives it
+query T
+ACL ROLE "mgr" SELECT string_agg(column_name, ' | ' ORDER BY table_name, column_index) FROM duckdb_columns() WHERE table_name IN ('v', 'p');
+----
+x_max(b) | x_min(b) | upper("name") | n | w
+
+query T
+ACL ROLE "mgr" SELECT "upper(""name"")" FROM v;
+----
+A
+
+# ... whatever macros of these names the node's default database has by then
+statement ok
+CREATE OR REPLACE MACRO upper(x) AS 'macro';
+
+statement ok
+CREATE OR REPLACE MACRO lower(x) AS 'macro';
+
+statement ok
+CREATE OR REPLACE MACRO max(x) AS 'macro';
+
+statement ok
+CREATE OR REPLACE MACRO range(x) AS TABLE SELECT 7 AS i;
+
+endloop
+
+# written after them as well
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.after AS SELECT upper(name) AS u, main.lower(name) AS l FROM phys.main.t;
+
+query TT
+ACL ROLE "mgr" SELECT * FROM after;
+----
+A	a
+
+# a function granted that is not the system's is written whole
+statement ok
+CREATE MACRO phys.main.tag(x) AS x || '!';
+
+statement ok
+ACL ADMIN GRANT FUNCTION phys.main.tag TO ROLE mgr;
+
+statement error
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.own AS SELECT tag(name) AS v FROM phys.main.t;
+----
+is written whole in a stored body: phys.main.tag
+
+statement ok
+ACL ROLE "mgr" ACL CREATE VIRTUAL VIEW c.own AS SELECT phys.main.tag(name) AS v FROM phys.main.t;
+
+query T
+ACL ROLE "mgr" SELECT v FROM own;
+----
+a!
+
+# a body of nested queries is read once a level
+statement ok
+ACL ADMIN CREATE VIRTUAL VIEW c.nested AS SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT upper('a'))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) AS v;
+
+query T
+ACL ROLE "mgr" SELECT v FROM nested;
+----
+A
