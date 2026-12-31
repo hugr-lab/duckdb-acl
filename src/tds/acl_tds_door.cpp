@@ -161,26 +161,6 @@ public:
 		}
 	}
 
-	bool DboSchema(ClientContext &, const string &database, string &schema) override {
-		auto held = store.lock();
-		if (!held) {
-			return false;
-		}
-		Principal principal;
-		string reason;
-		if (!held->SessionPrincipal(handle, principal, reason)) {
-			return false;
-		}
-		// a schema of that name is meant by it; a catalog without one has its objects in `main`
-		auto written = NamePath::ChildKey(database.empty() ? string() : NamePath::ChildKey(string(), database), "dbo");
-		string vcat, path;
-		if (held->ResolveHeldSchema(principal, written, vcat, path)) {
-			return false;
-		}
-		schema = "main";
-		return true;
-	}
-
 	bool Ended(string &why) override {
 		auto held = store.lock();
 		if (!held) {

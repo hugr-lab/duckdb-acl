@@ -27,7 +27,7 @@ has tsql loaded by itself; `RegisterAclTdsDoor` loads it with `AclTdsPlatform`, 
 - **One session, several DuckDB connections** (MARS; inside a transaction one is shared), unlike Flight and quack:
   `Bind` binds and prepares each (`BindSession`, `PrepareSession` with the session scripts). `Ended` touches a session
   with a request in flight. What the door runs itself is between `BeginInternal` and `EndInternal`.
-- **`dbo`** is `main`, unless the principal holds a schema `dbo` (`DboSchema`).
+- **A schema is the one written**, `dbo` too: it is no name for `main`.
 - **One statement a text**: `RewriteAfterOptions` (rewriter) takes T-SQL's options before one statement (`SET NOCOUNT
   ON; SELECT ...`, kept in variables `tsql_set_<name>`), at this door only; the parts run one by one, each with a text of
   its own noted as decided. Batches come with plducksql.

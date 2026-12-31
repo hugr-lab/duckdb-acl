@@ -44,8 +44,8 @@ the role `''` (see [Functions](../functions.md)).
   for an audience of the policy. A token for Azure SQL is refused unless a client of the policy names its audience, which
   only [a managed identity](#entra-id) needs.
 
-`Database` names a catalog the principal holds; without one it is the main catalog. `dbo` is the catalog's schema
-`main`, unless it has a schema `dbo`.
+`Database` names a catalog the principal holds; without one it is the main catalog. A schema is the one you write:
+objects without a schema of their own are in `main`, and `dbo` is there only if the catalog has a schema of that name.
 
 ### Entra ID
 
@@ -108,12 +108,12 @@ EXEC sp_addlinkedsrvlogin 'acl', 'false', NULL, 'reports', '<password>';
 EXEC sp_serveroption 'acl', 'rpc out', 'true';
 EXEC sp_serveroption 'acl', 'remote proc transaction promotion', 'false';
 
-SELECT * FROM acl.sales.dbo.orders WHERE id > 100;
+SELECT * FROM acl.sales.main.orders WHERE id > 100;
 SELECT * FROM OPENQUERY(acl, 'SELECT region, sum(amount) AS amount FROM orders GROUP BY region');
 EXEC ('INSERT INTO orders (id, tenant) VALUES (?, ?)', 7, 'acme') AT acl;
 ```
 
-A write goes by `EXEC (...) AT`: `INSERT INTO acl.sales.dbo.orders` opens a server cursor, which the door does not
+A write goes by `EXEC (...) AT`: `INSERT INTO acl.sales.main.orders` opens a server cursor, which the door does not
 have.
 
 `INSERT INTO #t EXEC (...) AT acl` needs `remote proc transaction promotion` off: the door takes no part in a distributed
@@ -139,7 +139,7 @@ Server does not compare it with a column of another one: name the collation at y
 
 ```sql
 SELECT r.name, s.amount FROM dbo.regions r
-JOIN acl.sales.dbo.sales s ON r.region COLLATE Latin1_General_100_BIN2_UTF8 = s.region;
+JOIN acl.sales.main.sales s ON r.region COLLATE Latin1_General_100_BIN2_UTF8 = s.region;
 ```
 
 SQL Server sends the whole text to the node when all of its tables are there. In a `UNION ALL` of a column and a text of
