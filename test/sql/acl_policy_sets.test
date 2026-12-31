@@ -474,7 +474,7 @@ refused	relation	NULL	hr.h1	NULL	NULL	NULL	<REGEX>:the files no longer hold it, 
 statement error
 ACL ROLE "keeper" SYNC POLICY SET two EMPTY;
 ----
-nothing is written
+the policy set "two" is synced by
 
 query I
 SELECT count(*) FROM store.acl.relations WHERE vname IN ('s1', 'h1');

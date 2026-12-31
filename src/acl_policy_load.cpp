@@ -2893,12 +2893,18 @@ private:
 				                      "files may hold",
 				                      name);
 			}
-			// spec 264: a set is read by the policy bundle, by a right to it, and by who administers a catalog (whose
-			// own objects it may hold)
+			// spec 264: a set is read by the policy bundle, by a right to it, and by who administers a catalog
 			if (!rights.Policy() && !rights.PolicySetRight(set.name, false) && rights.catalogs.empty()) {
 				throw BinderException(
 				    "acl admin: the policy set \"%s\" is planned and synced by the policy bundle, by a "
 				    "right to it, or by an administrator of a catalog",
+				    set.name);
+			}
+			if (!check && !Keeps(set)) {
+				// spec 280: what a set wrote is its own, and the next sync of who keeps it would find more there
+				throw BinderException(
+				    "acl admin: the policy set \"%s\" is synced by the policy bundle or by a right to "
+				    "SYNC it - an administrator of a catalog may plan it",
 				    set.name);
 			}
 			if (!set.repository.empty() && !request.repository.empty() && set.repository != request.repository) {
@@ -2906,12 +2912,6 @@ private:
 				    "acl admin: policy set \"%s\" is kept in the repository \"%s\", not \"%s\" - ALTER "
 				    "POLICY SET … SET REPOSITORY moves it",
 				    set.name, set.repository, request.repository);
-			}
-			if (!check && set.repository.empty() && !request.repository.empty() && !Keeps(set)) {
-				throw BinderException(
-				    "acl admin: the repository of the policy set \"%s\" is said by the policy bundle or "
-				    "a right to SYNC it",
-				    set.name);
 			}
 			// the policy bundle needs no right to a set; without one, each statement needs its own
 			set.by_right = !rights.Policy() && rights.PolicySetRight(set.name, !check);

@@ -724,9 +724,15 @@ string PolicyStore::SessionOpenBody(const string &token, const string &door, Pri
 		return refused(principal, "at_capacity",
 		               "acl: at acl_max_sessions - a new session is refused, never an old one ended");
 	}
+	auto of_principal = [&](const Session &session) {
+		return session.principal.subject == principal.subject && session.principal.issuer == principal.issuer &&
+		       (!principal.subject.empty() || PrincipalIdentity(session.principal) == identity);
+	};
+	auto replaced = replacing.empty() ? sessions.end() : sessions.find(replacing);
+	bool own_seat = replaced != sessions.end() && of_principal(replaced->second); // it takes none it did not have
 	// spec 269: the last quarter of the node's sessions, and of quack's seats, is for those who hold little of them
 	auto past_share = [&](idx_t most, idx_t held, bool quack_only) {
-		if (most == 0 || !InLastQuarter(most, held)) {
+		if (most == 0 || own_seat || !InLastQuarter(most, held)) {
 			return false;
 		}
 		idx_t own = 0;
@@ -737,10 +743,7 @@ string PolicyStore::SessionOpenBody(const string &token, const string &door, Pri
 				continue;
 			}
 			of_door++;
-			own += session.principal.subject == principal.subject && session.principal.issuer == principal.issuer &&
-			               (!principal.subject.empty() || PrincipalIdentity(session.principal) == identity)
-			           ? 1
-			           : 0;
+			own += of_principal(session) ? 1 : 0;
 		}
 		return PastOwnShare(most, of_door, own);
 	};

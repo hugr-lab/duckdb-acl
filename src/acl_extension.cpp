@@ -609,6 +609,12 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "session holds a duckdb connection (spec 050), so this bounds held "
 	                          "connections too - 1000 is a deliberately conservative default",
 	                          LogicalType::BIGINT, Value::BIGINT(1000), nullptr, SetScope::GLOBAL);
+	// spec 280: behind a front or a NAT all clients have one address, so it is off unless somebody knows better
+	config.AddExtensionOption("acl_max_unidentified_per_address",
+	                          "acl: how many quack connections, and how many Flight calls, of one address may be open "
+	                          "at once before the door knows whose they are; past it a new one is refused (0 = no "
+	                          "limit). An IPv6 address counts by its /64",
+	                          LogicalType::BIGINT, Value::BIGINT(0), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("acl_max_acting_records",
 	                          "acl: how many users one pool session may act for at once (spec 223) - at the cap the "
 	                          "pool's own oldest idle record ends; 0 means unlimited. A record holds no connection "

@@ -291,6 +291,7 @@ audit's `session` / `refused` event:
 | `UNAUTHENTICATED` `acl: authentication failed` | no token, one that does not verify or had expired at open (`principal`), a policy that does not route it (`policy_error`) | another token |
 | `PERMISSION_DENIED` `acl: this principal may not use the Flight door` | none of its roles may (`door`) | the right: `ALTER ROLE … SET DOORS`, or `acl_default_doors` |
 | `UNAVAILABLE` `acl: node at capacity - it seats no new session now; try another node` | `acl_max_sessions`, or the resource group's `max_sessions` (`at_capacity`) | another node, or later |
+| `UNAVAILABLE` `acl: too many calls from this address before a sign-in - try again` | `acl_max_unidentified_per_address` is set and reached (`at_capacity`, a `connect_refused` event, one a second at most) | later |
 | `UNAVAILABLE` `acl: the node cannot decide now - try again` | the policy source or the issuer's keys could not be read (`source_error`) | later |
 | `UNAVAILABLE` `acl: node is draining - not accepting new sessions` | the node is in drain (`draining`) | another node |
 | `UNAVAILABLE`, naming the resource groups | the node serves other resource groups (`wrong_resource_group`) | a node of those groups |
@@ -579,6 +580,13 @@ result and sending a load count as using the session.
 
 **Before a client is known** the door gives it little: 10 seconds for a request, on Flight for the first message of a
 call too, and 64 KiB of a quack connect or a password sign-in.
+
+`acl_max_unidentified_per_address` bounds how many of one address may be in that state at once, at each door: a quack
+connection until its client is seated, a Flight call until its token is verified, so also a password sign-in. Past it a
+new quack connection is closed, and a Flight call answers `UNAVAILABLE`. Clients that are signed in do not count. It is
+off by default: behind a front or a NAT all clients have one address, and one of them could use up the number for the
+others. Set it where clients come to the door directly, and above what one machine opens at once: a driver's parallel
+calls each count for a moment. The TDS door has [a setting of its own](clients/sql-server.md).
 
 Clients that set `quack_fetch_read_ahead = 8` let a node seat eight times as many. Setting
 `acl_quack_client_depth = 8` to match makes the door count them that way.

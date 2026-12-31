@@ -75,6 +75,11 @@ string ReadPemArg(ClientContext &context, const string &arg, const char *what, c
 //! (acl_door_certificate_refresh, GLOBAL; 0 = read once, at serve)
 idx_t DoorCertificateRefresh(DatabaseInstance &db);
 
+//! spec 280: how many connections (quack) or calls (Flight) of one address a door serves at once before it knows whose
+//! they are (acl_max_unidentified_per_address, GLOBAL; 0 = no limit), and what the audit says of a refusal
+int64_t MostUnidentifiedPerAddress(DatabaseInstance &db);
+string UnidentifiedRefusal(const string &address);
+
 //! The host part of a listen uri as either door writes it: `quack:host:port`, `grpc://host:port`,
 //! `grpc+tls://host:port` or a bare `host:port`; a bracketed IPv6 literal keeps its brackets.
 string ListenHost(const string &uri);

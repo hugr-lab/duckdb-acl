@@ -8,11 +8,13 @@
 
 #pragma once
 
+#include "acl_stranger_count.hpp"
 #include "httplib.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <set>
 
@@ -25,13 +27,22 @@ class AclQuackStrangers {
 public:
 	static constexpr int64_t FIRST_WAIT_SECONDS = 10;
 
+	//! spec 280: `acl_max_unidentified_per_address` as it stands, and what is made of a refusal
+	std::function<int64_t()> most_per_address;
+	std::function<void(const std::string &address)> refused;
+
 	//! One accepted socket, from its accept to its close, on the worker that serves it
 	class Connection {
 	public:
-		Connection(AclQuackStrangers &strangers_p, socket_t sock_p) : strangers(strangers_p), sock(sock_p) {
+		Connection(AclQuackStrangers &strangers_p, socket_t sock_p, const std::string &address)
+		    : strangers(strangers_p), sock(sock_p) {
+			before = Current();
+			admitted = strangers.Admit(place, address);
+			if (!admitted) {
+				return;
+			}
 			std::lock_guard<std::mutex> guard(strangers.lock);
 			strangers.open.insert(this);
-			before = Current();
 			Current() = this;
 			WaitLocked();
 		}
@@ -39,6 +50,10 @@ public:
 			std::lock_guard<std::mutex> guard(strangers.lock);
 			strangers.open.erase(this);
 			Current() = before;
+		}
+		//! False: its address has as many strangers here as it may, and the connection is closed unread
+		bool Admitted() const {
+			return admitted;
 		}
 		//! The request is here, and what is made of it takes its time
 		void Arrived() {
@@ -50,6 +65,7 @@ public:
 			std::lock_guard<std::mutex> guard(strangers.lock);
 			known = true;
 			waits = false;
+			place.Leave();
 		}
 		//! The request was answered: the next one
 		void Next() {
@@ -77,6 +93,8 @@ public:
 		AclQuackStrangers &strangers;
 		socket_t sock;
 		Connection *before = nullptr;
+		StrangerCount::Place place;
+		bool admitted = true;
 		bool known = false;
 		bool waits = false;
 		std::chrono::steady_clock::time_point until;
@@ -95,6 +113,17 @@ public:
 	}
 
 private:
+	bool Admit(StrangerCount::Place &place, const std::string &address) {
+		if (!most_per_address || count->Take(place, address, most_per_address())) {
+			return true;
+		}
+		if (refused && count->Tells()) {
+			refused(address);
+		}
+		return false;
+	}
+
+	shared_ptr<StrangerCount> count = make_shared_ptr<StrangerCount>();
 	std::mutex lock;
 	std::set<Connection *> open;
 };
@@ -131,10 +160,15 @@ private:
 	bool process_and_close_socket(socket_t sock) override {
 		bool ok;
 		{
-			AclQuackStrangers::Connection connection(strangers, sock);
 			std::string peer, local;
 			int peer_port = 0, local_port = 0;
 			duckdb_httplib::detail::get_remote_ip_and_port(sock, peer, peer_port);
+			AclQuackStrangers::Connection connection(strangers, sock, peer);
+			if (!connection.Admitted()) {
+				duckdb_httplib::detail::shutdown_socket(sock);
+				duckdb_httplib::detail::close_socket(sock);
+				return false;
+			}
 			duckdb_httplib::detail::get_local_ip_and_port(sock, local, local_port);
 			ok = AclQuackServeSocket(svr_sock_, sock, connection, keep_alive_max_count_, keep_alive_timeout_sec_,
 			                         [&](bool close_connection, bool &connection_closed) {
@@ -170,18 +204,21 @@ public:
 private:
 	bool process_and_close_socket(socket_t sock) override {
 		namespace tls = duckdb_httplib::tls;
+		std::string peer;
+		int peer_port = 0;
+		duckdb_httplib::detail::get_remote_ip_and_port(sock, peer, peer_port);
 		tls::session_t session = nullptr;
-		{
-			std::lock_guard<std::mutex> guard(context_lock);
-			session = tls::create_session(tls_context(), sock);
-		}
 		bool ok = false;
-		if (session) {
-			AclQuackStrangers::Connection connection(strangers, sock);
-			if (tls::accept_nonblocking(session, sock, read_timeout_sec_, read_timeout_usec_, nullptr)) {
-				std::string peer, local;
-				int peer_port = 0, local_port = 0;
-				duckdb_httplib::detail::get_remote_ip_and_port(sock, peer, peer_port);
+		{
+			// gone before the socket is closed: its number may be another connection's then
+			AclQuackStrangers::Connection connection(strangers, sock, peer);
+			if (connection.Admitted()) {
+				std::lock_guard<std::mutex> guard(context_lock);
+				session = tls::create_session(tls_context(), sock);
+			}
+			if (session && tls::accept_nonblocking(session, sock, read_timeout_sec_, read_timeout_usec_, nullptr)) {
+				std::string local;
+				int local_port = 0;
 				duckdb_httplib::detail::get_local_ip_and_port(sock, local, local_port);
 				try {
 					ok = AclQuackServeSocket(

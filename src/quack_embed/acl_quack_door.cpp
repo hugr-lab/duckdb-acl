@@ -735,6 +735,15 @@ bool AclQuackSessionLives(QuackConnection &connection, bool used) {
 	}
 }
 
+void AclQuackStrangerRefused(DatabaseInstance &db, const string &address) {
+	try {
+		if (auto store = PolicyStore::Of(db)) {
+			store->AuditDoor("quack", "connect_refused", false, "at_capacity", UnidentifiedRefusal(address));
+		}
+	} catch (...) { // NOLINT: the connection is refused whatever the audit does
+	}
+}
+
 void AclQuackEndStatement(QuackConnection &connection, const string &reason) {
 	if (connection.duckdb_connection) {
 		connection.duckdb_connection->Interrupt();

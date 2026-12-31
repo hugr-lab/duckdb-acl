@@ -189,6 +189,8 @@ string AclQuackLogText(const string &query);
 //! ... and an error in it: without the lines of the statement duckdb puts under its message, a parser's error only as
 //! one
 string AclQuackLogError(const string &error);
+//! spec 280: a connection closed unread, its address having too many the door does not know: the audit's. Never throws
+void AclQuackStrangerRefused(DatabaseInstance &db, const string &address);
 //! spec 269: stop the connection's statement, whoever waits for it answered with `reason`
 void AclQuackEndStatement(QuackConnection &connection, const string &reason);
 //! spec 269: the heartbeat_timeout a client gets for the one it asked for (`acl_quack_heartbeat_max`)

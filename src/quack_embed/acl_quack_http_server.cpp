@@ -28,6 +28,7 @@
 #include "quack_periodic_worker.hpp"
 #include "quack_uri.hpp"
 
+#include "acl_door_common.hpp"
 #include "acl_door_port.hpp"
 #include "acl_quack_server.hpp"
 #include "acl_quack_embed.hpp"
@@ -339,6 +340,18 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 		server = make_uniq<AclQuackHttpListener>(strangers);
 	}
 
+	// spec 280: before the listener serves anybody
+	auto owner_db = db_ptr;
+	strangers.most_per_address = [owner_db]() -> int64_t {
+		auto owner = owner_db.lock();
+		return owner ? MostUnidentifiedPerAddress(*owner) : 0;
+	};
+	strangers.refused = [owner_db](const string &address) {
+		if (auto owner = owner_db.lock()) {
+			acl::AclQuackStrangerRefused(*owner, address);
+		}
+	};
+
 	auto &db_config = DBConfig::GetConfig(*context.db);
 	Value max_connections_val = Value::UBIGINT(1024);
 	db_config.TryGetCurrentSetting("acl_quack_server_max_connections", max_connections_val);
@@ -565,6 +578,11 @@ AclQuackServer::AclQuackServer(ClientContext &context, const QuackUri &uri_p, co
 		}
 		// quack 3bc63c0 (#360): the request's log row carries the caller's address as the transport saw it
 		auto response = HandleMessage(stream, req.remote_addr);
+		if (response->Type() == MessageType::CONNECTION_RESPONSE) {
+			if (auto connection = AclQuackStrangers::Connection::Current()) {
+				connection->Known(); // seated: no stranger any more (spec 280)
+			}
+		}
 		if (response->Type() == MessageType::ERROR_RESPONSE) {
 			// spec 096 addendum: a CONNECT refused by placement names the groups that serve the principal
 			auto &extra = response->Cast<ErrorResponse>().Error().ExtraInfo();
