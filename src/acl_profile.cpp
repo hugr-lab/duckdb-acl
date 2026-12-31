@@ -13,6 +13,7 @@
 
 #include "acl_audit_pipeline.hpp"
 #include "acl_list_items.hpp"
+#include "acl_memory_guard.hpp"
 #include "acl_policy.hpp"
 #include "acl_policy_load.hpp"
 
@@ -721,6 +722,9 @@ public:
 	AclProfileState(DatabaseInstance &db, weak_ptr<AuditPipeline> pipeline_p) : pipeline(std::move(pipeline_p)) {
 		held_pool.Attach(db);
 	}
+	~AclProfileState() override {
+		NotRunning();
+	}
 
 	weak_ptr<AuditPipeline> pipeline;
 	//! The notes of the batch this connection is executing: the thread's queue, taken whole at the
@@ -778,6 +782,48 @@ public:
 	vector<shared_ptr<LineageJob>> held_runs;
 	PoolHeld held_pool; // spec 274: their weight, bounded and counted as the worker's queue is
 	vector<shared_ptr<PhysicalLineage>> held_physical;
+
+	//! spec 275: the running statement among those the guard of a node short of memory may end (no store: it is not
+	//! there), and whether it was ended
+	uint64_t running_number = 0;
+	shared_ptr<PolicyStore> running_store;
+	shared_ptr<std::atomic<bool>> ended_for_memory;
+
+	//! A principal's statement counts from here. One that a door's hook is asked about counts from there instead: it
+	//! may wait in the line for memory first, and has a text of its own for its client
+	void Running(ClientContext &context) {
+		NotRunning();
+		ended_for_memory.reset();
+		if (!principal_statement || ClientConfig::GetConfig(context).get_result_collector) {
+			return;
+		}
+		auto store = store_ref.lock();
+		if (!store) {
+			return;
+		}
+		MemoryPlaces::Statement statement;
+		statement.writes = !has_note || note.statement != "select"; // not known to be a read: with the writes, last
+		auto ended = make_shared_ptr<std::atomic<bool>>(false);
+		weak_ptr<ClientContext> running = context.shared_from_this();
+		statement.end = [running, ended]() -> shared_ptr<void> {
+			auto client = running.lock();
+			if (client) {
+				*ended = true;
+				client->Interrupt();
+			}
+			return client;
+		};
+		ended_for_memory = std::move(ended);
+		running_number = store->memory_places.Add(std::move(statement));
+		running_store = std::move(store);
+	}
+
+	void NotRunning() {
+		if (running_store) {
+			running_store->memory_places.Remove(running_number);
+			running_store.reset();
+		}
+	}
 
 	//! spec 200: a query runs on the connection - what duckdb parses now is its own (a type, a column list, a pragma's
 	//! expansion), never a statement of the client's
@@ -880,6 +926,7 @@ public:
 			}
 		}
 		query_text = principal_statement ? query : string();
+		Running(context);
 		if (principal_statement && !query_info.lazy_sources.empty()) {
 			// spec 177: a lazy source the statement reads may have gone idle since it was decided (a prepared
 			// statement, a later statement of its batch): attached again before it binds. A failure is the bind's
@@ -960,6 +1007,11 @@ public:
 
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		query_active = false;
+		NotRunning();
+		if (error && error->HasError() && ended_for_memory && *ended_for_memory) {
+			// spec 275: what its client reads, whatever its interrupt became on the way (a scanner's own error)
+			*error = ErrorData(ExceptionType::OUT_OF_MEMORY, NODE_SHORT_OF_MEMORY);
+		}
 		bool was_preparing = preparing || door_preparing > 0; // spec 222: a PREPARE is no execution to record
 		// spec 200 stage 4b: an ordinary connection reads the ACL prefix with our grammar whatever its owner set (a
 		// RESET of active_grammar_extensions clears every extension) - switched on again for its next statement

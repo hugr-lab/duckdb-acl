@@ -215,12 +215,10 @@ struct NodeMemoryState {
 	std::atomic<int64_t> ended {0};
 };
 
-//! The running statements that hold a place in the line for memory, and how each is ended
+//! The running statements, in the order they started, and how each is ended
 class MemoryPlaces {
 public:
 	struct Statement {
-		//! what it asked the line for
-		idx_t asked = 0;
 		bool writes = false;
 		//! Must not wait, and must not give the statement's place back: `EndOne` holds the lock its removal takes, so a
 		//! statement that is over is never ended, nor the next one on its connection. It answers what it kept alive
@@ -242,18 +240,28 @@ public:
 			statements.erase(entry);
 		}
 	}
-	//! The one that asked for most, of equal ones the youngest; a write when nothing else is left. False when none is
+	//! The guard's look, ten a second. A statement that started after the last one is not ended yet: most are over by
+	//! the next, and ending them would free nothing
+	void Look() {
+		lock_guard<mutex> guard(lock);
+		settled = looked;
+		looked = last;
+	}
+	//! The one that started last, then the one before it; a write when nothing else is left (spec 275). What a
+	//! statement holds beside the pool nobody knows, so nothing is guessed about it. False when there is none
 	bool EndOne() {
 		std::function<shared_ptr<void>()> end;
 		shared_ptr<void> kept;
 		lock_guard<mutex> guard(lock);
 		auto chosen = statements.end();
 		for (auto it = statements.begin(); it != statements.end(); ++it) {
+			if (it->first > settled) {
+				break;
+			}
 			if (!it->second.end) {
 				continue; // ended already
 			}
-			if (chosen == statements.end() || (chosen->second.writes && !it->second.writes) ||
-			    (chosen->second.writes == it->second.writes && it->second.asked >= chosen->second.asked)) {
+			if (chosen == statements.end() || chosen->second.writes || !it->second.writes) {
 				chosen = it;
 			}
 		}
@@ -270,6 +278,9 @@ private:
 	mutex lock;
 	map<uint64_t, Statement> statements;
 	uint64_t last = 0;
+	//! the last one that ran at this look, and at the one before
+	uint64_t looked = 0;
+	uint64_t settled = 0;
 };
 
 //! What the client of a statement ended for want of memory hears

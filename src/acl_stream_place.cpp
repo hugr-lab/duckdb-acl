@@ -49,6 +49,7 @@ MemoryPlace::Outcome MemoryPlace::Take(DatabaseInstance &db, const shared_ptr<Po
                                        string &refusal) {
 	place.reset();
 	if (!ask.Any()) {
+		place = make_shared_ptr<MemoryPlace>(store, ask);
 		return Outcome::TAKEN;
 	}
 	bool was_interrupted = false;
@@ -86,7 +87,7 @@ shared_ptr<MemoryPlace> MemoryPlace::Join(DatabaseInstance &db, const shared_ptr
                                           bool &fits) {
 	fits = true;
 	if (!ask.Any()) {
-		return nullptr;
+		return make_shared_ptr<MemoryPlace>(store, ask);
 	}
 	fits = store->memory_line.Join(ask, [&db]() { return MemoryRoomNow(db); });
 	store->CountQueue("memory", ask.compute > 0 ? "compute" : "read", "joined", std::chrono::steady_clock::duration(0));
@@ -118,12 +119,13 @@ MemoryPlace::~MemoryPlace() {
 	if (number > 0) {
 		store->memory_places.Remove(number);
 	}
-	store->memory_line.Release(ask);
+	if (ask.Any()) {
+		store->memory_line.Release(ask);
+	}
 }
 
 void MemoryPlace::EndBy(std::function<shared_ptr<void>()> end) {
 	MemoryPlaces::Statement statement;
-	statement.asked = ask.Total();
 	statement.writes = ask.writes;
 	statement.end = [this, end]() {
 		ended = true;

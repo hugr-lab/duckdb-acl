@@ -42,11 +42,11 @@ it ten times a second. Below, the limit is the container's, and the reserve is `
    in again. A front seats it on another node. The line for memory counts with the lowered limit, so new statements of
    the sessions already there wait, and are refused after `acl_stream_queue_timeout` as today.
 3. **Statements end.** Past the limit less half the reserve, running statements are interrupted one at a time, half a
-   second apart, until the memory is below. The one that asked the line for most goes first, of equal ones the youngest.
+   second apart, until the memory is below. The one that started last goes first (spec 275 changed the order).
    Its client gets `Out of Memory Error: the node is short of memory`. The session and its temp tables stay; an open
-   transaction is lost, as with any statement of duckdb's that runs out of memory. A write is ended last. Only a
-   statement that stands in the line for memory can be ended: a write over Flight and a statement that asks for nothing
-   do not. Over TDS the client reads the door's own text for a place taken back.
+   transaction is lost, as with any statement of duckdb's that runs out of memory. A write is ended last. Spec 275
+   made every statement of a principal one that can be ended, whatever it asked the line. Over TDS the client reads the
+   door's own text for a place taken back.
 4. **Freed memory goes back.** Past the limit less the reserve, and as long as `memory_limit` is lowered, at most every
    5 s, the node has duckdb's allocator return the pages it keeps (the pool's limit set again to what it is). An idle
    allocator returns nothing by itself, and its pages count as beside the pool: the first version asked only past the

@@ -938,7 +938,7 @@ void AclQuackEndForgotten(DatabaseInstance &db, QuackConnection &connection) {
 			lock_guard<mutex> guard(known->lock);
 			place = known->place.lock();
 		}
-		if (!stream || !place) {
+		if (!stream || !place || !place->InLine()) {
 			return;
 		}
 		auto forgotten = store->stream_pool->Unread(*LedgerOf(context, stream), std::chrono::seconds(idle));
