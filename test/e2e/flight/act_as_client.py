@@ -144,6 +144,8 @@ check("a_listing", lambda: run("SELECT table_name FROM information_schema.tables
                                "('orders', 'customers') ORDER BY 1", a))
 # the pool's connection is the pool's: its variables, temps, USE and settings never reach the user
 check("a_getvariable", lambda: run("SELECT getvariable('e2e_region') AS r", a))
+check("a_variables", lambda: run("SELECT name FROM duckdb_variables()", a))
+check("a_prepared", lambda: run("SELECT statement FROM duckdb_prepared_statements()", a))
 check("pool_temp", lambda: run("CREATE TEMP TABLE pool_tmp AS SELECT 7 AS x"))
 check("pool_temp_own", lambda: run("SELECT x FROM pool_tmp"))
 check("a_pool_temp", lambda: run("SELECT x FROM pool_tmp", a))
@@ -207,3 +209,24 @@ if os.environ.get("ACL_NAMELESS"):  # spec 270: a token with no subject
     check("nameless", lambda: run("SELECT 1 AS one", os.environ["ACL_NAMELESS"]))
 # after all of it the pool's own session is still the pool's
 check("pool_after", lambda: run("SELECT x FROM pool_tmp"))
+
+if not lifecycle:
+    # a pool that gives a connection up ends its session: what it wrote in a transaction left open is gone with it
+    own = flight.FlightCallOptions(headers=[(b"authorization", f"Bearer {a}".encode())])
+
+    def mine(sql):
+        found = client.get_flight_info(flight.FlightDescriptor.for_command(statement_query(sql)), own)
+        return rows(client.do_get(found.endpoints[0].ticket, own).read_all())
+
+    count = "SELECT count(*) FROM c.ledger WHERE id = 9901"
+    MemoryJar.cookie = ""
+    check("txn_warm", lambda: mine("SELECT 1 AS one"))  # the first call brings the session's cookie
+    check("txn_open", lambda: mine("BEGIN"))
+    check("txn_write", lambda: mine("INSERT INTO c.ledger (id, amount) VALUES (9901, 1)"))
+    check("txn_own", lambda: mine(count))
+    kept, MemoryJar.cookie = MemoryJar.cookie, ""
+    check("txn_other", lambda: mine(count))
+    MemoryJar.cookie = kept
+    check("txn_close", lambda: len(list(client.do_action(flight.Action("CloseSession", b""), own))))
+    MemoryJar.cookie = ""
+    check("txn_after", lambda: mine(count))

@@ -194,3 +194,10 @@ answers `MovedSince` (`Role` / `Object` / `Names` / `Functions`: `EnsureFresh`'s
 `TARGETED_MAX`): not kept, one snapshot as above. `EnsureFresh` reads all it needs in one `InSnapshot`. An object's rows
 are asked by name of each table (`IN`, up to 64 objects; a correlation is no filter a scanner sends). Listings read
 again as before. Test `acl_rights_under_change.test`.
+
+**Spec 272 — what a node holds of the policy, and how long**: a check the store did not answer leaves the rights held in
+use for `acl_policy_max_staleness` s from its last answer (`last_answered`, `unanswered`, `ServesUnanswered` in
+`CatalogBackend::Refresh`); past it, or where the answer is needed (`must_answer`: a schema outside the window, this
+node's own write not adopted), every statement is refused with the store's error, asked once per check interval. Not
+kept: a function decision with a key over `MAX_KEY_BYTES`, an answer about a name over `MAX_KEPT_NAME`, a role set's
+catalogs (`held_catalogs`) read in another epoch. Test: `test_acl_policy_silence.cpp`.

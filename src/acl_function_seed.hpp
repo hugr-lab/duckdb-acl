@@ -493,7 +493,6 @@ static const FunctionSeedMember ACL_FUNCTION_SEED_MEMBERS[] = {
     {"base", "system", "main", "repeat", "scalar"},
     {"base", "system", "main", "replace", "scalar"},
     {"base", "system", "main", "replace_type", "scalar"},
-    {"base", "system", "main", "reservoir_quantile", "scalar"},
     {"base", "system", "main", "reverse", "scalar"},
     {"base", "system", "main", "right", "scalar"},
     {"base", "system", "main", "right_grapheme", "scalar"},

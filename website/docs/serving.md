@@ -874,7 +874,7 @@ x-acl-act-as: <the user's token>
   catalog listings, writes, ingest, lineage, calls in the user's context - and run on the pool's connection, in the
   pool's resource group, with the pool session's limits. USE, SET, temporary tables, transactions, `SET SESSION TRACE`
   and view-as are the pool session's and refused under the header; the statement reads no temporary table of the
-  pool's, none of its variables or settings (`getvariable`, `current_setting` refused), and never runs inside the
+  pool's, none of its variables or settings (`getvariable`, `current_setting` and the functions that list them or its prepared statements are refused), and never runs inside the
   pool's transaction.
 - **A record per user**: the pool's session keeps, per user, a record in the node's session list - no connection, no
   state - that holds the user's delegation in the secrets service and what a call in the user's context binds to.

@@ -204,7 +204,8 @@ Evaluated in this order:
    another server), the engine's `__internal_*` helpers; what takes a statement, a plan or a physical table's name as
    text (`json_serialize_plan`, `json_deserialize_sql`, substrait's functions, `index_key`, `emeans_stream` and
    `emeans_stream_spherical`, and in FROM `histogram`, `histogram_values`, `duckdb_table_sample`), the node's statement
-   log (`duckdb_logs`) and its external resources. No grant re-opens one: the write refuses the name;
+   log (`duckdb_logs`), its external resources, and `reservoir_quantile`, whose sample is as large as the caller says
+   (`quantile_cont` and `approx_quantile` stay). No grant re-opens one: the write refuses the name;
 2. the key: a bare name resolves among the members of that name and kind - `system.main` first,
    then `system.pg_catalog`, then any other system schema, then a physical catalog's; two physical
    candidates refuse as ambiguous; a qualified name is its own key; a qualified name that is no
@@ -405,8 +406,9 @@ Below the statement gate, an unknown query-node type or table-reference form is 
 A principal sets nothing that changes "what a name resolves to (`search_path`), what is read
 (`file_search_path`, `enable_external_access`), or what a statement costs (`threads`,
 `memory_limit`)" (spec 068). `SET GLOBAL` is refused; `SET VARIABLE` is refused; a listed setting
-without a session of the client's own is refused, so "a prefix-per-statement deployment never
-carries state between principals". Every setting a decision reads is registered `SetScope::GLOBAL`
+without a session of the client's own is refused, so a setting never passes from one principal to the next on a
+connection a gateway shares. Temporary tables and an open transaction are the connection's: give each user a connection
+where they use them (the checklist, section 9). Every setting a decision reads is registered `SetScope::GLOBAL`
 and read through the `DatabaseInstance`, so a session-scoped `SET` cannot silently change it (spec 009,
 spec 040 addendum for `acl_jwt_clock_skew`); the session-scoped ones are the quack door's tuning and a
 client's own context - trace, lineage and a lower listing cap ([settings](settings.md)).
@@ -910,6 +912,10 @@ The deployment invariants and what to check before a node serves anyone:
       parses with `acl`, put there as the connection opens and put back after a statement that cleared it -
       `current_setting('active_grammar_extensions')` lists `acl` on a gateway's connection. DuckDB's `allow_parser_override_extension` is no switch of acl's: it
       stays `DEFAULT`, so no other extension's parser override reads a text before acl's grammar.
+- [ ] A gateway that serves several users on one connection by a prefix does not pass on their `BEGIN` / `COMMIT` /
+      `ROLLBACK` and grants them no `temp`: both belong to the connection, so the next user would run inside another's
+      transaction and read another's temporary tables. Otherwise each user has a connection (`acl_bind_role`). A door
+      gives each session its own.
 - [ ] A gateway checks a client's text before it composes the prefix - valid UTF-8, one statement, accepted by DuckDB's
       tokenizer: DuckDB refuses either kind of text before any extension sees it and draws that error under the whole
       text, the prefix - a token - included (specs 150, 200). `acl_session_sql` makes the tokenizer's check itself; the

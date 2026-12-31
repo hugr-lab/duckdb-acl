@@ -297,6 +297,7 @@ echo "$got" | grep -q "'n': \[3\]" || fail "a role that states no doors lost Fli
 # wire. The reason belongs to the operator's audit; the client hears that the node cannot decide now (spec 227).
 cat >&3 <<SQL
 SET GLOBAL acl_version_check_interval=0;
+SET GLOBAL acl_policy_max_staleness=0;
 SET GLOBAL acl_allow_anonymous_admin=true;
 ALTER TABLE store.acl.meta RENAME TO meta_gone;
 SET GLOBAL acl_allow_anonymous_admin=false;

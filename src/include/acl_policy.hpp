@@ -854,6 +854,8 @@ struct PolicyStore {
 	//! were made with - a policy change swaps the model, and every cached decision goes with it
 	struct FunctionDecisionCache {
 		static constexpr idx_t CAPACITY = 4096;
+		//! spec 272: a longer key (the role set and the name as the client wrote it) is decided each time, never kept
+		static constexpr idx_t MAX_KEY_BYTES = 16384;
 		shared_ptr<const FunctionCategoryModel> model;
 		std::unordered_map<string, FunctionDecision> decisions;
 	};

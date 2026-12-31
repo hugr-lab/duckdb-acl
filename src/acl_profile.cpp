@@ -1483,7 +1483,20 @@ bool AttachGuardMarker(SQLStatement &statement, const string &keys) {
 }
 
 uint64_t StatementTextHash(const string &text) {
-	return std::hash<string> {}(text);
+	// spec 272: what may run on a bound connection is known by this, so no client may compute it: keyed by a secret of
+	// the process (code's, no state of an instance: it keeps nothing about one)
+	static const string secret = MintRandomHex(32);
+	unsigned char digest[32];
+	mbedtls_sha256_context sha;
+	mbedtls_sha256_init(&sha);
+	mbedtls_sha256_starts(&sha, 0);
+	mbedtls_sha256_update(&sha, reinterpret_cast<const unsigned char *>(secret.data()), secret.size());
+	mbedtls_sha256_update(&sha, reinterpret_cast<const unsigned char *>(text.data()), text.size());
+	mbedtls_sha256_finish(&sha, digest);
+	mbedtls_sha256_free(&sha);
+	uint64_t hash;
+	memcpy(&hash, digest, sizeof(hash));
+	return hash;
 }
 
 namespace {

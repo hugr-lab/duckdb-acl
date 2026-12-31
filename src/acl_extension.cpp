@@ -110,6 +110,11 @@ shared_ptr<acl::PolicyStore> LoadInternal(ExtensionLoader &loader) {
 	                          "acl: milliseconds between policy_version checks of the policy catalog (with "
 	                          "acl_policy_notices: the least time between two applies of what the platform told)",
 	                          LogicalType::BIGINT, Value::BIGINT(1000), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("acl_policy_max_staleness",
+	                          "acl: seconds this node serves on the rights it holds while the policy catalog does not "
+	                          "answer, from its last answer; past them every statement of a principal is refused "
+	                          "(0 = at once)",
+	                          LogicalType::BIGINT, Value::BIGINT(60), nullptr, SetScope::GLOBAL);
 	// spec 213 D: the platform tells this node of every policy write (PolicyStore::PolicyNotice) - no poll: the store
 	// is read only for a notice past the adopted version (or this node's own write), at most once per interval, so the
 	// versions told meanwhile apply together

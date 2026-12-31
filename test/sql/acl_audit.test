@@ -734,6 +734,9 @@ req-43	00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01	false
 # --- a source that stops answering: the statement is refused as source_error, and counted --------
 
 statement ok
+SET GLOBAL acl_policy_max_staleness = 0;
+
+statement ok
 DROP TABLE store.acl.meta;
 
 statement error

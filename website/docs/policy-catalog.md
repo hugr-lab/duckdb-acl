@@ -212,6 +212,12 @@ changed version clears what it changed (below); the node that wrote forces a re-
 resolve. So a policy change is visible on the writing node immediately and on every other node within
 the interval - nothing needs restarting.
 
+**When the store does not answer** (spec 272) a node goes on with the rights it holds for `acl_policy_max_staleness`
+seconds after the store's last answer (GLOBAL, default `60`; `0` = not at all). Past that every statement of a principal
+is refused with the store's error until it answers again. So a revoke that a node cannot read is without effect there for
+that long at most. A node that wrote the policy itself waits for its own version, and a schema outside the build's window
+refuses at once. With `acl_policy_notices` a node asks only when it is told of a write, and the bound counts from there.
+
 **What a version changed** (spec 213). A principal's own DDL - dbt creating, renaming and dropping its models - does
 not clear everything:
 
