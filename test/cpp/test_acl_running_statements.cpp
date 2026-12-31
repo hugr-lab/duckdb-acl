@@ -96,9 +96,11 @@ int main() {
 			Connection gateway(db);
 			Running statement(gateway, string("ACL ROLE \"r\" ") + LONG);
 			Check(Eventually(ends_one), "it is among the running ones");
-			Check(statement.Wait().GetError().find("short of memory") != string::npos, statement.result->GetError());
+			auto ended = statement.Wait().GetError();
+			Check(ended.find("short of memory") != string::npos, ended);
 			Running other(bound, LONG);
-			Check(other.End().GetError().find("short of memory") == string::npos, other.result->GetError());
+			auto interrupted = other.End().GetError();
+			Check(interrupted.find("short of memory") == string::npos, interrupted);
 		});
 		Scenario("a result its client still reads", [&] {
 			Connection gateway(db);
