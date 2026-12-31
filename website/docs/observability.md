@@ -318,9 +318,9 @@ What a record holds:
   thing `EXPLAIN ANALYZE` shows.
 
 What a record never holds: the rewritten SQL, a physical name, a policy's predicate or mask, a claim value, a
-parameter's value. A statement that carries a credential is kept with its literals as `?`, even for its writer:
-`CREATE SECRET`, `CREATE` / `ALTER USER … PASSWORD`, `ATTACH`, a `SET` of a setting named like a secret, password,
-token or key, a call of `create_user` / `reset_user_password`.
+parameter's value. Of a statement that carries a credential only its beginning and the object's name are kept, even for
+its writer - `CREATE SECRET sales_s3 (redacted)`: `CREATE SECRET`, `CREATE` / `ALTER USER`, `ATTACH`, a `SET` of a setting
+named like a secret, password, token or key, a call of `create_user`, `reset_user_password` or an `acl_*` function.
 
 **Who reads what.**
 - A principal reads its own records: those of its identity (issuer and subject), from any of its sessions on the node.

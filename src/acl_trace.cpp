@@ -90,7 +90,7 @@ void TraceRegistry::Purge(int64_t now_us) {
 
 void TraceRegistry::Add(TraceRecord record, int64_t max_records, int64_t max_bytes) {
 	if (CarriesCredential(record.text)) {
-		record.text = RedactLiterals(record.text); // even for the client's own read: the registry outlives the call
+		record.text = RedactCredentials(record.text); // even for the client's own read: the registry outlives the call
 	}
 	record.text = ValidUtf8(std::move(record.text));
 	if (record.text.size() > TRACE_MAX_TEXT) {
@@ -205,7 +205,139 @@ string TraceIdentity(const Principal &principal) {
 	return principal.issuer + "|" + principal.subject;
 }
 
-string RedactLiterals(const string &text) {
+namespace {
+
+//! A word of a statement as it is compared: in lower case, a name in quotes without them; '' for a value
+string WordOf(const vector<MatcherToken> &tokens, idx_t i) {
+	if (i >= tokens.size() || tokens[i].type == TokenType::STRING_LITERAL ||
+	    tokens[i].type == TokenType::NUMBER_LITERAL) {
+		return string();
+	}
+	auto text = StringUtil::Lower(tokens[i].text);
+	bool quoted = text.size() >= 2 && text.front() == text.back() && (text.front() == '"' || text.front() == '`');
+	return quoted ? text.substr(1, text.size() - 2) : text;
+}
+
+bool IsPunctuation(const MatcherToken &token) {
+	if (token.type == TokenType::STRING_LITERAL || token.type == TokenType::NUMBER_LITERAL || token.text.empty()) {
+		return false;
+	}
+	auto c = token.text[0];
+	return !StringUtil::CharacterIsAlphaNumeric(c) && c != '_' && c != '"' && c != '`' && c != '$' &&
+	       static_cast<unsigned char>(c) < 0x80;
+}
+
+//! The statements of a text that carry a credential, and what is kept of each: its head with the object's name. No
+//! value is looked for behind it - duckdb takes one as a word, a name in quotes or a nested list too (spec 281)
+class CredentialStatements {
+public:
+	struct Cut {
+		idx_t from;  // the first token that is not kept
+		idx_t end;   // ... and the statement's end
+		string name; // what is said behind the cut: the name an ATTACH gives
+	};
+
+	explicit CredentialStatements(const vector<MatcherToken> &tokens_p) : tokens(tokens_p) {
+		idx_t begin = 0;
+		for (idx_t i = 0; i <= tokens.size(); i++) {
+			if (i == tokens.size() || tokens[i].type == TokenType::TERMINATOR) {
+				Statement(begin, i);
+				begin = i + 1;
+			}
+		}
+	}
+
+	const vector<Cut> &Cuts() const {
+		return cuts;
+	}
+
+private:
+	void Statement(idx_t begin, idx_t end) {
+		for (idx_t i = begin; i < end; i++) {
+			auto word = WordOf(tokens, i);
+			// a call that may take a credential: the platform's by name, acl's own functions all (a token of a door, of
+			// a session) - no principal may call one, but a refused text is recorded too
+			if ((word == "create_user" || word == "reset_user_password" || StringUtil::StartsWith(word, "acl_")) &&
+			    WordOf(tokens, i + 1) == "(") {
+				return Keep(i + 1, end);
+			}
+			if (word == "create" || word == "alter") {
+				auto next = Skip(i + 1, {"or", "replace", "persistent", "temporary", "temp"});
+				auto kind = WordOf(tokens, next);
+				if (kind == "secret" || kind == "user") {
+					next = Skip(next + 1, {"if", "not", "exists"});
+					return Keep(IsName(next, end) ? next + 1 : next, end);
+				}
+			}
+			if (!Begins(begin, i)) {
+				continue;
+			}
+			if (word == "attach") {
+				return Keep(i + 1, end, AttachedAs(i + 1, end));
+			}
+			if ((word == "set" || word == "reset") && NamesCredential(i + 1, end)) {
+				return Keep(Skip(i + 1, {"global", "session", "local", "variable"}) + 1, end);
+			}
+		}
+	}
+
+	void Keep(idx_t from, idx_t end, string name = string()) {
+		if (from < end) {
+			cuts.push_back(Cut {from, end, std::move(name)});
+		}
+	}
+
+	idx_t Skip(idx_t i, const case_insensitive_set_t &words) const {
+		while (words.count(WordOf(tokens, i))) {
+			i++;
+		}
+		return i;
+	}
+
+	bool IsName(idx_t i, idx_t end) const {
+		return i < end && !WordOf(tokens, i).empty() && !IsPunctuation(tokens[i]);
+	}
+
+	//! Whether a statement may begin at `i`: at the text's, behind `ACL [NATIVE | ADMIN]`, `EXPLAIN [ANALYZE] [(…)]` or
+	//! `PREPARE … AS`
+	bool Begins(idx_t begin, idx_t i) const {
+		if (i == begin) {
+			return true;
+		}
+		auto before = WordOf(tokens, i - 1);
+		return before == "acl" || before == "native" || before == "admin" || before == "explain" ||
+		       before == "analyze" || before == "as" || before == ")";
+	}
+
+	//! ` AS <name>` of an ATTACH, before its options
+	string AttachedAs(idx_t from, idx_t end) const {
+		for (idx_t i = from; i < end && WordOf(tokens, i) != "("; i++) {
+			if (WordOf(tokens, i) == "as" && IsName(i + 1, end)) {
+				return " AS " + tokens[i + 1].text;
+			}
+		}
+		return string();
+	}
+
+	//! a setting that holds a credential (`s3_secret_access_key`, a token, a password) - by its name
+	bool NamesCredential(idx_t from, idx_t end) const {
+		for (idx_t i = from; i < end; i++) {
+			auto word = WordOf(tokens, i);
+			for (auto marker : {"secret", "password", "token", "key", "credential"}) {
+				if (word.find(marker) != string::npos) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	const vector<MatcherToken> &tokens;
+	vector<Cut> cuts;
+};
+
+//! `credential`: a statement that carries one is kept up to its object's name
+string Redacted(const string &text, bool credential) {
 	bool open = false;
 	vector<MatcherToken> tokens;
 	try {
@@ -213,9 +345,21 @@ string RedactLiterals(const string &text) {
 	} catch (...) {
 		return "?";
 	}
+	CredentialStatements statements(tokens);
+	idx_t cut = 0;
 	string out;
 	idx_t end = 0;
-	for (auto &token : tokens) {
+	for (idx_t i = 0; i < tokens.size(); i++) {
+		if (credential && cut < statements.Cuts().size() && statements.Cuts()[cut].from == i) {
+			auto &kept = statements.Cuts()[cut++];
+			out += " (redacted)" + kept.name;
+			if (kept.end == tokens.size()) {
+				return out;
+			}
+			i = kept.end;
+			end = tokens[i].offset;
+		}
+		auto &token = tokens[i];
 		if (token.offset < end || token.offset > text.size()) {
 			return out + "?";
 		}
@@ -243,73 +387,23 @@ string RedactLiterals(const string &text) {
 	return out;
 }
 
+} // namespace
+
+string RedactLiterals(const string &text) {
+	return Redacted(text, false);
+}
+
+string RedactCredentials(const string &text) {
+	return Redacted(text, true);
+}
+
 bool CarriesCredential(const string &text) {
-	vector<MatcherToken> tokens;
 	try {
-		tokens = SqlTokens(text);
+		auto tokens = SqlTokens(text);
+		return !CredentialStatements(tokens).Cuts().empty();
 	} catch (...) {
 		return true; // a text the tokenizer cannot read is redacted whole
 	}
-	auto word = [&](idx_t i) {
-		if (i >= tokens.size() || tokens[i].type == TokenType::STRING_LITERAL ||
-		    tokens[i].type == TokenType::NUMBER_LITERAL) {
-			return string();
-		}
-		auto text = StringUtil::Lower(tokens[i].text);
-		bool quoted = text.size() >= 2 && text.front() == '"' && text.back() == '"'; // a name in quotes is that name
-		return quoted ? text.substr(1, text.size() - 2) : text;
-	};
-	// each statement of the text, by its head
-	idx_t head = 0;
-	for (idx_t i = 0; i <= tokens.size(); i++) {
-		if (i < tokens.size() && tokens[i].type != TokenType::TERMINATOR) {
-			auto name = word(i);
-			// a call of a function that takes a credential, under whichever name (acl's, the platform's)
-			if ((name == "create_user" || name == "acl_create_user" || name == "reset_user_password" ||
-			     name == "acl_reset_user_password") &&
-			    word(i + 1) == "(") {
-				return true;
-			}
-			continue;
-		}
-		idx_t at = head;
-		head = i + 1;
-		auto first = word(at);
-		if (first == "acl") {
-			// `ACL <statement>` (the management marker a client may write)
-			first = word(++at);
-			if (first == "native" || first == "admin") { // the markers before it (spec 274)
-				first = word(++at);
-			}
-		}
-		if (first == "create" || first == "alter") {
-			idx_t next = at + 1;
-			if (word(next) == "or" && word(next + 1) == "replace") {
-				next += 2;
-			}
-			if (word(next) == "persistent" || word(next) == "temporary" || word(next) == "temp") {
-				next++;
-			}
-			if (word(next) == "secret" || word(next) == "user") {
-				return true;
-			}
-		}
-		if (first == "attach") {
-			return true; // a connection string, an option's password
-		}
-		if (first == "set" || first == "reset") {
-			// a setting that holds a credential (`s3_secret_access_key`, a token, a password) - by its name
-			for (idx_t part = at + 1; part < i; part++) {
-				auto name = word(part);
-				for (auto marker : {"secret", "password", "token", "key", "credential"}) {
-					if (name.find(marker) != string::npos) {
-						return true;
-					}
-				}
-			}
-		}
-	}
-	return false;
 }
 
 namespace {

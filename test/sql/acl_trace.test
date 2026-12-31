@@ -138,7 +138,7 @@ SELECT * FROM query(acl_session_sql(getvariable('hb'), 'ACL CREATE USER zed PASS
 query II
 SELECT outcome, text FROM query(acl_session_sql(getvariable('hb'), 'SELECT * FROM platform.traces')) WHERE text LIKE '%zed%';
 ----
-denied	ACL CREATE USER zed PASSWORD ? ROLES (plain)
+denied	ACL CREATE USER zed (redacted)
 
 query I
 SELECT count(*) FROM query(acl_session_sql(getvariable('hb'), 'SELECT * FROM platform.traces')) WHERE text LIKE '%topsecret%';
@@ -153,7 +153,7 @@ SELECT * FROM query(acl_session_sql(getvariable('hb'), 'ATTACH ''host=db passwor
 query I
 SELECT text FROM query(acl_session_sql(getvariable('hb'), 'SELECT * FROM platform.traces')) WHERE text LIKE 'ATTACH%';
 ----
-ATTACH ? AS x (TYPE postgres)
+ATTACH (redacted) AS x
 
 # --- another principal reads none of them ---------------------------------------------------------------------------
 
@@ -168,8 +168,8 @@ query III
 SELECT subject, text, error FROM query('ACL ROLE "watcher" SELECT * FROM platform.traces') WHERE subject = 'bob' ORDER BY seq;
 ----
 bob	SELECT * FROM phys.main.orders WHERE tenant = ?	no_access
-bob	ACL CREATE USER zed PASSWORD ? ROLES (plain)	mgmt_unauthorized
-bob	ATTACH ? AS x (TYPE postgres)	statement_type
+bob	ACL CREATE USER zed (redacted)	mgmt_unauthorized
+bob	ATTACH (redacted) AS x	statement_type
 
 # --- the session's limit: its oldest go first -----------------------------------------------------------------------
 
@@ -183,7 +183,7 @@ SELECT * FROM query(acl_session_sql(getvariable('hb'), 'SELECT 1 FROM phys.main.
 query I
 SELECT text FROM query(acl_session_sql(getvariable('hb'), 'SELECT * FROM platform.traces')) ORDER BY seq;
 ----
-ATTACH ? AS x (TYPE postgres)
+ATTACH (redacted) AS x
 SELECT 1 FROM phys.main.tenants
 
 statement ok

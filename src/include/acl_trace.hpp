@@ -163,9 +163,11 @@ string TraceIdentity(const Principal &principal);
 //! The text with every string and number literal as `?` and its comments gone, read on duckdb's tokens; a text the
 //! tokenizer cannot read whole is `?` from where it stops
 string RedactLiterals(const string &text);
-//! Whether a statement's text carries a credential - `CREATE SECRET`, `CREATE USER … PASSWORD | VERIFIER`, `ALTER USER
-//! … SET PASSWORD | VERIFIER`, or a call of a function that takes one (`create_user`, `reset_user_password`) - read on
-//! duckdb's tokens: its head, and the functions it names
+//! ... and a statement that carries a credential kept up to its object's name: `CREATE SECRET s (redacted)` (spec 281)
+string RedactCredentials(const string &text);
+//! Whether a text holds a statement that carries a credential - `CREATE | ALTER SECRET | USER`, `ATTACH`, a `SET` of a
+//! setting named for one - or a call of a function that takes one (`create_user`, `reset_user_password`, `acl_*`), read
+//! on duckdb's tokens, behind `ACL`, `EXPLAIN` or `PREPARE … AS` too
 bool CarriesCredential(const string &text);
 
 //! spec 222's functions: `acl_session_trace(session, minutes)` (the statements' target) and `acl_traces([key])`
