@@ -759,12 +759,49 @@ session opens: a later change of `memory_limit` reaches new sessions only.
 nobody needs the memory. When another statement waits for it, the result is ended, at both doors, and its client is told
 so. Writes and bulk loads of the Flight door do not wait here.
 
+### Memory that functions take
+
+Some memory of a running statement is neither under `memory_limit` nor in `duckdb_memory()`:
+
+- **Long values inside an expression.** The strings and lists a function makes for another function to read, as in
+  `length(repeat(...))`. A vector is 2048 rows, so values of 200 KB take about 400 MB per thread
+  ([duckdb#31101](https://github.com/duckdb/duckdb/issues/31101)).
+- **What a few functions work with.** `approx_top_k(x, k)` keeps room for `k` values in every group: with `k` = 900,000
+  one group took 880 MB. `damerau_levenshtein` keeps a table of both lengths multiplied: two texts of 10,000 characters
+  took 780 MB.
+- **Libraries of extensions**, which allocate for themselves: GEOS, PROJ and GDAL in `spatial`, for example.
+
+What `spatial` took in our measurements (duckdb 2.0.1, one thread), beside the data itself:
+
+| Statement | Memory beside the pool |
+| --- | --- |
+| a function of one row: `ST_Buffer`, `ST_Intersection`, `ST_MakeValid`, `ST_Transform` and others | up to 13 MB with geometries of 100 vertices, up to 100 MB with 20,000 |
+| `ST_Union_Agg`, `ST_CoverageUnion_Agg` over one group | 12 to 16 times the size of the geometries (as WKB): 65 MB took 1 GB |
+| `ST_Union_Agg` over 100 groups | 3 times their size |
+| `ST_MemUnion_Agg` | more than 5 GB for 96 MB: use `ST_Union_Agg` |
+| `ST_Node` | grows with the crossings: 2 GB for a grid of 1,000 by 1,000 lines |
+| `ST_Read`, and `COPY ... (FORMAT gdal)`, files of 80 to 220 MB | up to 100 MB |
+
+GDAL's block cache (`GDAL_CACHEMAX`, 5 % of the memory) is one for the whole process and holds rasters. `spatial` reads
+vector data only, so it needs no room for it.
+
+To size a node for such work:
+
+- **Add it up.** Where unions of geometries are ordinary work, keep free beside the pool 15 times the size of the
+  geometries of one statement, times the statements that run at once. Set `memory_limit` lower by that much.
+- **Give it a resource group of its own**, so that it shares no node with other work.
+- **Grant the aggregates only to roles that need them.** The `ST_..._Agg` functions are in no category, so no role has
+  them until you [grant them by name](management-sql.md#function-categories). `ST_Read` is in `readers`, which nobody has
+  until granted. The other functions here are in `spatial`, which every role has from the start.
+- **Deny what a role does not need.** A deny by name wins over any category the role holds.
+
 ### A node short of memory
 
 `memory_limit` bounds duckdb's buffer pool. A process holds more than that: what extensions keep (the list of a
 PostgreSQL source's tables, a lake's snapshots), connections, and pages that were freed but not yet returned to the
-system. In a container the kernel counts all of it. A node close to the container's limit does not fail - it stops
-answering. So a node in a container with a memory limit watches what the container holds and acts before that:
+system, and [what functions take](#memory-that-functions-take). In a container the kernel counts all of it. A node close
+to the container's limit does not fail - it stops answering. So a node in a container with a memory limit watches what
+the container holds and acts before that:
 
 | The container holds | What the node does |
 | --- | --- |
