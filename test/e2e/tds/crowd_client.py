@@ -32,6 +32,16 @@ check("a sign-in beside silent connections", got == "signed in" and took < 8, f"
 for one in silent:
     one.close()
 
+# they began to sign in and stopped: after tsql_login_grace (2 s) each makes room as well
+slow = [socket.create_connection(("127.0.0.1", int(PORT))) for _ in range(LOGINS)]
+for one in slow:
+    one.sendall(b"\x12")
+time.sleep(0.5)
+got, took = signs_in()
+check("a sign-in beside slow clients", got == "signed in" and took < 8, f"{got}, {took:.1f} s")
+for one in slow:
+    one.close()
+
 # they were told where to get a token, and take their time
 waiting = [subprocess.Popen(CLIENT + ["--wait"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
            for _ in range(WAITS)]

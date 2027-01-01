@@ -12,7 +12,7 @@ SQL Server's protocol and T-SQL are duckdb-tsql's (`third_party/tsql`, a submodu
 may do and when its session ends is acl's. A fault in the protocol, the dialect or the codecs is fixed there and
 re-pinned here.
 
-**Spec 250 — the TDS door** (duckdb-tsql 0.1.2, contract 8; one packet in a TLS record, which SQL Server 2022 needs,
+**Spec 250 — the TDS door** (duckdb-tsql 0.1.3, contract 8; one packet in a TLS record, which SQL Server 2022 needs,
 and packets of 16192 for a linked server, the most in TDS 7.x: spec 257):
 `acl_sources.cmake` compiles tsql's own source list in with `TSQL_EMBEDDED` (`ACL_TSQL_ENABLED`; without it: `ACL_NO_TSQL=1`, `ACL_NO_FLIGHT`, WASM). `RefuseBesideTsql` refuses an instance that
 has tsql loaded by itself; `RegisterAclTdsDoor` loads it with `AclTdsPlatform`, the contract of

@@ -42,7 +42,8 @@ A door reads these settings when it starts (`SET GLOBAL` before `acl_tds_serve`)
 | --- | --- | --- |
 | `tsql_max_logins` | `100` | connections that may be before their sign-in at once; the next ones wait. One that has sent nothing gives its place to a new one |
 | `tsql_max_logins_per_address` | `0` | the same for one address; `0` is no limit. Set it where clients come to the door directly: behind a front, a NAT or a linked server many of them share one address |
-| `tsql_max_token_waits` | `0` | clients that may fetch a token at once, after the door told them where; `0` is half of `tsql_max_connections` |
+| `tsql_login_grace` | `2` | seconds after which a client that began to sign in and keeps the door waiting gives its place to a new one, when all places are taken; `0` is never |
+| `tsql_max_token_waits` | `0` | clients that may fetch a token at once, after the door told them where; `0` is half of `tsql_max_connections`. When all are taken, the address that has the most gives one up to an address that has fewer |
 
 ## Signing in
 

@@ -108,6 +108,9 @@ check("DuckDB's SQL: a file", ask(native, "QUACK FROM read_text('/etc/hosts')"),
 check("DuckDB's SQL: a prefix", ask(native, "QUACK ACL ROLE 'writer' SELECT 1"), refused())
 check("DuckDB's SQL: the node", ask(native, "QUACK ACL NATIVE SELECT 1"), refused())
 check("DuckDB's SQL: administration", ask(native, "QUACK ACL ADMIN CREATE ROLE x"), refused())
+deep = "QUACK " + "WITH q AS (" * 1100 + "SELECT 1 AS a" + ") SELECT 1 AS a" * 1100
+check("DuckDB's SQL: queries inside of one another", ask(native, deep), refused("depth"))
+check("a call written as text", ask(native, "EXEC sp_executesql N'SELECT 1'"), refused("CALL is not permitted"))
 check("a setting", ask(native, "SET memory_limit = '1GB'"), refused())
 check("an option", ask(native, "SET XACT_ABORT ON"), lambda got: not isinstance(got, str))
 check("options before a statement", ask(native, "SET NOCOUNT ON; SET ANSI_NULLS ON; SELECT count(*) FROM orders"), [(3,)])
