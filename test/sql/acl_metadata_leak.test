@@ -139,6 +139,53 @@ ACL ROLE "analyst" SELECT 'db=' || current_database();
 ----
 db=sales
 
+# spec 283: the name is a constant - no listing of the role's catalogs is planned for it
+statement ok
+ACL ADMIN CREATE ROLE planner;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE planner WITH (select, explain) MAIN;
+
+query II
+ACL ROLE "planner" EXPLAIN SELECT current_database();
+----
+physical_plan	<!REGEX>:.*(JOIN|CTE|FILTER|AGGREGATE|SCALAR_SUBQUERY).*
+
+query II
+ACL ROLE "planner" EXPLAIN SELECT current_catalog;
+----
+physical_plan	<!REGEX>:.*(JOIN|CTE|FILTER|AGGREGATE|SCALAR_SUBQUERY).*
+
+# ... and it stands where the call does: duckdb takes no bare literal in ORDER BY or DISTINCT ON
+statement ok
+ACL ROLE "analyst" SELECT id FROM orders ORDER BY current_database(), id;
+
+statement ok
+ACL ROLE "analyst" SELECT id FROM orders ORDER BY current_catalog, id;
+
+statement ok
+ACL ROLE "analyst" SELECT id FROM orders ORDER BY current_schema(), id;
+
+statement ok
+ACL ROLE "analyst" SELECT DISTINCT ON (current_database()) id FROM orders;
+
+query I
+ACL ROLE "analyst" SELECT column_type FROM (DESCRIBE SELECT current_database());
+----
+VARCHAR
+
+# a role with no MAIN catalog has no current one
+statement ok
+ACL ADMIN CREATE ROLE nomain;
+
+statement ok
+ACL ADMIN GRANT CATALOG sales TO ROLE nomain WITH (select);
+
+query I
+ACL ROLE "nomain" SELECT current_database();
+----
+NULL
+
 # and the caller's alias survives the substitution: the select item is still `db`
 query I
 ACL ROLE "analyst" SELECT t.db FROM (SELECT current_database() AS db) t;

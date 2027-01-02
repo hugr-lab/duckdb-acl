@@ -6977,35 +6977,35 @@ private:
 		// (spec 116: the names as a listing shows them)
 		auto schema = use_schema.empty() ? string("main") : NamePath::Display(use_schema);
 		if (StringUtil::CIEquals(name, "current_schema")) {
-			expr = ConstantExpression::String(schema);
+			expr = SessionName(Value(schema));
 		} else if (StringUtil::CIEquals(name, "current_schemas")) {
 			vector<unique_ptr<ParsedExpression>> parts;
 			parts.push_back(ConstantExpression::String(schema));
 			expr = make_uniq<FunctionExpression>(Identifier("list_value"), std::move(parts));
 		} else if (!use_catalog.empty() && HoldsCatalog(use_catalog)) {
-			expr = ConstantExpression::String(NamePath::Unquote(use_catalog)); // a catalog since revoked: not claimed
+			expr = SessionName(Value(NamePath::Unquote(use_catalog))); // a catalog since revoked: not claimed
 		} else {
 			expr = BuildCurrentDatabaseExpr();
 		}
 		expr->SetAlias(std::move(alias));
 	}
 
-	//! The catalog a bare name resolves in: the principal's MAIN catalog - and NULL when it is not
-	//! unique, which is exactly when bare-name resolution refuses too. Built over the same listing
-	//! `SHOW SCHEMAS` answers with, so a policy source that cannot enumerate refuses here as well.
+	//! A name of the session's as an expression: not a bare literal, which ORDER BY and DISTINCT ON refuse where they
+	//! take the call (spec 283)
+	static unique_ptr<ParsedExpression> SessionName(const Value &name) {
+		return make_uniq<CastExpression>(LogicalType::VARCHAR, ConstantExpression::FromValue(name));
+	}
+
+	//! The catalog a bare name resolves in: the principal's MAIN catalog, as names are resolved by it - and NULL when
+	//! it is not unique, which is exactly when bare-name resolution refuses too. A constant (spec 283): a client asks
+	//! for it on every connection, and the TDS door on every reset.
 	unique_ptr<ParsedExpression> BuildCurrentDatabaseExpr() {
-		string sql;
-		if (!store.MetadataListing(principal, "show_schemas", sql)) {
+		if (!store.catalog) {
 			Deny(Reason::UNAVAILABLE,
 			     "metadata is not available: this policy source cannot enumerate the current catalog");
 		}
-		auto wrapped = "SELECT CASE WHEN count(DISTINCT database_name) = 1 THEN min(database_name) END FROM (" + sql +
-		               ") WHERE \"current\"";
-		auto statement = store.InstantiateSelect(wrapped, template_options);
-		auto subquery = make_uniq<SubqueryExpression>();
-		subquery->SubqueryMutable() = std::move(statement);
-		subquery->GetSubqueryTypeMutable() = SubqueryType::SCALAR;
-		return subquery;
+		auto main = PrincipalMain();
+		return SessionName(main.empty() ? Value() : Value(NamePath::Unquote(main)));
 	}
 
 	//! Expand a virtual scalar function `vfunc(args)` into its template expression, substituting the

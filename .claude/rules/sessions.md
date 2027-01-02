@@ -116,8 +116,9 @@ acl_use_schema`) on a session of the client's own (`ACL SESSION`) set its defaul
 tokens since spec 150 3g-2b) - kept on the session record by the follow-up `acl_session_use(<ops id>, …)`, applied by
 `AclRewriter::Key` qualifying short names (the resolver and its caches untouched; a held catalog in front wins,
 ambiguous with a schema of the session's catalog = refused); `current_database()` / `current_schema()` and a bare `SHOW
-TABLES` answer them. A USE applies to the rest of its batch; each statement's lineage job carries the USE it was read
-under (`AuditTrail::Statement::use_*`, qualified by the worker and `USE`d in its scratch); an ingest reads it too. On
+TABLES` answer them - the database as a constant, without a USE the MAIN catalog of `PrincipalMain` (spec 283; NULL with
+none or several), never a listing: a TDS client's reset asks for it twice. A USE applies to the rest of its batch; each
+statement's lineage job carries the USE it was read under (`AuditTrail::Statement::use_*`, qualified by the worker and `USE`d in its scratch); an ingest reads it too. On
 Flight a client command (SET/USE/CREATE/DROP/ALTER) runs at GetFlightInfo (`ClientStatementIsCommand`) whatever the
 rewrite made of it.
 
